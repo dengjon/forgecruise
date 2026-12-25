@@ -13,10 +13,12 @@ from unittest.mock import Mock
 import pytest
 from forgecruise.models import (
     CodingRequest,
+    DiffManifestEntry,
     FindingSeverity,
     Lesson,
     LessonStatus,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -29,7 +31,6 @@ from forgecruise.runners._protocol import (
     CODEX_REVIEW_JSON_SCHEMA,
     CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
     LEDGER_AUDIT_JSON_SCHEMA,
-    MAX_REVIEW_DIFF_BYTES,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
     ModelUnavailableError,
@@ -403,10 +404,11 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
     )
     assert f"- Base SHA: `{base_sha}`" in small_prompt
     assert f"- Head SHA: `{head_sha}`" in small_prompt
-    assert small_diff in small_prompt
+    assert small_diff not in small_prompt
+    assert f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames {base_sha} {head_sha} -- <path>" in small_prompt
     assert "Diff truncated" not in small_prompt
 
-    # Oversized 220 KiB diff is cleanly capped at MAX_REVIEW_DIFF_BYTES with git diff hint
+    # Oversized >200 KiB diff uses pinned-ref repo inspection (compact stdin, zero truncation)
     huge_diff_line = "+# 中文测试行 🚀 " + ("x" * 100) + "\n"
     huge_diff = huge_diff_line * 2000
     assert len(huge_diff.encode("utf-8")) > 200 * 1024
@@ -420,14 +422,25 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
             head_sha=head_sha,
             diff_text=huge_diff,
             changed_files=["forgecruise/specs.py"],
+            diff_manifest=[
+                DiffManifestEntry(
+                    path="forgecruise/specs.py",
+                    change_kind="M",
+                    added_lines=2000,
+                    deleted_lines=0,
+                )
+            ],
         )
     )
-    assert len(bounded_prompt.encode("utf-8")) < MAX_REVIEW_DIFF_BYTES + 8192
-    assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_prompt
+    assert len(bounded_prompt.encode("utf-8")) < 16 * 1024
+    assert "forgecruise/specs.py" in bounded_prompt
+    assert "+2000/-0" in bounded_prompt
+    assert huge_diff_line not in bounded_prompt
+    assert f"{base_sha} {head_sha}" in bounded_prompt
     assert "Respond with a JSON object matching:" in bounded_prompt
     assert "Active Engineering Lessons" not in bounded_prompt
 
-    # Skeptic verifier ALWAYS embeds request.diff_text even if delta_diff_text is non-empty
+    # Tool-less Skeptic verifier embeds request.diff_text rather than delta_diff_text
     skeptic_prompt = build_review_prompt(
         ReviewRequest(
             run_id="run-sk",
@@ -441,7 +454,8 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
             delta_diff_text="ROUND1_DELTA_ONLY_MARKER",
             changed_files=["forgecruise/specs.py"],
             review_mode=ReviewMode.SKEPTIC_VERIFY,
-        )
+        ),
+        allow_shell_inspection=False,
     )
     assert "FULL_PR_SLICE_MARKER" in skeptic_prompt
     assert "ROUND1_DELTA_ONLY_MARKER" not in skeptic_prompt
@@ -485,8 +499,12 @@ def test_codex_runner_calibrated_delta_verify_and_skeptic_parsing(tmp_path: Path
     assert "Frozen Issue Ledger" in prompt
     assert "run-001-r0-f1" in prompt
     assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
-    assert "--- a/forgecruise/specs.py" in prompt
+    assert f"{'b' * 40} {'c' * 40}" in prompt
     assert "full diff omitted in delta mode" not in prompt
+    assert "--- a/forgecruise/specs.py" not in prompt
+    toolless_delta_prompt = build_review_prompt(delta_req, allow_shell_inspection=False)
+    assert "--- a/forgecruise/specs.py" in toolless_delta_prompt
+    assert "full diff omitted in delta mode" not in toolless_delta_prompt
 
     parsed_summary, parsed_verdicts = parse_skeptic_verdicts_json(
         '```json\n{"example": 1}\n```\n'
@@ -812,7 +830,7 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         assert "Active Engineering Lessons" not in prompt_text
         assert "Returning `findings: []` is the expected high-signal verdict" not in prompt_text
         assert "git diff " not in prompt_text
-        assert "Shell commands are disabled" in prompt_text
+        assert "Shell/Bash commands are disabled" in prompt_text
     assert "Secret prior ledger title" not in seen_prompts[1]
     assert "Frozen Issue Ledger" not in seen_prompts[1]
 
@@ -1044,22 +1062,29 @@ def test_codex_final_only_fails_closed_on_truncated_jsonl_and_failure_events(
     assert res.findings[0].title == "Real bug after reconnect"
 
 
-def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetry(
+def test_codex_runner_pinned_ref_inspection_and_toolless_patch_file_fallback(
     tmp_path: Path,
 ) -> None:
-    from forgecruise.runners.codex import MAX_REVIEW_DIFF_BYTES as CODEX_MAX_DIFF
-
-    assert MAX_REVIEW_DIFF_BYTES == 128 * 1024
-    assert CODEX_MAX_DIFF == 128 * 1024
-
     spec = _sample_spec()
     captured_prompts: list[str] = []
+    observed_patch_contents: list[str] = []
+    observed_patch_paths: list[Path] = []
 
     def ok_runner(
         argv: list[str], *, input: str = "", **_kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
         captured_prompts.append(input)
-        payload = {"summary": "Clean.", "findings": []}
+        for line in input.splitlines():
+            if "Full Diff Patch File (read-only, outside worktree):" in line:
+                raw_path = line.split("`")[1]
+                p = Path(raw_path)
+                observed_patch_paths.append(p)
+                assert p.is_file()
+                assert not p.resolve().is_relative_to(tmp_path.resolve())
+                observed_patch_contents.append(p.read_text(encoding="utf-8"))
+        payload: dict[str, Any] = {"summary": "Clean.", "findings": [], "incomplete_reason": None}
+        if "run-incomplete" in input or "FORCE_INCOMPLETE" in input:
+            payload["incomplete_reason"] = "Could not inspect all changed hunks."
         stdout = (
             json.dumps(
                 {
@@ -1071,104 +1096,76 @@ def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetr
         )
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
-    runner = CodexRunner(codex_bin="codex", runner_fn=ok_runner)
-
-    # Multi-file diff with trailing newline + multi-byte UTF-8 lines: verify exact telemetry
-    # without `.strip()` shifting bytes and explicit `max_inline_diff_bytes` propagation.
-    file_a = (
+    big_diff = (
         "diff --git a/forgecruise/a.py b/forgecruise/a.py\n"
         "--- a/forgecruise/a.py\n"
         "+++ b/forgecruise/a.py\n"
-        "@@ -1 +1,10 @@\n" + ("+# 中文A " + ("a" * 80) + "\n") * 10
+        "@@ -1 +1,1000 @@\n" + ("+# 中文A " + ("a" * 80) + "\n") * 1000
     )
-    file_b = (
-        "diff --git a/forgecruise/b.py b/forgecruise/b.py\n"
-        "--- a/forgecruise/b.py\n"
-        "+++ b/forgecruise/b.py\n"
-        "@@ -1 +1,10 @@\n" + ("+# 🚀B " + ("b" * 80) + "\n") * 10
-    )
-    combined = file_a + file_b
-    total_bytes = len(combined.encode("utf-8"))
 
-    # Tight per-request cap cuts mid-file_b (leaving file_a intact and file_b truncated)
-    tight_cap = len(file_a.encode("utf-8")) + 200
-    res_cut = runner.run_review(
+    # 1. Tool-capable runner: compact pinned-ref prompt, zero inline diff paste, zero truncation
+    shell_runner = CodexRunner(codex_bin="codex", runner_fn=ok_runner, allow_shell_inspection=True)
+    res_shell = shell_runner.run_review(
         ReviewRequest(
-            run_id="run-cov-1",
+            run_id="run-pinned-1",
             spec=spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text=combined,
-            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            max_inline_diff_bytes=tight_cap,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
+            diff_manifest=[
+                DiffManifestEntry(
+                    path="forgecruise/a.py",
+                    change_kind="M",
+                    added_lines=1000,
+                    deleted_lines=0,
+                )
+            ],
         )
     )
-    assert res_cut.truncated_bytes > 0
-    assert res_cut.diff_coverage_ratio is not None
-    assert 0.0 < res_cut.diff_coverage_ratio < 1.0
-    delivered = total_bytes - res_cut.truncated_bytes
-    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
-    assert delivered <= tight_cap
-    assert res_cut.truncated_files == ["forgecruise/b.py"]
-    assert res_cut.wall_duration_ms is not None
-    assert "Diff truncated:" in captured_prompts[-1]
+    assert res_shell.passed is True
+    assert res_shell.completion_status == ReviewCompletionStatus.COMPLETE
+    assert res_shell.truncated_bytes == 0
+    assert len(captured_prompts[-1].encode("utf-8")) < 16 * 1024
+    assert "+# 中文A" not in captured_prompts[-1]
+    assert "git -c core.hooksPath=/dev/null diff --no-ext-diff" in captured_prompts[-1]
 
-    # Generous cap fits 100% with zero truncation (preserving exact trailing newline byte count)
-    res_full = runner.run_review(
+    # 2. Tool-less runner: writes full untruncated patch file outside worktree & cleans up
+    toolless = CodexRunner(codex_bin="codex", runner_fn=ok_runner, allow_shell_inspection=False)
+    res_toolless = toolless.run_review(
         ReviewRequest(
-            run_id="run-cov-2",
+            run_id="run-toolless-1",
             spec=spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text=combined,
-            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            max_inline_diff_bytes=total_bytes,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
         )
     )
-    assert res_full.truncated_bytes == 0
-    assert res_full.diff_coverage_ratio == 1.0
-    assert res_full.truncated_files == []
-    assert "Diff truncated:" not in captured_prompts[-1]
+    assert res_toolless.passed is True
+    assert len(observed_patch_contents) == 1
+    assert observed_patch_contents[0] == big_diff
+    assert not observed_patch_paths[0].exists()
+    assert "git diff" not in captured_prompts[-1]
 
-    # Empty diff reports None (never fabricated 1.0)
-    res_empty = runner.run_review(
+    # 3. Runner-declared incomplete_reason fails closed as INCOMPLETE
+    incomplete_spec = spec.model_copy(update={"body_markdown": "FORCE_INCOMPLETE"})
+    res_inc = toolless.run_review(
         ReviewRequest(
-            run_id="run-cov-empty",
-            spec=spec,
+            run_id="run-incomplete",
+            spec=incomplete_spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text="",
-            changed_files=[],
-            max_inline_diff_bytes=16384,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
         )
     )
-    assert res_empty.diff_coverage_ratio is None
-    assert res_empty.truncated_bytes == 0
-    assert res_empty.truncated_files == []
-
-    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
-    res_delta = runner.run_review(
-        ReviewRequest(
-            run_id="run-cov-delta",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="a" * 40,
-            prev_head_sha="b" * 40,
-            head_sha="c" * 40,
-            round_num=1,
-            diff_text="tiny",
-            delta_diff_text=combined,
-            delta_changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            review_mode=ReviewMode.DELTA_ATTACK,
-            max_inline_diff_bytes=tight_cap,
-        )
-    )
-    assert res_delta.truncated_bytes == res_cut.truncated_bytes
-    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
-    assert res_delta.truncated_files == ["forgecruise/b.py"]
+    assert res_inc.passed is False
+    assert res_inc.completion_status == ReviewCompletionStatus.INCOMPLETE
+    assert res_inc.incomplete_reason == "Could not inspect all changed hunks."
 
 
 @pytest.mark.parametrize(
@@ -1451,7 +1448,7 @@ def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_dif
         changed_files=["forgecruise/specs.py"],
     )
     prompt = build_review_prompt(req, allow_shell_inspection=False)
-    assert "control plane supplies the complete/sharded diff" in prompt
+    assert "Tool-Less Review Inspection Protocol" in prompt
     assert "shell/Bash commands disabled" in prompt
     assert "git diff" not in prompt
 

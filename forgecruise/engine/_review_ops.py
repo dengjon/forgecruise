@@ -473,8 +473,6 @@ def compute_final_audit_policy_digest(
         "promotion_final_audit": rp.promotion_final_audit,
         "final_audit_on_truncation": rp.final_audit_on_truncation,
         "final_audit_max_subcalls": rp.final_audit_max_subcalls,
-        "max_inline_diff_bytes": rp.max_inline_diff_bytes,
-        "fail_closed_on_tier1_truncation": rp.fail_closed_on_tier1_truncation,
         "require_evidence_trace": rp.require_evidence_trace,
         "is_promotion": spec.is_promotion,
         "integration_review": spec.integration_review,
@@ -1192,6 +1190,14 @@ def execute_advisory_council(
 
     import forgecruise.review as _review_mod
 
+    advisory_manifest = []
+    manifest_getter = getattr(runtime.sandbox, "get_diff_manifest", None)
+    if callable(manifest_getter):
+        try:
+            advisory_manifest = list(manifest_getter(worktree_path, base_sha, head_sha))
+        except Exception:
+            advisory_manifest = []
+
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
     try:
@@ -1204,6 +1210,9 @@ def execute_advisory_council(
             head_sha=head_sha,
             diff_text=last_diff,
             changed_files=changed_files,
+            diff_manifest=advisory_manifest,
+            target_branch=eval_spec.target_branch,
+            include_working_tree=False,
             timeout_sec=effective_timeout,
             build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
                 eval_spec,

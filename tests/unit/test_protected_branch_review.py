@@ -241,8 +241,16 @@ class FakeSubprocessRouter:
                 else self.worktree_head_after_oid
             )
             return _completed(cmd, stdout=f"{head_out}\n")
+        if sub[:1] == ["merge-base"] and len(sub) >= 3:
+            return _completed(cmd, stdout=f"{sub[1]}\n")
         if sub[:2] == ["diff", "--no-ext-diff"]:
             return _completed(cmd, stdout=self.diff_text)
+        if sub[:3] == ["diff", "--no-color", "--name-status"]:
+            out = "".join(f"M\x00{p}\x00" for p in self.changed_files)
+            return _completed(cmd, stdout=out)
+        if sub[:3] == ["diff", "--no-color", "--numstat"]:
+            out = "".join(f"1\t0\t{p}\x00" for p in self.changed_files)
+            return _completed(cmd, stdout=out)
         if sub[:2] == ["diff", "--name-only"]:
             return _completed(cmd, stdout="\n".join(self.changed_files) + "\n")
         if sub[:2] == ["status", "--porcelain"]:

@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forgecruise.models import (
     CodeAnchor,
     CodingRequest,
+    DiffManifestEntry,
     FindingSeverity,
     FindingVerificationVerdict,
     LedgerResolutionVerdict,
@@ -30,9 +30,10 @@ SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
 DEFAULT_CODING_TIMEOUT_SEC = 1800
 DEFAULT_REVIEW_TIMEOUT_SEC = 900
-MAX_REVIEW_DIFF_BYTES = 128 * 1024
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
+_TOOLLESS_INLINE_DIFF_BYTES = 64 * 1024
+_MAX_INLINE_MANIFEST_FILES = 200
 
 _JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*(?:"|\})')
 
@@ -407,6 +408,7 @@ class _ReviewVerdictSchema(BaseModel):
 
     summary: str
     findings: list[_ReviewFindingSchemaItem]
+    incomplete_reason: str | None = None
 
 
 class _SkepticVerdictSchemaItem(BaseModel):
@@ -577,14 +579,33 @@ def format_timeout_partial_output(
     *,
     max_chars: int = 2400,
 ) -> str:
-    """Format bounded stdout/stderr partial output captured before a runner timeout."""
+    """Format bounded head+tail stdout/stderr partial output captured before a runner timeout."""
     parts = [
         text for text in (_decode_stream_excerpt(stdout), _decode_stream_excerpt(stderr)) if text
     ]
     combined = "\n".join(parts).strip()
     if len(combined) <= max_chars:
         return combined
-    return f"{combined[:max_chars]}\n... [truncated]"
+    if max_chars <= 0:
+        return ""
+    marker_reserve = 36
+    if max_chars <= marker_reserve + 16:
+        return combined[-max_chars:]
+    content_budget = max_chars - marker_reserve
+    head_budget = int(content_budget * 0.2)
+    head = combined[:head_budget]
+    last_nl = head.rfind("\n")
+    if last_nl > 0:
+        head = head[:last_nl]
+    tail_budget = content_budget - len(head)
+    tail = combined[-tail_budget:] if tail_budget > 0 else ""
+    if tail and len(combined) > len(head) + len(tail):
+        first_nl = tail.find("\n")
+        if 0 <= first_nl < len(tail) - 1:
+            tail = tail[first_nl + 1 :]
+    omitted = max(0, len(combined) - len(head) - len(tail))
+    marker = f"\n... [truncated {omitted} chars] ...\n"
+    return f"{head}{marker}{tail}" if head else f"{marker.lstrip()}{tail}"
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
@@ -609,6 +630,65 @@ def truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
             kept_bytes = len(decoded.encode("utf-8"))
 
     return decoded, True, total_bytes - kept_bytes
+
+
+def truncate_utf8_head_tail(
+    text: str,
+    max_bytes: int,
+    *,
+    head_ratio: float = 0.2,
+) -> tuple[str, bool, int]:
+    """Truncate `text` to at most `max_bytes` UTF-8 bytes preserving head + tail (~20% / ~80%).
+
+    Preserves trailing tracebacks and failure summaries without splitting multi-byte UTF-8
+    codepoints. Returns `(truncated_text, was_truncated, omitted_bytes)`.
+    """
+    encoded = text.encode("utf-8")
+    total_bytes = len(encoded)
+    if max_bytes <= 0:
+        return "", total_bytes > 0, total_bytes
+    if total_bytes <= max_bytes:
+        return text, False, 0
+
+    clamped_ratio = max(0.0, min(0.5, head_ratio))
+    marker_template = "\n... [omitted {n} UTF-8 bytes] ...\n"
+    marker_reserve = len(marker_template.format(n=total_bytes).encode("utf-8"))
+    if max_bytes <= marker_reserve + 16:
+        tail_slice = encoded[-max_bytes:]
+        start_idx = 0
+        while start_idx < len(tail_slice) and (tail_slice[start_idx] & 0xC0) == 0x80:
+            start_idx += 1
+        tail_str = tail_slice[start_idx:].decode("utf-8", errors="ignore")
+        kept = len(tail_str.encode("utf-8"))
+        return tail_str, True, max(0, total_bytes - kept)
+
+    content_budget = max_bytes - marker_reserve
+    head_budget = int(content_budget * clamped_ratio)
+
+    head_str = ""
+    if head_budget > 0:
+        head_raw = encoded[:head_budget].decode("utf-8", errors="ignore")
+        last_nl = head_raw.rfind("\n")
+        if last_nl > 0:
+            head_raw = head_raw[:last_nl]
+        head_str = head_raw
+    head_bytes = len(head_str.encode("utf-8"))
+
+    effective_tail_budget = content_budget - head_bytes
+    tail_start = max(head_bytes, total_bytes - effective_tail_budget)
+    while tail_start < total_bytes and (encoded[tail_start] & 0xC0) == 0x80:
+        tail_start += 1
+    tail_str = encoded[tail_start:].decode("utf-8", errors="ignore")
+    if tail_start > head_bytes and encoded[tail_start - 1 : tail_start] != b"\n":
+        first_nl = tail_str.find("\n")
+        if 0 <= first_nl < len(tail_str) - 1:
+            tail_str = tail_str[first_nl + 1 :]
+    tail_bytes = len(tail_str.encode("utf-8"))
+
+    omitted_bytes = max(0, total_bytes - head_bytes - tail_bytes)
+    marker = marker_template.format(n=omitted_bytes)
+    combined = f"{head_str}{marker}{tail_str}" if head_str else f"{marker.lstrip()}{tail_str}"
+    return combined, True, omitted_bytes
 
 
 def build_coding_prompt(
@@ -641,6 +721,15 @@ def build_coding_prompt(
 
     if request.is_autofix:
         lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
+        lines.append(f"- Base SHA: `{request.base_sha}`")
+        if request.head_sha:
+            lines.append(f"- Head SHA: `{request.head_sha}`")
+        if request.verify_cmd:
+            lines.append(f"- Verify Command: `{request.verify_cmd}`")
+        if request.verify_log_path is not None:
+            lines.append(
+                f"- Full Sanitized Verify Failure Log (read-only): `{request.verify_log_path}`"
+            )
         if request.prior_findings:
             lines.append("Resolve all blocking review findings below:")
             for finding in request.prior_findings:
@@ -651,10 +740,10 @@ def build_coding_prompt(
                 )
         raw_verify = request.verify_failure_output.strip()
         if raw_verify:
-            verify_text, was_cut, omitted = truncate_utf8_bytes(raw_verify, max_verify_bytes)
+            verify_text, was_cut, omitted = truncate_utf8_head_tail(raw_verify, max_verify_bytes)
             lines.extend(
                 [
-                    "Verification failed with output:",
+                    "Verification failed with output (head+tail preserved):",
                     "```text",
                     verify_text,
                     "```",
@@ -662,10 +751,17 @@ def build_coding_prompt(
             )
             if was_cut:
                 total = len(raw_verify.encode("utf-8"))
-                lines.append(
-                    f"[Verification output truncated: omitted {omitted} of {total} UTF-8 bytes. "
-                    "Re-run verify_cmd in the worktree for full logs.]"
-                )
+                if request.verify_log_path is not None:
+                    lines.append(
+                        f"[Verification output head+tail truncated: omitted {omitted} of {total} "
+                        f"UTF-8 bytes. Inspect full sanitized log at `{request.verify_log_path}` "
+                        "or re-run verify_cmd in the worktree.]"
+                    )
+                else:
+                    lines.append(
+                        f"[Verification output head+tail truncated: omitted {omitted} of {total} "
+                        "UTF-8 bytes. Re-run verify_cmd in the worktree for full logs.]"
+                    )
 
     if request.continuation_attempt > 0:
         lines.extend(
@@ -685,13 +781,15 @@ def build_coding_prompt(
         )
         raw_cont = request.continuation_context.strip()
         if raw_cont:
-            cont_text, was_cut, omitted = truncate_utf8_bytes(raw_cont, max_continuation_bytes)
+            cont_text, was_cut, omitted = truncate_utf8_head_tail(
+                raw_cont, max_continuation_bytes
+            )
             lines.append(cont_text)
             if was_cut:
                 total = len(raw_cont.encode("utf-8"))
                 lines.append(
-                    f"[Continuation context truncated: omitted {omitted} of {total} UTF-8 bytes. "
-                    "Inspect `git status` and `git diff` in the worktree.]"
+                    f"[Continuation context head+tail truncated: omitted {omitted} of {total} "
+                    "UTF-8 bytes. Inspect `git status` and `git diff` in the worktree.]"
                 )
 
     if include_pr_notes_hint:
@@ -798,215 +896,215 @@ def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> s
     return "\n".join(lines)
 
 
-@dataclass(frozen=True)
-class PromptDiffTelemetry:
-    """Exact UTF-8 byte delivery telemetry captured during review prompt construction."""
-
-    total_bytes: int
-    delivered_bytes: int
-    truncated_bytes: int
-    was_truncated: bool
-    diff_coverage_ratio: float | None
-    truncated_files: tuple[str, ...]
-
-
-def _parse_chunk_path_for_telemetry(chunk_lines: list[str]) -> str | None:
-    """Extract canonical relative file path from a unified diff chunk header."""
-    for raw_line in chunk_lines:
-        line = raw_line.rstrip("\r\n")
-        if line.startswith("@@ "):
-            break
-        if line.startswith("rename to "):
-            cand = line[len("rename to ") :].strip().strip('"')
-            if cand:
-                return cand
-        if line.startswith("+++ "):
-            cand = line[4:].strip().split("\t", 1)[0].strip().strip('"')
-            if cand and cand != "/dev/null":
-                return cand[2:] if cand.startswith("b/") else cand
-    for raw_line in chunk_lines:
-        line = raw_line.rstrip("\r\n")
-        if line.startswith("@@ "):
-            break
-        if line.startswith("--- "):
-            cand = line[4:].strip().split("\t", 1)[0].strip().strip('"')
-            if cand and cand != "/dev/null":
-                return cand[2:] if cand.startswith("a/") else cand
-        if line.startswith("diff --git "):
-            rest = line[len("diff --git ") :]
-            if rest.startswith("a/"):
-                pos = rest.find(" b/", 2)
-                if pos != -1:
-                    return rest[pos + 3 :].strip().strip('"')
-    return None
-
-
-def _extract_truncated_files_from_diff(
-    raw_diff: str,
-    delivered_bytes: int,
+def _format_manifest_summary(
     *,
+    manifest: list[DiffManifestEntry],
     fallback_files: list[str],
-) -> tuple[str, ...]:
-    """Return deduplicated files partially or wholly omitted after `delivered_bytes`."""
-    total_bytes = len(raw_diff.encode("utf-8"))
-    if delivered_bytes >= total_bytes or total_bytes == 0:
-        return ()
+    untracked_files: list[str],
+    include_working_tree: bool,
+    from_sha: str,
+    head_sha: str,
+    allow_shell_inspection: bool,
+) -> list[str]:
+    """Render native `--name-status` / `--numstat` file inventory without pasting inline diffs."""
+    lines = ["## Changed Files Summary"]
+    if manifest:
+        shown = manifest[:_MAX_INLINE_MANIFEST_FILES]
+        for entry in shown:
+            if entry.is_binary:
+                stat_str = "binary"
+            elif entry.added_lines is not None and entry.deleted_lines is not None:
+                stat_str = f"+{entry.added_lines}/-{entry.deleted_lines}"
+            else:
+                stat_str = "text"
+            lines.append(f"- `{entry.change_kind}` `{entry.path}` ({stat_str})")
+        omitted_count = len(manifest) - len(shown)
+        if omitted_count > 0:
+            if allow_shell_inspection:
+                ref_args = from_sha if include_working_tree else f"{from_sha} {head_sha}"
+                lines.append(
+                    f"- ... and {omitted_count} more file(s); run "
+                    f"`git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv "
+                    f"--name-status --numstat --no-renames {ref_args} --` for the full list."
+                )
+            else:
+                lines.append(f"- ... and {omitted_count} more file(s).")
+    elif fallback_files:
+        shown_paths = fallback_files[:_MAX_INLINE_MANIFEST_FILES]
+        for rel_path in shown_paths:
+            lines.append(f"- `{rel_path}`")
+        omitted_count = len(fallback_files) - len(shown_paths)
+        if omitted_count > 0:
+            lines.append(f"- ... and {omitted_count} more file(s).")
+    else:
+        lines.append("- (no tracked diff files)")
 
-    chunks: list[tuple[int, int, list[str]]] = []
-    current_lines: list[str] = []
-    current_start = 0
-    cursor = 0
-    for line in raw_diff.splitlines(keepends=True):
-        line_bytes = len(line.encode("utf-8"))
-        if line.startswith("diff --git "):
-            if current_lines:
-                chunks.append((current_start, cursor, current_lines))
-            current_lines = [line]
-            current_start = cursor
-        elif current_lines:
-            current_lines.append(line)
-        cursor += line_bytes
-    if current_lines:
-        chunks.append((current_start, cursor, current_lines))
-
-    truncated: list[str] = []
-    seen: set[str] = set()
-    for _start, end, chunk_lines in chunks:
-        if end > delivered_bytes:
-            path = _parse_chunk_path_for_telemetry(chunk_lines)
-            if path and path not in seen:
-                seen.add(path)
-                truncated.append(path)
-
-    if truncated:
-        return tuple(truncated)
-
-    fallback_deduped: list[str] = []
-    for item in fallback_files:
-        cleaned = item.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            fallback_deduped.append(cleaned)
-    return tuple(fallback_deduped)
+    if include_working_tree and untracked_files:
+        lines.append("")
+        lines.append("### Untracked Working-Tree Files")
+        for rel_path in untracked_files[:_MAX_INLINE_MANIFEST_FILES]:
+            lines.append(f"- `?` `{rel_path}` (untracked)")
+        if len(untracked_files) > _MAX_INLINE_MANIFEST_FILES:
+            lines.append(
+                f"- ... and {len(untracked_files) - _MAX_INLINE_MANIFEST_FILES} more untracked "
+                "file(s)."
+            )
+    return lines
 
 
-def build_review_prompt_with_telemetry(
+def build_review_prompt(
     request: ReviewRequest,
     *,
-    max_diff_bytes: int | None = None,
     allow_shell_inspection: bool = True,
-) -> tuple[str, PromptDiffTelemetry]:
-    """Build epistemically isolated Reviewer prompt and return exact UTF-8 delivery telemetry."""
-    effective_max_diff_bytes = (
-        max_diff_bytes
-        if max_diff_bytes is not None
-        else (
-            request.max_inline_diff_bytes
-            if request.max_inline_diff_bytes is not None
-            else MAX_REVIEW_DIFF_BYTES
-        )
-    )
+    patch_file_path: Path | None = None,
+) -> str:
+    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons).
+
+    When `allow_shell_inspection=True`, uses the Pinned-Ref Repository Inspection Protocol
+    (passing verified SHAs, target branch, and native `--name-status`/`--numstat` file list
+    without pasting full or truncated unified diffs inline into stdin).
+    When `allow_shell_inspection=False`, supplies the full diff via an isolated read-only
+    patch file outside the candidate tree (or inline fallback when no patch file is provided).
+    """
     is_delta_verify = request.review_mode == ReviewMode.DELTA_VERIFY
     is_ledger_audit = request.review_mode == ReviewMode.LEDGER_AUDIT
     is_delta_attack = request.review_mode == ReviewMode.DELTA_ATTACK
-    is_shard = request.review_mode == ReviewMode.SHARD
     is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
     is_final_audit = request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
-    shard_idx = request.shard_index or 1
-    shard_tot = request.shard_total or 1
-    changed_str = ", ".join(request.changed_files) or "(none)"
-    delta_changed_str = ", ".join(request.delta_changed_files) or "(none)"
+    use_delta_scope = is_delta_verify or is_ledger_audit or is_delta_attack
+    is_dirty_tree = bool(request.include_working_tree and not use_delta_scope)
     prev_sha = request.prev_head_sha or request.base_sha
+    diff_from_sha = prev_sha if use_delta_scope else request.base_sha
+    target_branch = request.target_branch or request.spec.target_branch
+    active_manifest = (
+        request.delta_diff_manifest if use_delta_scope else request.diff_manifest
+    )
+    active_files = (
+        request.delta_changed_files if use_delta_scope else request.changed_files
+    )
 
     if is_skeptic:
-        header_lines = [
-            f"# Independent Skeptic Verifier — {request.spec.id}: {request.spec.title}",
-            "You are an independent read-only adversarial false-positive verifier.",
-            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Changed files: `{changed_str}`",
-        ]
+        title_line = f"# Independent Skeptic Verifier — {request.spec.id}: {request.spec.title}"
+        role_line = "You are an independent read-only adversarial false-positive verifier."
     elif is_final_audit:
-        subcall_suffix = (
-            f" (Subcall {shard_idx}/{shard_tot}, round {request.round_num})"
-            if request.shard_index is not None and request.shard_total is not None
-            else f" (round {request.round_num})"
+        title_line = (
+            f"# Independent Final Blocker Audit — {request.spec.id}: {request.spec.title}"
         )
-        header_lines = [
-            f"# Independent Final Blocker Audit — {request.spec.id}: {request.spec.title}",
-            "You are an independent read-only cumulative final blocker auditor.",
-            f"- Review Mode: `{request.review_mode.value}`{subcall_suffix}",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Audited files: `{changed_str}`",
-        ]
-        if request.omitted_tier1_files:
-            header_lines.append(
-                f"- Previously omitted Tier-1 files: `{', '.join(request.omitted_tier1_files)}`"
-            )
+        role_line = "You are an independent read-only cumulative final blocker auditor."
     elif is_ledger_audit:
-        header_lines = [
-            f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}",
+        title_line = (
+            f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}"
+        )
+        role_line = (
             "You are an independent read-only code auditor verifying closure of prior "
-            "blocking findings against pinned repository content.",
-            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Prev Head SHA: `{prev_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Delta changed files: `{delta_changed_str}`",
-        ]
+            "blocking findings against pinned repository content."
+        )
     elif is_delta_attack:
-        header_lines = [
-            f"# Independent Adversarial Delta Attack — {request.spec.id}: {request.spec.title}",
+        title_line = (
+            f"# Independent Adversarial Delta Attack — {request.spec.id}: {request.spec.title}"
+        )
+        role_line = (
             "You are an independent read-only adversarial code reviewer inspecting an "
-            "incremental commit delta in a fresh isolated context.",
-            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Prev Head SHA: `{prev_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Delta changed files: `{delta_changed_str}`",
-        ]
-    elif is_shard:
-        header_lines = [
-            f"# Independent Sharded Code Review (Shard {shard_idx}/{shard_tot}) — "
-            f"{request.spec.id}: {request.spec.title}",
-            (
-                "You are an independent read-only code reviewer inspecting "
-                f"Shard {shard_idx}/{shard_tot}."
-            ),
-            f"- Review Mode: `{request.review_mode.value}` "
-            f"(Shard {shard_idx}/{shard_tot}, round {request.round_num})",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Shard assigned files: `{changed_str}`",
-        ]
+            "incremental commit delta in a fresh isolated context."
+        )
     elif is_delta_verify:
-        header_lines = [
-            f"# Independent Delta Verification Review — {request.spec.id}: {request.spec.title}",
+        title_line = (
+            f"# Independent Delta Verification Review — {request.spec.id}: {request.spec.title}"
+        )
+        role_line = (
             "You are an independent read-only code reviewer performing a "
-            "frozen-scope delta verification.",
-            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Prev Head SHA: `{prev_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Delta changed files: `{delta_changed_str}`",
-            f"- Changed files: `{changed_str}`",
-        ]
+            "frozen-scope delta verification."
+        )
     else:
-        header_lines = [
-            f"# Independent Code Review — {request.spec.id}: {request.spec.title}",
-            "You are an independent read-only code reviewer.",
-            f"- Base SHA: `{request.base_sha}`",
-            f"- Head SHA: `{request.head_sha}`",
-            f"- Changed files: `{changed_str}`",
-        ]
+        title_line = f"# Independent Code Review — {request.spec.id}: {request.spec.title}"
+        role_line = "You are an independent read-only code reviewer."
 
-    if not allow_shell_inspection:
+    header_lines = [
+        title_line,
+        role_line,
+        f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
+        f"- Target Branch: `{target_branch}`",
+        f"- Base SHA: `{request.base_sha}`",
+    ]
+    if use_delta_scope:
+        header_lines.append(f"- Prev Head SHA: `{prev_sha}`")
+    header_lines.append(f"- Head SHA: `{request.head_sha}`")
+    if is_dirty_tree:
+        header_lines.append(
+            "- Candidate Scope: **Dirty working-tree review** (includes uncommitted tracked "
+            "edits and/or untracked files on top of HEAD; NOT a committed approval candidate)."
+        )
+    else:
+        header_lines.append(
+            "- Candidate Scope: **Committed two-SHA candidate** (verified pinned refs)."
+        )
+    if is_final_audit and request.omitted_tier1_files:
+        header_lines.append(
+            f"- Focus files: `{', '.join(request.omitted_tier1_files)}`"
+        )
+
+    if allow_shell_inspection:
+        if is_dirty_tree:
+            inspection_lines = [
+                "## Repository Inspection Protocol (Dirty Working Tree)",
+                "- Inspect tracked + staged + unstaged edits against `base_sha` natively inside "
+                "this read-only worktree:",
+                f"  - Full or per-file diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                f"--no-textconv --no-renames {request.base_sha} -- <path>`",
+                "  - Working-tree status: `git -c core.hooksPath=/dev/null status --short`",
+                "  - Read any untracked files listed below directly from disk in the worktree.",
+                "- Inspect callers, references, and tests directly in the worktree.",
+                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
+            ]
+        else:
+            inspection_lines = [
+                "## Pinned-Ref Repository Inspection Protocol",
+                "- Inspect diffs, callers, and tests natively inside this read-only worktree "
+                "using hook-disabled Git commands:",
+                f"  - File status & stats: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                f"--no-textconv --name-status --numstat --no-renames "
+                f"{diff_from_sha} {request.head_sha} --`",
+                f"  - Per-file or full diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                f"--no-textconv --no-renames {diff_from_sha} {request.head_sha} -- <path>`",
+                f"  - Pinned file blob: `git -c core.hooksPath=/dev/null show "
+                f"{request.head_sha}:<path>`"
+                + (
+                    f" (or `{prev_sha}:<path>` for previous revision)"
+                    if use_delta_scope
+                    else ""
+                ),
+                "- Inspect untouched callers, downstream consumers, and tests directly in the "
+                "read-only worktree.",
+                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
+                "- If any required file or diff range cannot be inspected completely, set "
+                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
+            ]
+    else:
         header_lines.append(
             "- Review Environment: Read-only sandbox with shell/Bash commands disabled. "
-            "The control plane supplies the complete/sharded diff below; rely on the "
-            "provided diff and read-only file-view tools without invoking shell commands."
+            "Do NOT invoke shell commands; use read-only file-view tools and the supplied "
+            "diff patch."
+        )
+        inspection_lines = [
+            "## Tool-Less Review Inspection Protocol",
+            "- Shell/Bash commands are disabled in this review environment.",
+        ]
+        if patch_file_path is not None:
+            inspection_lines.append(
+                f"- Full Diff Patch File (read-only, outside worktree): `{patch_file_path}`"
+            )
+            inspection_lines.append(
+                "- Read the complete diff from the patch file above and inspect repository "
+                "files in the read-only worktree using file-view tools."
+            )
+        else:
+            inspection_lines.append(
+                "- Rely on the control-plane-supplied diff below and inspect repository files "
+                "in the read-only worktree using file-view tools."
+            )
+        inspection_lines.append(
+            '- If you cannot inspect the complete diff or all relevant files, set '
+            '`"incomplete_reason"` in your JSON response to explain what was omitted.'
         )
 
     if is_skeptic:
@@ -1027,8 +1125,8 @@ def build_review_prompt_with_telemetry(
     elif is_final_audit:
         rubric_lines = [
             "## Final Blocker Audit Mandate (Cumulative High-Risk Only)",
-            "- Scope: Perform a cumulative read-only audit across previously omitted Tier-1 "
-            "intervals and cross-module interface pairs (`base_sha..head_sha`).",
+            "- Scope: Perform a cumulative read-only audit across the full candidate changes "
+            f"(`{request.base_sha}..{request.head_sha}`) and cross-module interface pairs.",
             "- Strict Blocking Focus: Report ONLY reproducible `blocker` or high-risk `major` "
             "defects involving security/path-boundary escapes, data loss or corruption, "
             "concurrency/race/deadlock bugs, or broken state-machine and cross-module interface "
@@ -1072,13 +1170,6 @@ def build_review_prompt_with_telemetry(
             "`evidence_trace` with `file:line` premise -> execution path -> failure trigger "
             "(and `spec_clause` when citing a specific Spec requirement).",
         ]
-        if is_shard:
-            rubric_lines.append(
-                f"- Shard Inspection Scope (Shard {shard_idx}/{shard_tot}): Inspect every line "
-                "of the assigned shard diff thoroughly. Consult other files in the read-only "
-                "worktree only as needed for caller, import, or type context; report findings "
-                "anchored to this shard's assigned files."
-            )
         if is_delta_attack:
             rubric_lines.extend(
                 [
@@ -1087,7 +1178,7 @@ def build_review_prompt_with_telemetry(
                     "races, unverified state transitions, destructive side effects, or broken "
                     "invariants introduced by this commit.",
                     "- Dual-Anchor Cross-File Causal Regressions: Report defects on files in "
-                    "`Delta changed files`, OR on an untouched caller/consumer file ONLY when you "
+                    "the incremental delta, OR on an untouched caller/consumer file ONLY when you "
                     "supply BOTH `changed_anchor` (a pinned `head`/`prev` anchor inside a delta "
                     "hunk/deletion) AND `impact_anchor` (a pinned `head` anchor on the affected "
                     "caller lines) plus an `evidence_trace` linking the delta change to the "
@@ -1100,7 +1191,7 @@ def build_review_prompt_with_telemetry(
                 "- Frozen-Scope Delta Policy: Verify ONLY (1) whether items in the Frozen Issue "
                 "Ledger are resolved (set `origin_finding_id` for unresolved items) and (2) "
                 "whether the Auto-Fix delta introduced new blocking regressions in "
-                "`Delta changed files`. Do NOT emit new `blocker` or `major` findings on "
+                "the incremental delta files. Do NOT emit new `blocker` or `major` findings on "
                 "untouched files outside the delta."
             )
 
@@ -1113,56 +1204,17 @@ def build_review_prompt_with_telemetry(
     elif is_delta_verify:
         ledger_section = _format_prior_findings_ledger(request.prior_findings)
     else:
-        # FULL, SHARD, and DELTA_ATTACK strictly carry ZERO prior ledger text!
+        # FULL, DELTA_ATTACK, and FINAL_BLOCKER_AUDIT strictly carry ZERO prior ledger text!
         ledger_section = ""
 
-    # Skeptic Verifier ALWAYS receives `request.diff_text` (exact per-finding full-PR diff slice)
-    # rather than Round-1-only delta diff.
-    use_delta_diff = is_delta_verify or is_ledger_audit or is_delta_attack
-    if is_ledger_audit:
-        diff_heading = (
-            f"## Auto-Fix Delta Diff for Closure Audit (`{prev_sha}..{request.head_sha}`)"
-        )
-    elif is_delta_attack:
-        diff_heading = f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
-    elif is_delta_verify:
-        diff_heading = f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
-    elif is_shard:
-        diff_heading = f"## Shard {shard_idx}/{shard_tot} Unified Diff"
-    elif is_final_audit:
-        diff_heading = (
-            f"## Final Blocker Audit Cumulative Diff (Subcall {shard_idx}/{shard_tot})"
-            if request.shard_index is not None and request.shard_total is not None
-            else "## Final Blocker Audit Cumulative Diff"
-        )
-    elif is_skeptic:
-        diff_heading = "## Candidate File Unified Diff"
-    else:
-        diff_heading = "## Unified Diff"
-
-    # Measure and truncate exact canonical UTF-8 bytes without `.strip()` shifting offsets.
-    raw_diff = request.delta_diff_text if use_delta_diff else request.diff_text
-    diff_from_sha = prev_sha if use_delta_diff else request.base_sha
-    total_diff_bytes = len(raw_diff.encode("utf-8"))
-    diff_text, diff_was_cut, diff_omitted = truncate_utf8_bytes(raw_diff, effective_max_diff_bytes)
-    delivered_diff_bytes = total_diff_bytes - diff_omitted
-    fallback_files = list(request.delta_changed_files if use_delta_diff else request.changed_files)
-    truncated_files = (
-        _extract_truncated_files_from_diff(
-            raw_diff, delivered_diff_bytes, fallback_files=fallback_files
-        )
-        if diff_was_cut
-        else ()
-    )
-    telemetry = PromptDiffTelemetry(
-        total_bytes=total_diff_bytes,
-        delivered_bytes=delivered_diff_bytes,
-        truncated_bytes=diff_omitted,
-        was_truncated=diff_was_cut,
-        diff_coverage_ratio=(
-            (delivered_diff_bytes / total_diff_bytes) if total_diff_bytes > 0 else None
-        ),
-        truncated_files=truncated_files,
+    manifest_lines = _format_manifest_summary(
+        manifest=active_manifest,
+        fallback_files=active_files,
+        untracked_files=request.untracked_files,
+        include_working_tree=is_dirty_tree,
+        from_sha=diff_from_sha,
+        head_sha=request.head_sha,
+        allow_shell_inspection=allow_shell_inspection,
     )
 
     if is_skeptic:
@@ -1186,7 +1238,7 @@ def build_review_prompt_with_telemetry(
     elif is_delta_attack:
         footer_lines = [
             "Respond with a JSON object matching:",
-            '{"summary": "<concise delta attack verdict>", "findings": ['
+            '{"summary": "<concise delta attack verdict>", "incomplete_reason": null, "findings": ['
             '{"severity": "blocker|major|minor|nit", '
             '"category": "correctness|security|boundary", '
             '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
@@ -1200,7 +1252,7 @@ def build_review_prompt_with_telemetry(
     else:
         footer_lines = [
             "Respond with a JSON object matching:",
-            '{"summary": "<concise verdict>", "findings": ['
+            '{"summary": "<concise verdict>", "incomplete_reason": null, "findings": ['
             '{"severity": "blocker|major|minor|nit", '
             '"category": "correctness|security|boundary", '
             '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
@@ -1212,6 +1264,10 @@ def build_review_prompt_with_telemetry(
     lines = [
         *header_lines,
         "",
+        *inspection_lines,
+        "",
+        *manifest_lines,
+        "",
         *rubric_lines,
         "",
         "## Spec Contract",
@@ -1219,46 +1275,37 @@ def build_review_prompt_with_telemetry(
     ]
     if ledger_section:
         lines.extend(["", ledger_section])
-    lines.extend(
-        [
-            "",
-            diff_heading,
-            "```diff",
-            diff_text,
-            "```",
-        ]
-    )
-    if diff_was_cut:
-        if allow_shell_inspection:
-            lines.append(
-                f"[Diff truncated: omitted {diff_omitted} of {total_diff_bytes} UTF-8 bytes. "
-                "Inspect omitted changes inside the read-only worktree with: "
-                f"`git diff {diff_from_sha} {request.head_sha} -- <file>`]"
+
+    # Tool-less fallback: never paste inline diffs for tool-capable runners.
+    if not allow_shell_inspection:
+        raw_diff = request.delta_diff_text if use_delta_scope else request.diff_text
+        raw_diff_bytes = len(raw_diff.encode("utf-8"))
+        if raw_diff and (
+            patch_file_path is None or raw_diff_bytes <= _TOOLLESS_INLINE_DIFF_BYTES
+        ):
+            diff_heading = (
+                f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
+                if use_delta_scope
+                else (
+                    "## Candidate File Unified Diff"
+                    if is_skeptic
+                    else "## Unified Diff"
+                )
             )
-        else:
-            lines.append(
-                f"[Diff truncated: omitted {diff_omitted} of {total_diff_bytes} UTF-8 bytes. "
-                "Shell commands are disabled in this review environment; rely on the "
-                "control-plane-supplied diff above and inspect omitted files using "
-                "read-only file-view tools in the worktree.]"
+            lines.extend(["", diff_heading, "```diff", raw_diff, "```"])
+        elif raw_diff and patch_file_path is not None:
+            lines.extend(
+                [
+                    "",
+                    "## Full Unified Diff Patch File",
+                    f"The full untruncated unified diff ({raw_diff_bytes} UTF-8 bytes) is stored "
+                    f"at read-only patch file `{patch_file_path}` outside the worktree. "
+                    "Inspect it directly with file-view tools.",
+                ]
             )
+
     lines.extend(["", *footer_lines])
-    return "\n".join(lines), telemetry
-
-
-def build_review_prompt(
-    request: ReviewRequest,
-    *,
-    max_diff_bytes: int | None = None,
-    allow_shell_inspection: bool = True,
-) -> str:
-    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
-    prompt, _telemetry = build_review_prompt_with_telemetry(
-        request,
-        max_diff_bytes=max_diff_bytes,
-        allow_shell_inspection=allow_shell_inspection,
-    )
-    return prompt
+    return "\n".join(lines)
 
 
 def coerce_positive_line(raw: Any) -> int | None:
@@ -1596,14 +1643,33 @@ def ledger_resolutions_from_structured(
     return summary, resolutions
 
 
-def parse_review_json(text: str, *, run_id: str, round_num: int) -> tuple[str, list[ReviewFinding]]:
-    """Parse the final structured review verdict JSON payload from assistant response text."""
+def extract_review_incomplete_reason(data: dict[str, Any]) -> str | None:
+    """Extract an explicit runner-declared incomplete inspection reason, if present."""
+    raw_reason = data.get("incomplete_reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        return raw_reason.strip()
+    if data.get("coverage_complete") is False or data.get("incomplete") is True:
+        return "Reviewer declared incomplete inspection without a detailed reason."
+    return None
+
+
+def parse_review_verdict(
+    text: str, *, run_id: str, round_num: int
+) -> tuple[str, list[ReviewFinding], str | None]:
+    """Parse structured review verdict JSON including optional runner-declared incomplete reason."""
     parsed = extract_final_json_object(
         text,
         expected_key="findings",
         error_label="valid JSON verdict",
     )
-    return findings_from_structured(parsed, run_id=run_id, round_num=round_num)
+    summary, findings = findings_from_structured(parsed, run_id=run_id, round_num=round_num)
+    return summary, findings, extract_review_incomplete_reason(parsed)
+
+
+def parse_review_json(text: str, *, run_id: str, round_num: int) -> tuple[str, list[ReviewFinding]]:
+    """Parse the final structured review verdict JSON payload from assistant response text."""
+    summary, findings, _incomplete = parse_review_verdict(text, run_id=run_id, round_num=round_num)
+    return summary, findings
 
 
 def parse_skeptic_verdicts_json(

@@ -968,10 +968,13 @@ class CodingRequest(BaseModel):
     spec: SpecContract
     worktree_path: Path
     base_sha: str
+    head_sha: str | None = Field(default=None)
     round_num: int = Field(default=0, ge=0)
     is_autofix: bool = False
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
+    verify_cmd: str | None = Field(default=None)
+    verify_log_path: Path | None = Field(default=None)
     session_ref: str | None = None
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     continuation_attempt: int = Field(default=0, ge=0)
@@ -1002,18 +1005,8 @@ class DiffManifestEntry(BaseModel):
     new_mode: str = Field(default="000000")
     byte_size: int = Field(default=0, ge=0)
     is_binary: bool = Field(default=False)
-
-
-class DiffShard(BaseModel):
-    """Deterministic size-bounded subset of a unified diff grouped by module affinity."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    index: int = Field(ge=1)
-    total: int = Field(ge=1)
-    files: list[str] = Field(default_factory=list)
-    diff_text: str = Field(default="")
-    byte_size: int = Field(default=0, ge=0)
+    added_lines: int | None = Field(default=None, ge=0)
+    deleted_lines: int | None = Field(default=None, ge=0)
 
 
 class EffectiveRunnerIdentity(BaseModel):
@@ -1074,8 +1067,13 @@ class ReviewRequest(BaseModel):
     base_sha: str
     head_sha: str
     round_num: int = Field(default=0, ge=0)
-    diff_text: str
+    diff_text: str = Field(default="")
     changed_files: list[str] = Field(default_factory=list)
+    diff_manifest: list[DiffManifestEntry] = Field(default_factory=list)
+    delta_diff_manifest: list[DiffManifestEntry] = Field(default_factory=list)
+    include_working_tree: bool = Field(default=False)
+    untracked_files: list[str] = Field(default_factory=list)
+    target_branch: str | None = Field(default=None)
     review_mode: ReviewMode = Field(default=ReviewMode.FULL)
     stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
@@ -1083,9 +1081,6 @@ class ReviewRequest(BaseModel):
     delta_changed_files: list[str] = Field(default_factory=list)
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     omitted_tier1_files: list[str] = Field(default_factory=list)
-    shard_index: int | None = Field(default=None, ge=1)
-    shard_total: int | None = Field(default=None, ge=1)
-    max_inline_diff_bytes: int | None = Field(default=None, ge=1)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)

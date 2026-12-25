@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
 from forgecruise._safe_files import read_checked, replace_checked
-from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
+from forgecruise.engine._helpers import (
+    _excerpt,
+    call_with_optional_stop_event,
+    resolve_verify_cmd,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
     CodingRequest,
@@ -23,9 +29,46 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.pr_report import CodingPrNotes, parse_coding_pr_notes
+from forgecruise.projections import redact_text
 from forgecruise.review import split_unified_diff_by_file
-from forgecruise.runners._protocol import RunnerTimeoutError
+from forgecruise.runners._protocol import RunnerTimeoutError, truncate_utf8_head_tail
 from forgecruise.specs import FilesystemSpecStore
+
+_MAX_VERIFY_LOG_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _write_sanitized_verify_log(
+    raw_output: str,
+    *,
+    run_id: str,
+    round_num: int,
+) -> Path | None:
+    """Persist bounded, sanitized verify failure output to a read-only temp log outside worktree."""
+    cleaned = raw_output.strip()
+    if not cleaned:
+        return None
+    sanitized = redact_text(cleaned)
+    bounded, _was_cut, _omitted = truncate_utf8_head_tail(
+        sanitized, _MAX_VERIFY_LOG_FILE_BYTES
+    )
+    safe_run = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in run_id)[:40]
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"fc-verify-{safe_run}-r{round_num}-",
+        suffix=".log",
+    )
+    log_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(bounded)
+            if not bounded.endswith("\n"):
+                handle.write("\n")
+        with contextlib.suppress(OSError):
+            os.chmod(log_path, 0o400)
+    except Exception:
+        with contextlib.suppress(OSError):
+            log_path.unlink()
+        raise
+    return log_path
 
 
 class SpecImmutabilityGuard:
@@ -160,227 +203,259 @@ class CodingExecutor:
         attempt = 0
         continuation_context = ""
         total_elapsed_ms = 0
-
-        while True:
-            if attempt == 0:
-                summary = (
-                    f"Running Auto-Fix round {round_num}"
-                    if is_autofix
-                    else f"Running Coding Agent in isolated worktree ({run.branch_name})"
-                )
-            elif is_autofix:
-                summary = f"Running Auto-Fix round {round_num} continuation {attempt}/{max_cont}"
-            else:
-                summary = (
-                    f"Running Coding Agent continuation {attempt}/{max_cont} ({run.branch_name})"
-                )
-
-            attempt_step = self.runtime.record_step(
-                run.id,
-                round_num,
-                step_kind,
-                StepStatus.RUNNING,
-                summary,
-                lessons_injected=lesson_ids,
-                finished=False,
+        eff_verify_cmd = (
+            resolve_verify_cmd(self.runtime.config, spec, stage=stage) if is_autofix else None
+        )
+        verify_log_path = (
+            _write_sanitized_verify_log(
+                verify_failure_output, run_id=run.id, round_num=round_num
             )
-            before_snapshot = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
-            request = CodingRequest(
-                run_id=run.id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                round_num=round_num,
-                is_autofix=is_autofix,
-                prior_findings=prior_findings,
-                verify_failure_output=verify_failure_output,
-                session_ref=active_session_ref,
-                timeout_sec=effective_timeout,
-                continuation_attempt=attempt,
-                continuation_context=continuation_context,
-                model=eff_model,
-                effort=eff_effort,
-            )
-            sem_ctx = (
-                self.runtime.agent_call_semaphore
-                if self.runtime.agent_call_semaphore is not None
-                else contextlib.nullcontext()
-            )
+            if is_autofix and verify_failure_output.strip()
+            else None
+        )
 
-            coding_res: CodingResult | None = None
-            caught_exc: Exception | None = None
-            guard_violation: str | None = None
-            try:
-                with sem_ctx:
-                    coding_res = call_with_optional_stop_event(
-                        effective_runner.run_coding,
-                        request,
-                        active_lessons,
-                        stop_event=stop_event,
+        try:
+            while True:
+                if attempt == 0:
+                    summary = (
+                        f"Running Auto-Fix round {round_num}"
+                        if is_autofix
+                        else f"Running Coding Agent in isolated worktree ({run.branch_name})"
                     )
-            except Exception as exc:
-                caught_exc = exc
-            finally:
-                if immutability_guard is not None:
-                    guard_violation = immutability_guard.check_and_restore()
-
-            if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
-                self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
-                return self.runtime.pause_cb(
-                    target_spec,
-                    run,
-                    f"Agent cancellation could not be confirmed, preserving worktree: {caught_exc}",
-                    handoff_stage=handoff_stage,
-                ), False
-            if isinstance(caught_exc, RunnerTimeoutError):
-                total_elapsed_ms += caught_exc.elapsed_ms
-                cur_ms = run.autofix_ms if is_autofix else run.coding_ms
-                run = self.runtime.store.update_run(
-                    run.model_copy(update={duration_field: cur_ms + caught_exc.elapsed_ms})
-                )
-                self.runtime.finish_step(
-                    attempt_step,
-                    StepStatus.FAILED,
-                    (
-                        f"{stage_label} timed out after {caught_exc.timeout_sec}s "
-                        f"(attempt {attempt + 1})"
-                    ),
-                    duration_ms=caught_exc.elapsed_ms,
-                    output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
-                )
-                boundary = self.runtime.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
-                run = self.runtime.store.update_run(
-                    run.model_copy(update={"changed_files": boundary.changed_files})
-                )
-                if guard_violation is not None or not boundary.passed:
-                    parts = [
-                        p
-                        for p in (guard_violation, "" if boundary.passed else boundary.reason)
-                        if p
-                    ]
-                    return self.trip_path_violation(
-                        target_spec, run, round_num, "; ".join(parts), handoff_stage
-                    ), False
-
-                if not getattr(caught_exc, "cancellation_confirmed", True):
-                    unconfirmed = (
-                        f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
-                        "cancellation could not be confirmed; pausing to preserve worktree."
+                elif is_autofix:
+                    summary = (
+                        f"Running Auto-Fix round {round_num} continuation {attempt}/{max_cont}"
                     )
+                else:
+                    summary = (
+                        f"Running Coding Agent continuation {attempt}/{max_cont} "
+                        f"({run.branch_name})"
+                    )
+
+                attempt_step = self.runtime.record_step(
+                    run.id,
+                    round_num,
+                    step_kind,
+                    StepStatus.RUNNING,
+                    summary,
+                    lessons_injected=lesson_ids,
+                    finished=False,
+                )
+                before_snapshot = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
+                current_head_sha: str | None = run.head_sha
+                with contextlib.suppress(Exception):
+                    current_head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
+                request = CodingRequest(
+                    run_id=run.id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=current_head_sha,
+                    round_num=round_num,
+                    is_autofix=is_autofix,
+                    prior_findings=prior_findings,
+                    verify_failure_output=verify_failure_output,
+                    verify_cmd=eff_verify_cmd,
+                    verify_log_path=verify_log_path,
+                    session_ref=active_session_ref,
+                    timeout_sec=effective_timeout,
+                    continuation_attempt=attempt,
+                    continuation_context=continuation_context,
+                    model=eff_model,
+                    effort=eff_effort,
+                )
+                sem_ctx = (
+                    self.runtime.agent_call_semaphore
+                    if self.runtime.agent_call_semaphore is not None
+                    else contextlib.nullcontext()
+                )
+
+                coding_res: CodingResult | None = None
+                caught_exc: Exception | None = None
+                guard_violation: str | None = None
+                try:
+                    with sem_ctx:
+                        coding_res = call_with_optional_stop_event(
+                            effective_runner.run_coding,
+                            request,
+                            active_lessons,
+                            stop_event=stop_event,
+                        )
+                except Exception as exc:
+                    caught_exc = exc
+                finally:
+                    if immutability_guard is not None:
+                        guard_violation = immutability_guard.check_and_restore()
+
+                if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
+                    self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
                     return self.runtime.pause_cb(
                         target_spec,
                         run,
-                        unconfirmed,
+                        (
+                            "Agent cancellation could not be confirmed, preserving worktree: "
+                            f"{caught_exc}"
+                        ),
                         handoff_stage=handoff_stage,
-                        error_excerpt=caught_exc.partial_output or unconfirmed,
                     ), False
-
-                if self.runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snapshot:
-                    stalled = (
-                        f"{stage_label} stalled and timed out after {caught_exc.timeout_sec}s "
-                        f"with zero worktree progress (attempt {attempt + 1})."
+                if isinstance(caught_exc, RunnerTimeoutError):
+                    total_elapsed_ms += caught_exc.elapsed_ms
+                    cur_ms = run.autofix_ms if is_autofix else run.coding_ms
+                    run = self.runtime.store.update_run(
+                        run.model_copy(update={duration_field: cur_ms + caught_exc.elapsed_ms})
                     )
-                    return self.runtime.pause_cb(
-                        target_spec,
-                        run,
-                        stalled,
-                        handoff_stage=handoff_stage,
-                        error_excerpt=caught_exc.partial_output or stalled,
-                    ), False
+                    self.runtime.finish_step(
+                        attempt_step,
+                        StepStatus.FAILED,
+                        (
+                            f"{stage_label} timed out after {caught_exc.timeout_sec}s "
+                            f"(attempt {attempt + 1})"
+                        ),
+                        duration_ms=caught_exc.elapsed_ms,
+                        output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
+                    )
+                    boundary = self.runtime.sandbox.check_path_boundaries(
+                        worktree_path, base_sha, spec
+                    )
+                    run = self.runtime.store.update_run(
+                        run.model_copy(update={"changed_files": boundary.changed_files})
+                    )
+                    if guard_violation is not None or not boundary.passed:
+                        parts = [
+                            p
+                            for p in (guard_violation, "" if boundary.passed else boundary.reason)
+                            if p
+                        ]
+                        return self.trip_path_violation(
+                            target_spec, run, round_num, "; ".join(parts), handoff_stage
+                        ), False
 
-                if attempt < max_cont:
-                    if stop_event is not None and stop_event.is_set():
-                        msg = (
-                            f"{stage_label} interrupted by graceful shutdown before "
-                            f"continuation {attempt + 1}/{max_cont}."
+                    if not getattr(caught_exc, "cancellation_confirmed", True):
+                        unconfirmed = (
+                            f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
+                            "cancellation could not be confirmed; pausing to preserve worktree."
                         )
                         return self.runtime.pause_cb(
                             target_spec,
                             run,
-                            msg,
+                            unconfirmed,
                             handoff_stage=handoff_stage,
-                            error_excerpt=caught_exc.partial_output or msg,
+                            error_excerpt=caught_exc.partial_output or unconfirmed,
                         ), False
-                    next_attempt = attempt + 1
-                    diff_text = self.runtime.sandbox.get_diff(worktree_path, base_sha)
-                    continuation_context = self.build_continuation_context(
-                        changed_files=boundary.changed_files,
-                        diff_text=diff_text,
-                        partial_output=caught_exc.partial_output,
-                        timeout_sec=caught_exc.timeout_sec,
-                        attempt=next_attempt,
-                        max_continuations=max_cont,
-                    )
-                    self.runtime.store.append_event(
-                        "run.coding_continuation",
-                        (
-                            f"{stage_label} timed out after {caught_exc.timeout_sec}s with "
-                            f"progress ({len(boundary.changed_files)} changed file(s)); launching "
-                            f"continuation {next_attempt}/{max_cont}."
-                        ),
-                        spec_id=spec.id,
-                        run_id=run.id,
-                        payload={
-                            "continuation_attempt": next_attempt,
-                            "max_continuations": max_cont,
-                            "timeout_sec": caught_exc.timeout_sec,
-                            "changed_files_count": len(boundary.changed_files),
-                        },
-                    )
-                    attempt = next_attempt
-                    continue
 
-                elapsed_sec = round(total_elapsed_ms / 1000.0, 1)
-                exhausted = (
-                    f"{stage_label} timed out and exhausted continuation budget after "
-                    f"{attempt + 1} attempt(s) ({max_cont} continuation(s) max, {elapsed_sec}s "
-                    f"elapsed; {len(boundary.changed_files)} changed file(s) preserved "
-                    "in worktree)."
-                )
-                return self.runtime.pause_cb(
-                    target_spec,
-                    run,
-                    exhausted,
-                    handoff_stage=handoff_stage,
-                    error_excerpt=caught_exc.partial_output or exhausted,
-                ), False
+                    after_snap = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
+                    if after_snap == before_snapshot:
+                        stalled = (
+                            f"{stage_label} stalled and timed out after {caught_exc.timeout_sec}s "
+                            f"with zero worktree progress (attempt {attempt + 1})."
+                        )
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            stalled,
+                            handoff_stage=handoff_stage,
+                            error_excerpt=caught_exc.partial_output or stalled,
+                        ), False
 
-            if caught_exc is not None:
+                    if attempt < max_cont:
+                        if stop_event is not None and stop_event.is_set():
+                            msg = (
+                                f"{stage_label} interrupted by graceful shutdown before "
+                                f"continuation {attempt + 1}/{max_cont}."
+                            )
+                            return self.runtime.pause_cb(
+                                target_spec,
+                                run,
+                                msg,
+                                handoff_stage=handoff_stage,
+                                error_excerpt=caught_exc.partial_output or msg,
+                            ), False
+                        next_attempt = attempt + 1
+                        diff_text = self.runtime.sandbox.get_diff(worktree_path, base_sha)
+                        continuation_context = self.build_continuation_context(
+                            changed_files=boundary.changed_files,
+                            diff_text=diff_text,
+                            partial_output=caught_exc.partial_output,
+                            timeout_sec=caught_exc.timeout_sec,
+                            attempt=next_attempt,
+                            max_continuations=max_cont,
+                        )
+                        self.runtime.store.append_event(
+                            "run.coding_continuation",
+                            (
+                                f"{stage_label} timed out after {caught_exc.timeout_sec}s with "
+                                f"progress ({len(boundary.changed_files)} changed file(s)); "
+                                f"launching continuation {next_attempt}/{max_cont}."
+                            ),
+                            spec_id=spec.id,
+                            run_id=run.id,
+                            payload={
+                                "continuation_attempt": next_attempt,
+                                "max_continuations": max_cont,
+                                "timeout_sec": caught_exc.timeout_sec,
+                                "changed_files_count": len(boundary.changed_files),
+                            },
+                        )
+                        attempt = next_attempt
+                        continue
+
+                    elapsed_sec = round(total_elapsed_ms / 1000.0, 1)
+                    exhausted = (
+                        f"{stage_label} timed out and exhausted continuation budget after "
+                        f"{attempt + 1} attempt(s) ({max_cont} continuation(s) max, {elapsed_sec}s "
+                        f"elapsed; {len(boundary.changed_files)} changed file(s) preserved "
+                        "in worktree)."
+                    )
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        exhausted,
+                        handoff_stage=handoff_stage,
+                        error_excerpt=caught_exc.partial_output or exhausted,
+                    ), False
+
+                if caught_exc is not None:
+                    self.runtime.finish_step(
+                        attempt_step, StepStatus.FAILED, f"{stage_label} failed: {caught_exc}"
+                    )
+                    if guard_violation is not None:
+                        return self.trip_path_violation(
+                            target_spec, run, round_num, guard_violation, handoff_stage
+                        ), False
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        f"{stage_label} failed: {caught_exc}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=str(caught_exc),
+                    ), False
+
+                assert coding_res is not None
+                self._capture_coding_notes(run.id, coding_res.output_log)
                 self.runtime.finish_step(
-                    attempt_step, StepStatus.FAILED, f"{stage_label} failed: {caught_exc}"
+                    attempt_step,
+                    StepStatus.PASSED,
+                    coding_res.summary,
+                    duration_ms=coding_res.duration_ms,
+                    output_excerpt=_excerpt(coding_res.output_log),
                 )
+                cur_ms = run.autofix_ms if is_autofix else run.coding_ms
+                updates: dict[str, Any] = {duration_field: cur_ms + coding_res.duration_ms}
+                if coding_res.session_ref:
+                    updates["coding_session_ref"] = coding_res.session_ref
+                run = self.runtime.store.update_run(run.model_copy(update=updates))
+
                 if guard_violation is not None:
                     return self.trip_path_violation(
                         target_spec, run, round_num, guard_violation, handoff_stage
                     ), False
-                return self.runtime.pause_cb(
-                    target_spec,
-                    run,
-                    f"{stage_label} failed: {caught_exc}",
-                    handoff_stage=handoff_stage,
-                    error_excerpt=str(caught_exc),
-                ), False
-
-            assert coding_res is not None
-            self._capture_coding_notes(run.id, coding_res.output_log)
-            self.runtime.finish_step(
-                attempt_step,
-                StepStatus.PASSED,
-                coding_res.summary,
-                duration_ms=coding_res.duration_ms,
-                output_excerpt=_excerpt(coding_res.output_log),
-            )
-            cur_ms = run.autofix_ms if is_autofix else run.coding_ms
-            updates: dict[str, Any] = {duration_field: cur_ms + coding_res.duration_ms}
-            if coding_res.session_ref:
-                updates["coding_session_ref"] = coding_res.session_ref
-            run = self.runtime.store.update_run(run.model_copy(update=updates))
-
-            if guard_violation is not None:
-                return self.trip_path_violation(
-                    target_spec, run, round_num, guard_violation, handoff_stage
-                ), False
-            return run, True
+                return run, True
+        finally:
+            if verify_log_path is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(verify_log_path, 0o600)
+                with contextlib.suppress(OSError):
+                    verify_log_path.unlink()
 
     def trip_path_violation(
         self,

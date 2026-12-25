@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,7 @@ from forgecruise.models import (
     CodingResult,
     Lesson,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
@@ -34,15 +38,16 @@ from forgecruise.runners._protocol import (
     RunnerUnavailableError,
     SubprocessFn,
     build_coding_prompt,
-    build_review_prompt_with_telemetry,
+    build_review_prompt,
     classify_spawn_os_error,
+    extract_review_incomplete_reason,
     findings_from_structured,
     format_timeout_partial_output,
     invocation_error,
     is_executable_missing_or_unexecutable,
     ledger_resolutions_from_structured,
     parse_ledger_audit_json,
-    parse_review_json,
+    parse_review_verdict,
     parse_skeptic_verdicts_json,
     review_json_schema_for_mode,
     verdicts_from_structured,
@@ -447,28 +452,55 @@ class AntigravityRunner:
         """Invoke `agy <probed-review-flags> --json-schema ...` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         review_flags = self._review_flags()
-        prompt, telemetry = build_review_prompt_with_telemetry(
-            request,
-            allow_shell_inspection=self.allow_shell_inspection,
-        )
-        schema = review_json_schema_for_mode(request.review_mode)
-        argv = [
-            *self._base_flags(
+        patch_file: Path | None = None
+        try:
+            if not self.allow_shell_inspection:
+                use_delta = request.review_mode in {
+                    ReviewMode.DELTA_VERIFY,
+                    ReviewMode.LEDGER_AUDIT,
+                    ReviewMode.DELTA_ATTACK,
+                }
+                raw_diff = request.delta_diff_text if use_delta else request.diff_text
+                if raw_diff:
+                    patch_fd, patch_name = tempfile.mkstemp(
+                        prefix="fc-review-diff-", suffix=".patch"
+                    )
+                    patch_file = Path(patch_name)
+                    with os.fdopen(patch_fd, "w", encoding="utf-8") as handle:
+                        handle.write(raw_diff)
+                    with suppress(OSError):
+                        os.chmod(patch_file, 0o400)
+
+            prompt = build_review_prompt(
+                request,
+                allow_shell_inspection=self.allow_shell_inspection,
+                patch_file_path=patch_file,
+            )
+            schema = review_json_schema_for_mode(request.review_mode)
+            argv = [
+                *self._base_flags(
+                    timeout_sec=effective_timeout,
+                    model=request.model,
+                    effort=request.effort,
+                ),
+                *review_flags,
+                "--json-schema",
+                schema,
+            ]
+            envelope, raw_stdout, elapsed_ms = self._invoke(
+                argv,
+                prompt=prompt,
+                cwd=request.worktree_path,
                 timeout_sec=effective_timeout,
-                model=request.model,
-                effort=request.effort,
-            ),
-            *review_flags,
-            "--json-schema",
-            schema,
-        ]
-        envelope, raw_stdout, elapsed_ms = self._invoke(
-            argv,
-            prompt=prompt,
-            cwd=request.worktree_path,
-            timeout_sec=effective_timeout,
-            stop_event=stop_event,
-        )
+                stop_event=stop_event,
+            )
+        finally:
+            if patch_file is not None:
+                with suppress(OSError):
+                    os.chmod(patch_file, 0o600)
+                with suppress(OSError):
+                    patch_file.unlink()
+
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
         structured = envelope.get("structured_output")
@@ -510,28 +542,34 @@ class AntigravityRunner:
                 wall_duration_ms=elapsed_ms,
             )
 
+        incomplete_reason: str | None = None
         if isinstance(structured, dict):
             summary, findings = findings_from_structured(
                 structured,
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
+            incomplete_reason = extract_review_incomplete_reason(structured)
         else:
-            summary, findings = parse_review_json(
+            summary, findings, incomplete_reason = parse_review_verdict(
                 text,
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
 
+        completion_status = (
+            ReviewCompletionStatus.INCOMPLETE
+            if incomplete_reason is not None
+            else ReviewCompletionStatus.COMPLETE
+        )
         return ReviewResult(
             summary=summary,
             findings=findings,
+            completion_status=completion_status,
+            incomplete_reason=incomplete_reason,
             output_log=text,
             duration_ms=elapsed_ms,
             wall_duration_ms=elapsed_ms,
-            diff_coverage_ratio=telemetry.diff_coverage_ratio,
-            truncated_bytes=telemetry.truncated_bytes,
-            truncated_files=list(telemetry.truncated_files),
         )
 
 
