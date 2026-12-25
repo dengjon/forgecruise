@@ -75,6 +75,7 @@ from forgecruise.hosts._common import (  # noqa: E402
 )
 from forgecruise.hosts.github import DEFAULT_GH_TIMEOUT_SEC, FAILED_CHECK_CONCLUSIONS  # noqa: E402
 from forgecruise.models import (  # noqa: E402
+    DiffManifestEntry,
     FindingDisposition,
     FindingSeverity,
     ReasoningEffort,
@@ -215,6 +216,7 @@ class CouncilReportData:
     verdict_reasons: list[str]
     trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH
     promotion_match: PromotionMatchResult | None = None
+    target_tip_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -912,6 +914,7 @@ def execute_council_seats(
     charters: Sequence[SeatCharter],
     available_runners: Sequence[tuple[str, str]],
     review_timeout_sec: int,
+    diff_manifest: Sequence[DiffManifestEntry] = (),
     runner_factory: RunnerFactoryFn = default_runner_factory,
     trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH,
     promotion_match: PromotionMatchResult | None = None,
@@ -1046,6 +1049,9 @@ def execute_council_seats(
         head_sha=pr.head_ref_oid,
         diff_text=diff_text,
         changed_files=changed_files,
+        diff_manifest=diff_manifest,
+        target_branch=pr.base_ref_name,
+        include_working_tree=False,
         timeout_sec=review_timeout_sec,
         build_seat_spec_fn=lambda charter, member: build_pr_seat_spec(
             pr,
@@ -1206,9 +1212,14 @@ def render_report(data: CouncilReportData) -> str:
     }
     degraded_homogeneity = len(assigned_kinds) > 1 and len(succeeded_kinds) < len(assigned_kinds)
 
+    base_label = (
+        f"base `{data.reviewed_base_sha}`, target tip `{data.target_tip_sha}`"
+        if data.target_tip_sha and data.target_tip_sha != data.reviewed_base_sha
+        else f"base `{data.reviewed_base_sha}`"
+    )
     lines.extend(
         [
-            f"- **Reviewed Commit:** `{data.reviewed_head_sha}` (base `{data.reviewed_base_sha}`)",
+            f"- **Reviewed Commit:** `{data.reviewed_head_sha}` ({base_label})",
             f"- **Changed Files:** {len(data.changed_files)}",
             f"- **Council Seats:** {succeeded_seats}/{data.expected_seats} succeeded",
         ]
@@ -1625,22 +1636,90 @@ def run_protected_branch_review(
                 f"got `{checked_out_head}`."
             )
 
-        diff_range = f"{base_sha}...{pr.head_ref_oid}"
+        merge_base_proc = run_git(
+            ["merge-base", base_sha, pr.head_ref_oid],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            run_fn=run_fn,
+            check=False,
+        )
+        merge_base_cand = merge_base_proc.stdout.strip()
+        if (
+            merge_base_proc.returncode != 0
+            or len(merge_base_cand) != 40
+            or not all(ch in "0123456789abcdefABCDEF" for ch in merge_base_cand)
+        ):
+            raise ReviewToolError(
+                f"Failed to resolve merge-base between target `{base_sha}` and PR head "
+                f"`{pr.head_ref_oid}` (exit={merge_base_proc.returncode})."
+            )
+        effective_base_sha = merge_base_cand
+
+        diff_range = f"{effective_base_sha}...{pr.head_ref_oid}"
         diff_text = run_git(
             ["diff", "--no-ext-diff", diff_range],
             cwd=worktree_path,
             git_bin=git_bin,
             run_fn=run_fn,
         ).stdout
-        names_stdout = run_git(
-            ["-c", "core.quotepath=false", "diff", "--name-only", diff_range],
+        diff_manifest: list[DiffManifestEntry] = []
+        status_proc = run_git(
+            ["diff", "--no-color", "--name-status", "--no-renames", "-z", diff_range, "--"],
             cwd=worktree_path,
             git_bin=git_bin,
             run_fn=run_fn,
-        ).stdout
-        changed_files = [
-            normalize_repo_path(line) for line in names_stdout.splitlines() if line.strip()
-        ]
+            check=False,
+        )
+        numstat_proc = run_git(
+            ["diff", "--no-color", "--numstat", "--no-renames", "-z", diff_range, "--"],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            run_fn=run_fn,
+            check=False,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout:
+            tokens = status_proc.stdout.split("\x00")
+            if tokens and tokens[-1] == "":
+                tokens.pop()
+            numstat_map: dict[str, tuple[bool, int | None, int | None]] = {}
+            if numstat_proc.returncode == 0 and numstat_proc.stdout:
+                for rec in (r for r in numstat_proc.stdout.split("\x00") if r):
+                    parts = rec.split("\t", 2)
+                    if len(parts) == 3:
+                        add_s, del_s, raw_p = parts
+                        norm_p = normalize_repo_path(raw_p)
+                        is_bin = add_s == "-" and del_s == "-"
+                        if is_bin:
+                            numstat_map[norm_p] = (True, None, None)
+                        elif add_s.isdigit() and del_s.isdigit():
+                            numstat_map[norm_p] = (False, int(add_s), int(del_s))
+            if len(tokens) % 2 == 0:
+                for status_tok, raw_p in zip(tokens[::2], tokens[1::2], strict=True):
+                    norm_p = normalize_repo_path(raw_p)
+                    if not norm_p:
+                        continue
+                    is_bin, add_n, del_n = numstat_map.get(norm_p, (False, None, None))
+                    diff_manifest.append(
+                        DiffManifestEntry(
+                            path=norm_p,
+                            change_kind=(status_tok[:1].upper() or "M"),
+                            is_binary=is_bin,
+                            added_lines=add_n,
+                            deleted_lines=del_n,
+                        )
+                    )
+        if diff_manifest:
+            changed_files = [entry.path for entry in diff_manifest]
+        else:
+            names_stdout = run_git(
+                ["-c", "core.quotepath=false", "diff", "--name-only", diff_range],
+                cwd=worktree_path,
+                git_bin=git_bin,
+                run_fn=run_fn,
+            ).stdout
+            changed_files = [
+                normalize_repo_path(line) for line in names_stdout.splitlines() if line.strip()
+            ]
 
         status_before = run_git(
             ["status", "--porcelain"],
@@ -1678,9 +1757,10 @@ def run_protected_branch_review(
             seat_results = execute_council_seats(
                 pr=pr,
                 worktree_path=worktree_path,
-                base_sha=base_sha,
+                base_sha=effective_base_sha,
                 diff_text=diff_text,
                 changed_files=changed_files,
+                diff_manifest=diff_manifest,
                 charters=selected_charters,
                 available_runners=available_runners,
                 review_timeout_sec=trusted_config.review_timeout_sec,
@@ -1808,7 +1888,8 @@ def run_protected_branch_review(
     report = render_report(
         CouncilReportData(
             pr=pr,
-            reviewed_base_sha=base_sha,
+            reviewed_base_sha=effective_base_sha,
+            target_tip_sha=base_sha,
             reviewed_head_sha=pr.head_ref_oid,
             changed_files=changed_files,
             expected_seats=effective_seats,

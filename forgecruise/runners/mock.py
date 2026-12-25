@@ -130,7 +130,6 @@ class MockScenario:
     final_audit_findings: list[MockFindingSpec] = field(default_factory=list)
     final_audit_findings_by_round: dict[int, list[MockFindingSpec]] = field(default_factory=dict)
     final_audit_result: ReviewResult | None = None
-    findings_by_shard: dict[tuple[int, int], list[MockFindingSpec]] = field(default_factory=dict)
     review_results_by_mode: dict[tuple[ReviewMode, int], ReviewResult] = field(default_factory=dict)
     review_results_by_stage: dict[tuple[str, ReviewMode, int], ReviewResult] = field(
         default_factory=dict
@@ -395,27 +394,11 @@ class MockRunner:
                     )
                 else:
                     audit_templates = list(scenario.final_audit_findings)
-                if request.shard_index is not None and (request.shard_total or 1) > 1:
-                    shard_files = {
-                        norm
-                        for raw in request.changed_files
-                        if (norm := _norm_rel_path(raw)) is not None
-                    }
-                    audit_templates = [
-                        tpl
-                        for tpl in audit_templates
-                        if (
-                            _norm_rel_path(tpl.file_path) in shard_files
-                            if tpl.file_path is not None
-                            else request.shard_index == 1
-                        )
-                    ]
             else:
                 audit_templates = []
-            sub_suffix = f"-fa{request.shard_index}" if request.shard_index is not None else "-fa"
             audit_findings = [
                 ReviewFinding(
-                    id=f"{request.run_id}-r{request.round_num}{sub_suffix}-f{idx + 1}",
+                    id=f"{request.run_id}-r{request.round_num}-fa-f{idx + 1}",
                     run_id=request.run_id,
                     round_num=request.round_num,
                     severity=tpl.severity,
@@ -465,38 +448,12 @@ class MockRunner:
             and request.round_num in scenario.delta_attack_findings_by_round
         ):
             templates = list(scenario.delta_attack_findings_by_round[request.round_num])
-        elif (
-            request.review_mode == ReviewMode.SHARD
-            and request.shard_index is not None
-            and (request.round_num, request.shard_index) in scenario.findings_by_shard
-        ):
-            templates = list(scenario.findings_by_shard[(request.round_num, request.shard_index)])
         else:
             templates = list(scenario.findings_by_round.get(request.round_num, []))
-            if request.review_mode == ReviewMode.SHARD:
-                shard_files = {
-                    norm
-                    for raw in request.changed_files
-                    if (norm := _norm_rel_path(raw)) is not None
-                }
-                templates = [
-                    tpl
-                    for tpl in templates
-                    if (
-                        _norm_rel_path(tpl.file_path) in shard_files
-                        if tpl.file_path is not None
-                        else request.shard_index in (None, 1)
-                    )
-                ]
 
-        shard_suffix = (
-            f"-s{request.shard_index}"
-            if request.review_mode == ReviewMode.SHARD and request.shard_index is not None
-            else ""
-        )
         findings = [
             ReviewFinding(
-                id=f"{request.run_id}-r{request.round_num}{shard_suffix}-f{idx + 1}",
+                id=f"{request.run_id}-r{request.round_num}-f{idx + 1}",
                 run_id=request.run_id,
                 round_num=request.round_num,
                 severity=tpl.severity,

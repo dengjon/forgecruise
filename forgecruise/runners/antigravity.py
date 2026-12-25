@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from forgecruise.models import (
     CodingResult,
     Lesson,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
@@ -34,18 +36,20 @@ from forgecruise.runners._protocol import (
     RunnerUnavailableError,
     SubprocessFn,
     build_coding_prompt,
-    build_review_prompt_with_telemetry,
+    build_review_prompt,
     classify_spawn_os_error,
+    extract_review_incomplete_reason,
     findings_from_structured,
     format_timeout_partial_output,
     invocation_error,
     is_executable_missing_or_unexecutable,
     ledger_resolutions_from_structured,
-    parse_ledger_audit_json,
-    parse_review_json,
-    parse_skeptic_verdicts_json,
+    parse_ledger_audit_result,
+    parse_review_verdict,
+    parse_skeptic_verdict_result,
     review_json_schema_for_mode,
     verdicts_from_structured,
+    write_toolless_review_patch,
 )
 from forgecruise.workspace import (
     build_sanitized_env,
@@ -447,28 +451,47 @@ class AntigravityRunner:
         """Invoke `agy <probed-review-flags> --json-schema ...` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         review_flags = self._review_flags()
-        prompt, telemetry = build_review_prompt_with_telemetry(
-            request,
-            allow_shell_inspection=self.allow_shell_inspection,
-        )
-        schema = review_json_schema_for_mode(request.review_mode)
-        argv = [
-            *self._base_flags(
+        patch_file: Path | None = None
+        try:
+            if not self.allow_shell_inspection:
+                patch_file, patch_incomplete = write_toolless_review_patch(request)
+                if patch_incomplete is not None:
+                    return ReviewResult(
+                        summary=patch_incomplete,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=patch_incomplete,
+                        duration_ms=0,
+                    )
+
+            prompt = build_review_prompt(
+                request,
+                allow_shell_inspection=self.allow_shell_inspection,
+                patch_file_path=patch_file,
+            )
+            schema = review_json_schema_for_mode(request.review_mode)
+            argv = [
+                *self._base_flags(
+                    timeout_sec=effective_timeout,
+                    model=request.model,
+                    effort=request.effort,
+                ),
+                *review_flags,
+                "--json-schema",
+                schema,
+            ]
+            envelope, raw_stdout, elapsed_ms = self._invoke(
+                argv,
+                prompt=prompt,
+                cwd=request.worktree_path,
                 timeout_sec=effective_timeout,
-                model=request.model,
-                effort=request.effort,
-            ),
-            *review_flags,
-            "--json-schema",
-            schema,
-        ]
-        envelope, raw_stdout, elapsed_ms = self._invoke(
-            argv,
-            prompt=prompt,
-            cwd=request.worktree_path,
-            timeout_sec=effective_timeout,
-            stop_event=stop_event,
-        )
+                stop_event=stop_event,
+            )
+        finally:
+            if patch_file is not None:
+                with suppress(OSError):
+                    patch_file.unlink()
+
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
         structured = envelope.get("structured_output")
@@ -482,15 +505,24 @@ class AntigravityRunner:
         if structured is not None and (not isinstance(structured, dict) or key not in structured):
             raise RunnerExecutionError(f"Structured output is missing required '{key}' key")
 
+        incomplete_reason: str | None = None
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, verdicts = parse_skeptic_verdicts_json(text)
+                summary, verdicts, incomplete_reason = parse_skeptic_verdict_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
@@ -499,12 +531,20 @@ class AntigravityRunner:
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
             if isinstance(structured, dict):
                 summary, resolutions = ledger_resolutions_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, resolutions = parse_ledger_audit_json(text)
+                summary, resolutions, incomplete_reason = parse_ledger_audit_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 ledger_resolutions=resolutions,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
@@ -516,22 +556,27 @@ class AntigravityRunner:
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
+            incomplete_reason = extract_review_incomplete_reason(structured)
         else:
-            summary, findings = parse_review_json(
+            summary, findings, incomplete_reason = parse_review_verdict(
                 text,
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
 
+        completion_status = (
+            ReviewCompletionStatus.INCOMPLETE
+            if incomplete_reason is not None
+            else ReviewCompletionStatus.COMPLETE
+        )
         return ReviewResult(
             summary=summary,
             findings=findings,
+            completion_status=completion_status,
+            incomplete_reason=incomplete_reason,
             output_log=text,
             duration_ms=elapsed_ms,
             wall_duration_ms=elapsed_ms,
-            diff_coverage_ratio=telemetry.diff_coverage_ratio,
-            truncated_bytes=telemetry.truncated_bytes,
-            truncated_files=list(telemetry.truncated_files),
         )
 
 

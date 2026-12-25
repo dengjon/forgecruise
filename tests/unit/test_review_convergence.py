@@ -646,7 +646,7 @@ def test_review_orchestrator_delta_verify_keeps_dotfile_regression_blocking(
 def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
     temp_repo: Path,
 ) -> None:
-    from forgecruise.models import ReviewCompletionStatus
+    from forgecruise.models import ReviewCompletionStatus, ReviewResult
 
     cfg = load_config(temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
@@ -656,29 +656,22 @@ def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
         (wt_path / "app" / "core.py").write_text("X = 1\n", encoding="utf-8")
         sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
 
-        # Round 1 creates an oversized Tier-1 delta (> 40 KiB, exceeding 16 KiB max_inline cap)
-        big_delta_body = "\n".join(f"DELTA_LINE_{i} = {'z' * 80}" for i in range(450)) + "\n"
+        # Round 1 creates a >512 KiB Tier-1 delta inspected via pinned refs (zero sharding)
+        big_delta_body = "\n".join(f"DELTA_LINE_{i:05d} = '{'z' * 80}'" for i in range(6000)) + "\n"
         (wt_path / "app" / "core.py").write_text(big_delta_body, encoding="utf-8")
         sha_r1 = sandbox.commit_all(wt_path, "fix: large delta refactor")
         full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+        assert len(full_diff_r1.encode("utf-8")) > 512 * 1024
 
-        # 1. With max_review_shards=1 and max_coverage_recovery_shards=4 -> recovery closes gap
+        # 1. Oversized delta completes in a single pinned-ref DELTA_ATTACK call with manifest
         runner_ok = MockRunner()
-        orch_recover = ReviewOrchestrator(
+        orch_ok = ReviewOrchestrator(
             sandbox=sandbox,
             runner=runner_ok,
-            policy=ReviewPolicyConfig(
-                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
-                shard_large_diffs=True,
-                max_inline_diff_bytes=16 * 1024,
-                shard_diff_threshold_bytes=16 * 1024,
-                max_review_shards=1,
-                max_coverage_recovery_shards=6,
-                fail_closed_on_tier1_truncation=True,
-            ),
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
         )
-        res_recover = orch_recover.execute_review(
-            run_id="run-delta-rec",
+        res_ok = orch_ok.execute_review(
+            run_id="run-delta-ok",
             spec=spec,
             worktree_path=wt_path,
             base_sha=base_sha,
@@ -689,30 +682,33 @@ def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
             prev_head_sha=sha_r0,
             prior_findings=[],
         )
-        assert res_recover.completion_status == ReviewCompletionStatus.COMPLETE
-        assert res_recover.passed is True
-        assert res_recover.tier1_coverage_ratio == 1.0
-        assert res_recover.tier1_truncated_bytes == 0
-        assert res_recover.truncated_files == []
-        assert len(runner_ok.review_calls) >= 3
-        assert all(c.review_mode == ReviewMode.DELTA_ATTACK for c in runner_ok.review_calls)
-        assert all(c.max_inline_diff_bytes == 16 * 1024 for c in runner_ok.review_calls)
-        assert all(c.prior_findings == [] for c in runner_ok.review_calls)
+        assert res_ok.completion_status == ReviewCompletionStatus.COMPLETE
+        assert res_ok.passed is True
+        assert res_ok.tier1_truncated_bytes == 0
+        assert res_ok.truncated_files == []
+        assert len(runner_ok.review_calls) == 1
+        delta_req = runner_ok.review_calls[0]
+        assert delta_req.review_mode == ReviewMode.DELTA_ATTACK
+        assert delta_req.prev_head_sha == sha_r0
+        assert delta_req.head_sha == sha_r1
+        assert delta_req.prior_findings == []
+        assert [e.path for e in delta_req.delta_diff_manifest] == ["app/core.py"]
+        assert delta_req.delta_diff_manifest[0].added_lines == 6000
 
-        # 2. With max_coverage_recovery_shards=0 -> residual Tier-1 gap fails closed INCOMPLETE
-        runner_fail = MockRunner()
+        # 2. Runner-declared incomplete inspection fails closed with INCOMPLETE
+        def _incomplete_handler(_req: ReviewRequest) -> ReviewResult:
+            return ReviewResult(
+                summary="Could not inspect app/core.py completely",
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason="Unable to inspect full delta for app/core.py",
+            )
+
+        runner_fail = MockRunner({spec.id: MockScenario(review_handler=_incomplete_handler)})
         orch_fail = ReviewOrchestrator(
             sandbox=sandbox,
             runner=runner_fail,
-            policy=ReviewPolicyConfig(
-                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
-                shard_large_diffs=True,
-                max_inline_diff_bytes=16 * 1024,
-                shard_diff_threshold_bytes=16 * 1024,
-                max_review_shards=1,
-                max_coverage_recovery_shards=0,
-                fail_closed_on_tier1_truncation=True,
-            ),
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
         )
         res_fail = orch_fail.execute_review(
             run_id="run-delta-fail",
@@ -729,9 +725,7 @@ def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
         assert res_fail.findings == []
         assert res_fail.completion_status == ReviewCompletionStatus.INCOMPLETE
         assert res_fail.passed is False
-        assert res_fail.tier1_truncated_bytes > 0
-        assert res_fail.tier1_coverage_ratio is not None and res_fail.tier1_coverage_ratio < 1.0
-        assert res_fail.truncated_files == ["app/core.py"]
-        assert "WARNING: Review diff coverage truncated" in res_fail.summary
+        assert res_fail.incomplete_reason is not None
+        assert "Unable to inspect full delta" in res_fail.incomplete_reason
     finally:
         sandbox.cleanup_worktree(wt_path)

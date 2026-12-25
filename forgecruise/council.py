@@ -18,6 +18,7 @@ from typing import Any, Literal, cast
 from forgecruise.config import ProjectConfig, RunnerKind
 from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.models import (
+    DiffManifestEntry,
     FindingDisposition,
     ReasoningEffort,
     ReviewCompletionStatus,
@@ -1408,7 +1409,10 @@ def execute_council_seats(
     model_retry_delays: Sequence[float] | None = None,
     transient_retry_delays: Sequence[float] | None = None,
     allow_unlabeled_test_double_peer: bool = False,
-    max_inline_diff_bytes: int | None = None,
+    diff_manifest: Sequence[DiffManifestEntry] = (),
+    target_branch: str | None = None,
+    include_working_tree: bool = False,
+    untracked_files: Sequence[str] = (),
 ) -> CouncilExecutionResult:
     """Execute blind Council seats with single-owner retry, peer failover & integrity guard."""
     from forgecruise.review import ReadOnlyReviewViolationError, merge_and_dedupe_shard_findings
@@ -1741,8 +1745,11 @@ def execute_council_seats(
                     round_num=round_num,
                     diff_text=diff_text,
                     changed_files=list(changed_files),
+                    diff_manifest=list(diff_manifest),
+                    target_branch=target_branch or seat_spec.target_branch,
+                    include_working_tree=include_working_tree,
+                    untracked_files=list(untracked_files),
                     review_mode=ReviewMode.FULL,
-                    max_inline_diff_bytes=max_inline_diff_bytes,
                     timeout_sec=timeout_sec,
                     model=target.member.model,
                     effort=target.member.effort,
@@ -2269,25 +2276,6 @@ def format_engine_council_comment(
             lines.append(
                 f"- **[{item.severity.value.upper()}]** `{item.category}` {loc} — **{item.title}**"
             )
-
-    if result.merged_result.tier1_truncated_bytes > 0:
-        t1_pct = (
-            f"{result.merged_result.tier1_coverage_ratio * 100.0:.1f}%"
-            if result.merged_result.tier1_coverage_ratio is not None
-            else "N/A"
-        )
-        all_pct = (
-            f"{result.merged_result.diff_coverage_ratio * 100.0:.1f}%"
-            if result.merged_result.diff_coverage_ratio is not None
-            else "N/A"
-        )
-        cov_msg = (
-            f"Review diff coverage truncated (Tier-1 coverage {t1_pct}, overall {all_pct}; "
-            f"{result.merged_result.tier1_truncated_bytes} Tier-1 B / "
-            f"{result.merged_result.truncated_bytes} total B uncovered across "
-            f"{len(result.merged_result.truncated_files)} file(s))."
-        )
-        lines.extend(["", f"> **Coverage Warning:** {redact_text(cov_msg)}"])
 
     if not result.complete and result.error_summary:
         lines.extend(["", f"> **Incomplete:** {redact_text(result.error_summary)}"])

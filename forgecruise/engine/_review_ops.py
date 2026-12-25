@@ -285,6 +285,34 @@ def run_convergent_review(
         if on_council_completed is not None:
             on_council_completed(council_res)
 
+    get_head = getattr(runtime.sandbox, "get_head_sha", None)
+    inspect_wt = getattr(runtime.sandbox, "inspect_working_tree_changes", None)
+    if callable(get_head) and callable(inspect_wt):
+        checked_out_head = str(get_head(worktree_path) or "").strip()
+        if checked_out_head and checked_out_head != head_sha:
+            reason = (
+                f"Committed review aborted: worktree HEAD `{checked_out_head}` does not match "
+                f"pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
+        wt_state = inspect_wt(worktree_path)
+        if isinstance(wt_state, tuple) and len(wt_state) == 2 and bool(wt_state[0]):
+            reason = (
+                f"Committed review aborted: worktree has uncommitted or untracked changes "
+                f"on top of pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
+
     result = orchestrator.execute_review(
         run_id=run_id,
         spec=review_spec,
@@ -299,6 +327,7 @@ def run_convergent_review(
         prior_findings=prior_findings,
         policy=policy,
         review_mode=review_mode,
+        include_working_tree=False,
         omitted_tier1_files=omitted_tier1_files,
         omitted_tier1_intervals=omitted_tier1_intervals,
         stop_event=stop_event,
@@ -473,8 +502,6 @@ def compute_final_audit_policy_digest(
         "promotion_final_audit": rp.promotion_final_audit,
         "final_audit_on_truncation": rp.final_audit_on_truncation,
         "final_audit_max_subcalls": rp.final_audit_max_subcalls,
-        "max_inline_diff_bytes": rp.max_inline_diff_bytes,
-        "fail_closed_on_tier1_truncation": rp.fail_closed_on_tier1_truncation,
         "require_evidence_trace": rp.require_evidence_trace,
         "is_promotion": spec.is_promotion,
         "integration_review": spec.integration_review,
@@ -1192,9 +1219,14 @@ def execute_advisory_council(
 
     import forgecruise.review as _review_mod
 
+    advisory_manifest = []
+    manifest_getter = getattr(runtime.sandbox, "get_diff_manifest", None)
+
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
     try:
+        if callable(manifest_getter):
+            advisory_manifest = list(manifest_getter(worktree_path, base_sha, head_sha))
         council_res = execute_council_seats(
             plan=council_plan,
             run_id=f"{run.id}-advisory",
@@ -1204,6 +1236,9 @@ def execute_advisory_council(
             head_sha=head_sha,
             diff_text=last_diff,
             changed_files=changed_files,
+            diff_manifest=advisory_manifest,
+            target_branch=eval_spec.target_branch,
+            include_working_tree=False,
             timeout_sec=effective_timeout,
             build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
                 eval_spec,
