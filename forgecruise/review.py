@@ -2214,25 +2214,15 @@ class ReviewOrchestrator:
         include_working_tree: bool | None,
     ) -> tuple[bool, list[str]]:
         """Explicitly distinguish dirty working-tree review from committed two-SHA review."""
-        if include_working_tree is False:
+        if include_working_tree is not True:
             return False, []
         inspect_wt = getattr(self.sandbox, "inspect_working_tree_changes", None)
-        if include_working_tree is True:
-            if callable(inspect_wt):
-                raw = inspect_wt(worktree_path)
-                if isinstance(raw, tuple) and len(raw) == 2:
-                    _dirty, untracked = raw
-                    return True, list(untracked)
-            return True, []
-        if not _head_matches_worktree(self.sandbox, worktree_path, head_sha):
-            return False, []
-        if not callable(inspect_wt):
-            return False, []
-        raw = inspect_wt(worktree_path)
-        if isinstance(raw, tuple) and len(raw) == 2:
-            is_dirty, untracked = raw
-            return bool(is_dirty), (list(untracked) if is_dirty else [])
-        return False, []
+        if callable(inspect_wt):
+            raw = inspect_wt(worktree_path)
+            if isinstance(raw, tuple) and len(raw) == 2:
+                _dirty, untracked = raw
+                return True, list(untracked)
+        return True, []
 
     def _run_skeptic_pass(
         self,

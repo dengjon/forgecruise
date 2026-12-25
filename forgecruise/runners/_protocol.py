@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -1054,8 +1057,11 @@ def build_review_prompt(
                 "## Pinned-Ref Repository Inspection Protocol",
                 "- Inspect diffs, callers, and tests natively inside this read-only worktree "
                 "using hook-disabled Git commands:",
-                f"  - File status & stats: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
-                f"--no-textconv --name-status --numstat --no-renames "
+                f"  - File status: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                f"--no-textconv --name-status --no-renames "
+                f"{diff_from_sha} {request.head_sha} --`",
+                f"  - Diff stats: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                f"--no-textconv --numstat --no-renames "
                 f"{diff_from_sha} {request.head_sha} --`",
                 f"  - Per-file or full diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
                 f"--no-textconv --no-renames {diff_from_sha} {request.head_sha} -- <path>`",
@@ -1638,12 +1644,133 @@ def ledger_resolutions_from_structured(
     return summary, resolutions
 
 
+_MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES = 4 * 1024 * 1024
+
+
+def write_toolless_review_patch(request: ReviewRequest) -> tuple[Path | None, str | None]:
+    """Write a read-only patch artifact outside the worktree for tool-less reviewers.
+
+    Uses `os.fchmod` on the open descriptor (never following path symlinks) and, for
+    dirty-tree reviews, includes the full validated untracked inventory and contents
+    without following symlinks. Returns `(patch_path, incomplete_reason)`.
+    """
+    use_delta = request.review_mode in {
+        ReviewMode.DELTA_VERIFY,
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    }
+    raw_diff = request.delta_diff_text if use_delta else request.diff_text
+    untracked = (
+        list(request.untracked_files) if (request.include_working_tree and not use_delta) else []
+    )
+    if not raw_diff and not untracked:
+        return None, None
+
+    sections: list[str] = []
+    if raw_diff:
+        sections.append(raw_diff if raw_diff.endswith("\n") else f"{raw_diff}\n")
+
+    if untracked:
+        wt_root = request.worktree_path.resolve()
+        sections.append("\n# === Untracked Working-Tree Files (Complete Inventory) ===\n")
+        total_untracked_bytes = 0
+        for rel in untracked:
+            candidate = request.worktree_path / rel
+            try:
+                st = os.lstat(candidate)
+            except OSError as exc:
+                return None, f"Tool-less dirty review cannot stat untracked file `{rel}`: {exc}"
+            if stat.S_ISLNK(st.st_mode):
+                return None, (
+                    f"Tool-less dirty review refused untracked symlink `{rel}` "
+                    "(symlinks are not followed in read-only fallback artifacts)."
+                )
+            if not stat.S_ISREG(st.st_mode):
+                return (
+                    None,
+                    f"Tool-less dirty review cannot inspect non-regular untracked path `{rel}`.",
+                )
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(wt_root)
+            except (OSError, ValueError):
+                return (
+                    None,
+                    f"Tool-less dirty review refused untracked path escaping worktree: `{rel}`.",
+                )
+            if total_untracked_bytes + st.st_size > _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES:
+                return None, (
+                    f"Tool-less dirty review exceeded safe untracked payload budget "
+                    f"({_MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES} bytes) at `{rel}`; "
+                    "cannot deliver complete untracked files."
+                )
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                file_fd = os.open(candidate, flags)
+                with os.fdopen(file_fd, "rb") as fh:
+                    blob = fh.read()
+            except OSError as exc:
+                return None, f"Tool-less dirty review failed to read untracked file `{rel}`: {exc}"
+            total_untracked_bytes += len(blob)
+            sections.append(f"\n--- /dev/null\n+++ b/{rel}\n")
+            if b"\x00" in blob:
+                sections.append(f"[binary untracked file: {len(blob)} bytes]\n")
+            else:
+                decoded = blob.decode("utf-8", errors="replace")
+                for line in decoded.splitlines():
+                    sections.append(f"+{line}\n")
+
+    payload = "".join(sections)
+    patch_fd, patch_name = tempfile.mkstemp(prefix="fc-review-diff-", suffix=".patch")
+    patch_file = Path(patch_name)
+    try:
+        with os.fdopen(patch_fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fchmod(handle.fileno(), 0o400)
+    except Exception:
+        with contextlib.suppress(OSError):
+            patch_file.unlink()
+        raise
+    return patch_file, None
+
+
 def extract_review_incomplete_reason(data: dict[str, Any]) -> str | None:
-    """Extract an explicit runner-declared incomplete inspection reason, if present."""
-    raw_reason = data.get("incomplete_reason")
+    """Extract and strictly validate runner-declared incomplete inspection fields."""
+    if "incomplete_reason" in data:
+        raw_reason = data["incomplete_reason"]
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise RunnerExecutionError(
+                "Malformed review verdict 'incomplete_reason': expected string or null, "
+                f"got {type(raw_reason).__name__}"
+            )
+    else:
+        raw_reason = None
+
+    if "coverage_complete" in data:
+        raw_cov = data["coverage_complete"]
+        if raw_cov is not None and not isinstance(raw_cov, bool):
+            raise RunnerExecutionError(
+                "Malformed review verdict 'coverage_complete': expected boolean or null, "
+                f"got {type(raw_cov).__name__}"
+            )
+    else:
+        raw_cov = None
+
+    if "incomplete" in data:
+        raw_inc = data["incomplete"]
+        if raw_inc is not None and not isinstance(raw_inc, bool):
+            raise RunnerExecutionError(
+                "Malformed review verdict 'incomplete': expected boolean or null, "
+                f"got {type(raw_inc).__name__}"
+            )
+    else:
+        raw_inc = None
+
     if isinstance(raw_reason, str) and raw_reason.strip():
         return raw_reason.strip()
-    if data.get("coverage_complete") is False or data.get("incomplete") is True:
+    if raw_cov is False or raw_inc is True:
         return "Reviewer declared incomplete inspection without a detailed reason."
     return None
 

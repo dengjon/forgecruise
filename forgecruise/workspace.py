@@ -1555,6 +1555,23 @@ class GitWorktreeSandbox:
             merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
             return worktree_path, merge_base_sha
 
+    def resolve_commit_oid(self, worktree_path: Path, rev: str) -> str:
+        """Resolve and pin any Git revision/ref to a full 40-hex commit OID."""
+        cleaned = self._validate_pinned_rev(rev, label="base_sha")
+        proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", f"{cleaned}^{{commit}}"],
+            cwd=worktree_path,
+            check=False,
+        )
+        oid = proc.stdout.strip()
+        if (
+            proc.returncode != 0
+            or len(oid) != 40
+            or any(c not in "0123456789abcdefABCDEF" for c in oid)
+        ):
+            raise WorkspaceError(f"Unable to resolve revision {rev!r} to a commit OID.")
+        return oid
+
     def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
         """Compute merge-base against `origin/<target_branch>` or `<target_branch>`."""
         target_sha: str | None = None

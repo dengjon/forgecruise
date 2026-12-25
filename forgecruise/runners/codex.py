@@ -57,6 +57,7 @@ from forgecruise.runners._protocol import (
     review_json_schema_for_mode,
     truncate_utf8_bytes,
     verdicts_from_structured,
+    write_toolless_review_patch,
 )
 from forgecruise.workspace import (
     build_sanitized_env,
@@ -643,21 +644,15 @@ class CodexRunner:
         schema_flags: list[str] = []
         try:
             if not self.allow_shell_inspection:
-                use_delta = request.review_mode in {
-                    ReviewMode.DELTA_VERIFY,
-                    ReviewMode.LEDGER_AUDIT,
-                    ReviewMode.DELTA_ATTACK,
-                }
-                raw_diff = request.delta_diff_text if use_delta else request.diff_text
-                if raw_diff:
-                    patch_fd, patch_name = tempfile.mkstemp(
-                        prefix="fc-review-diff-", suffix=".patch"
+                patch_file, patch_incomplete = write_toolless_review_patch(request)
+                if patch_incomplete is not None:
+                    return ReviewResult(
+                        summary=patch_incomplete,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=patch_incomplete,
+                        duration_ms=0,
                     )
-                    patch_file = Path(patch_name)
-                    with os.fdopen(patch_fd, "w", encoding="utf-8") as handle:
-                        handle.write(raw_diff)
-                    with suppress(OSError):
-                        os.chmod(patch_file, 0o400)
 
             prompt = build_review_prompt(
                 request,
@@ -695,8 +690,6 @@ class CodexRunner:
                 with suppress(OSError):
                     schema_file.unlink()
             if patch_file is not None:
-                with suppress(OSError):
-                    os.chmod(patch_file, 0o600)
                 with suppress(OSError):
                     patch_file.unlink()
 

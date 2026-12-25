@@ -1805,10 +1805,24 @@ def cmd_review(
     cfg = ctx.config
     try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
+        if base_sha:
+            resolve_oid = getattr(sandbox, "resolve_commit_oid", None)
+            resolved_base = resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+        else:
+            resolved_base = sandbox.resolve_base_sha(wt_path, spec.target_branch)
         head_sha = sandbox.get_head_sha(wt_path)
-        diff_text = sandbox.get_diff(wt_path, resolved_base)
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
+        if not boundary.passed:
+            _fail(
+                redact_text(
+                    boundary.reason
+                    or "Path boundary or unsafe symlink check failed; refusing to dispatch review."
+                ),
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        diff_text = sandbox.get_diff(wt_path, resolved_base)
         inspect_wt = getattr(sandbox, "inspect_working_tree_changes", None)
         is_dirty_tree, _untracked_files = (
             inspect_wt(wt_path) if callable(inspect_wt) else (False, [])

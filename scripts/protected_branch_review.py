@@ -216,6 +216,7 @@ class CouncilReportData:
     verdict_reasons: list[str]
     trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH
     promotion_match: PromotionMatchResult | None = None
+    target_tip_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1211,9 +1212,14 @@ def render_report(data: CouncilReportData) -> str:
     }
     degraded_homogeneity = len(assigned_kinds) > 1 and len(succeeded_kinds) < len(assigned_kinds)
 
+    base_label = (
+        f"base `{data.reviewed_base_sha}`, target tip `{data.target_tip_sha}`"
+        if data.target_tip_sha and data.target_tip_sha != data.reviewed_base_sha
+        else f"base `{data.reviewed_base_sha}`"
+    )
     lines.extend(
         [
-            f"- **Reviewed Commit:** `{data.reviewed_head_sha}` (base `{data.reviewed_base_sha}`)",
+            f"- **Reviewed Commit:** `{data.reviewed_head_sha}` ({base_label})",
             f"- **Changed Files:** {len(data.changed_files)}",
             f"- **Council Seats:** {succeeded_seats}/{data.expected_seats} succeeded",
         ]
@@ -1638,13 +1644,16 @@ def run_protected_branch_review(
             check=False,
         )
         merge_base_cand = merge_base_proc.stdout.strip()
-        effective_base_sha = (
-            merge_base_cand
-            if merge_base_proc.returncode == 0
-            and len(merge_base_cand) == 40
-            and all(ch in "0123456789abcdefABCDEF" for ch in merge_base_cand)
-            else base_sha
-        )
+        if (
+            merge_base_proc.returncode != 0
+            or len(merge_base_cand) != 40
+            or not all(ch in "0123456789abcdefABCDEF" for ch in merge_base_cand)
+        ):
+            raise ReviewToolError(
+                f"Failed to resolve merge-base between target `{base_sha}` and PR head "
+                f"`{pr.head_ref_oid}` (exit={merge_base_proc.returncode})."
+            )
+        effective_base_sha = merge_base_cand
 
         diff_range = f"{effective_base_sha}...{pr.head_ref_oid}"
         diff_text = run_git(
@@ -1879,7 +1888,8 @@ def run_protected_branch_review(
     report = render_report(
         CouncilReportData(
             pr=pr,
-            reviewed_base_sha=base_sha,
+            reviewed_base_sha=effective_base_sha,
+            target_tip_sha=base_sha,
             reviewed_head_sha=pr.head_ref_oid,
             changed_files=changed_files,
             expected_seats=effective_seats,

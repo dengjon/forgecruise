@@ -285,6 +285,34 @@ def run_convergent_review(
         if on_council_completed is not None:
             on_council_completed(council_res)
 
+    get_head = getattr(runtime.sandbox, "get_head_sha", None)
+    inspect_wt = getattr(runtime.sandbox, "inspect_working_tree_changes", None)
+    if callable(get_head) and callable(inspect_wt):
+        checked_out_head = str(get_head(worktree_path) or "").strip()
+        if checked_out_head and checked_out_head != head_sha:
+            reason = (
+                f"Committed review aborted: worktree HEAD `{checked_out_head}` does not match "
+                f"pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
+        wt_state = inspect_wt(worktree_path)
+        if isinstance(wt_state, tuple) and len(wt_state) == 2 and bool(wt_state[0]):
+            reason = (
+                f"Committed review aborted: worktree has uncommitted or untracked changes "
+                f"on top of pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
+
     result = orchestrator.execute_review(
         run_id=run_id,
         spec=review_spec,
@@ -299,6 +327,7 @@ def run_convergent_review(
         prior_findings=prior_findings,
         policy=policy,
         review_mode=review_mode,
+        include_working_tree=False,
         omitted_tier1_files=omitted_tier1_files,
         omitted_tier1_intervals=omitted_tier1_intervals,
         stop_event=stop_event,

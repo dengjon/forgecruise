@@ -321,18 +321,20 @@ def test_orchestrator_workspace_error_propagates_fail_closed_for_manifest_and_wo
                 changed_files=["app/ok.py"],
                 include_working_tree=True,
             )
-        with pytest.raises(WorkspaceError, match="simulated git status failure"):
-            orch_wt.execute_review(
-                run_id="run-wt-auto-fail",
-                spec=spec,
-                worktree_path=wt,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=0,
-                diff_text=diff_text,
-                changed_files=["app/ok.py"],
-                include_working_tree=None,
-            )
+        # Default include_working_tree=None stays strictly in committed two-SHA mode
+        # without touching dirty working-tree inspection.
+        committed_res = orch_wt.execute_review(
+            run_id="run-wt-default-committed",
+            spec=spec,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=["app/ok.py"],
+            include_working_tree=None,
+        )
+        assert committed_res.passed is True
     finally:
         sandbox.cleanup_worktree(wt)
 
@@ -583,5 +585,193 @@ def test_cli_cmd_review_dirty_worktree_inspects_uncommitted_and_untracked_files(
         prompt = build_review_prompt(req, allow_shell_inspection=True)
         assert "Dirty working-tree review" in prompt
         assert "app/untracked_draft.py" in prompt
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_malformed_incomplete_reason_and_toolless_dirty_patch_safety(
+    tmp_path: Path,
+) -> None:
+    from forgecruise.runners._protocol import (
+        RunnerExecutionError,
+        parse_review_verdict,
+        write_toolless_review_patch,
+    )
+
+    with pytest.raises(RunnerExecutionError, match="incomplete_reason"):
+        parse_review_verdict(
+            '{"summary": "ok", "findings": [], "incomplete_reason": ["unreadable"]}',
+            run_id="r1",
+            round_num=0,
+        )
+    with pytest.raises(RunnerExecutionError, match="coverage_complete"):
+        parse_review_verdict(
+            '{"summary": "ok", "findings": [], "coverage_complete": "no"}',
+            run_id="r1",
+            round_num=0,
+        )
+
+    wt = tmp_path / "wt"
+    (wt / "app").mkdir(parents=True)
+    (wt / "app" / "new_file.py").write_text("VALUE = 42\n", encoding="utf-8")
+    spec = _spec(spec_id="FIX-063", allowed_paths=["app/"])
+
+    req_ok = ReviewRequest(
+        run_id="r1",
+        spec=spec,
+        worktree_path=wt,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        round_num=0,
+        diff_text="",
+        changed_files=["app/new_file.py"],
+        include_working_tree=True,
+        untracked_files=["app/new_file.py"],
+    )
+    patch_path, incomplete = write_toolless_review_patch(req_ok)
+    assert incomplete is None
+    assert patch_path is not None
+    try:
+        text = patch_path.read_text(encoding="utf-8")
+        assert "+++ b/app/new_file.py" in text
+        assert "+VALUE = 42" in text
+    finally:
+        patch_path.unlink()
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET_HOST_DATA\n", encoding="utf-8")
+    (wt / "app" / "escape_link.py").symlink_to(outside)
+    req_bad = req_ok.model_copy(update={"untracked_files": ["app/escape_link.py"]})
+    patch_bad, incomplete_bad = write_toolless_review_patch(req_bad)
+    assert patch_bad is None
+    assert incomplete_bad is not None
+    assert "symlink" in incomplete_bad.lower()
+
+
+def test_cli_cmd_review_rejects_unsafe_symlink_and_pins_base_ref(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import json
+
+    from typer.testing import CliRunner
+
+    cli_mod = importlib.import_module("forgecruise.cli.main")
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec = _spec(spec_id="FIX-064", allowed_paths=["app/"])
+    spec_store.save_spec(spec)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, _base_sha = sandbox.prepare_worktree(spec.id, "fc/FIX-064-pin-and-symlink", "main")
+    try:
+        # 1. Mutable --base-sha ref ("main") must be resolved to full 40-char commit OID
+        (wt / "app" / "service.py").write_text(
+            "def greet(name: str) -> str:\n    return f'pinned {name}'\n",
+            encoding="utf-8",
+        )
+        captured: list[ReviewRequest] = []
+        mock_runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    review_handler=lambda req: captured.append(req) or ReviewResult(summary="Clean")
+                )
+            }
+        )
+        monkeypatch.setattr(cli_mod, "build_runner", lambda *_a, **_kw: mock_runner)
+
+        res_ok = CliRunner().invoke(
+            cli_mod.app,
+            [
+                "review",
+                spec.id,
+                "--worktree",
+                str(wt),
+                "--base-sha",
+                "main",
+                "--path",
+                str(temp_repo),
+                "--runner",
+                "mock",
+                "--json",
+            ],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        assert len(captured) == 1
+        assert len(captured[0].base_sha) == 40
+        assert captured[0].base_sha != "main"
+
+        # 2. Escaping untracked symlink must fail closed BEFORE reviewer dispatch
+        outside = tmp_path / "host_secret.txt"
+        outside.write_text("TOP_SECRET\n", encoding="utf-8")
+        (wt / "app" / "escape.py").symlink_to(outside)
+        captured.clear()
+        res_bad = CliRunner().invoke(
+            cli_mod.app,
+            [
+                "review",
+                spec.id,
+                "--worktree",
+                str(wt),
+                "--path",
+                str(temp_repo),
+                "--runner",
+                "mock",
+                "--json",
+            ],
+        )
+        assert res_bad.exit_code == 1
+        assert len(captured) == 0
+        assert json.loads(res_bad.stdout)["ok"] is False
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_committed_review_never_auto_switches_to_dirty_tree(temp_repo: Path) -> None:
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec = _spec(spec_id="FIX-065", allowed_paths=["app/"])
+    spec_store.save_spec(spec)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FIX-065-no-auto-dirty", "main")
+    try:
+        (wt / "app" / "service.py").write_text(
+            "def greet(name: str) -> str:\n    return f'committed {name}'\n",
+            encoding="utf-8",
+        )
+        head_sha = sandbox.commit_all(wt, "feat: committed change")
+        # Introduce uncommitted edit on disk after commit
+        (wt / "app" / "service.py").write_text(
+            "def greet(name: str) -> str:\n    return f'uncommitted mask {name}'\n",
+            encoding="utf-8",
+        )
+        captured: list[ReviewRequest] = []
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=MockRunner(
+                {
+                    spec.id: MockScenario(
+                        review_handler=lambda req: (
+                            captured.append(req) or ReviewResult(summary="Committed only")
+                        )
+                    )
+                }
+            ),
+        )
+        orchestrator.execute_review(
+            run_id="run-no-auto-dirty",
+            spec=spec,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text="",
+            changed_files=["app/service.py"],
+        )
+        assert len(captured) == 1
+        assert captured[0].include_working_tree is False
+        assert captured[0].untracked_files == []
     finally:
         sandbox.cleanup_worktree(wt)

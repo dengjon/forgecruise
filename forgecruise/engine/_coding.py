@@ -60,8 +60,9 @@ def _write_sanitized_verify_log(
             handle.write(bounded)
             if not bounded.endswith("\n"):
                 handle.write("\n")
-        with contextlib.suppress(OSError):
-            os.chmod(log_path, 0o400)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fchmod(handle.fileno(), 0o400)
     except Exception:
         with contextlib.suppress(OSError):
             log_path.unlink()
@@ -204,9 +205,12 @@ class CodingExecutor:
         eff_verify_cmd = (
             resolve_verify_cmd(self.runtime.config, spec, stage=stage) if is_autofix else None
         )
+        sanitized_verify_output = (
+            redact_text(verify_failure_output) if verify_failure_output else ""
+        )
         verify_log_path = (
-            _write_sanitized_verify_log(verify_failure_output, run_id=run.id, round_num=round_num)
-            if is_autofix and verify_failure_output.strip()
+            _write_sanitized_verify_log(sanitized_verify_output, run_id=run.id, round_num=round_num)
+            if is_autofix and sanitized_verify_output.strip()
             else None
         )
 
@@ -250,7 +254,7 @@ class CodingExecutor:
                     round_num=round_num,
                     is_autofix=is_autofix,
                     prior_findings=prior_findings,
-                    verify_failure_output=verify_failure_output,
+                    verify_failure_output=sanitized_verify_output,
                     verify_cmd=eff_verify_cmd,
                     verify_log_path=verify_log_path,
                     session_ref=active_session_ref,
@@ -448,8 +452,6 @@ class CodingExecutor:
                 return run, True
         finally:
             if verify_log_path is not None:
-                with contextlib.suppress(OSError):
-                    os.chmod(verify_log_path, 0o600)
                 with contextlib.suppress(OSError):
                     verify_log_path.unlink()
 

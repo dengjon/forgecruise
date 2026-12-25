@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import os
 import re
 import shutil
@@ -237,13 +238,13 @@ def _strip_deprecated_review_policy_keys(
     found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_SHARDING_KEYS)
     if found:
         joined = ", ".join(found)
-        warnings.warn(
+        msg = (
             f"Deprecated review_policy key(s) in {source} ignored: {joined}. "
             "Pinned-ref repository inspection replaced diff-byte sharding and Tier-1 coverage "
-            "gating; remove these keys from your configuration.",
-            DeprecationWarning,
-            stacklevel=3,
+            "gating; remove these keys from your configuration."
         )
+        warnings.warn(msg, DeprecationWarning, stacklevel=3)
+        logging.getLogger(__name__).warning("%s", msg)
         for key in found:
             data.pop(key, None)
     return data
