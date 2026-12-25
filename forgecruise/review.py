@@ -8,7 +8,7 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import IntEnum
@@ -46,8 +46,14 @@ from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
 
 if TYPE_CHECKING:
+    from forgecruise.council import (
+        CouncilExecutionPlan,
+        CouncilExecutionResult,
+        ResolvedCouncilMember,
+    )
     from forgecruise.engine._helpers import RunnerRelation
 
+_SEMAPHORE_POLL_SEC = 0.05
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _HSPACE_RE = re.compile(r"[ \t]+")
 _REVIEW_RETRY_DELAYS = (5.0, 10.0)
@@ -3769,6 +3775,23 @@ def evaluate_convergence_progress(
     return True, ""
 
 
+def _acquire_semaphore_cancellable(
+    semaphore: threading.Semaphore,
+    stop_event: threading.Event | None,
+    *,
+    poll_interval: float = _SEMAPHORE_POLL_SEC,
+) -> None:
+    """Acquire `semaphore` with bounded polling so `stop_event` cancels without deadlocking."""
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Independent review cancelled")
+        if semaphore.acquire(timeout=poll_interval):
+            if stop_event is not None and stop_event.is_set():
+                semaphore.release()
+                raise RuntimeError("Independent review cancelled")
+            return
+
+
 class ReviewOrchestrator:
     """Composable control-plane orchestrator for epistemically isolated, convergent reviews."""
 
@@ -3824,8 +3847,11 @@ class ReviewOrchestrator:
             try:
                 if self.agent_call_semaphore is None:
                     return _call()
-                with self.agent_call_semaphore:
+                _acquire_semaphore_cancellable(self.agent_call_semaphore, sub_stop)
+                try:
                     return _call()
+                finally:
+                    self.agent_call_semaphore.release()
             except TransientRunnerError:
                 delay = next(delays, None)
                 if delay is None:
@@ -5363,8 +5389,19 @@ class ReviewOrchestrator:
         omitted_tier1_files: Sequence[str] | None = None,
         omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
         stop_event: threading.Event | None = None,
+        council_plan: CouncilExecutionPlan | None = None,
+        council_runner_resolver: Callable[[int, ResolvedCouncilMember], AgentRunner] | None = None,
+        on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
+        from forgecruise.council import (
+            CouncilExecutionResult,
+            CouncilIncompleteError,
+            build_engine_seat_spec,
+            compute_engine_council_verdict,
+            execute_council_seats,
+        )
+
         wall_start = time.monotonic()
         active_policy = policy or self.policy
         effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
@@ -5428,68 +5465,111 @@ class ReviewOrchestrator:
                 worktree_path, prev_head_sha, head_sha
             )
 
-        target_diff = delta_diff_text if use_delta else diff_text
-        if use_delta:
-            assert prev_head_sha is not None
-            manifest_from = prev_head_sha
-            manifest_to: str | None = head_sha
-        else:
-            manifest_from = base_sha
-            get_head = getattr(self.sandbox, "get_head_sha", None)
-            manifest_to = (
-                None if (callable(get_head) and get_head(worktree_path) == head_sha) else head_sha
-            )
+        use_blocking_council = (
+            stage == "converge"
+            and council_plan is not None
+            and council_plan.is_active
+            and council_plan.effective_mode == "blocking"
+            and effective_mode == ReviewMode.FULL
+        )
 
-        pinned_manifest = self._resolve_pinned_manifest(
-            worktree_path=worktree_path,
-            from_sha=manifest_from,
-            to_sha=manifest_to,
-            diff_text=target_diff,
-        )
-        plan = plan_priority_diff_shards(
-            target_diff,
-            manifest=pinned_manifest,
-            max_shard_bytes=active_policy.shard_diff_threshold_bytes,
-            max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
-            max_shards=active_policy.max_review_shards,
-            shard_large_diffs=(
-                active_policy.shard_large_diffs and effective_mode == ReviewMode.FULL
-            ),
-        )
-        if plan.inventory_mismatch_reason is not None:
-            return ReviewResult(
-                summary=plan.inventory_mismatch_reason,
-                findings=[],
-                completion_status=ReviewCompletionStatus.INCOMPLETE,
-                incomplete_reason=plan.inventory_mismatch_reason,
-                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+        plan: DiffShardPlan | None = None
+        if not use_blocking_council:
+            target_diff = delta_diff_text if use_delta else diff_text
+            if use_delta:
+                assert prev_head_sha is not None
+                manifest_from = prev_head_sha
+                manifest_to: str | None = head_sha
+            else:
+                manifest_from = base_sha
+                get_head = getattr(self.sandbox, "get_head_sha", None)
+                manifest_to = (
+                    None
+                    if (callable(get_head) and get_head(worktree_path) == head_sha)
+                    else head_sha
+                )
+
+            pinned_manifest = self._resolve_pinned_manifest(
+                worktree_path=worktree_path,
+                from_sha=manifest_from,
+                to_sha=manifest_to,
+                diff_text=target_diff,
             )
+            plan = plan_priority_diff_shards(
+                target_diff,
+                manifest=pinned_manifest,
+                max_shard_bytes=active_policy.shard_diff_threshold_bytes,
+                max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
+                max_shards=active_policy.max_review_shards,
+                shard_large_diffs=(
+                    active_policy.shard_large_diffs and effective_mode == ReviewMode.FULL
+                ),
+            )
+            if plan.inventory_mismatch_reason is not None:
+                return ReviewResult(
+                    summary=plan.inventory_mismatch_reason,
+                    findings=[],
+                    completion_status=ReviewCompletionStatus.INCOMPLETE,
+                    incomplete_reason=plan.inventory_mismatch_reason,
+                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+                )
 
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None
+        council_result: CouncilExecutionResult | None = None
         coverage_report: DiffCoverageReport | None = None
         recovery_shards_run = 0
         try:
-            raw_result, coverage_report, recovery_shards_run = self._execute_planned_review_pass(
-                plan=plan,
-                base_mode=effective_mode,
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                prev_head_sha=prev_head_sha if use_delta else None,
-                ledger=ledger if use_delta else [],
-                full_diff_text=diff_text,
-                full_changed_files=delta_changed_files if use_delta else changed_files,
-                active_policy=active_policy,
-                effective_review_timeout=effective_review_timeout,
-                wall_start=wall_start,
-                stop_event=stop_event,
-            )
+            if use_blocking_council:
+                assert council_plan is not None and council_plan.trigger is not None
+                trigger_reason = council_plan.trigger
+                seat_runner_fn = council_runner_resolver or (lambda _idx, _member: self.runner)
+                council_result = execute_council_seats(
+                    plan=council_plan,
+                    run_id=run_id,
+                    round_num=round_num,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    diff_text=diff_text,
+                    changed_files=changed_files,
+                    timeout_sec=effective_review_timeout,
+                    build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
+                        spec,
+                        charter,
+                        trigger=trigger_reason,
+                        member_model=member.model,
+                        member_effort=member.effort,
+                    ),
+                    runner_for_member_fn=seat_runner_fn,
+                    invoke_fn=self._invoke_review,
+                    stop_event=stop_event,
+                )
+                raw_result = council_result.merged_result
+            else:
+                assert plan is not None
+                raw_result, coverage_report, recovery_shards_run = (
+                    self._execute_planned_review_pass(
+                        plan=plan,
+                        base_mode=effective_mode,
+                        run_id=run_id,
+                        spec=spec,
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        round_num=round_num,
+                        stage=stage,
+                        prev_head_sha=prev_head_sha if use_delta else None,
+                        ledger=ledger if use_delta else [],
+                        full_diff_text=diff_text,
+                        full_changed_files=delta_changed_files if use_delta else changed_files,
+                        active_policy=active_policy,
+                        effective_review_timeout=effective_review_timeout,
+                        wall_start=wall_start,
+                        stop_event=stop_event,
+                    )
+                )
         except Exception as exc:
             review_exc = exc
 
@@ -5501,8 +5581,14 @@ class ReviewOrchestrator:
             ) from review_exc
         if review_exc is not None:
             raise review_exc
+        if use_blocking_council and council_result is not None and not council_result.complete:
+            if on_council_completed is not None:
+                on_council_completed(council_result)
+            raise CouncilIncompleteError(
+                council_result.error_summary,
+                execution_result=council_result,
+            )
         assert raw_result is not None
-        assert coverage_report is not None
 
         if use_delta:
             scoped_findings = enforce_frozen_delta_scope(
@@ -5570,10 +5656,34 @@ class ReviewOrchestrator:
             raw_passed=raw_result.passed,
             use_delta=use_delta,
         )
-        return self._apply_coverage_gate_and_warning(
-            annotated,
-            report=coverage_report,
-            recovery_shards_run=recovery_shards_run,
-            fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
-            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-        )
+        wall_ms = int((time.monotonic() - wall_start) * 1000)
+        if coverage_report is not None:
+            final_out = self._apply_coverage_gate_and_warning(
+                annotated,
+                report=coverage_report,
+                recovery_shards_run=recovery_shards_run,
+                fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
+                wall_duration_ms=wall_ms,
+            )
+        else:
+            final_out = annotated.model_copy(update={"wall_duration_ms": wall_ms})
+
+        if use_blocking_council and council_result is not None and on_council_completed is not None:
+            final_verdict = compute_engine_council_verdict(
+                complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                findings=final_out.findings,
+            )
+            on_council_completed(
+                CouncilExecutionResult(
+                    plan=council_result.plan,
+                    seat_results=council_result.seat_results,
+                    findings=list(final_out.findings),
+                    merged_result=final_out,
+                    verdict=final_verdict,
+                    complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                    duration_ms=final_out.duration_ms,
+                    error_summary="",
+                )
+            )
+
+        return final_out

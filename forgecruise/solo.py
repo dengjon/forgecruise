@@ -502,6 +502,25 @@ def _is_worktree_clean(sandbox: WorkspaceSandbox, worktree_path: Path) -> bool:
     return True
 
 
+def _run_verify_isolated(
+    sandbox: WorkspaceSandbox,
+    worktree_path: Path,
+    verify_cmd: str,
+    *,
+    stop_event: threading.Event | None,
+    cache_dir: Path,
+) -> CommandExecutionResult:
+    """Run `verify_cmd` with an isolated per-task `cache_dir` when supported by `sandbox`."""
+    if isinstance(sandbox, GitWorktreeSandbox):
+        return sandbox.run_verify_with_cache(
+            worktree_path,
+            verify_cmd,
+            cache_dir=cache_dir,
+            stop_event=stop_event,
+        )
+    return sandbox.run_verify(worktree_path, verify_cmd, stop_event=stop_event)
+
+
 def _local_branch_exists(sandbox: WorkspaceSandbox, branch_name: str) -> bool:
     try:
         sandbox.resolve_local_branch_sha(branch_name)
@@ -1849,7 +1868,8 @@ class SoloTaskRunner:
                     timeout_sec=verify_stage_timeout,
                 ) as (verify_stop, verify_timed_out):
                     try:
-                        cmd_res = sandbox.run_verify(
+                        cmd_res = _run_verify_isolated(
+                            sandbox,
                             worktree_path,
                             verify_cmd,
                             stop_event=verify_stop,

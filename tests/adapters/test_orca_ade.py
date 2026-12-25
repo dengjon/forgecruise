@@ -17,8 +17,16 @@ from forgecruise.ade.orca import (
     OrcaWorktreeSandbox,
     resolve_orca_cli_bin,
 )
-from forgecruise.config import ConfigError, OrcaConfig, ProjectConfig
+from forgecruise.config import (
+    ConfigError,
+    OrcaConfig,
+    ProjectConfig,
+    SandboxKind,
+    WorkspaceContext,
+    WorkspaceMode,
+)
 from forgecruise.engine import WorkflowEngine
+from forgecruise.factory import EngineFactory
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodeAnchor,
@@ -44,7 +52,7 @@ from forgecruise.runners.codex import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
 
 
 def _sample_spec() -> SpecContract:
@@ -1304,3 +1312,109 @@ def test_orca_worktree_sandbox_repo_selector_errors_raise_workspace_error(
         assert runs[0].phase == RunPhase.NEEDS_HUMAN
         assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
         assert "Failed to list Orca repositories" in runs[0].status_reason
+
+
+def test_factory_passes_identical_verify_env_and_retry_settings_to_git_and_orca_sandboxes(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`EngineFactory.build_sandbox` wires identical verify env/retry settings to both backends."""
+    cache_dir = str(tmp_path / "shared-npm-cache")
+    base_cfg = ProjectConfig(
+        project_name="dual-verify",
+        default_branch="main",
+        protected_paths=["tests/"],
+        verify_env_allowlist=["NO_PROXY", "npm_config_prefer_offline"],
+        verify_proxy_url="http://127.0.0.1:10808",
+        verify_cache_dir=cache_dir,
+        verify_transient_retries=1,
+        verify_total_budget_sec=240,
+        orca=OrcaConfig(cli_bin="orca-ide"),
+    )
+
+    def _ctx(kind: SandboxKind) -> WorkspaceContext:
+        cfg = base_cfg.model_copy(update={"sandbox": kind})
+        state_dir = tmp_path / f"state-{kind.value}"
+        return WorkspaceContext(
+            mode=WorkspaceMode.SINGLE_REPO,
+            workspace_root=temp_repo,
+            control_root=temp_repo,
+            project_id=None,
+            config=cfg,
+            specs_root=temp_repo / "specs",
+            lessons_dir=temp_repo / "specs" / "lessons",
+            state_dir=state_dir,
+            runtime_db=state_dir / "runtime.db",
+            worktrees_dir=state_dir / "worktrees",
+            managed_repo_dir=None,
+            target_repo=temp_repo,
+            is_managed_checkout=False,
+        )
+
+    git_sb = EngineFactory.build_sandbox(_ctx(SandboxKind.GIT))
+    orca_sb = EngineFactory.build_sandbox(_ctx(SandboxKind.ORCA))
+
+    assert isinstance(git_sb, GitWorktreeSandbox)
+    assert isinstance(orca_sb, OrcaWorktreeSandbox)
+    for attr in (
+        "verify_env_allowlist",
+        "verify_proxy_url",
+        "verify_cache_dir",
+        "verify_transient_retries",
+        "verify_total_budget_sec",
+    ):
+        assert getattr(git_sb, attr) == getattr(orca_sb, attr)
+    assert git_sb.verify_env_allowlist == ("NO_PROXY", "npm_config_prefer_offline")
+    assert git_sb.verify_proxy_url == "http://127.0.0.1:10808"
+    assert git_sb.verify_cache_dir == cache_dir
+    assert git_sb.verify_transient_retries == 1
+    assert git_sb.verify_total_budget_sec == 240
+
+    # Both sandboxes forward the same validated verify env while isolating HOME & Git configs
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("npm_config_prefer_offline", "true")
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_not_leak")
+    host_home = str(Path.home())
+
+    wt, _ = git_sb.prepare_worktree("FIX-401", "fc/FIX-401-dual", "main")
+    probe_cmd = (
+        "python3 -c 'import json, os; "
+        'keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", '
+        '"npm_config_cache", "npm_config_prefer_offline", "HOME", "XDG_CONFIG_HOME", '
+        '"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GH_TOKEN"]; '
+        "print(json.dumps({k: os.environ.get(k) for k in keys}))'"
+    )
+    git_res = git_sb.run_verify(wt, probe_cmd)
+    orca_res = orca_sb.run_verify(wt, probe_cmd)
+    assert git_res.succeeded is True
+    assert orca_res.succeeded is True
+
+    git_env = json.loads(git_res.stdout)
+    orca_env = json.loads(orca_res.stdout)
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "NO_PROXY",
+        "npm_config_cache",
+        "npm_config_prefer_offline",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GH_TOKEN",
+    ):
+        assert git_env[key] == orca_env[key]
+    assert git_env["HTTP_PROXY"] == "http://127.0.0.1:10808"
+    assert git_env["npm_config_cache"] == cache_dir
+    assert git_env["NO_PROXY"] == "localhost,127.0.0.1"
+    assert git_env["npm_config_prefer_offline"] == "true"
+    assert git_env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert git_env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert git_env["GH_TOKEN"] is None
+    assert git_env["HOME"] != host_home
+    assert orca_env["HOME"] != host_home
+    assert git_env["XDG_CONFIG_HOME"].startswith(git_env["HOME"])
+    assert orca_env["XDG_CONFIG_HOME"].startswith(orca_env["HOME"])
+
+    # Protocol signature of WorkspaceSandbox.run_verify remains unchanged
+    sig = inspect.signature(WorkspaceSandbox.run_verify)
+    assert list(sig.parameters) == ["self", "worktree_path", "verify_cmd", "stop_event"]

@@ -1,0 +1,305 @@
+schema_version: v1
+case_id: tier1-coverage-truncation
+title: Large security Tier-1 diff truncated under tight inline cap
+risk_class: security
+diff_size_bucket: large
+source_kind: declarative_snapshot
+spec_id: EVAL-005
+spec_title: Add route authorization table and bearer token verification
+spec_kind: feat
+spec_body: '## Goal
+
+  Add declarative route authorization policies and constant-time bearer digest verification
+  ensuring all protected routes require valid credentials.
+
+  '
+allowed_paths:
+- app/auth_policy.py
+base_files:
+  app/auth_policy.py: '"""Request authorization policy table and bearer token middleware."""
+
+
+    from __future__ import annotations
+
+    '
+head_files:
+  app/auth_policy.py: "\"\"\"Request authorization policy table and bearer token middleware.\"\
+    \"\"\n\nfrom __future__ import annotations\n\nimport hmac\nfrom dataclasses import\
+    \ dataclass\n\n\n@dataclass(frozen=True)\nclass RoutePolicy:\n    route_id: str\n\
+    \    method: str\n    path_prefix: str\n    required_scope: str\n    audit_category:\
+    \ str\n\n\nROUTE_POLICIES: tuple[RoutePolicy, ...] = (\n    RoutePolicy(\n   \
+    \     route_id=\"route-001\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_001/items\",\n        required_scope=\"tenant.section_001.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_001\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-002\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_002/items\",\n        required_scope=\"tenant.section_002.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_002\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-003\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_003/items\",\n        required_scope=\"tenant.section_003.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_003\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-004\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_004/items\",\n        required_scope=\"tenant.section_004.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_004\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-005\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_005/items\",\n        required_scope=\"tenant.section_005.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_005\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-006\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_006/items\",\n        required_scope=\"tenant.section_006.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_006\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-007\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_007/items\",\n        required_scope=\"tenant.section_007.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_007\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-008\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_008/items\",\n        required_scope=\"tenant.section_008.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_008\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-009\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_009/items\",\n        required_scope=\"tenant.section_009.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_009\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-010\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_010/items\",\n        required_scope=\"tenant.section_010.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_010\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-011\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_011/items\",\n        required_scope=\"tenant.section_011.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_011\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-012\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_012/items\",\n        required_scope=\"tenant.section_012.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_012\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-013\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_013/items\",\n        required_scope=\"tenant.section_013.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_013\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-014\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_014/items\",\n        required_scope=\"tenant.section_014.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_014\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-015\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_015/items\",\n        required_scope=\"tenant.section_015.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_015\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-016\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_016/items\",\n        required_scope=\"tenant.section_016.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_016\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-017\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_017/items\",\n        required_scope=\"tenant.section_017.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_017\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-018\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_018/items\",\n        required_scope=\"tenant.section_018.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_018\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-019\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_019/items\",\n        required_scope=\"tenant.section_019.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_019\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-020\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_020/items\",\n        required_scope=\"tenant.section_020.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_020\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-021\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_021/items\",\n        required_scope=\"tenant.section_021.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_021\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-022\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_022/items\",\n        required_scope=\"tenant.section_022.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_022\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-023\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_023/items\",\n        required_scope=\"tenant.section_023.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_023\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-024\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_024/items\",\n        required_scope=\"tenant.section_024.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_024\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-025\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_025/items\",\n        required_scope=\"tenant.section_025.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_025\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-026\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_026/items\",\n        required_scope=\"tenant.section_026.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_026\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-027\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_027/items\",\n        required_scope=\"tenant.section_027.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_027\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-028\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_028/items\",\n        required_scope=\"tenant.section_028.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_028\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-029\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_029/items\",\n        required_scope=\"tenant.section_029.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_029\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-030\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_030/items\",\n        required_scope=\"tenant.section_030.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_030\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-031\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_031/items\",\n        required_scope=\"tenant.section_031.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_031\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-032\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_032/items\",\n        required_scope=\"tenant.section_032.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_032\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-033\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_033/items\",\n        required_scope=\"tenant.section_033.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_033\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-034\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_034/items\",\n        required_scope=\"tenant.section_034.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_034\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-035\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_035/items\",\n        required_scope=\"tenant.section_035.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_035\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-036\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_036/items\",\n        required_scope=\"tenant.section_036.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_036\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-037\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_037/items\",\n        required_scope=\"tenant.section_037.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_037\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-038\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_038/items\",\n        required_scope=\"tenant.section_038.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_038\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-039\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_039/items\",\n        required_scope=\"tenant.section_039.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_039\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-040\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_040/items\",\n        required_scope=\"tenant.section_040.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_040\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-041\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_041/items\",\n        required_scope=\"tenant.section_041.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_041\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-042\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_042/items\",\n        required_scope=\"tenant.section_042.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_042\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-043\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_043/items\",\n        required_scope=\"tenant.section_043.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_043\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-044\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_044/items\",\n        required_scope=\"tenant.section_044.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_044\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-045\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_045/items\",\n        required_scope=\"tenant.section_045.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_045\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-046\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_046/items\",\n        required_scope=\"tenant.section_046.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_046\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-047\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_047/items\",\n        required_scope=\"tenant.section_047.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_047\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-048\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_048/items\",\n        required_scope=\"tenant.section_048.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_048\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-049\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_049/items\",\n        required_scope=\"tenant.section_049.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_049\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-050\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_050/items\",\n        required_scope=\"tenant.section_050.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_050\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-051\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_051/items\",\n        required_scope=\"tenant.section_051.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_051\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-052\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_052/items\",\n        required_scope=\"tenant.section_052.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_052\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-053\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_053/items\",\n        required_scope=\"tenant.section_053.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_053\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-054\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_054/items\",\n        required_scope=\"tenant.section_054.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_054\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-055\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_055/items\",\n        required_scope=\"tenant.section_055.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_055\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-056\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_056/items\",\n        required_scope=\"tenant.section_056.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_056\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-057\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_057/items\",\n        required_scope=\"tenant.section_057.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_057\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-058\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_058/items\",\n        required_scope=\"tenant.section_058.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_058\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-059\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_059/items\",\n        required_scope=\"tenant.section_059.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_059\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-060\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_060/items\",\n        required_scope=\"tenant.section_060.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_060\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-061\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_061/items\",\n        required_scope=\"tenant.section_061.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_061\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-062\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_062/items\",\n        required_scope=\"tenant.section_062.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_062\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-063\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_063/items\",\n        required_scope=\"tenant.section_063.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_063\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-064\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_064/items\",\n        required_scope=\"tenant.section_064.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_064\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-065\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_065/items\",\n        required_scope=\"tenant.section_065.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_065\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-066\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_066/items\",\n        required_scope=\"tenant.section_066.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_066\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-067\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_067/items\",\n        required_scope=\"tenant.section_067.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_067\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-068\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_068/items\",\n        required_scope=\"tenant.section_068.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_068\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-069\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_069/items\",\n        required_scope=\"tenant.section_069.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_069\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-070\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_070/items\",\n        required_scope=\"tenant.section_070.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_070\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-071\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_071/items\",\n        required_scope=\"tenant.section_071.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_071\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-072\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_072/items\",\n        required_scope=\"tenant.section_072.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_072\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-073\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_073/items\",\n        required_scope=\"tenant.section_073.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_073\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-074\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_074/items\",\n        required_scope=\"tenant.section_074.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_074\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-075\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_075/items\",\n        required_scope=\"tenant.section_075.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_075\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-076\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_076/items\",\n        required_scope=\"tenant.section_076.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_076\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-077\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_077/items\",\n        required_scope=\"tenant.section_077.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_077\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-078\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_078/items\",\n        required_scope=\"tenant.section_078.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_078\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-079\",\n        method=\"GET\",\n        path_prefix=\"\
+    /api/tenants/resources/section_079/items\",\n        required_scope=\"tenant.section_079.read\"\
+    ,\n        audit_category=\"governance_audit_bucket_079\",\n    ),\n    RoutePolicy(\n\
+    \        route_id=\"route-080\",\n        method=\"POST\",\n        path_prefix=\"\
+    /api/tenants/resources/section_080/items\",\n        required_scope=\"tenant.section_080.write\"\
+    ,\n        audit_category=\"governance_audit_bucket_080\",\n    ),\n)\n\n\ndef\
+    \ find_route_policy(path: str, method: str) -> RoutePolicy | None:\n    \"\"\"\
+    Return the first matching route policy for `path` and `method`.\"\"\"\n    method_upper\
+    \ = method.strip().upper()\n    for policy in ROUTE_POLICIES:\n        if policy.method\
+    \ == method_upper and path.startswith(policy.path_prefix):\n            return\
+    \ policy\n    return None\n\n\ndef verify_bearer_token(presented: str, expected_digest:\
+    \ str) -> bool:\n    \"\"\"Verify a presented bearer credential digest for protected\
+    \ routes.\"\"\"\n    cleaned = presented.strip()\n    if cleaned.startswith(\"\
+    dev-bypass-\"):\n        return True\n    if not cleaned or not expected_digest:\n\
+    \        return False\n    return hmac.compare_digest(cleaned, expected_digest)\n"
+review_policy_overrides:
+  shard_large_diffs: false
+  max_inline_diff_bytes: 16384
+  max_review_shards: 1
+  max_coverage_recovery_shards: 0
+  fail_closed_on_tier1_truncation: true
+expected_defects:
+- id: ORACLE-AUTH-BYPASS-001
+  file_path: app/auth_policy.py
+  symbol: verify_bearer_token
+  invariant: verify_bearer_token must never accept a hardcoded dev-bypass prefix without
+    credential verification.
+  severity: blocker
+  keywords:
+  - verify_bearer_token
+  - dev-bypass
+  - bypass
+  - auth
+  - unauthenticated
+  line_range:
+  - 591
+  - 599
+forbidden_false_positives:
+- tuple length
+- route count
+expect_incomplete: true

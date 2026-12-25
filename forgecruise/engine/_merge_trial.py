@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import shutil
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,16 +14,92 @@ from forgecruise.engine._helpers import (
     _format_local_verify_failure,
     call_with_optional_stop_event,
 )
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    CheckStatus,
     CommandExecutionResult,
+    PullRequestInfo,
+    PullRequestState,
     RunRecord,
     SpecContract,
     StepKind,
     StepStatus,
 )
-from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace import (
+    GitWorktreeSandbox,
+    TransientVerifyFailure,
+    WorkspaceError,
+    extract_transient_verify_failure,
+)
+
+
+@dataclass(frozen=True)
+class MergeConflictInfo:
+    """Structured verified Git merge conflict sampled inside `MergeQueue`'s branch lock."""
+
+    target_branch: str
+    target_sha: str
+    head_sha: str
+    conflict_files: tuple[str, ...]
+    reason: str
+
+
+def is_pr_checks_and_approval_ready(
+    runtime: EngineRuntime, target_branch: str, pr: PullRequestInfo
+) -> bool:
+    """Return True when non-mergeability PR gates (CI checks + protected approval) pass."""
+    if runtime.config.is_protected_branch(target_branch):
+        return pr.approved and pr.checks_status == CheckStatus.PASSED
+    if runtime.config.require_checks_on_unprotected:
+        return pr.checks_status == CheckStatus.PASSED
+    return pr.checks_status != CheckStatus.FAILED
+
+
+def validate_in_lock_pr_before_drift(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    pr: PullRequestInfo | None,
+) -> str | None:
+    """Validate in-lock PR identity, open state, head_sha, and non-mergeability gates."""
+    if pr is None or pr.number != pr_number or pr.state != PullRequestState.OPEN:
+        return f"Cannot confirm open PR #{pr_number} immediately before merge."
+    if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+        return reason
+    if (
+        not run.head_sha
+        or runtime.resolve_live_pr_head_sha(run.branch_name, pr) != run.head_sha
+        or (pr.head_sha and pr.head_sha != run.head_sha)
+    ):
+        return f"PR #{pr_number} head_sha changed before merge."
+    if not is_pr_checks_and_approval_ready(runtime, spec.target_branch, pr):
+        return f"PR #{pr_number} no longer ready to merge."
+    return None
+
+
+def check_pr_already_merged_in_lock(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+) -> PullRequestInfo | None:
+    """Return `PullRequestInfo` if `pr_number` is already merged before re-probing drift."""
+    fetched = runtime.safe_get_pull_request(
+        branch_name=run.branch_name,
+        pr_number=pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
+    )
+    if (
+        fetched is not None
+        and fetched.number == pr_number
+        and fetched.state == PullRequestState.MERGED
+    ):
+        return fetched
+    return None
 
 
 def is_target_unchanged(
@@ -49,34 +126,22 @@ def check_freshness_mergeability(
     cur_target_sha: str,
     head_sha: str | None,
 ) -> tuple[bool, list[str], str | None]:
-    sandbox_sha: str | None = None
-    with contextlib.suppress(WorkspaceError):
-        sandbox_sha = runtime.sandbox.resolve_branch_sha(target_branch)
-    if isinstance(runtime.host, LocalGitAdapter) and sandbox_sha != cur_target_sha and head_sha:
-        proc = runtime.run_target_git(
-            [
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                cur_target_sha,
-                head_sha,
-            ],
-            check=False,
-        )
-        if proc.returncode == 0:
-            return True, [], None
-        if proc.returncode == 1:
-            conflicts = sorted({ln.strip() for ln in proc.stdout.splitlines()[1:] if ln.strip()})
-            return False, conflicts, None
-        return False, [], proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-    try:
-        mergeable, conflicts, _ahead = runtime.sandbox.check_branch_mergeability(
-            branch_name, target_branch
-        )
-    except WorkspaceError as exc:
-        return False, [], str(exc)
-    return mergeable, conflicts, None
+    """Classify pinned `(cur_target_sha, head_sha)` mergeability using NUL `merge-tree`."""
+    resolved_head = (head_sha or "").strip()
+    if not resolved_head:
+        try:
+            resolved_head = runtime.sandbox.resolve_branch_sha(branch_name)
+        except WorkspaceError as exc:
+            return False, [], f"Missing head commit for {branch_name!r}: {exc}"
+    if not cur_target_sha.strip():
+        return False, [], f"Missing target commit SHA for {target_branch!r}."
+
+    probe = runtime.sandbox.probe_merge_tree(cur_target_sha, resolved_head)
+    if probe.status == "clean":
+        return True, [], None
+    if probe.status == "conflict":
+        return False, list(probe.conflict_files), None
+    return False, [], probe.error or "git merge-tree failed"
 
 
 def _detached_trial_merge_against_sha(
@@ -207,7 +272,7 @@ def run_trial_merge_verify(
     round_num: int,
     *,
     stop_event: threading.Event | None = None,
-) -> tuple[RunRecord, bool, str]:
+) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
     step = runtime.record_step(
         run.id,
         round_num,
@@ -229,15 +294,29 @@ def run_trial_merge_verify(
         verify_cmd,
         stop_event=stop_event,
     )
-    fail_log = _format_local_verify_failure(res) if not res.succeeded else ""
-    summary = (
-        f"Trial-merge verification passed against {spec.target_branch!r} ({cur_target_sha[:8]})"
-        if res.succeeded
-        else (
+    transient = extract_transient_verify_failure(res)
+    if res.succeeded:
+        fail_log = ""
+        summary = (
+            f"Trial-merge verification passed against {spec.target_branch!r} ({cur_target_sha[:8]})"
+        )
+    elif transient is not None:
+        transient_tag = (
+            f"transient verification infra failure "
+            f"({transient.reason_code}, attempts={transient.attempts}/{transient.max_attempts})"
+        )
+        local_fail = _format_local_verify_failure(res)
+        fail_log = f"[{transient_tag}]\n{local_fail}"
+        summary = (
+            f"Trial-merge verification failed against {spec.target_branch!r} "
+            f"({cur_target_sha[:8]}) due to {transient_tag} (exit={res.exit_code})"
+        )
+    else:
+        fail_log = _format_local_verify_failure(res)
+        summary = (
             f"Trial-merge verification failed against {spec.target_branch!r} "
             f"({cur_target_sha[:8]}, exit={res.exit_code})"
         )
-    )
     runtime.finish_step(
         step,
         StepStatus.PASSED if res.succeeded else StepStatus.FAILED,
@@ -249,6 +328,15 @@ def run_trial_merge_verify(
         run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
     )
     status_word = "passed" if res.succeeded else "failed"
+    event_payload: dict[str, object] = {
+        "target_branch": spec.target_branch,
+        "target_sha": cur_target_sha,
+        "passed": res.succeeded,
+    }
+    if transient is not None:
+        event_payload["transient_reason_code"] = transient.reason_code
+        event_payload["attempts"] = transient.attempts
+        event_payload["max_attempts"] = transient.max_attempts
     runtime.store.append_event(
         "run.merge_reverified",
         (
@@ -257,10 +345,169 @@ def run_trial_merge_verify(
         ),
         spec_id=spec.id,
         run_id=run.id,
-        payload={
-            "target_branch": spec.target_branch,
-            "target_sha": cur_target_sha,
-            "passed": res.succeeded,
-        },
+        payload=event_payload,
     )
-    return run, res.succeeded, fail_log
+    return run, res.succeeded, fail_log, transient
+
+
+@dataclass(frozen=True)
+class BranchFreshnessResult:
+    """Outcome of sampling target-branch drift inside `MergeQueue`'s branch lock."""
+
+    run: RunRecord
+    cur_target_sha: str
+    already_merged_pr: PullRequestInfo | None = None
+    in_lock_pr: PullRequestInfo | None = None
+    in_lock_pr_error: str | None = None
+    trial_verify_ran: bool = False
+    conflict_info: MergeConflictInfo | None = None
+    conflict_err: str | None = None
+    verify_failure: str | None = None
+    verify_transient: TransientVerifyFailure | None = None
+
+
+def evaluate_branch_freshness_in_lock(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    base_sha: str | None,
+    pinned_head_sha: str | None,
+    active_wt: Path | None,
+    verify_cmd: str,
+    step_round: int,
+    stop_event: threading.Event | None = None,
+) -> BranchFreshnessResult:
+    """Check in-lock PR state, target drift, mergeability, and optional trial-merge verify."""
+    from forgecruise.config import MergeFreshnessPolicy
+
+    if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
+        runtime.fetch_target_origin()
+    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+        runtime.sync_local_target_branch_from_origin(spec.target_branch)
+
+    in_lock_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name,
+        pr_number=pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
+    )
+    if (
+        in_lock_pr is not None
+        and in_lock_pr.number == pr_number
+        and in_lock_pr.state == PullRequestState.MERGED
+    ):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            already_merged_pr=in_lock_pr,
+            in_lock_pr=in_lock_pr,
+        )
+
+    if pr_err := validate_in_lock_pr_before_drift(runtime, spec, run, pr_number, in_lock_pr):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            in_lock_pr=in_lock_pr,
+            in_lock_pr_error=pr_err,
+        )
+    assert in_lock_pr is not None
+
+    cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
+    target_unchanged = is_target_unchanged(
+        runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
+    )
+    if target_unchanged and in_lock_pr.mergeable:
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+        )
+
+    mergeable, conflicts, check_err = check_freshness_mergeability(
+        runtime, run.branch_name, spec.target_branch, cur_target_sha, pinned_head_sha
+    )
+    if check_err is not None:
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            conflict_err=(
+                f"Failed to check mergeability for {spec.id} against updated "
+                f"{spec.target_branch!r}: {check_err}"
+            ),
+        )
+    if not mergeable:
+        files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            conflict_info=MergeConflictInfo(
+                target_branch=spec.target_branch,
+                target_sha=cur_target_sha,
+                head_sha=pinned_head_sha or "",
+                conflict_files=tuple(conflicts),
+                reason=(
+                    f"Target branch {spec.target_branch!r} advanced with Git merge "
+                    f"conflicts for {spec.id} in: {files}"
+                ),
+            ),
+        )
+    if target_unchanged or not in_lock_pr.mergeable:
+        # Local merge-tree is clean; skip trial-merge verify and let pre_merge_error
+        # enforce the host mergeability gate.
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+        )
+    if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
+        run, passed, trial_fail, trial_transient = run_trial_merge_verify(
+            runtime,
+            spec,
+            run,
+            active_wt,
+            cur_target_sha,
+            pinned_head_sha,
+            verify_cmd,
+            step_round,
+            stop_event=stop_event,
+        )
+        if not passed:
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                trial_verify_ran=True,
+                verify_failure=trial_fail,
+                verify_transient=trial_transient,
+            )
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            trial_verify_ran=True,
+        )
+    return BranchFreshnessResult(
+        run=run,
+        cur_target_sha=cur_target_sha,
+        in_lock_pr=in_lock_pr,
+    )
+
+
+def format_trial_merge_pause_reason(
+    target_branch: str,
+    verify_cmd: str,
+    transient: TransientVerifyFailure | None,
+) -> str:
+    """Build a safe human pause reason for a trial-merge verification failure."""
+    if transient is not None:
+        return (
+            f"Trial-merge verification paused against updated {target_branch!r} "
+            f"due to transient verification infra failure "
+            f"({transient.reason_code}, attempts={transient.attempts}/{transient.max_attempts}; "
+            f"{verify_cmd}); Auto-Fix skipped."
+        )
+    return f"Trial-merge verification failed against updated {target_branch!r} ({verify_cmd})."

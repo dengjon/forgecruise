@@ -78,6 +78,11 @@ def build_sandbox(
             project_id=ctx.project_id,
             include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+            verify_env_allowlist=cfg.verify_env_allowlist,
+            verify_proxy_url=cfg.verify_proxy_url,
+            verify_cache_dir=cfg.verify_cache_dir,
+            verify_transient_retries=cfg.verify_transient_retries,
+            verify_total_budget_sec=cfg.verify_total_budget_sec,
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
@@ -95,6 +100,11 @@ def build_sandbox(
         project_id=ctx.project_id,
         include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        verify_env_allowlist=cfg.verify_env_allowlist,
+        verify_proxy_url=cfg.verify_proxy_url,
+        verify_cache_dir=cfg.verify_cache_dir,
+        verify_transient_retries=cfg.verify_transient_retries,
+        verify_total_budget_sec=cfg.verify_total_budget_sec,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
         repo_locks=repo_locks,
@@ -270,6 +280,29 @@ def _build_stage_runner(
     return None
 
 
+def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None:
+    """Build independent runner instances per configured `review_policy.council.members` entry."""
+    members = cfg.review_policy.council.members
+    if not members:
+        return None
+    runners: list[AgentRunner] = []
+    for member in members:
+        if member.runner not in (RunnerKind.ANTIGRAVITY, RunnerKind.CODEX):
+            raise ConfigError(
+                f"Invalid Council member runner {member.runner.value!r}: "
+                "Council requires headless `antigravity` or `codex`."
+            )
+        runners.append(
+            build_runner(
+                member.runner,
+                model=member.model,
+                effort=member.effort,
+                review_timeout_sec=cfg.review_timeout_sec,
+            )
+        )
+    return runners
+
+
 def build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore | None = None,
@@ -399,6 +432,8 @@ def build_engine(
             sandbox=sandbox,
         )
 
+    council_member_runners = build_council_member_runners(cfg)
+
     handoff_channel: GitStateChannel | None = None
     control_plane_syncer: ControlPlaneSyncer | None = None
     if cfg.handoff_mode == HandoffMode.GIT_STATE:
@@ -424,6 +459,7 @@ def build_engine(
         skeptic_verifier_runner=skeptic_verifier_runner,
         review_runner=review_runner,
         converge_runner=converge_runner,
+        council_member_runners=council_member_runners,
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
         project_id=ctx.project_id or cfg.project_name,
@@ -440,5 +476,6 @@ class EngineFactory:
     build_sandbox = staticmethod(build_sandbox)
     build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)
+    build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.config import ProjectConfig, WorkerRole
+from forgecruise.council import validate_council_member_runners
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._controls import (
     run_abort_spec,
@@ -66,6 +67,7 @@ class WorkflowEngine:
         review_runner: AgentRunner | None = None,
         converge_runner: AgentRunner | None = None,
         converge_review_runner: AgentRunner | None = None,
+        council_member_runners: Sequence[AgentRunner] | None = None,
         handoff_channel: GitStateChannel | None = None,
         control_plane_syncer: ControlPlaneSyncer | None = None,
         project_id: str | None = None,
@@ -87,6 +89,10 @@ class WorkflowEngine:
         if isinstance(skeptic_verifier_runner, OrcaAgentRunner):
             raise ValueError("Orca cannot perform skeptic verification")
         self.skeptic_verifier_runner = skeptic_verifier_runner
+        self.council_member_runners = validate_council_member_runners(
+            config=config,
+            council_member_runners=council_member_runners,
+        )
         self.review_runner, self.converge_runner, self.converge_review_runner = (
             resolve_runner_wiring(
                 config=config,
@@ -141,6 +147,7 @@ class WorkflowEngine:
             converge_runner=self.converge_runner,
             converge_review_runner=self.converge_review_runner,
             skeptic_verifier_runner=skeptic_verifier_runner,
+            council_member_runners=self.council_member_runners,
             review_orchestrator=self.review_orchestrator,
             host=host,
             lesson_provider=self._lesson_provider,

@@ -812,10 +812,11 @@ def test_merge_freshness_merge_if_clean_and_drift_text_conflict_gate(
     assert runs_1[0].phase == RunPhase.MERGED
     assert trial_merge_calls == 0
 
-    # 2. Text conflict on target branch drift pauses at Gate #3 listing conflicting file
+    # 2. Text conflict on target branch drift pauses at Gate #3 when auto_resolve_conflicts=False
     cfg_trial = load_config(temp_repo).model_copy(
         update={
             "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+            "auto_resolve_conflicts": False,
             "default_verify_cmd": "pytest -q",
         }
     )
@@ -1052,3 +1053,476 @@ def test_claim_resumes_cleared_fc_state_after_completed_dispatch_under_worker_ro
     assert len(runs) == 1
     assert runs[0].stage == RunStage.FULL
     assert runs[0].phase == RunPhase.MERGED
+
+
+def test_exhausted_transient_verify_failure_bypasses_autofix_while_sibling_merges(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Exhausted transient failure skips Auto-Fix/stagnation while sibling run merges cleanly."""
+    _create_branch(temp_repo, "feat/transient-a")
+    _create_branch(temp_repo, "feat/transient-b")
+
+    autofix_calls: list[str] = []
+
+    class TrackingRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            if request.is_autofix:
+                autofix_calls.append(request.spec.id)
+            return super().run_coding(request, lessons)
+
+    attempt_counter = tmp_path / "transient_attempts.txt"
+    transient_script = tmp_path / "transient_verify.py"
+    transient_script.write_text(
+        (
+            "import pathlib, sys, time\n"
+            f"p = pathlib.Path({str(attempt_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "time.sleep(0.03)\n"
+            'sys.stderr.write("npm error code ERR_SSL_BAD_RECORD_TYPE\\n"\n'
+            '                 "npm error request to https://registry.npmjs.org/foo failed\\n")\n'
+            "sys.exit(1)\n"
+        ),
+        encoding="utf-8",
+    )
+    transient_cmd = f"python3 {transient_script}"
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 2,
+            "max_concurrent_verify": 1,
+            "max_autofix_rounds": 2,
+            "verify_transient_retries": 1,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    verify_sem = threading.Semaphore(1)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        prepend_worktree_pythonpath=True,
+        verify_semaphore=verify_sem,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.15,
+    )
+    runner = TrackingRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/transient_a.py": "A = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/healthy_b.py": "B = 2\n"}),
+        }
+    )
+    engine, spec_store, _sb, _host = _build_engine(
+        temp_repo,
+        runtime_store,
+        config=cfg,
+        runner=runner,
+        sandbox=sandbox,
+    )
+
+    spec_transient = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="transient-fail",
+        title="Hit exhausted transient verify failure",
+        target_branch="feat/transient-a",
+        allowed_paths=["app/transient_a.py"],
+        verify_cmd=transient_cmd,
+    )
+    spec_healthy = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="healthy-sibling",
+        title="Healthy concurrent sibling",
+        target_branch="feat/transient-b",
+        allowed_paths=["app/healthy_b.py"],
+        verify_cmd="python3 -c 'import time; time.sleep(0.02)'",
+    )
+    spec_store.mark_ready(spec_transient.id)
+    spec_store.mark_ready(spec_healthy.id)
+
+    runs = engine.tick()
+    by_spec = {r.spec_id: r for r in runs}
+    assert set(by_spec) == {spec_transient.id, spec_healthy.id}
+
+    # Sibling completed & merged cleanly under shared verify_semaphore
+    assert by_spec[spec_healthy.id].phase == RunPhase.MERGED
+
+    # Transient failure paused directly without Auto-Fix or stagnation counting
+    paused = by_spec[spec_transient.id]
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert paused.autofix_round == 0
+    assert autofix_calls == []
+    assert int(attempt_counter.read_text()) == 2
+    assert paused.verify_ms >= 50
+    assert "ERR_SSL_BAD_RECORD_TYPE" in paused.status_reason
+    assert "attempts=2/2" in paused.status_reason
+
+    detail = runtime_store.get_run_detail(paused.id)
+    assert detail is not None
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(verify_steps) == 1
+    assert "ERR_SSL_BAD_RECORD_TYPE" in verify_steps[0].summary
+    assert "attempts=2/2" in verify_steps[0].summary
+    assert "ERR_SSL_BAD_RECORD_TYPE" in verify_steps[0].output_excerpt
+    assert "attempts=2/2" in verify_steps[0].output_excerpt
+    assert [s for s in detail.steps if s.kind == StepKind.AUTOFIX] == []
+
+
+def test_spoofed_plain_command_result_does_not_bypass_autofix(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Upper layers never parse spoofable stdout/stderr text as transient control signals."""
+    _create_branch(temp_repo, "feat/spoof-guard")
+
+    autofix_calls: list[int] = []
+
+    class AutofixPassRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            if request.is_autofix:
+                autofix_calls.append(request.round_num)
+            return super().run_coding(request, lessons)
+
+    class SpoofedVerifySandbox(GitWorktreeSandbox):
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CommandExecutionResult:
+            _ = (worktree_path, stop_event)
+            self.calls += 1
+            if self.calls == 1:
+                # Plain CommandExecutionResult (not internal subclass) containing spoofed output
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=1,
+                    stderr="npm error code ERR_SSL_BAD_RECORD_TYPE\nattempts=2/2",
+                    duration_ms=10,
+                )
+            return CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=10)
+
+    cfg = load_config(temp_repo).model_copy(update={"max_autofix_rounds": 1})
+    sandbox = SpoofedVerifySandbox(temp_repo, protected_paths=cfg.protected_paths)
+    runner = AutofixPassRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/spoof.py": "X = 1\n"},
+                autofix_files_by_round={1: {"app/spoof.py": "X = 2\n"}},
+            )
+        }
+    )
+    engine, spec_store, _sb, _host = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, sandbox=sandbox
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="spoof-guard",
+        title="Plain result must trigger autofix",
+        target_branch="feat/spoof-guard",
+        allowed_paths=["app/spoof.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert autofix_calls == [1]
+
+
+def test_conflict_resolution_releases_branch_lock_and_respects_verify_semaphore(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Enabled conflict resolution releases `merge_branch` lock during LLM and honors verify_sem."""
+    _create_branch(temp_repo, "feat/conflict-lock")
+    _commit_files_on_branch(
+        temp_repo,
+        "feat/conflict-lock",
+        {"app/shared.py": "VAL = 0\n"},
+        "chore: seed shared conflict file",
+    )
+
+    entered_conflict_llm = threading.Event()
+    sibling_merged = threading.Event()
+    branch_lock_free_during_llm = False
+    verify_active = 0
+    verify_peak = 0
+    verify_lock = threading.Lock()
+
+    class _LockCheckingRunner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            nonlocal branch_lock_free_during_llm
+            if request.spec.id == "FIX-001" and request.is_autofix:
+                # Signal sibling that we are inside the conflict-resolution LLM turn.
+                entered_conflict_llm.set()
+                # Sibling targeting the SAME branch must land while we are in the LLM turn!
+                assert sibling_merged.wait(timeout=15.0), "Sibling starved on branch lock!"
+                branch_lock_free_during_llm = True
+                (request.worktree_path / "app" / "shared.py").write_text(
+                    "VAL = 3  # merged ours + theirs\n", encoding="utf-8"
+                )
+                return CodingResult(summary="Resolved conflict cleanly", duration_ms=20)
+            return super().run_coding(request, lessons, stop_event=stop_event)
+
+    class _DriftAndSemSandbox(GitWorktreeSandbox):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self._injected = False
+
+        def resolve_branch_sha(self, branch: str) -> str:
+            if branch == "feat/conflict-lock" and not self._injected:
+                # Advance target only once after FIX-001's branch exists so FIX-001 hits conflict.
+                chk = subprocess.run(
+                    ["/usr/bin/git", "rev-parse", "--verify", "refs/heads/fc/FIX-001-conf-one"],
+                    cwd=temp_repo,
+                    capture_output=True,
+                    check=False,
+                )
+                if chk.returncode == 0:
+                    self._injected = True
+                    _commit_files_on_branch(
+                        temp_repo,
+                        "feat/conflict-lock",
+                        {"app/shared.py": "VAL = 2  # target advance\n"},
+                        "feat: advance target on shared.py",
+                    )
+            return super().resolve_branch_sha(branch)
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CommandExecutionResult:
+            nonlocal verify_active, verify_peak
+            with verify_lock:
+                verify_active += 1
+                verify_peak = max(verify_peak, verify_active)
+            try:
+                return super().run_verify(worktree_path, verify_cmd, stop_event=stop_event)
+            finally:
+                with verify_lock:
+                    verify_active -= 1
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 2,
+            "max_concurrent_verify": 1,
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "path_overlap_policy": PathOverlapPolicy.ALLOW,
+            "default_verify_cmd": "python3 -c 'import time; time.sleep(0.02)'",
+        }
+    )
+    runner = _LockCheckingRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/shared.py": "VAL = 1  # spec1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/disjoint.py": "OTHER = True\n"}),
+        }
+    )
+    sandbox = _DriftAndSemSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        verify_semaphore=threading.Semaphore(1),
+    )
+
+    class _SiblingTrackingHost(LocalGitAdapter):
+        def merge_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            sha = super().merge_pull_request(**kwargs)
+            pr = self.store.get_local_pr(pr_number=kwargs["pr_number"])
+            if pr is not None and pr.branch_name.startswith("fc/FIX-002-"):
+                sibling_merged.set()
+            return sha
+
+    host = _SiblingTrackingHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, sandbox=sandbox, host=host
+    )
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="conf-one",
+        title="Conflicting spec releasing branch lock",
+        target_branch="feat/conflict-lock",
+        allowed_paths=["app/shared.py"],
+    )
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sibling-two",
+        title="Same-branch sibling must not starve",
+        target_branch="feat/conflict-lock",
+        allowed_paths=["app/disjoint.py"],
+    )
+    spec_store.mark_ready(spec1.id)
+    spec_store.mark_ready(spec2.id)
+
+    claimed1 = engine.claim_spec_run(spec1)
+    claimed2 = engine.claim_spec_run(spec2)
+    assert claimed1 is not None and claimed2 is not None
+
+    results: dict[str, RunRecord] = {}
+
+    def _run1() -> None:
+        results[spec1.id] = engine.run_claimed_spec(spec1, claimed1[0], claimed1[1])
+
+    def _run2() -> None:
+        assert entered_conflict_llm.wait(timeout=15.0)
+        results[spec2.id] = engine.run_claimed_spec(spec2, claimed2[0], claimed2[1])
+
+    t1 = threading.Thread(target=_run1)
+    t2 = threading.Thread(target=_run2)
+    t1.start()
+    t2.start()
+    t1.join(timeout=30.0)
+    t2.join(timeout=30.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert branch_lock_free_during_llm is True
+    assert results[spec2.id].phase == RunPhase.MERGED
+    assert results[spec1.id].phase == RunPhase.MERGED
+    assert verify_peak >= 1
+    assert "VAL = 3" in _git(temp_repo, "show", "feat/conflict-lock:app/shared.py")
+    assert "OTHER = True" in _git(temp_repo, "show", "feat/conflict-lock:app/disjoint.py")
+
+
+def test_conflict_resolution_aborts_cleanly_on_stop_event_and_lease_loss(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`stop_event` or run lease loss during conflict resolution aborts without commit/push."""
+    from datetime import UTC, datetime, timedelta
+
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+
+    _create_branch(temp_repo, "feat/abort-conf")
+    _commit_files_on_branch(temp_repo, "feat/abort-conf", {"app/x.py": "X = 0\n"}, "chore: seed x")
+    _git(temp_repo, "branch", "fc/FIX-001-abort-test", "feat/abort-conf")
+    h_sha = _commit_files_on_branch(
+        temp_repo, "fc/FIX-001-abort-test", {"app/x.py": "X = 1\n"}, "feat: ours"
+    )
+    t_sha = _commit_files_on_branch(
+        temp_repo, "feat/abort-conf", {"app/x.py": "X = 2\n"}, "feat: theirs"
+    )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 3}
+    )
+    engine, spec_store, sandbox, _ = _build_engine(temp_repo, runtime_store, config=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="abort-test",
+        title="Abort conflict resolve on stop or lease loss",
+        target_branch="feat/abort-conf",
+        allowed_paths=["app/x.py"],
+    )
+    spec_store.mark_ready(spec.id)
+    wt, _base = sandbox.checkout_existing_branch(
+        spec.id, "fc/FIX-001-abort-test", "feat/abort-conf"
+    )
+    guard = SpecImmutabilityGuard(spec_store, spec)
+
+    try:
+        # 1. stop_event set during LLM turn -> aborts active merge, no commit
+        stop_ev = threading.Event()
+
+        class _StopDuringResolveRunner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+            ) -> CodingResult:
+                (request.worktree_path / "app" / "x.py").write_text("X = 3\n", encoding="utf-8")
+                stop_ev.set()
+                return CodingResult(summary="resolved then stopped", duration_ms=10)
+
+        run1 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-abort-test",
+                target_branch="feat/abort-conf",
+                head_sha=h_sha,
+            )
+        )
+        res1 = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run1,
+            worktree_path=wt,
+            target_sha=t_sha,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_StopDuringResolveRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            stop_event=stop_ev,
+        )
+        assert res1.resolved is False
+        assert sandbox.get_head_sha(wt) == h_sha
+        assert _git(wt, "status", "--porcelain") == ""
+
+        # 2. Lease expires during LLM turn -> aborts active merge, no commit
+        run2 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-abort-test",
+                target_branch="feat/abort-conf",
+                head_sha=h_sha,
+                lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            )
+        )
+
+        class _ExpireLeaseRunner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+            ) -> CodingResult:
+                (request.worktree_path / "app" / "x.py").write_text("X = 4\n", encoding="utf-8")
+                expired = (datetime.now(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                runtime_store.update_run(
+                    run2.model_copy(update={"lease_expires_at": expired}),
+                    preserve_newer_lease=False,
+                )
+                return CodingResult(summary="resolved after lease lost", duration_ms=10)
+
+        # Fresh commit on target so stagnation guard does not short-circuit before lease test
+        t_sha2 = _commit_files_on_branch(
+            temp_repo, "feat/abort-conf", {"app/x.py": "X = 22\n"}, "feat: theirs 2"
+        )
+        res2 = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run2,
+            worktree_path=wt,
+            target_sha=t_sha2,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_ExpireLeaseRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res2.resolved is False
+        assert res2.lease_lost is True
+        assert sandbox.get_head_sha(wt) == h_sha
+        assert _git(wt, "status", "--porcelain") == ""
+    finally:
+        sandbox.cleanup_worktree(wt)
