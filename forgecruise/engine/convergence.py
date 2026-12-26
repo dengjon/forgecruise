@@ -240,6 +240,7 @@ class ConvergenceLoop:
             notes = self.coding_executor.get_coding_notes(run.id)
 
             # 2.5 Opt-in Fast Deterministic Pre-Review Gate (short-circuits before PR_SYNC/REVIEW)
+            prev_round_num = round_num
             fv_status, run, round_num, last_fast_verify_fp = run_pre_review_fast_verify(
                 self.runtime,
                 self.coding_executor,
@@ -263,6 +264,8 @@ class ConvergenceLoop:
             if fv_status == "autofixed":
                 if current_pr is not None:
                     cfg = replace(cfg, sync_pr=True, skip_initial_local_checks=False)
+                if cfg.full_review_round == prev_round_num:
+                    cfg = replace(cfg, full_review_round=round_num)
                 continue
 
             # 3. PR sync when enabled pre-review (deferred when sync_pr_after_local_checks=True)

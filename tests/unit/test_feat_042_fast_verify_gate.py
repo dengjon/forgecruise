@@ -20,15 +20,22 @@ from forgecruise.config import (
     save_config,
 )
 from forgecruise.engine._helpers import resolve_fast_verify_cmd
+from forgecruise.engine.convergence import ConvergenceConfig, SpecImmutabilityGuard
 from forgecruise.engine.workflow import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    CodeAnchor,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
+    FindingSeverity,
+    HandoffStage,
+    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     PullRequestInfo,
+    ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     ReviewResult,
     RunPhase,
@@ -274,12 +281,14 @@ def test_fast_verify_cmd_projection_and_api_redaction(tmp_path: Path) -> None:
     )
     save_config(repo, cfg)
     spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
-    secret_fast_cmd = "TOKEN=ghp_1234567890abcdef1234567890abcd curl https://u:pass@x.test && true"
+    synthetic_fast_tok = "ghp_" + "1234567890abcdef1234567890abcd"
+    synthetic_verify_tok = "ghp_" + ("a" * 28)
+    secret_fast_cmd = f"TOKEN={synthetic_fast_tok} curl https://u:pass@x.test && true"
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug="secret-fast",
         title="Secret fast verify",
-        verify_cmd="TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa pytest -q",
+        verify_cmd=f"TOKEN={synthetic_verify_tok} pytest -q",
         fast_verify_cmd=secret_fast_cmd,
     )
 
@@ -290,11 +299,11 @@ def test_fast_verify_cmd_projection_and_api_redaction(tmp_path: Path) -> None:
         assert len(raw_views) == 1
         redacted_view = redact_spec_view(raw_views[0])
         assert redacted_view.fast_verify_cmd is not None
-        assert "ghp_1234567890abcdef1234567890abcd" not in redacted_view.fast_verify_cmd
+        assert synthetic_fast_tok not in redacted_view.fast_verify_cmd
         assert "u:pass@" not in redacted_view.fast_verify_cmd
         assert "[REDACTED]" in redacted_view.fast_verify_cmd
         assert redacted_view.verify_cmd is not None
-        assert "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa" not in redacted_view.verify_cmd
+        assert synthetic_verify_tok not in redacted_view.verify_cmd
     finally:
         store.close()
 
@@ -305,7 +314,7 @@ def test_fast_verify_cmd_projection_and_api_redaction(tmp_path: Path) -> None:
         payload = resp_list.json()
         assert len(payload) == 1
         assert payload[0]["fast_verify_cmd"] is not None
-        assert "ghp_1234567890abcdef1234567890abcd" not in payload[0]["fast_verify_cmd"]
+        assert synthetic_fast_tok not in payload[0]["fast_verify_cmd"]
         assert "u:pass@" not in payload[0]["fast_verify_cmd"]
         assert "[REDACTED]" in payload[0]["fast_verify_cmd"]
 
@@ -629,9 +638,8 @@ def test_fast_verify_respects_max_autofix_rounds_zero_change_guard_and_secret_re
     tmp_path: Path,
 ) -> None:
     # 1. max_autofix_rounds=0 with secret in fast_verify_cmd trips Gate #3 with review_calls == 0
-    secret_fast_cmd = (
-        "TOKEN=ghp_1234567890abcdef1234567890abcd python3 -c 'import sys; sys.exit(1)'"
-    )
+    synthetic_tok = "ghp_" + "1234567890abcdef1234567890abcd"
+    secret_fast_cmd = f"TOKEN={synthetic_tok} python3 -c 'import sys; sys.exit(1)'"
     engine_0, spec_0, store_0, runner_0, host_0, _sb_0 = _build_engine_harness(
         tmp_path / "case_budget_0",
         fast_verify_cmd=secret_fast_cmd,
@@ -645,7 +653,7 @@ def test_fast_verify_respects_max_autofix_rounds_zero_change_guard_and_secret_re
         assert run_0.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
         assert len(runner_0.review_requests) == 0
         assert len(host_0.ensure_pr_calls) == 0
-        assert "ghp_1234567890abcdef1234567890abcd" not in run_0.status_reason
+        assert synthetic_tok not in run_0.status_reason
         assert "[REDACTED]" in run_0.status_reason
         row_0 = store_0._conn.execute("SELECT COUNT(*) FROM verified_runs").fetchone()  # noqa: SLF001
         assert row_0 is not None and int(row_0[0]) == 0
@@ -718,3 +726,163 @@ def test_spec_fast_verify_cmd_overrides_project_config_and_none_preserves_legacy
         assert sandbox_none.verify_calls[0]["review_calls_so_far"] == 1
     finally:
         store_none.close()
+
+
+def test_fast_verify_autofix_preserves_forced_full_review_round_on_resume(
+    tmp_path: Path,
+) -> None:
+    """Short-circuiting via fast_verify_cmd Auto-Fix must carry `full_review_round` forward."""
+
+    class _ResumeFullReviewRunner(AgentRunner):
+        def __init__(self) -> None:
+            self.coding_requests: list[CodingRequest] = []
+            self.review_requests: list[ReviewRequest] = []
+
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            del lessons
+            self.coding_requests.append(request)
+            target = request.worktree_path / "app" / "core.py"
+            if request.round_num == 2:
+                # Still broken on first fast-verify autofix (different message to avoid stagnation)
+                target.write_text("VALUE = 'BROKEN_ROUND_2'\n", encoding="utf-8")
+            elif request.round_num == 3:
+                # Passes fast_verify_cmd on round 3 -> triggers forced ReviewMode.FULL
+                target.write_text("VALUE = 'PASS_FAST_R3'\n", encoding="utf-8")
+            elif request.round_num == 4:
+                # After review finding on round 3, breaks fast_verify_cmd once more
+                target.write_text("VALUE = 'BROKEN_ROUND_4'\n", encoding="utf-8")
+            else:
+                # Round 5 passes fast_verify_cmd -> should use delta review, NOT re-force FULL
+                target.write_text("VALUE = 'PASS_FAST_R5'\n", encoding="utf-8")
+            return CodingResult(summary=f"Autofix round {request.round_num}", duration_ms=5)
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            self.review_requests.append(request)
+            if request.round_num == 3:
+                return ReviewResult(
+                    summary="Round 3 blocking finding",
+                    findings=[
+                        ReviewFinding(
+                            id="f-r3-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Require PASS_FAST_R5 value",
+                            detail="Update VALUE to PASS_FAST_R5",
+                            file_path="app/core.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            if request.review_mode == ReviewMode.LEDGER_AUDIT:
+                return ReviewResult(
+                    summary="Prior findings resolved",
+                    findings=[],
+                    ledger_resolutions=[
+                        LedgerResolutionVerdict(
+                            finding_id=item.id,
+                            status="resolved",
+                            rationale="Updated VALUE to PASS_FAST_R5",
+                            anchors=[
+                                CodeAnchor(
+                                    side="head",
+                                    file_path="app/core.py",
+                                    start_line=1,
+                                    end_line=1,
+                                    quote="VALUE = 'PASS_FAST_R5'",
+                                )
+                            ],
+                        )
+                        for item in request.prior_findings
+                    ],
+                    duration_ms=5,
+                )
+            return ReviewResult(summary="Clean", findings=[], duration_ms=5)
+
+    fast_cmd = (
+        "python3 -c \"import pathlib, sys; txt = pathlib.Path('app/core.py').read_text(); "
+        "sys.exit(0 if 'PASS_FAST' in txt else (print(txt, file=sys.stderr) or 1))\""
+    )
+    full_cmd = "python3 -c \"print('FULL_OK')\""
+
+    runner = _ResumeFullReviewRunner()
+    engine, spec, store, _runner, _host, sandbox = _build_engine_harness(
+        tmp_path,
+        fast_verify_cmd=fast_cmd,
+        default_verify_cmd=full_cmd,
+        max_autofix_rounds=5,
+        runner=runner,
+    )
+    try:
+        wt, base_sha = sandbox.prepare_worktree(
+            spec.id, "fc/fix-fast-gate-check", spec.target_branch
+        )
+
+        # Simulate a prior dispatch commit (`prev_head_sha`) followed by a paused round-1 commit
+        (wt / "app" / "core.py").write_text("VALUE = 'DISPATCH_R0'\n", encoding="utf-8")
+        prev_head_sha = sandbox.commit_all(wt, "fix: prior dispatch commit")
+        (wt / "app" / "core.py").write_text("VALUE = 'BROKEN_ROUND_1'\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "fix: paused boundary-approved commit")
+
+        run = store.create_run(
+            RunRecord(
+                id="run-resume-full-review",
+                spec_id=spec.id,
+                branch_name="fc/fix-fast-gate-check",
+                target_branch=spec.target_branch,
+                stage=RunStage.FULL,
+                phase=RunPhase.CODING,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                worktree_path=str(wt),
+                autofix_round=1,
+            )
+        )
+
+        conv_cfg = ConvergenceConfig(
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            max_autofix_rounds=5,
+            verify_cmd=full_cmd,
+            fast_verify_cmd=fast_cmd,
+            coding_runner=runner,
+            review_runner=runner,
+            sync_pr=True,
+            check_remote_ci=False,
+            commit_round0=False,
+            skip_review=False,
+            post_review_comments=False,
+            full_review_round=1,
+            commit_scope="full",
+        )
+        outcome = engine.convergence.run(
+            spec=spec,
+            run=run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            cfg=conv_cfg,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(engine.spec_store, spec),
+            initial_round=1,
+            initial_prev_head_sha=prev_head_sha,
+            initial_frozen_ledger=[],
+        )
+
+        assert outcome.passed is True
+        assert outcome.round_num == 5
+
+        # Round 1 & 2 failed fast_verify_cmd -> first review ran on round 3 in ReviewMode.FULL
+        # despite non-None initial_prev_head_sha and FROZEN_DELTA scope policy.
+        round3_reviews = [req for req in runner.review_requests if req.round_num == 3]
+        assert len(round3_reviews) == 1
+        assert round3_reviews[0].review_mode == ReviewMode.FULL
+
+        # Round 4 failed fast_verify_cmd after round 3's FULL review;
+        # round 5 must NOT re-force FULL.
+        round5_reviews = [req for req in runner.review_requests if req.round_num == 5]
+        assert round5_reviews
+        assert all(req.review_mode != ReviewMode.FULL for req in round5_reviews)
+    finally:
+        store.close()
