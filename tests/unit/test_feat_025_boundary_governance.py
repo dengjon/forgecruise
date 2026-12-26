@@ -714,7 +714,7 @@ def test_detect_dot_typo_roots_and_diff_budget_stats(temp_repo: Path) -> None:
 def test_sqlite_v4_to_v5_migration_ro_resilience_pause_revision_and_projections(
     tmp_path: Path,
 ) -> None:
-    assert LATEST_SCHEMA_VERSION == 5
+    assert LATEST_SCHEMA_VERSION >= 5
     db_path = tmp_path / "v4_runtime.db"
 
     # Bootstrap a DB, then recreate `runs` without v5 columns & set user_version = 4
@@ -798,12 +798,16 @@ def test_sqlite_v4_to_v5_migration_ro_resilience_pause_revision_and_projections(
 
     ro_res = open_readonly_runtime_store(db_path)
     assert ro_res.status == "migration_required"
-    assert ro_res.error is not None and "v4" in ro_res.error and "v5" in ro_res.error
+    assert (
+        ro_res.error is not None
+        and "v4" in ro_res.error
+        and f"v{LATEST_SCHEMA_VERSION}" in ro_res.error
+    )
 
-    # 2. Read-write open migrates v4 -> v5 idempotently and supports structured persistence +
+    # 2. Read-write open migrates v4 -> latest idempotently and supports structured persistence +
     # monotonic pause_revision + ControlIntentKind.APPROVE_BOUNDARY
     with RuntimeStore(db_path) as migrated:
-        assert migrated.schema_version() == 5
+        assert migrated.schema_version() == LATEST_SCHEMA_VERSION
         assert migrated.verification_matches("run-001", "fp-v4-preserved") is True
 
         intent = migrated.enqueue_intent(

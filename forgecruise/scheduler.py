@@ -42,7 +42,6 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
-    StepStatus,
     utc_now_iso,
 )
 from forgecruise.projections import parse_iso_utc
@@ -1273,11 +1272,10 @@ class ConcurrentScheduler:
         )
         try:
             with contextlib.suppress(Exception):
-                for step in engine.store.list_steps(entry.run.id):
-                    if step.status == StepStatus.RUNNING:
-                        engine.runtime.finish_step(
-                            step, StepStatus.FAILED, f"{step.summary} (crashed: {exc})"
-                        )
+                engine.runtime.reconcile_running_steps(
+                    entry.run.id,
+                    summary_suffix=f" (crashed: {exc})",
+                )
             latest = engine.store.get_run(entry.run.id) or entry.run
             # Inspect latest terminal SQLite state BEFORE publishing NEEDS_HUMAN to fc/state
             # so a crash after MERGED or HANDED_OFF never overwrites terminal state.
@@ -1322,6 +1320,11 @@ class ConcurrentScheduler:
                 or f"Abort for {entry.spec.id} paused: agent cancellation could not be confirmed; "
                 "preserving worktree."
             )
+            with contextlib.suppress(Exception):
+                engine.runtime.reconcile_running_steps(
+                    entry.run.id,
+                    summary_suffix=" (abort paused: cancellation unconfirmed)",
+                )
             latest = engine.store.get_run(entry.run.id) or entry.run
             if latest.phase.is_transient:
                 h_stage = (

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
@@ -12,6 +13,7 @@ from forgecruise.engine._promotion_ops import (
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
+    record_promotion_conflict_step,
     resume_promotion_after_boundary_approval,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -27,8 +29,6 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
-    StepKind,
-    StepStatus,
     compute_spec_sha,
     utc_now_iso,
 )
@@ -307,6 +307,7 @@ class PromotionCoordinator(PromotionEnvelope):
                 "run.started", msg, spec_id=spec.id, run_id=run.id, payload=payload
             )
 
+        merge_check_t0 = time.monotonic()
         try:
             mergeable, conflicts, ahead = self.runtime.sandbox.check_branch_mergeability(
                 source_branch, target_branch
@@ -315,18 +316,18 @@ class PromotionCoordinator(PromotionEnvelope):
             return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
         if ahead == 0:
-            msg = (
+            zero_msg = (
                 f"Promotion branch {source_branch!r} has 0 commits ahead of "
                 f"{target_branch!r}; nothing to promote."
             )
-            return self.runtime.pause_cb(spec, run, msg, handoff_stage=h_stage)
+            return self.runtime.pause_cb(spec, run, zero_msg, handoff_stage=h_stage)
         if not mergeable:
             files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
             msg = (
                 f"Promotion branch {source_branch!r} has merge conflicts with "
                 f"{target_branch!r} in: {files}"
             )
-            self.runtime.record_step(run.id, 0, StepKind.PR_SYNC, StepStatus.FAILED, msg)
+            record_promotion_conflict_step(self.runtime, run.id, msg, merge_check_t0)
             return self.runtime.pause_cb(spec, run, msg, handoff_stage=h_stage)
 
         try:

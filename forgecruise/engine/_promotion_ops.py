@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._helpers import elapsed_ms_since
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
@@ -25,6 +27,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
 )
@@ -32,6 +35,25 @@ from forgecruise.review import build_issue_ledger
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
+
+
+def record_promotion_conflict_step(
+    runtime: EngineRuntime,
+    run_id: str,
+    msg: str,
+    started_mono: float,
+) -> None:
+    """Record a measured `PR_SYNC` merge-conflict step for a Promotion Spec."""
+    runtime.record_step(
+        run_id,
+        0,
+        StepKind.PR_SYNC,
+        StepStatus.FAILED,
+        msg,
+        duration_ms=elapsed_ms_since(started_mono),
+        outcome_code=StepOutcomeCode.PR_MERGE_CONFLICT.value,
+        duration_measured=True,
+    )
 
 
 def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:
@@ -191,6 +213,7 @@ def build_promotion_merge_base_hook(
                 update={"base_sha": n_base, "head_sha": n_head, "boundary_approval": None}
             )
         )
+        re_b_t0 = time.monotonic()
         re_b = runtime.sandbox.check_path_boundaries(
             wt_path,
             n_base,
@@ -202,7 +225,16 @@ def build_promotion_merge_base_hook(
             cur_run.model_copy(update={"changed_files": re_b.changed_files, "boundary_check": re_b})
         )
         if not re_b.passed:
-            runtime.record_step(cur_run.id, 0, StepKind.PATH_CHECK, StepStatus.FAILED, re_b.reason)
+            runtime.record_step(
+                cur_run.id,
+                0,
+                StepKind.PATH_CHECK,
+                StepStatus.FAILED,
+                re_b.reason,
+                duration_ms=elapsed_ms_since(re_b_t0),
+                outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+                duration_measured=True,
+            )
             paused = runtime.pause_path(
                 spec,
                 cur_run,
@@ -391,6 +423,9 @@ def resume_promotion_after_boundary_approval(
             StepKind.PATH_CHECK,
             StepStatus.FAILED,
             drift_reason,
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         return runtime.pause_cb(
             spec,

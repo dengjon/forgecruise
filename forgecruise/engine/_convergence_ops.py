@@ -23,6 +23,7 @@ from forgecruise.engine._helpers import (
     _format_verify_failure,
     _normalize_verify_failure_fingerprint,
     call_with_optional_stop_event,
+    elapsed_ms_since,
     render_pr_body,
 )
 from forgecruise.engine._review_ops import maybe_execute_advisory_council
@@ -42,6 +43,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     TimelineStep,
     compute_spec_sha,
@@ -440,6 +442,7 @@ def evaluate_round_path_boundary(
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck, str]:
     """Run Step-1 PathGuard, committing locally on waivable pauses for exact-SHA approval."""
+    path_t0 = time.monotonic()
     boundary = runtime.sandbox.check_path_boundaries(
         worktree_path,
         base_sha,
@@ -453,7 +456,20 @@ def evaluate_round_path_boundary(
         else boundary.reason
     )
     b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
-    runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
+    runtime.record_step(
+        run.id,
+        round_num,
+        StepKind.PATH_CHECK,
+        b_status,
+        b_summary,
+        duration_ms=elapsed_ms_since(path_t0),
+        outcome_code=(
+            StepOutcomeCode.PASSED.value
+            if boundary.passed
+            else StepOutcomeCode.BOUNDARY_VIOLATION.value
+        ),
+        duration_measured=True,
+    )
     run = runtime.store.update_run(
         run.model_copy(update={"changed_files": boundary.changed_files, "boundary_check": boundary})
     )
@@ -582,6 +598,7 @@ def sync_pr_for_round(
     pause_on_conflict: bool = True,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    recheck_t0 = time.monotonic()
     recheck = runtime.sandbox.check_path_boundaries(
         worktree_path,
         base_sha,
@@ -597,6 +614,9 @@ def sync_pr_for_round(
             StepKind.PATH_CHECK,
             StepStatus.FAILED,
             recheck.reason,
+            duration_ms=elapsed_ms_since(recheck_t0),
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_measured=True,
         )
         return (
             False,
@@ -628,6 +648,7 @@ def sync_pr_for_round(
         body = cfg.pr_body
     else:
         body = render_pr_body(spec, ctx=pre_ctx, config=runtime.config.pr_report)
+    sync_t0 = time.monotonic()
     try:
         publication_host = runtime.git_ops.publish_candidate(
             worktree_path,
@@ -652,6 +673,10 @@ def sync_pr_for_round(
             StepKind.PR_SYNC,
             StepStatus.FAILED,
             f"Failed to synchronize PR: {exc}",
+            duration_ms=elapsed_ms_since(sync_t0),
+            output_excerpt=_excerpt(str(exc)),
+            outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+            duration_measured=True,
         )
         return (
             False,
@@ -689,7 +714,12 @@ def sync_pr_for_round(
         StepKind.PR_SYNC,
         StepStatus.PASSED if step_passed else StepStatus.FAILED,
         f"Synchronized PR #{pr.number} at {head_sha[:8]}",
+        duration_ms=elapsed_ms_since(sync_t0),
         diff_excerpt=_excerpt(diff_text),
+        outcome_code=(
+            StepOutcomeCode.PASSED.value if step_passed else StepOutcomeCode.PR_MERGE_CONFLICT.value
+        ),
+        duration_measured=True,
     )
     run = runtime.store.update_run(
         run.model_copy(
@@ -812,6 +842,8 @@ def execute_verify_and_ci(
     verify_step: TimelineStep | None = None
     verify_cmd = cfg.verify_cmd
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    verify_t0 = time.monotonic()
+    local_exit_code: int | None = None
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
@@ -851,7 +883,9 @@ def execute_verify_and_ci(
             StepStatus.RUNNING,
             f"Executing verify_cmd: {verify_cmd}",
             finished=False,
+            duration_measured=False,
         )
+        verify_t0 = time.monotonic()
         if trial is not None:
             try:
                 cmd_res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
@@ -861,7 +895,7 @@ def execute_verify_and_ci(
                     exit_code=1,
                     stdout="",
                     stderr=redact_text(str(exc)),
-                    duration_ms=0,
+                    duration_ms=elapsed_ms_since(verify_t0),
                 )
         elif cfg.verify_with_trial_merge:
             cmd_res = call_with_optional_stop_event(
@@ -878,7 +912,11 @@ def execute_verify_and_ci(
                 verify_cmd,
                 stop_event=stop_event,
             )
+        local_exit_code = cmd_res.exit_code
 
+    step_duration_ms = (
+        cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
+    )
     transient_failure = extract_transient_verify_failure(cmd_res)
     if transient_failure is not None:
         transient_tag = (
@@ -896,8 +934,11 @@ def execute_verify_and_ci(
                 verify_step,
                 StepStatus.FAILED,
                 step_summary,
-                duration_ms=cmd_res.duration_ms,
+                duration_ms=step_duration_ms,
                 output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
             )
         else:
             runtime.record_step(
@@ -906,8 +947,11 @@ def execute_verify_and_ci(
                 StepKind.VERIFY,
                 StepStatus.FAILED,
                 step_summary,
-                duration_ms=cmd_res.duration_ms,
+                duration_ms=step_duration_ms,
                 output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
             )
         run = runtime.store.update_run(
             run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
@@ -935,8 +979,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd}); shutdown before push",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             msg = f"Graceful shutdown requested before pushing {spec.id} ({head_sha[:8]})."
             return (
@@ -951,7 +998,10 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd}); lease lost before push",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             db_run = runtime.store.get_run(run.id)
             if db_run is not None and not db_run.phase.is_transient:
@@ -986,8 +1036,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd})",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             run = runtime.store.update_run(
                 run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
@@ -1018,8 +1071,15 @@ def execute_verify_and_ci(
                         if cmd_res.succeeded
                         else f"Local verification failed (exit={cmd_res.exit_code})"
                     ),
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=(
+                        StepOutcomeCode.PASSED.value
+                        if cmd_res.succeeded
+                        else StepOutcomeCode.VERIFY_FAILED.value
+                    ),
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             paused = runtime.pause_cb(
                 spec,
@@ -1036,7 +1096,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"PR #{refreshed_pr.number} already merged.",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    remote_checks_status=refreshed_pr.checks_status,
+                    duration_measured=True,
                 )
             return "external_merge", run, refreshed_pr, ""
 
@@ -1048,13 +1112,23 @@ def execute_verify_and_ci(
         verify_cmd=verify_cmd,
         check_remote_ci=cfg.check_remote_ci,
     )
+    remote_checks_status = (
+        refreshed_pr.checks_status if (refreshed_pr is not None and cfg.check_remote_ci) else None
+    )
+    verify_outcome = (
+        StepOutcomeCode.PASSED.value if verify_ok else StepOutcomeCode.VERIFY_FAILED.value
+    )
     if verify_step is not None:
         runtime.finish_step(
             verify_step,
             StepStatus.PASSED if verify_ok else StepStatus.FAILED,
             verify_summary,
-            duration_ms=cmd_res.duration_ms,
+            duration_ms=step_duration_ms,
             output_excerpt=_excerpt(failure_log if not verify_ok else cmd_res.combined_output),
+            outcome_code=verify_outcome,
+            local_exit_code=local_exit_code,
+            remote_checks_status=remote_checks_status,
+            duration_measured=True,
         )
     elif not verify_ok:
         runtime.record_step(
@@ -1063,7 +1137,12 @@ def execute_verify_and_ci(
             StepKind.VERIFY,
             StepStatus.FAILED,
             verify_summary,
+            duration_ms=elapsed_ms_since(verify_t0),
             output_excerpt=_excerpt(failure_log),
+            outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            local_exit_code=local_exit_code,
+            remote_checks_status=remote_checks_status,
+            duration_measured=True,
         )
 
     synced_pr = refreshed_pr is not None and (
