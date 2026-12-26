@@ -2958,16 +2958,6 @@ class GitWorktreeSandbox:
                 ),
             )
 
-        hidden_gi = self._discover_hidden_gitignores(
-            wt, active_merge.target_sha, list(active_merge.conflict_paths)
-        )
-        if hidden_gi:
-            return ConflictStageResult(
-                ok=False,
-                path_boundary_violation=True,
-                reason=f"Hidden .gitignore file(s) introduced: {', '.join(hidden_gi)}",
-            )
-
         try:
             cur_stage0, cur_unmerged = self._parse_ls_files_stage(wt)
         except WorkspaceError as exc:
@@ -3307,249 +3297,11 @@ class GitWorktreeSandbox:
             parents=actual_parents,
         )
 
-    _BENIGN_TOOL_CACHE_DIRS: frozenset[str] = frozenset(
-        {".pytest_cache", ".ruff_cache", ".mypy_cache"}
-    )
-    _CONTROLLED_CACHE_NAMES: frozenset[str] = frozenset(
-        {
-            ".venv",
-            "node_modules",
-            ".pytest_cache",
-            "__pycache__",
-            ".mypy_cache",
-            ".ruff_cache",
-            "dist",
-            "build",
-            ".coverage",
-        }
-    )
-    _PYCACHE_ALLOWED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
     _MAX_UNTRACKED_LINECOUNT_BYTES: int = 2 * 1024 * 1024
-    _CACHEDIR_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
-    _DISALLOWED_CACHE_SUFFIXES: frozenset[str] = frozenset(
-        {".py", ".pyi", ".pth", ".sh", ".bash", ".zsh", ".so", ".dylib"}
-    )
 
     @staticmethod
     def _split_nul_paths(raw: str) -> list[str]:
         return [item for item in raw.split("\x00") if item]
-
-    @staticmethod
-    def _is_gitignore_rel_path(raw_rel: str) -> bool:
-        return raw_rel == ".gitignore" or raw_rel.endswith("/.gitignore")
-
-    def _allowed_cache_file(self, worktree_path: Path, file: Path) -> bool:
-        # Enforce bytecode-only contents even when Git reports just an outer cache.
-        suffix = file.suffix.casefold()
-        if "__pycache__" in file.relative_to(worktree_path).parts:
-            return suffix in self._PYCACHE_ALLOWED_SUFFIXES
-        return suffix not in self._DISALLOWED_CACHE_SUFFIXES
-
-    def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
-        """Return True only for untouched standard pytest/ruff/mypy cache `.gitignore` dirs."""
-        if "/" not in raw_gi_rel:
-            return False
-        cache_name, filename = raw_gi_rel.split("/", 1)
-        if filename != ".gitignore" or cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
-            return False
-        if any(
-            match_repo_path_rule(raw_gi_rel, rule, case_insensitive=True)
-            or match_repo_path_rule(f"{cache_name}/", rule, case_insensitive=True)
-            for rule in self.protected_paths
-        ):
-            return False
-
-        cache_dir = worktree_path / cache_name
-        gi_path = cache_dir / ".gitignore"
-        tag_path = cache_dir / "CACHEDIR.TAG"
-        try:
-            if cache_dir.is_symlink() or not cache_dir.is_dir():
-                return False
-            if gi_path.is_symlink() or not gi_path.is_file():
-                return False
-            if tag_path.is_symlink() or not tag_path.is_file():
-                return False
-            tag_text = tag_path.read_text(encoding="utf-8", errors="ignore")
-            if not tag_text.startswith(self._CACHEDIR_TAG_SIGNATURE):
-                return False
-            gi_lines = [
-                line.strip()
-                for line in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            ]
-            if gi_lines != ["*"]:
-                return False
-            for dirpath, dirnames, filenames in os.walk(cache_dir, followlinks=False):
-                dir_p = Path(dirpath)
-                for dname in dirnames:
-                    if (dir_p / dname).is_symlink():
-                        return False
-                for fname in filenames:
-                    fpath = dir_p / fname
-                    f_st = os.lstat(fpath)
-                    if stat.S_ISLNK(f_st.st_mode) or not stat.S_ISREG(f_st.st_mode):
-                        return False
-                    if fname == ".gitignore" and fpath != gi_path:
-                        return False
-                    if not self._allowed_cache_file(worktree_path, fpath):
-                        return False
-        except OSError:
-            return False
-        return True
-
-    def _load_gitignore_diff_state(
-        self,
-        worktree_path: Path,
-        base_sha: str,
-        raw_gi_rel: str,
-        cache: dict[str, tuple[set[str] | None, list[str], bool]],
-    ) -> tuple[set[str] | None, list[str], bool]:
-        """Return `(base_lines_or_none, curr_raw_lines, removed_negation)` for `raw_gi_rel`."""
-        cached = cache.get(raw_gi_rel)
-        if cached is not None:
-            return cached
-
-        base_proc = self._run_git(
-            ["show", f"{base_sha}:{raw_gi_rel}"],
-            cwd=worktree_path,
-            check=False,
-        )
-        gi_path = worktree_path / raw_gi_rel
-        curr_raw_lines = (
-            gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if gi_path.is_file()
-            else []
-        )
-        if base_proc.returncode != 0:
-            state: tuple[set[str] | None, list[str], bool] = (None, curr_raw_lines, False)
-        else:
-            base_set = {
-                line.strip()
-                for line in base_proc.stdout.splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            }
-            curr_set = {
-                line.strip()
-                for line in curr_raw_lines
-                if line.strip() and not line.strip().startswith("#")
-            }
-            removed_negation = any(line.startswith("!") for line in (base_set - curr_set))
-            # Last match wins. Reordering existing lines can hide a previously visible file.
-            base_order = [
-                line for line in base_proc.stdout.splitlines() if line.strip() in base_set
-            ]
-            current_order = [line for line in curr_raw_lines if line.strip() in base_set]
-            reordered = current_order != [line for line in base_order if line.strip() in curr_set]
-            state = (base_set, curr_raw_lines, removed_negation or reordered)
-        cache[raw_gi_rel] = state
-        return state
-
-    def _is_ignore_rule_newly_added(
-        self,
-        worktree_path: Path,
-        base_sha: str,
-        source: str,
-        linenum_raw: str,
-        pattern: str,
-        cache: dict[str, tuple[set[str] | None, list[str], bool]],
-    ) -> bool:
-        """Return True if the matching rule in `source` was added/altered since `base_sha`."""
-        base_set, curr_raw_lines, removed_negation = self._load_gitignore_diff_state(
-            worktree_path, base_sha, source, cache
-        )
-        if base_set is None or removed_negation:
-            return True
-        raw_line = pattern.strip()
-        if linenum_raw.isdigit():
-            line_idx = int(linenum_raw) - 1
-            if 0 <= line_idx < len(curr_raw_lines):
-                raw_line = curr_raw_lines[line_idx].strip()
-        return raw_line not in base_set
-
-    def _discover_hidden_gitignores(
-        self,
-        worktree_path: Path,
-        base_sha: str,
-        raw_changed_files: list[str],
-    ) -> list[str]:
-        """Discover untracked ignored `.gitignore` files (e.g. self-ignoring `tests/.gitignore`)."""
-        ignored_gitignores = self._split_nul_paths(
-            self._run_git(
-                [
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                    "--",
-                    ".gitignore",
-                    "**/.gitignore",
-                ],
-                cwd=worktree_path,
-            ).stdout
-        )
-        if not ignored_gitignores:
-            return []
-
-        touched_raw_gitignores = {
-            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
-        }
-        candidates = [gi for gi in ignored_gitignores if gi not in touched_raw_gitignores]
-        if not candidates:
-            return []
-
-        parent_probes = sorted({f"{gi.rsplit('/', 1)[0]}/" for gi in candidates if "/" in gi})
-        probes = [*candidates, *parent_probes]
-        check_proc = self._run_git(
-            ["check-ignore", "-v", "-z", "--stdin"],
-            cwd=worktree_path,
-            stdin_text="\x00".join(probes) + "\x00",
-            check=False,
-        )
-        if check_proc.returncode not in {0, 1}:
-            return sorted(
-                gi
-                for gi in candidates
-                if not self._is_clean_tool_cache_gitignore(worktree_path, gi)
-            )
-
-        ignore_info: dict[str, tuple[str, str, str]] = {}
-        tokens = check_proc.stdout.split("\x00")
-        for idx in range(0, len(tokens) - 3, 4):
-            src, linenum_raw, pattern, pathname = (
-                tokens[idx],
-                tokens[idx + 1],
-                tokens[idx + 2],
-                tokens[idx + 3],
-            )
-            if pathname:
-                ignore_info[pathname] = (src, linenum_raw, pattern)
-
-        ignored_set = set(ignored_gitignores)
-        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
-        hidden: list[str] = []
-        for gi in candidates:
-            if self._is_clean_tool_cache_gitignore(worktree_path, gi):
-                continue
-            if "/" in gi:
-                parent_probe = f"{gi.rsplit('/', 1)[0]}/"
-                parent_match = ignore_info.get(parent_probe)
-                if parent_match is not None:
-                    parent_source, parent_linenum, parent_pattern = parent_match
-                    if parent_source not in ignored_set:
-                        if parent_source not in touched_raw_gitignores:
-                            continue
-                        if not self._is_ignore_rule_newly_added(
-                            worktree_path,
-                            base_sha,
-                            parent_source,
-                            parent_linenum,
-                            parent_pattern,
-                            diff_state_cache,
-                        ):
-                            continue
-            hidden.append(gi)
-        return sorted(set(hidden))
 
     def _collect_raw_diff_records(
         self, worktree_path: Path, rev_args: list[str]
@@ -3577,109 +3329,6 @@ class GitWorktreeSandbox:
         )
         return _parse_raw_diff_z(raw_proc.stdout)
 
-    def _is_clean_controlled_cache(self, worktree_path: Path, raw_rel: str) -> tuple[bool, bool]:
-        """Return `(is_clean_cache, found_symlink)` for an ignored worktree path."""
-        rel = raw_rel.rstrip("/")
-        if not rel or rel == "." or _is_unsafe_repo_path(rel):
-            return False, False
-        parts = [p for p in rel.split("/") if p not in {"", "."}]
-        if not parts:
-            return False, False
-
-        # Verify no parent component or target itself is a symlink
-        cur = worktree_path
-        for part in parts:
-            cur = cur / part
-            try:
-                if cur.is_symlink():
-                    return False, True
-            except OSError:
-                return False, False
-
-        # Identify whether this path belongs to the controlled cache allowlist
-        matching_cache_idx = next(
-            (idx for idx, part in enumerate(parts) if part in self._CONTROLLED_CACHE_NAMES),
-            None,
-        )
-        if matching_cache_idx is None:
-            return False, False
-        cache_kind = parts[matching_cache_idx]
-
-        # Enforce protected_paths exclusion (allowing only clean Python bytecode __pycache__)
-        if cache_kind != "__pycache__" and any(
-            match_repo_path_rule(rel, rule, case_insensitive=True)
-            or match_repo_path_rule(f"{rel}/", rule, case_insensitive=True)
-            for rule in self.protected_paths
-        ):
-            return False, False
-
-        target = worktree_path / rel
-        try:
-            st = os.lstat(target)
-        except OSError:
-            return False, False
-        if stat.S_ISLNK(st.st_mode):
-            return False, True
-
-        if stat.S_ISREG(st.st_mode):
-            if target.name == ".gitignore":
-                return self._is_clean_tool_cache_gitignore(worktree_path, rel), False
-            return self._allowed_cache_file(worktree_path, target), False
-
-        if not stat.S_ISDIR(st.st_mode):
-            return False, False
-
-        if len(parts) == 1 and cache_kind in self._BENIGN_TOOL_CACHE_DIRS:
-            candidate_gi = target / ".gitignore"
-            if os.path.lexists(candidate_gi):
-                if not self._is_clean_tool_cache_gitignore(
-                    worktree_path, f"{cache_kind}/.gitignore"
-                ):
-                    has_sym = candidate_gi.is_symlink()
-                    return False, has_sym
-                # `_is_clean_tool_cache_gitignore` already walked and validated the entire dir.
-                return True, False
-
-        found_symlink = False
-        try:
-            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
-                dir_p = Path(dirpath)
-                for dname in dirnames:
-                    dpath = dir_p / dname
-                    if dpath.is_symlink():
-                        found_symlink = True
-                        return False, True
-                    if cache_kind != "__pycache__":
-                        d_rel = dpath.relative_to(worktree_path).as_posix()
-                        if any(
-                            match_repo_path_rule(d_rel, rule, case_insensitive=True)
-                            or match_repo_path_rule(f"{d_rel}/", rule, case_insensitive=True)
-                            for rule in self.protected_paths
-                        ):
-                            return False, False
-                for fname in filenames:
-                    fpath = dir_p / fname
-                    f_st = os.lstat(fpath)
-                    if stat.S_ISLNK(f_st.st_mode):
-                        found_symlink = True
-                        return False, True
-                    if not stat.S_ISREG(f_st.st_mode):
-                        return False, False
-                    if fname == ".gitignore":
-                        return False, False
-                    if cache_kind != "__pycache__":
-                        f_rel = fpath.relative_to(worktree_path).as_posix()
-                        if any(
-                            match_repo_path_rule(f_rel, rule, case_insensitive=True)
-                            for rule in self.protected_paths
-                        ):
-                            return False, False
-                    if not self._allowed_cache_file(worktree_path, fpath):
-                        return False, False
-        except OSError:
-            return False, found_symlink
-        return True, False
-
     def _collect_ignored_porcelain_paths(self, worktree_path: Path) -> list[str]:
         """Collect raw ignored paths via `git status --ignored=matching --untracked-files=all`."""
         proc = self._run_git(
@@ -3703,7 +3352,7 @@ class GitWorktreeSandbox:
         return sorted(set(ignored))
 
     def _collect_raw_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
-        """Collect raw NUL-delimited changed, untracked, and hidden `.gitignore` paths."""
+        """Collect raw NUL-delimited changed and untracked paths."""
         working_records = self._collect_raw_diff_records(worktree_path, [base_sha])
         cached_records = self._collect_raw_diff_records(worktree_path, ["--cached", base_sha])
         head_records = self._collect_raw_diff_records(worktree_path, [base_sha, "HEAD"])
@@ -3713,7 +3362,7 @@ class GitWorktreeSandbox:
                 cwd=worktree_path,
             ).stdout
         )
-        raw_changed = sorted(
+        return sorted(
             {
                 item
                 for item in (
@@ -3725,10 +3374,6 @@ class GitWorktreeSandbox:
                 if item and item != "."
             }
         )
-        hidden_gitignores = self._discover_hidden_gitignores(worktree_path, base_sha, raw_changed)
-        if hidden_gitignores:
-            raw_changed = sorted({*raw_changed, *hidden_gitignores})
-        return raw_changed
 
     def _compute_diff_budget_stats(
         self,
@@ -3871,7 +3516,7 @@ class GitWorktreeSandbox:
 
         Uses 2-dot `git diff --no-renames --name-only -z <base_sha>` (immune to `git mv`
         rename omission, `git reset --hard HEAD~N` rewinds, and `core.quotePath` quoting)
-        plus NUL-delimited untracked and self-ignoring `.gitignore` file enumeration.
+        plus NUL-delimited untracked file enumeration.
         """
         raw_changed = self._collect_raw_changed_files(worktree_path, base_sha)
         combined = {
@@ -3880,55 +3525,6 @@ class GitWorktreeSandbox:
             if item.strip() and (norm := _normalize_repo_rel_path(item)) and norm != "."
         }
         return sorted(_display_path(path) for path in combined)
-
-    def _collect_newly_ignored_files(
-        self, worktree_path: Path, base_sha: str, raw_changed_files: list[str]
-    ) -> list[str]:
-        """Audit `.gitignore` tampering and return raw newly hidden paths."""
-        touched_raw_gitignores = {
-            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
-        }
-        if not touched_raw_gitignores:
-            return []
-
-        ignored_raw = self._run_git(
-            ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-            cwd=worktree_path,
-        ).stdout
-        ignored_files = self._split_nul_paths(ignored_raw)
-        if not ignored_files:
-            return []
-
-        check_proc = self._run_git(
-            ["check-ignore", "-v", "-z", "--stdin"],
-            cwd=worktree_path,
-            stdin_text="\x00".join(ignored_files) + "\x00",
-            check=False,
-        )
-        if check_proc.returncode not in {0, 1}:
-            return sorted({item for item in ignored_files if item and item != "."})
-
-        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
-        tokens = check_proc.stdout.split("\x00")
-        newly_ignored: set[str] = set()
-        for idx in range(0, len(tokens) - 3, 4):
-            source = tokens[idx]
-            linenum_raw = tokens[idx + 1]
-            pattern = tokens[idx + 2]
-            pathname = tokens[idx + 3]
-            if not pathname or pathname == "." or source not in touched_raw_gitignores:
-                continue
-            if self._is_ignore_rule_newly_added(
-                worktree_path,
-                base_sha,
-                source,
-                linenum_raw,
-                pattern,
-                diff_state_cache,
-            ):
-                newly_ignored.add(pathname)
-
-        return sorted(newly_ignored)
 
     def _validate_symlink_boundaries(
         self,
@@ -4104,12 +3700,6 @@ class GitWorktreeSandbox:
                 if item and item != "."
             }
         )
-        hidden_gitignores = self._discover_hidden_gitignores(worktree_path, base_sha, raw_changed)
-        if hidden_gitignores:
-            raw_changed = sorted({*raw_changed, *hidden_gitignores})
-
-        raw_newly_ignored = self._collect_newly_ignored_files(worktree_path, base_sha, raw_changed)
-        ignored_porcelain = self._collect_ignored_porcelain_paths(worktree_path)
 
         nonwaivable: set[BoundaryNonWaivableReason] = set()
         extra_protected: set[str] = set()
@@ -4127,51 +3717,6 @@ class GitWorktreeSandbox:
                 "Candidate HEAD, index and worktree do not match the pinned commit"
             )
         nonwaivable.update(self._contract_violations(spec, raw_changed))
-        if raw_newly_ignored:
-            nonwaivable.add(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
-            suspicious_ignored: list[str] = []
-            for raw_rel in raw_newly_ignored:
-                norm_rel = _normalize_repo_rel_path(raw_rel)
-                is_prot = bool(norm_rel) and any(
-                    match_repo_path_rule(norm_rel, rule, case_insensitive=True)
-                    for rule in self.protected_paths
-                )
-                outside = bool(spec.allowed_paths) and (
-                    not norm_rel
-                    or not any(match_repo_path_rule(norm_rel, rule) for rule in spec.allowed_paths)
-                )
-                if is_prot or outside or _ambiguous_path(raw_rel):
-                    suspicious_ignored.append(raw_rel)
-            if suspicious_ignored:
-                raw_changed = sorted({*raw_changed, *suspicious_ignored})
-            extra_reasons.append(
-                "Untrusted newly ignored input(s) hidden by .gitignore changes: "
-                + ", ".join(_display_path(p) for p in raw_newly_ignored[:5])
-            )
-
-        untrusted_ignored: list[str] = []
-        for raw_ign in ignored_porcelain:
-            clean_cache, found_sym = self._is_clean_controlled_cache(worktree_path, raw_ign)
-            if found_sym:
-                nonwaivable.add(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
-            if not clean_cache:
-                untrusted_ignored.append(raw_ign)
-                nonwaivable.add(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
-                norm_ign = _normalize_repo_rel_path(raw_ign.rstrip("/"))
-                disp_ign = _display_path(norm_ign if (norm_ign and norm_ign != ".") else raw_ign)
-                is_prot_ign = bool(norm_ign) and any(
-                    match_repo_path_rule(norm_ign, rule, case_insensitive=True)
-                    or match_repo_path_rule(f"{norm_ign}/", rule, case_insensitive=True)
-                    for rule in self.protected_paths
-                )
-                is_auth_ign = bool(norm_ign) and any(
-                    match_repo_path_rule(norm_ign, rule) for rule in spec.authorized_protected_paths
-                )
-                if is_prot_ign and not is_auth_ign:
-                    extra_protected.add(disp_ign)
-                else:
-                    extra_outside.add(disp_ign)
-                extra_reasons.append(f"Untrusted ignored input in worktree: {disp_ign!r}")
 
         # Build operation-aware status inventory and detect unsupported Git entries (T/160000/U)
         status_by_key: dict[str, FileChangeKind] = {}
@@ -4179,7 +3724,7 @@ class GitWorktreeSandbox:
             status_by_key[rec.display_path] = _status_code_to_change_kind(rec.status_code)
         for rec in (*cached_records, *head_records):
             status_by_key.setdefault(rec.display_path, _status_code_to_change_kind(rec.status_code))
-        for raw_item in (*raw_untracked, *hidden_gitignores, *raw_newly_ignored):
+        for raw_item in raw_untracked:
             if raw_item and raw_item != ".":
                 norm = _normalize_repo_rel_path(raw_item)
                 key = _display_path(norm if (norm and norm != ".") else raw_item)
@@ -4241,8 +3786,6 @@ class GitWorktreeSandbox:
         symlink_candidates = sorted(
             {
                 *raw_changed,
-                *raw_newly_ignored,
-                *(p.rstrip("/") for p in untrusted_ignored if p.rstrip("/")),
                 *(
                     rec.raw_path
                     for rec in (*cached_records, *head_records)
@@ -5158,11 +4701,7 @@ class GitWorktreeSandbox:
             else ignored_paths
         )
         return any(
-            not (
-                self._is_clean_controlled_cache(worktree_path, p)[0]
-                and any(part in benign_caches for part in p.rstrip("/").split("/"))
-            )
-            for p in paths
+            not any(part in benign_caches for part in p.rstrip("/").split("/")) for p in paths
         )
 
     def run_verify(

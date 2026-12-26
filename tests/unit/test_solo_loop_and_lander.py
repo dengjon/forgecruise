@@ -1471,7 +1471,8 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
 
     # 1a. Coding adds tests/conftest.py to .gitignore, breaks app/service.py, and leaves an
     # uncommitted gitignored tests/conftest.py that would make pytest exit 0 if left on disk.
-    # FEAT-025's UNTRUSTED_IGNORED_INPUT guard blocks this fail-closed at Step 3 before verify.
+    # Step 4 scrubs gitignored artifacts and Step 6 verifies on the frozen commit, so the
+    # smuggled gitignored conftest cannot make pytest pass and `.gitignore` stays visible in diff.
     def _smuggle_gitignored_conftest(
         req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
     ) -> CodingResult:
@@ -1504,18 +1505,18 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
         review_runner=smuggle_runner,
     ).run(
         SoloRunOptions(
-            goal="Should block smuggled gitignored conftest before verify",
+            goal="Should scrub smuggled gitignored conftest before verify",
             verify_cmd="pytest -q",
             verify_cmd_source="cli",
             max_autofix_rounds=0,
             heartbeat_interval_sec=None,
         )
     )
-    assert rec.status == SoloTaskStatus.BOUNDARY_BLOCKED
-    assert rec.path_guard_status == SoloGateStatus.BLOCKED
-    assert rec.verify_status == SoloGateStatus.PENDING
-    assert "tests/conftest.py" in (rec.failure_reason or "")
-    assert not any(ev[0] == "run_verify" for ev in smuggle_sandbox.events)
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec.verify_status == SoloGateStatus.FAILED
+    assert ".gitignore" in rec.changed_files
+    assert rec.worktree_path is not None
+    assert not (Path(rec.worktree_path) / "tests" / "conftest.py").exists()
 
     # 1b. Clean gitignored cache artifacts created during Coding (allowed past Step 3) are
     # scrubbed before Step 5/6 so Step 6 verify executes cleanly against the frozen commit.

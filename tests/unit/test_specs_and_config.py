@@ -1740,13 +1740,15 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert stripped.coding_agent == "codex"
     assert stripped.cli_bin is None
 
-    # Removed duplicate OrcaConfig.{coding_model, coding_effort} raise clear ConfigError
+    # Removed duplicate OrcaConfig.{coding_model, coding_effort} rejected via extra="forbid"
+    from pydantic import ValidationError
+
     for legacy_orca in (
         {"coding_model": "gpt-5"},
         {"coding_effort": "high"},
         {"coding_model": "gpt-5", "coding_effort": "high"},
     ):
-        with pytest.raises(ConfigError, match="coding_model|coding_effort"):
+        with pytest.raises(ValidationError, match="coding_model|coding_effort"):
             OrcaConfig(**legacy_orca)  # type: ignore[arg-type]
 
     for bad_orca in (
@@ -1865,7 +1867,9 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
 def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key with actionable ConfigError
+    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key via extra="forbid"
+    from pydantic import ValidationError
+
     for bad_key, bad_val in (
         ("poc_gate_mode", "blocking_only"),
         ("poc_path_globs", ["forgecruise/**"]),
@@ -1875,7 +1879,7 @@ def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db
         ("poc_max_findings_per_round", 5),
         ("poc_test_cmd_template", "pytest -q {test_path}"),
     ):
-        with pytest.raises(ConfigError, match="host PoC"):
+        with pytest.raises(ValidationError, match=bad_key):
             ReviewPolicyConfig.model_validate({bad_key: bad_val})
 
     # 2. Single-repo config.yaml with poc_* raises ConfigError
