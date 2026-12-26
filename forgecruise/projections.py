@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any
 from forgecruise.models import (
     BoundaryNonWaivableReason,
     BoundaryPauseSummary,
+    ClusterEvidence,
     CodeAnchor,
+    FailureCluster,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
@@ -32,6 +34,8 @@ from forgecruise.models import (
     SpecContract,
     SpecStatus,
     SpecView,
+    StepStatus,
+    TimelineStep,
 )
 
 if TYPE_CHECKING:
@@ -872,6 +876,16 @@ def redact_lesson(lesson: Lesson) -> Lesson:
     )
 
 
+def redact_cluster_evidence(evidence: ClusterEvidence) -> ClusterEvidence:
+    """Return a copy of `evidence` with secrets redacted from summary and excerpt."""
+    return evidence.model_copy(
+        update={
+            "summary": redact_text(evidence.summary),
+            "excerpt": redact_text(evidence.excerpt),
+        }
+    )
+
+
 def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
     """Return a copy of `snapshot` with secrets redacted from diagnostic text fields."""
     clusters = [
@@ -879,6 +893,9 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
             update={
                 "sample_title": redact_text(cluster.sample_title),
                 "sample_reason": redact_text(cluster.sample_reason),
+                "latest_evidence": [
+                    redact_cluster_evidence(item) for item in cluster.latest_evidence
+                ],
             }
         )
         for cluster in snapshot.clusters
@@ -886,7 +903,10 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
     suggestions = [
         sug.model_copy(
             update={
+                "title": redact_text(sug.title),
                 "evidence": redact_text(sug.evidence),
+                "action_hint": redact_text(sug.action_hint),
+                "cli_command": redact_text(sug.cli_command),
             }
         )
         for sug in snapshot.suggestions
@@ -1091,6 +1111,174 @@ _HARNESS_EVENT_TYPES: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class ProjectHarnessData:
+    """Bounded read-only runtime inputs loaded for Harness telemetry & incident diagnostics."""
+
+    runs: list[RunRecord]
+    findings: list[ReviewFinding]
+    failed_steps: list[TimelineStep]
+    events: list[RuntimeEvent]
+    lessons: list[Lesson]
+    resolved_spec_ids: set[str]
+    merged_spec_ids: set[str]
+
+
+def load_project_harness_data(
+    ctx: WorkspaceContext,
+    *,
+    specs: list[SpecContract] | None = None,
+    store: RuntimeStore | None = None,
+    owner: str | None = None,
+    project_id_override: str | None = None,
+    include_steps: bool = True,
+    include_lessons: bool = True,
+) -> ProjectHarnessData:
+    """Fetch scoped runs, chunked findings/steps/events in `mode=ro` with zero full-table scans."""
+    from forgecruise.harness.lessons import FilesystemLessonStore
+
+    effective_project_id = (
+        project_id_override if project_id_override is not None else ctx.project_id
+    )
+    all_specs = read_project_specs(ctx) if specs is None else specs
+    resolved_spec_ids = {
+        spec.id for spec in all_specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+    }
+    merged_spec_ids = {spec.id for spec in all_specs if spec.status == SpecStatus.MERGED}
+
+    clean_owner = owner.strip() if owner and owner.strip() else None
+    runs: list[RunRecord] = []
+    findings: list[ReviewFinding] = []
+    failed_steps: list[TimelineStep] = []
+    events: list[RuntimeEvent] = []
+
+    if store is not None:
+        try:
+            if clean_owner is not None:
+                matching_ids = sorted(
+                    {spec.id for spec in all_specs if matches_owner_filter(spec.owner, clean_owner)}
+                )
+                raw_runs = store.list_runs(spec_ids=matching_ids) if matching_ids else []
+            else:
+                raw_runs = store.list_runs()
+
+            runs = [
+                (
+                    run.model_copy(update={"project_id": effective_project_id})
+                    if effective_project_id is not None
+                    else run
+                )
+                for run in raw_runs
+            ]
+            scoped_run_ids = [run.id for run in runs]
+            if scoped_run_ids:
+                raw_findings = store.list_findings_for_runs(
+                    scoped_run_ids,
+                    include_details=False,
+                )
+                findings = [
+                    (
+                        f.model_copy(update={"project_id": effective_project_id})
+                        if effective_project_id is not None
+                        else f
+                    )
+                    for f in raw_findings
+                ]
+                if include_steps:
+                    failed_steps = store.list_steps_for_runs(
+                        scoped_run_ids,
+                        statuses=[StepStatus.FAILED],
+                        include_excerpts=False,
+                    )
+                raw_events = store.list_events_by_types(
+                    _HARNESS_EVENT_TYPES,
+                    run_ids=scoped_run_ids,
+                )
+                events = [
+                    (
+                        ev.model_copy(update={"project_id": effective_project_id})
+                        if effective_project_id is not None
+                        else ev
+                    )
+                    for ev in raw_events
+                ]
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
+            runs = []
+            findings = []
+            failed_steps = []
+            events = []
+
+    lessons: list[Lesson] = []
+    if include_lessons:
+        lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+        raw_lessons = lesson_store.list_lessons(strict=False)
+        lessons = [
+            (
+                lesson.model_copy(update={"project_id": effective_project_id})
+                if effective_project_id is not None
+                else lesson
+            )
+            for lesson in raw_lessons
+        ]
+
+    return ProjectHarnessData(
+        runs=runs,
+        findings=findings,
+        failed_steps=failed_steps,
+        events=events,
+        lessons=lessons,
+        resolved_spec_ids=resolved_spec_ids,
+        merged_spec_ids=merged_spec_ids,
+    )
+
+
+def hydrate_cluster_evidence_excerpts(
+    store: RuntimeStore | None,
+    clusters: list[FailureCluster],
+    *,
+    max_chars: int = 400,
+) -> list[FailureCluster]:
+    """Fetch bounded redacted `output_excerpt` ONLY for selected `latest_evidence` step IDs."""
+    if store is None or not clusters:
+        return clusters
+
+    selected_step_ids: list[str] = []
+    seen: set[str] = set()
+    for cluster in clusters:
+        for ev in cluster.latest_evidence:
+            if ev.step_id and ev.step_id not in seen:
+                seen.add(ev.step_id)
+                selected_step_ids.append(ev.step_id)
+
+    if not selected_step_ids:
+        return clusters
+
+    try:
+        excerpts_by_step = store.get_step_excerpts(selected_step_ids, max_chars=max_chars)
+    except (sqlite3.Error, ValueError, TypeError):
+        return clusters
+
+    if not excerpts_by_step:
+        return clusters
+
+    hydrated: list[FailureCluster] = []
+    for cluster in clusters:
+        updated_evidence: list[ClusterEvidence] = []
+        changed = False
+        for ev in cluster.latest_evidence:
+            if ev.step_id and excerpts_by_step.get(ev.step_id):
+                updated_evidence.append(
+                    ev.model_copy(update={"excerpt": excerpts_by_step[ev.step_id]})
+                )
+                changed = True
+            else:
+                updated_evidence.append(ev)
+        hydrated.append(
+            cluster.model_copy(update={"latest_evidence": updated_evidence}) if changed else cluster
+        )
+    return hydrated
+
+
 def query_project_harness_snapshot(
     ctx: WorkspaceContext,
     *,
@@ -1102,75 +1290,32 @@ def query_project_harness_snapshot(
     """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
     from forgecruise.engine._helpers import resolve_effective_runner_identity
     from forgecruise.harness.diagnostics import build_harness_snapshot
-    from forgecruise.harness.lessons import FilesystemLessonStore
 
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-    specs = read_project_specs(ctx) if specs is None else specs
-    resolved_spec_ids = {
-        spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-    }
-
-    clean_owner = owner.strip() if owner and owner.strip() else None
-    runs = []
-    findings = []
-    steps = []
-    events: list[RuntimeEvent] = []
-    if store is not None:
-        try:
-            runs = store.list_runs()
-            if ctx.project_id is not None:
-                runs = [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
-            if clean_owner is not None:
-                matching_ids = {
-                    spec.id for spec in specs if matches_owner_filter(spec.owner, clean_owner)
-                }
-                runs = [run for run in runs if run.spec_id in matching_ids]
-            run_ids = {run.id for run in runs}
-            findings = [
-                (
-                    f.model_copy(update={"project_id": ctx.project_id})
-                    if ctx.project_id is not None
-                    else f
-                )
-                for f in store.list_all_findings()
-                if f.run_id in run_ids
-            ]
-            steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
-            raw_events = store.list_events_by_types(
-                _HARNESS_EVENT_TYPES,
-                run_ids=sorted(run_ids),
-            )
-            events = [
-                (
-                    ev.model_copy(update={"project_id": ctx.project_id})
-                    if ctx.project_id is not None
-                    else ev
-                )
-                for ev in raw_events
-            ]
-        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
-            runs = []
-            findings = []
-            steps = []
-            events = []
-
-    lessons = lesson_store.list_lessons(strict=False)
-    if ctx.project_id is not None:
-        lessons = [lesson.model_copy(update={"project_id": ctx.project_id}) for lesson in lessons]
-
+    data = load_project_harness_data(
+        ctx,
+        specs=specs,
+        store=store,
+        owner=owner,
+        include_steps=True,
+        include_lessons=True,
+    )
     coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
     review_identity = resolve_effective_runner_identity(ctx.config, "review")
 
     snapshot = build_harness_snapshot(
-        runs=runs,
-        findings=findings,
-        lessons=lessons,
-        steps=steps,
-        events=events,
+        runs=data.runs,
+        findings=data.findings,
+        lessons=data.lessons,
+        steps=data.failed_steps,
+        events=data.events,
         coding_identity=coding_identity,
         review_identity=review_identity,
         cli_project_flag=ctx.cli_project_flag,
-        resolved_spec_ids=resolved_spec_ids,
+        resolved_spec_ids=data.resolved_spec_ids,
+        merged_spec_ids=data.merged_spec_ids,
         project_id=ctx.project_id,
     )
+    hydrated_clusters = hydrate_cluster_evidence_excerpts(store, snapshot.clusters)
+    if hydrated_clusters is not snapshot.clusters:
+        snapshot = snapshot.model_copy(update={"clusters": hydrated_clusters})
     return redact_harness_snapshot(snapshot) if redact else snapshot
