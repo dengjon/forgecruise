@@ -4366,7 +4366,9 @@ def _render_harness_eval_report(
 def _discover_eval_workspace() -> WorkspaceContext | None:
     """Use an implicit workspace hint only for a uniquely matching Git origin."""
     hint = read_default_workspace_hint()
-    if hint is None or not (origin := detect_git_origin_url(Path("."))):
+    if hint is None or not workspace_config_path(hint).is_file():
+        return None
+    if not (origin := detect_git_origin_url(Path("."))):
         return None
     key = normalize_git_url(origin)
     cfg = load_workspace_config(hint)

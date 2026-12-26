@@ -136,6 +136,25 @@ def test_harness_eval_cli_runs_standalone_without_workspace_and_preserves_review
     assert cmp_payload["baseline_diff"]["has_regressions"] is False
 
 
+def test_harness_eval_ignores_stale_default_workspace_in_git_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hint = tmp_path / ".config" / "forgecruise" / "workspace"
+    hint.parent.mkdir(parents=True)
+    hint.write_text(str(tmp_path / "deleted-workspace"), encoding="utf-8")
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "remote", "add", "origin", "https://example.invalid/repo.git")
+
+    suite = BUILTIN_FIXTURES_DIR / "04_clean_control_diff.yaml"
+    res = cli_runner.invoke(
+        app, ["harness", "eval", "--suite", str(suite), "--runner", "mock", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["report"]["overall"]["clean_control_complete_passes"] == 1
+
+
 def test_harness_eval_cli_blinding_clean_fp_outcome_separation_and_baseline_regression(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

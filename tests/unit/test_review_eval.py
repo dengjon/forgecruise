@@ -351,6 +351,50 @@ def test_blinded_prompt_construction_leaks_zero_oracles_labels_or_lessons() -> N
         build_blinded_spec(leaky_case)
 
 
+@pytest.fixture
+def followup_case() -> ReviewEvalCase:
+    return load_eval_suite(BUILTIN_FIXTURES_DIR / "03_round1_unresolved_ledger_escape.yaml")[0]
+
+
+@pytest.mark.parametrize("field", ["title", "evidence_trace", "disposition_reason"])
+def test_scoped_followup_rejects_oracles_before_review(
+    followup_case: ReviewEvalCase, field: str
+) -> None:
+    oracle = followup_case.expected_defects[0]
+    secret = {
+        "title": followup_case.case_id,
+        "evidence_trace": oracle.id,
+        "disposition_reason": oracle.invariant,
+    }[field]
+    setattr(followup_case.prior_findings[0], field, secret)
+    runner = MockRunner()
+    with pytest.raises(ReviewEvalBlindingError):
+        run_review_eval_suite([followup_case], runner=runner)
+    assert runner.review_calls == []
+
+
+@pytest.mark.parametrize(
+    "status", [ReviewCompletionStatus.INCOMPLETE, ReviewCompletionStatus.FAILED]
+)
+def test_noncomplete_scoped_followup_preserves_ledger_without_detection_credit(
+    followup_case: ReviewEvalCase, status: ReviewCompletionStatus
+) -> None:
+    scenario = MockScenario(
+        review_handler=lambda req: ReviewResult(
+            summary="No verdict", completion_status=status, incomplete_reason="Invalid output"
+        )
+    )
+    runner = MockRunner(scenarios={"EVAL-003": scenario})
+    report = run_review_eval_suite([followup_case], runner=runner)
+    assert runner.review_calls[0].scoped_followup
+    result = report.case_results[0]
+    assert result.execution_outcome == status.value
+    assert result.escaped_unresolved_ledger_ids == []
+    assert report.overall.unresolved_ledger_escape_rate == 0.0
+    assert result.true_positive_count == result.false_positive_count == 0
+    assert report.overall.complete_zero_finding_passes == 0
+
+
 def test_declarative_patch_materialization_disables_hooks_and_cleans_temp_dirs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -47,6 +47,7 @@ from forgecruise.models import (
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_optional_text, redact_text
 from forgecruise.review import ReviewOrchestrator
+from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import GitWorktreeSandbox, build_sanitized_env
 
 RiskClass = Literal["concurrency", "security", "contract", "correctness", "clean_control"]
@@ -666,8 +667,12 @@ def verify_blinded_spec(case: ReviewEvalCase, spec: SpecContract) -> None:
     _verify_blinded_fields(case, [spec.id, spec.title, spec.body_markdown, *spec.allowed_paths])
 
 
+def _reviews_frozen_ledger(request: ReviewRequest) -> bool:
+    return request.scoped_followup or request.review_mode == ReviewMode.LEDGER_AUDIT
+
+
 def _verify_blinded_ledger(case: ReviewEvalCase, request: ReviewRequest) -> None:
-    if request.review_mode not in (ReviewMode.LEDGER_AUDIT, ReviewMode.DELTA_VERIFY):
+    if not _reviews_frozen_ledger(request) and request.review_mode != ReviewMode.DELTA_VERIFY:
         return
     fields: list[str] = []
     for finding in request.prior_findings:
@@ -679,10 +684,9 @@ def _verify_blinded_ledger(case: ReviewEvalCase, request: ReviewRequest) -> None
                 finding.title,
                 finding.detail,
                 finding.evidence_trace,
+                finding.disposition_reason,
             )
         )
-        if request.review_mode == ReviewMode.LEDGER_AUDIT:
-            fields.append(finding.disposition_reason)
     _verify_blinded_fields(case, fields)
 
 
@@ -763,6 +767,10 @@ class _CountingRunnerProxy:
         with self._lock:
             self.provider_duration_ms += max(0, int(result.duration_ms))
         return result
+
+
+class _CountingMockRunnerProxy(_CountingRunnerProxy, MockRunner):
+    """Preserve the orchestrator's MockRunner-only implicit closure for plain mock output."""
 
 
 # ---------------------------------------------------------------------------
@@ -1243,7 +1251,7 @@ def score_case_result(
             review_result.completion_status != ReviewCompletionStatus.COMPLETE
             and prior_id is not None
         ):
-            # Only split-review failures return the orchestrator's frozen ledger.
+            # Scoped follow-ups and legacy audits preserve the frozen ledger on failure.
             # A DELTA_VERIFY reviewer can supply an unrelated origin ID.
             if ledger_audit_started and item.severity.blocks_merge:
                 active_origin_ids.add(prior_id)
@@ -1278,7 +1286,7 @@ def score_case_result(
     )
     false_refutation_count = len(matched_refuted)
 
-    # Unresolved ledger escape accounting for Round-1 LEDGER_AUDIT replay
+    # Unresolved ledger escape accounting for follow-up replay
     expected_unresolved_ids = case.expected_unresolved_ledger_ids
     matched_oracle_origins = {
         oracle.origin_finding_id
@@ -1614,7 +1622,10 @@ def _evaluate_single_case(
     eval_run_id = f"eval-{uuid4().hex[:10]}"
     blinded_prior = _sanitize_prior_findings(case.prior_findings, eval_run_id=eval_run_id)
 
-    primary_proxy = _CountingRunnerProxy(target.runner, case)
+    proxy_type = (
+        _CountingMockRunnerProxy if isinstance(target.runner, MockRunner) else _CountingRunnerProxy
+    )
+    primary_proxy = proxy_type(target.runner, case)
     verifier_proxy = (
         _CountingRunnerProxy(target.skeptic_verifier_runner, case)
         if target.skeptic_verifier_runner is not None
@@ -1676,7 +1687,7 @@ def _evaluate_single_case(
     if total_calls == 0:
         provider_duration_ms = max(0, review_result.duration_ms)
 
-    review_modes = {req.review_mode for req in primary_proxy.recorded_requests}
+    requests = primary_proxy.recorded_requests
     return score_case_result(
         case,
         review_result,
@@ -1686,8 +1697,8 @@ def _evaluate_single_case(
         wall_duration_ms=wall_duration_ms,
         provider_duration_ms=provider_duration_ms,
         total_calls=total_calls,
-        ledger_audit_started=ReviewMode.LEDGER_AUDIT in review_modes,
-        delta_attack_started=ReviewMode.DELTA_ATTACK in review_modes,
+        ledger_audit_started=any(_reviews_frozen_ledger(req) for req in requests),
+        delta_attack_started=any(req.review_mode == ReviewMode.DELTA_ATTACK for req in requests),
     )
 
 
