@@ -26,6 +26,7 @@ from forgecruise.engine._convergence_ops import (
     handle_convergence_conflict,
     handle_review_failure_and_autofix,
     handle_verify_failure_and_autofix,
+    resume_review_after_fast_verify,
     run_pre_review_fast_verify,
     sync_pr_pre_review_step,
 )
@@ -105,6 +106,10 @@ class ConvergenceLoop:
         eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
+        if run.boundary_approval and initial_round > 0 and initial_frozen_ledger is not None:
+            prev_head_sha, frozen_ledger = resume_review_after_fast_verify(
+                self.runtime, run, cfg.stage, prev_head_sha, frozen_ledger
+            )
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None

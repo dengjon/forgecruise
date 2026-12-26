@@ -54,7 +54,7 @@ from forgecruise.pr_report import (
     PrReportContext,
 )
 from forgecruise.projections import redact_text
-from forgecruise.review import evaluate_convergence_progress
+from forgecruise.review import build_issue_ledger, evaluate_convergence_progress
 from forgecruise.workspace import WorkspaceError, extract_transient_verify_failure
 
 
@@ -422,6 +422,48 @@ def refresh_pr_body_after_convergence(
             )
 
 
+def resume_review_after_fast_verify(
+    runtime: EngineRuntime,
+    run: RunRecord,
+    stage: str,
+    prev_head_sha: str | None,
+    ledger: list[ReviewFinding],
+) -> tuple[str | None, list[ReviewFinding]]:
+    """Recover the review baseline when Auto-Fix advanced without a review."""
+    events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    pause = next(
+        (
+            e.payload
+            for e in reversed(events)
+            if e.payload.get("pause_revision") == run.pause_revision
+        ),
+        {},
+    )
+    if pause.get("review_stage") != stage:
+        return prev_head_sha, ledger
+
+    # A stage-aware pause records the actual baseline. An absent SHA means
+    # no review yet, even if the legacy resume path inferred HEAD~1.
+    baseline = pause.get("prev_head_sha")
+    if not isinstance(baseline, str) or not baseline.strip():
+        return None, []
+
+    # A clean review has no findings. Select the completed review first so
+    # we never revive older blockers after a clean round.
+    for step in reversed(runtime.store.list_steps(run.id)):
+        if (
+            step.kind == StepKind.REVIEW
+            and step.status in {StepStatus.PASSED, StepStatus.FAILED}
+            and step.round_num < run.autofix_round
+        ):
+            prefix = f"{run.id}-{stage}-r{step.round_num}-"
+            findings = runtime.store.list_findings(run.id, round_num=step.round_num)
+            return baseline.strip(), build_issue_ledger(
+                [item for item in findings if item.id.startswith(prefix)]
+            )
+    return prev_head_sha, ledger
+
+
 def evaluate_round_path_boundary(
     runtime: EngineRuntime,
     *,
@@ -509,7 +551,8 @@ def evaluate_round_path_boundary(
         boundary_check=boundary,
         spec_sha=pause_spec_sha,
         prev_head_sha=prev_head_sha,
-        review_stage=cfg.stage,
+        # A pending full review still has no same-stage coverage on a second pause.
+        review_stage=None if cfg.full_review_round == round_num else cfg.stage,
     )
     return False, paused, boundary, head_sha
 
