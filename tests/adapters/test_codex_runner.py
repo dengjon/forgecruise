@@ -502,7 +502,7 @@ def test_codex_runner_calibrated_delta_verify_and_skeptic_parsing(tmp_path: Path
     prompt = build_review_prompt(delta_req)
     assert "Returning `findings: []` is the expected high-signal verdict" not in prompt
     assert "Balanced Calibration" in prompt
-    assert "Frozen Issue Ledger" in prompt
+    assert "Prior Blocking Findings" in prompt
     assert "run-001-r0-f1" in prompt
     assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
     assert f"{'b' * 40} {'c' * 40}" in prompt

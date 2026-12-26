@@ -389,7 +389,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert env_after_a.state == HandoffState.READY_FOR_CONVERGE
         assert env_after_a.pr_number == 1
         assert env_after_a.coding_ms == 240  # 120 initial + 120 autofix
-        assert env_after_a.local_review_ms == 105  # 35 * (FULL + LEDGER_AUDIT + DELTA_ATTACK)
+        assert env_after_a.local_review_ms == 70  # 35 * (Round-0 DISCOVERY + Round-1 DISCOVERY)
         assert env_after_a.lessons_used == ["LES-001"]
 
         # Re-ticking Host A does NOT re-dispatch the already handed-off Spec
@@ -437,11 +437,12 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert conv_run.coding_ms == 240
         assert conv_run.lessons_used == ["LES-001"]
         assert conv_run.autofix_ms == 90
-        # Decoupled converge_review_runner ran 2 rounds (FULL -> LEDGER_AUDIT + DELTA_ATTACK)
-        assert [c.review_mode for c in converge_review_runner.review_calls] == [
-            ReviewMode.FULL,
-            ReviewMode.LEDGER_AUDIT,
-            ReviewMode.DELTA_ATTACK,
+        # Decoupled converge_review_runner ran 2 unified discovery rounds (baseline + follow-up)
+        assert [
+            (c.review_mode, c.scoped_followup) for c in converge_review_runner.review_calls
+        ] == [
+            (ReviewMode.DISCOVERY, False),
+            (ReviewMode.DISCOVERY, True),
         ]
         assert len(converge_fix_runner.coding_calls) == 1
         assert any(s == "needs_human" and attn for _, s, _, attn in sandbox_b.status_reports)
@@ -1323,7 +1324,7 @@ def test_hybrid_dispatch_round1_delta_attack_catches_regression_and_converges_ro
     tmp_path: Path,
 ) -> None:
     """Hybrid dispatch catches Round-1 regression [A] -> [B] -> [] with zero review lessons."""
-    from forgecruise.models import CodeAnchor, LedgerResolutionVerdict, StepKind
+    from forgecruise.models import StepKind
 
     env = _init_hybrid_two_host_env(
         tmp_path,
@@ -1374,43 +1375,7 @@ def test_hybrid_dispatch_round1_delta_attack_catches_regression_and_converges_ro
                             title="Defect A",
                             detail="Initial defect A.",
                         )
-                    ]
-                },
-                ledger_resolutions_by_round={
-                    1: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-dispatch-r0-f1",
-                            status="resolved",
-                            rationale="Replaced bug_a.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/hybrid_fix.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'bug_b'",
-                                )
-                            ],
-                        )
                     ],
-                    2: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-dispatch-r1-f1",
-                            status="resolved",
-                            rationale="Replaced bug_b with clean.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/hybrid_fix.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'clean'",
-                                )
-                            ],
-                        )
-                    ],
-                },
-                delta_attack_findings_by_round={
                     1: [
                         MockFindingSpec(
                             severity=FindingSeverity.BLOCKER,
@@ -1449,12 +1414,10 @@ def test_hybrid_dispatch_round1_delta_attack_catches_regression_and_converges_ro
         assert len(runs) == 1
         assert runs[0].phase == RunPhase.HANDED_OFF
         assert runs[0].autofix_round == 2
-        assert [c.review_mode for c in runner_a.review_calls] == [
-            ReviewMode.FULL,
-            ReviewMode.LEDGER_AUDIT,
-            ReviewMode.DELTA_ATTACK,
-            ReviewMode.LEDGER_AUDIT,
-            ReviewMode.DELTA_ATTACK,
+        assert [(c.review_mode, c.scoped_followup) for c in runner_a.review_calls] == [
+            (ReviewMode.DISCOVERY, False),
+            (ReviewMode.DISCOVERY, True),
+            (ReviewMode.DISCOVERY, True),
         ]
         detail = store_a.get_run_detail(runs[0].id)
         assert detail is not None

@@ -165,7 +165,9 @@ def test_reconcile_prior_findings_explicit_id_closure_and_fail_closed_matrix() -
         ReviewResult(
             summary="Fixed.",
             findings=[],
-            output_log='{"summary": "Fixed.", "resolved_finding_ids": ["run-1-r0-f1"], "findings": []}',
+            output_log=(
+                '{"summary": "Fixed.", "resolved_finding_ids": ["run-1-r0-f1"], "findings": []}'
+            ),
         ),
         round_num=1,
     )

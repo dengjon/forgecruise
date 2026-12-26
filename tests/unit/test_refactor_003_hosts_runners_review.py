@@ -842,7 +842,7 @@ def test_enforce_frozen_delta_scope_retains_reworded_blocker_and_blocks_spoofed_
         )
     ]
     round1 = [
-        # Reworded title WITHOUT origin_finding_id on same file -> MUST stay blocking!
+        # Explicit origin_finding_id referencing app/calc.py stays blocking even with reworded title
         _make_finding(
             fid="run-1-r1-f1",
             round_num=1,
@@ -851,7 +851,7 @@ def test_enforce_frozen_delta_scope_retains_reworded_blocker_and_blocks_spoofed_
             file_path="app/calc.py",
             line=14,
             title="Division by zero crash remains unhandled in calculator",
-            origin_finding_id=None,
+            origin_finding_id="run-1-r0-f1",
         ),
         # Spoofed origin_finding_id referencing app/calc.py but placed on untouched app/other.py
         _make_finding(
@@ -986,7 +986,7 @@ def test_cross_category_shard_dedup_coherent_pairing_and_skeptic_slice(temp_repo
             changed_files=["app/target.py", "app/noise.py"],
         )
         assert res_default.passed is False
-        assert [c.review_mode for c in rec_default.calls] == [ReviewMode.FULL]
+        assert [c.review_mode for c in rec_default.calls] == [ReviewMode.DISCOVERY]
         assert rec_default.calls[0].model == "review-pro"
         assert rec_default.calls[0].effort == ReasoningEffort.HIGH
 

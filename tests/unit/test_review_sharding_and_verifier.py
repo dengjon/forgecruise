@@ -350,7 +350,7 @@ def test_orchestrator_pinned_ref_large_round0_and_readonly_guard(temp_repo: Path
         assert res.passed is False
         assert len(runner.review_calls) == 1
         req = runner.review_calls[0]
-        assert req.review_mode == ReviewMode.FULL
+        assert req.review_mode == ReviewMode.DISCOVERY
         assert req.include_working_tree is False
         assert {e.path for e in req.diff_manifest} == {
             "app/alpha/early.py",
@@ -433,7 +433,7 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         )
         assert mock_res.passed is False
         assert len(mock_runner.review_calls) == 1
-        assert mock_runner.review_calls[0].review_mode == ReviewMode.FULL
+        assert mock_runner.review_calls[0].review_mode == ReviewMode.DISCOVERY
 
         # 2. Non-mock LLM runner with mode="auto":
         #    - Same-model / unknown-default skips zero-signal self-audit cleanly
@@ -505,7 +505,7 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
             changed_files=["app/calc.py"],
         )
         assert res_skipped.passed is False
-        assert [c.review_mode for c in same_default_llm.calls] == [ReviewMode.FULL]
+        assert [c.review_mode for c in same_default_llm.calls] == [ReviewMode.DISCOVERY]
         assert "identity_certainty=unknown" in res_skipped.output_log
         assert res_skipped.skeptic_summary is not None
         assert res_skipped.skeptic_summary.invoked is False
@@ -533,7 +533,7 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         )
         assert res_refuted.passed is True
         assert [c.review_mode for c in llm_refute.calls] == [
-            ReviewMode.FULL,
+            ReviewMode.DISCOVERY,
             ReviewMode.SKEPTIC_VERIFY,
         ]
         assert res_refuted.duration_ms == 65
@@ -719,7 +719,7 @@ def test_full_review_retries_once_on_transient_error(
         changed_files=files,
     )
     assert result.passed
-    assert calls == [ReviewMode.FULL, ReviewMode.FULL]
+    assert calls == [ReviewMode.DISCOVERY, ReviewMode.DISCOVERY]
 
 
 def test_review_cancellation_interrupts_backoff() -> None:

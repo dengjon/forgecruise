@@ -24,13 +24,11 @@ from forgecruise.engine.convergence import ConvergenceConfig, SpecImmutabilityGu
 from forgecruise.engine.workflow import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
     FindingSeverity,
     HandoffStage,
-    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     PullRequestInfo,
@@ -776,27 +774,11 @@ def test_fast_verify_autofix_preserves_forced_full_review_round_on_resume(
                     ],
                     duration_ms=5,
                 )
-            if request.review_mode == ReviewMode.LEDGER_AUDIT:
+            if request.prior_findings:
                 return ReviewResult(
                     summary="Prior findings resolved",
                     findings=[],
-                    ledger_resolutions=[
-                        LedgerResolutionVerdict(
-                            finding_id=item.id,
-                            status="resolved",
-                            rationale="Updated VALUE to PASS_FAST_R5",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/core.py",
-                                    start_line=1,
-                                    end_line=1,
-                                    quote="VALUE = 'PASS_FAST_R5'",
-                                )
-                            ],
-                        )
-                        for item in request.prior_findings
-                    ],
+                    resolved_finding_ids=[item.id for item in request.prior_findings],
                     duration_ms=5,
                 )
             return ReviewResult(summary="Clean", findings=[], duration_ms=5)
@@ -873,16 +855,18 @@ def test_fast_verify_autofix_preserves_forced_full_review_round_on_resume(
         assert outcome.passed is True
         assert outcome.round_num == 5
 
-        # Round 1 & 2 failed fast_verify_cmd -> first review ran on round 3 in ReviewMode.FULL
-        # despite non-None initial_prev_head_sha and FROZEN_DELTA scope policy.
+        # Round 1 & 2 failed fast_verify_cmd -> first review ran on round 3 as full DISCOVERY
+        # (`scoped_followup=False`) despite non-None initial_prev_head_sha and FROZEN_DELTA.
         round3_reviews = [req for req in runner.review_requests if req.round_num == 3]
         assert len(round3_reviews) == 1
-        assert round3_reviews[0].review_mode == ReviewMode.FULL
+        assert round3_reviews[0].review_mode == ReviewMode.DISCOVERY
+        assert round3_reviews[0].scoped_followup is False
 
-        # Round 4 failed fast_verify_cmd after round 3's FULL review;
-        # round 5 must NOT re-force FULL.
+        # Round 4 failed fast_verify_cmd after round 3's full review;
+        # round 5 runs scoped follow-up (`scoped_followup=True`).
         round5_reviews = [req for req in runner.review_requests if req.round_num == 5]
         assert round5_reviews
-        assert all(req.review_mode != ReviewMode.FULL for req in round5_reviews)
+        assert all(req.review_mode == ReviewMode.DISCOVERY for req in round5_reviews)
+        assert all(req.scoped_followup is True for req in round5_reviews)
     finally:
         store.close()

@@ -33,13 +33,11 @@ from forgecruise.engine import WorkflowEngine
 from forgecruise.engine._review_ops import run_convergent_review
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
-    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     ReasoningEffort,

@@ -1139,22 +1139,17 @@ def test_create_promotion_spec_auto_discovery_and_rollback(temp_repo: Path) -> N
 def test_review_policy_config_layers_and_review_request_isolation(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # Default policy values & validation bounds
+    # Default policy values & backward-compatible deprecated knob handling
     default_policy = ReviewPolicyConfig()
     assert default_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert default_policy.require_evidence_trace is False
+    assert default_policy.skeptic_verifier_mode == "auto"
     assert default_policy.enforce_monotonic_convergence is True
     assert default_policy.max_stagnant_rounds == 1
-
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=6)
 
     # ReviewRequest strictly forbids lessons and session_ref (epistemic isolation)
     assert "lessons" not in ReviewRequest.model_fields
     assert "session_ref" not in ReviewRequest.model_fields
-    assert ReviewMode.DELTA_VERIFY.value == "delta_verify"
+    assert ReviewMode.DISCOVERY.value == "discovery"
     assert ReviewMode.SKEPTIC_VERIFY.value == "skeptic_verify"
 
     # Multi-layer inheritance: workspace.yaml -> project config.yaml -> local.yaml
@@ -1162,9 +1157,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FULL,
-            require_evidence_trace=True,
-            enforce_monotonic_convergence=True,
-            max_stagnant_rounds=3,
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_model="gemini-pro",
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1183,15 +1177,15 @@ def test_review_policy_config_layers_and_review_request_isolation(
 
     ctx_no_local = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert ctx_no_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_no_local.config.review_policy.require_evidence_trace is True
-    assert ctx_no_local.config.review_policy.max_stagnant_rounds == 3
+    assert ctx_no_local.config.review_policy.skeptic_verifier_mode == "blocking_only"
+    assert ctx_no_local.config.review_policy.skeptic_verifier_model == "gemini-pro"
 
     local_overrides_path(ws_root).write_text(
         yaml.safe_dump(
             {
-                "review_policy": {"enforce_monotonic_convergence": False},
+                "review_policy": {"skeptic_verifier_mode": "off"},
                 "projects": {
-                    "demo": {"review_policy": {"max_stagnant_rounds": 4}},
+                    "demo": {"review_policy": {"skeptic_verifier_model": "gpt-5"}},
                 },
             }
         ),
@@ -1199,9 +1193,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
     )
     ctx_with_local = load_workspace_project_context(ws_root, "demo", apply_overrides=True)
     assert ctx_with_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_with_local.config.review_policy.require_evidence_trace is True
-    assert ctx_with_local.config.review_policy.enforce_monotonic_convergence is False
-    assert ctx_with_local.config.review_policy.max_stagnant_rounds == 4
+    assert ctx_with_local.config.review_policy.skeptic_verifier_mode == "off"
+    assert ctx_with_local.config.review_policy.skeptic_verifier_model == "gpt-5"
 
 
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
@@ -1272,9 +1265,11 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         with warnings.catch_warnings(record=True) as yaml_warnings:
             warnings.simplefilter("always")
             loaded_cfg = load_config(temp_repo, apply_overrides=True)
-        assert loaded_cfg.review_policy.max_stagnant_rounds == 2
         assert loaded_cfg.review_policy.skeptic_verifier_mode == "off"
-        assert any(issubclass(w.category, DeprecationWarning) for w in yaml_warnings)
+        assert any(
+            issubclass(w.category, DeprecationWarning) and "max_stagnant_rounds" in str(w.message)
+            for w in yaml_warnings
+        )
     finally:
         local_path.unlink(missing_ok=True)
 
@@ -1323,13 +1318,12 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
-    # Multi-project layered merge preserves skeptic/audit fields and tolerates deprecated keys
+    # Multi-project layered merge preserves skeptic fields and tolerates deprecated keys
     ws_root = tmp_path / "ws-skeptic"
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="blocking_only",
             skeptic_verifier_runner=RunnerKind.CODEX,
-            final_audit_max_subcalls=6,
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1340,7 +1334,11 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {"max_stagnant_rounds": 3, "max_parallel_shards": 4},
+                "review_policy": {
+                    "final_audit_max_subcalls": 6,
+                    "max_stagnant_rounds": 3,
+                    "max_parallel_shards": 4,
+                },
             }
         ),
         encoding="utf-8",
@@ -1350,8 +1348,6 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
     assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
-    assert merged_ctx.config.review_policy.final_audit_max_subcalls == 6
-    assert merged_ctx.config.review_policy.max_stagnant_rounds == 3
     assert any(issubclass(w.category, DeprecationWarning) for w in ws_warnings)
 
 

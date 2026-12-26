@@ -261,7 +261,7 @@ def test_pinned_ref_large_diff_over_512kib_succeeds_without_sharding_or_false_in
         assert res.truncated_files == []
         assert len(runner.review_calls) == 1
         req = runner.review_calls[0]
-        assert req.review_mode == ReviewMode.FULL
+        assert req.review_mode == ReviewMode.DISCOVERY
         assert req.include_working_tree is False
         assert len(req.diff_manifest) == 4
         prompt = build_review_prompt(req, allow_shell_inspection=True)
@@ -413,7 +413,7 @@ def test_skeptic_pass_preserves_committed_and_dirty_working_tree_scope(temp_repo
         )
         assert res_clean.passed is False
         assert [c.review_mode for c in runner_clean.calls] == [
-            ReviewMode.FULL,
+            ReviewMode.DISCOVERY,
             ReviewMode.SKEPTIC_VERIFY,
         ]
         sk_clean = runner_clean.calls[1]

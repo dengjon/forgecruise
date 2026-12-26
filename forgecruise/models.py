@@ -286,8 +286,9 @@ class ReviewMode(StrEnum):
 
     DISCOVERY = "discovery"
     SKEPTIC_VERIFY = "skeptic_verify"
-    # Legacy discovery aliases retained only for backward compatibility with
-    # external runners/tests; all discovery passes route through `DISCOVERY`.
+    # Legacy aliases retained only for backward compatibility with
+    # external runners/tests; ForgeCruise's unified review loop dispatches `DISCOVERY`
+    # and optional `SKEPTIC_VERIFY` only.
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
     LEDGER_AUDIT = "ledger_audit"
@@ -1283,6 +1284,19 @@ class ReviewResult(BaseModel):
     omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
     skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _propagate_parsed_resolved_finding_ids(cls, data: Any) -> Any:
+        """Preserve `resolved_finding_ids` parsed by `findings_from_structured` into the result."""
+        if isinstance(data, dict) and "resolved_finding_ids" not in data:
+            raw_findings = data.get("findings")
+            parsed_ids = getattr(raw_findings, "resolved_finding_ids", None)
+            if parsed_ids is not None:
+                copied = dict(data)
+                copied["resolved_finding_ids"] = list(parsed_ids)
+                return copied
+        return data
 
     @property
     def passed(self) -> bool:

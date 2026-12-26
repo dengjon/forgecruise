@@ -457,16 +457,13 @@ def test_frozen_delta_downgrades_out_of_scope_finding_and_converges_cleanly(
     assert runs[0].phase == RunPhase.MERGED
     assert runs[0].autofix_round == 1
 
-    # Round 0 ran FULL, Round 1 ran split LEDGER_AUDIT + DELTA_ATTACK with exact delta_changed_files
-    assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    # Round 0 ran baseline DISCOVERY, Round 1 ran scoped follow-up DISCOVERY with delta files
+    assert [(c.review_mode, c.scoped_followup) for c in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
     assert runner.review_calls[1].delta_changed_files == ["app/a.py"]
     assert len(runner.review_calls[1].prior_findings) == 1
-    assert runner.review_calls[2].delta_changed_files == ["app/a.py"]
-    assert runner.review_calls[2].prior_findings == []
 
     # Audit trail persisted in SQLite preserves original_severity and disposition
     detail = runtime_store.get_run_detail(runs[0].id)
@@ -519,10 +516,9 @@ def test_stagnant_or_oscillating_findings_trip_circuit_breaker_early(
     # Trips immediately after round 1 without wasting autofix round 2
     assert runs[0].autofix_round == 1
     assert "Convergence guard tripped" in runs[0].status_reason
-    assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert [(c.review_mode, c.scoped_followup) for c in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
 
 
@@ -615,14 +611,12 @@ def test_promotion_review_uses_frozen_delta_scope_and_converges(
     assert runs[0].autofix_round == 1
 
     promo_reviews = [call for call in runner.review_calls if call.spec.id == promo.id]
-    assert [call.review_mode for call in promo_reviews] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
-        ReviewMode.FINAL_BLOCKER_AUDIT,
+    assert [(call.review_mode, call.scoped_followup) for call in promo_reviews] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
     assert promo_reviews[1].delta_changed_files == ["app/part_a.py"]
-    assert promo_reviews[2].prior_findings == []
+    assert len(promo_reviews[1].prior_findings) == 1
 
     detail = runtime_store.get_run_detail(runs[0].id)
     assert detail is not None
@@ -700,7 +694,7 @@ def test_skeptic_verifier_refutes_false_positive_merges_cleanly_and_records_tele
     assert runs[0].autofix_round == 0
 
     assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
+        ReviewMode.DISCOVERY,
         ReviewMode.SKEPTIC_VERIFY,
     ]
 
@@ -798,14 +792,14 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
     r0_calls = [c for c in runner.review_calls if c.round_num == 0]
     r1_calls = [c for c in runner.review_calls if c.round_num == 1]
     assert len(r0_calls) == 1
-    assert r0_calls[0].review_mode == ReviewMode.FULL
+    assert r0_calls[0].review_mode == ReviewMode.DISCOVERY
+    assert r0_calls[0].scoped_followup is False
     assert {e.path for e in r0_calls[0].diff_manifest} == {
         "app/early_mod/a.py",
         "app/late_mod/z.py",
     }
-    assert [c.review_mode for c in r1_calls] == [
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert [(c.review_mode, c.scoped_followup) for c in r1_calls] == [
+        (ReviewMode.DISCOVERY, True),
     ]
 
     detail = runtime_store.get_run_detail(runs[0].id)
@@ -1183,18 +1177,18 @@ def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_
     spec1_calls = [c for c in runner.review_calls if c.spec.id == "FIX-001"]
     modes_seen = {c.review_mode for c in spec1_calls}
     assert {
-        ReviewMode.FULL,
+        ReviewMode.DISCOVERY,
         ReviewMode.SKEPTIC_VERIFY,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
     } <= modes_seen
+    assert any(not c.scoped_followup for c in spec1_calls if c.review_mode == ReviewMode.DISCOVERY)
+    assert any(c.scoped_followup for c in spec1_calls if c.review_mode == ReviewMode.DISCOVERY)
     assert all(c.timeout_sec == 1350 for c in spec1_calls)
 
-    # Spec 2 exercises FULL review falling back to config.review_timeout_sec (600)
+    # Spec 2 exercises DISCOVERY review falling back to config.review_timeout_sec (600)
     spec2 = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug="review-timeout-full",
-        title="Propagate config review timeout into FULL review",
+        title="Propagate config review timeout into DISCOVERY review",
         target_branch="feat/review-timeout-prop",
         allowed_paths=["app/"],
     )
@@ -1205,7 +1199,7 @@ def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_
 
     spec2_calls = [c for c in runner.review_calls if c.spec.id == "FIX-002"]
     assert len(spec2_calls) == 1
-    assert spec2_calls[0].review_mode == ReviewMode.FULL
+    assert spec2_calls[0].review_mode == ReviewMode.DISCOVERY
     assert spec2_calls[0].timeout_sec == 600
 
     # Strict Epistemic Isolation invariant across every captured ReviewRequest
@@ -1543,7 +1537,6 @@ def test_round1_split_ledger_audit_and_delta_attack_catches_regression_and_conve
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     """End-to-end [A] -> [B] -> [] convergence with 0 lessons injected into every review step."""
-    from forgecruise.models import CodeAnchor, LedgerResolutionVerdict
 
     _create_branch(temp_repo, "feat/fix-004-e2e")
     runner = MockRunner(
@@ -1563,43 +1556,7 @@ def test_round1_split_ledger_audit_and_delta_attack_catches_regression_and_conve
                             title="Round-0 blocker A",
                             detail="Initial defect A.",
                         )
-                    ]
-                },
-                ledger_resolutions_by_round={
-                    1: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-converge-r0-f1",
-                            status="resolved",
-                            rationale="Removed bug_a return.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/merge_guard.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'bug_b'",
-                                )
-                            ],
-                        )
                     ],
-                    2: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-converge-r1-f1",
-                            status="resolved",
-                            rationale="Replaced bug_b with verified path.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/merge_guard.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'verified'",
-                                )
-                            ],
-                        )
-                    ],
-                },
-                delta_attack_findings_by_round={
                     1: [
                         MockFindingSpec(
                             severity=FindingSeverity.BLOCKER,
@@ -1619,7 +1576,7 @@ def test_round1_split_ledger_audit_and_delta_attack_catches_regression_and_conve
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug="fix-004-e2e-a-b-clean",
-        title="Catch Round-1 regression via DELTA_ATTACK and converge in Round 2",
+        title="Catch Round-1 regression via scoped discovery and converge in Round 2",
         target_branch="feat/fix-004-e2e",
         allowed_paths=["app/"],
     )
@@ -1629,17 +1586,11 @@ def test_round1_split_ledger_audit_and_delta_attack_catches_regression_and_conve
     assert len(runs) == 1
     assert runs[0].phase == RunPhase.MERGED
     assert runs[0].autofix_round == 2
-    assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert [(c.review_mode, c.scoped_followup) for c in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
+        (ReviewMode.DISCOVERY, True),
     ]
-    # Zero prior ledger text passed to DELTA_ATTACK
-    for call in runner.review_calls:
-        if call.review_mode == ReviewMode.DELTA_ATTACK:
-            assert call.prior_findings == []
 
     detail = runtime_store.get_run_detail(runs[0].id)
     assert detail is not None
@@ -1678,24 +1629,14 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
     big_file = "\n".join(f"CONST_{i:04d} = '{'v' * 70}'" for i in range(420)) + "\n"
 
     def _trunc_audit_handler(req: ReviewRequest) -> ReviewResult:
-        from forgecruise.models import CodeAnchor, LedgerResolutionVerdict, ReviewFinding
+        from forgecruise.models import ReviewFinding
 
-        if req.review_mode == ReviewMode.FULL:
+        if req.round_num == 0:
             return ReviewResult(
-                summary="Clean with residual truncation",
-                findings=[],
-                diff_coverage_ratio=0.5,
-                tier1_coverage_ratio=0.5,
-                truncated_bytes=4096,
-                tier1_truncated_bytes=4096,
-                truncated_files=["app/large_mod.py"],
-            )
-        if req.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
-            return ReviewResult(
-                summary="Final audit found blocker",
+                summary="Found blocker in large_mod.py with residual truncation",
                 findings=[
                     ReviewFinding(
-                        id=f"{req.run_id}-audit-f1",
+                        id=f"{req.run_id}-r0-f1",
                         run_id=req.run_id,
                         round_num=req.round_num,
                         severity=FindingSeverity.BLOCKER,
@@ -1707,29 +1648,17 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
                         evidence_trace="app/large_mod.py:422 -> dangerous() -> returns 0",
                     )
                 ],
+                diff_coverage_ratio=0.5,
+                tier1_coverage_ratio=0.5,
+                truncated_bytes=4096,
+                tier1_truncated_bytes=4096,
+                truncated_files=["app/large_mod.py"],
             )
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            return ReviewResult(
-                summary="Resolved",
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=f.id,
-                        status="resolved",
-                        rationale="dangerous() now returns 1",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="app/large_mod.py",
-                                start_line=422,
-                                end_line=422,
-                                quote="    return 1",
-                            )
-                        ],
-                    )
-                    for f in req.prior_findings
-                ],
-            )
-        return ReviewResult(summary="Clean", findings=[])
+        return ReviewResult(
+            summary="Resolved; clean",
+            findings=[],
+            resolved_finding_ids=[f.id for f in req.prior_findings],
+        )
 
     runner = MockRunner(
         {
@@ -1770,38 +1699,27 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
     assert run.phase == RunPhase.MERGED
     assert run.autofix_round == 1
 
-    # 1 logical FINAL_BLOCKER_AUDIT at round 0 (bounded subcalls), then LEDGER_AUDIT + DELTA_ATTACK
-    audit_started = [
-        ev
-        for ev in runtime_store.list_events()
-        if ev.event_type == "review.final_audit_started" and ev.run_id == run.id
+    # Unified DISCOVERY runs Round 0 baseline + Round 1 scoped follow-up (0 FINAL_BLOCKER_AUDIT)
+    assert [(c.review_mode, c.scoped_followup) for c in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
-    assert len(audit_started) == 1
-    audit_calls = [
-        c for c in runner.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
-    ]
-    assert 1 <= len(audit_calls) <= cfg.review_policy.final_audit_max_subcalls
-    assert {c.round_num for c in audit_calls} == {0}
-    assert [
-        c.review_mode
-        for c in runner.review_calls
-        if c.review_mode != ReviewMode.FINAL_BLOCKER_AUDIT
-    ] == [ReviewMode.FULL, ReviewMode.LEDGER_AUDIT, ReviewMode.DELTA_ATTACK]
-    # Round 0 emitted ZERO provisional clean PR comment before reporting the audit blocker
+    # Round 0 emitted ZERO provisional clean PR comment before reporting the blocker
     r0_comments = [body for _pr, body in host.comments if "[Round 0 " in body]
     assert len(r0_comments) == 1
     assert "passed" not in r0_comments[0].lower()
-    assert "blocking" in r0_comments[0].lower()
+    assert "blocker" in r0_comments[0].lower()
 
     detail = runtime_store.get_run_detail(run.id)
     assert detail is not None
     review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
     assert len(review_steps) == 2
     assert all(step.lessons_injected == [] for step in review_steps)
+    from forgecruise.models import FinalAuditStatus
+
     audit_state = runtime_store.get_review_audit_state(run.id)
     assert audit_state.had_tier1_truncation is True
-    assert audit_state.final_audit_head_sha is not None
-    assert audit_state.final_audit_head_sha != run.head_sha
+    assert audit_state.final_audit_status == FinalAuditStatus.NOT_REQUIRED
     assert runtime_store.verification_matches(
         run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
     )
@@ -2709,9 +2627,7 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
 ) -> None:
     """Two-pass conflict re-entry review must not consume `FINAL_BLOCKER_AUDIT` in Pass 1."""
     from forgecruise.models import (
-        CodeAnchor,
         FinalAuditStatus,
-        LedgerResolutionVerdict,
         ReviewFinding,
         ReviewMode,
     )
@@ -2798,7 +2714,11 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
                     ],
                     duration_ms=5,
                 )
-            if drifted and request.review_mode == ReviewMode.FULL:
+            if (
+                drifted
+                and request.review_mode == ReviewMode.DISCOVERY
+                and not request.scoped_followup
+            ):
                 return ReviewResult(
                     summary="pass1 full clean with reported truncation",
                     findings=[],
@@ -2809,27 +2729,11 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
                     truncated_files=["app/ra.py"],
                     duration_ms=5,
                 )
-            resolutions = [
-                LedgerResolutionVerdict(
-                    finding_id=f.id,
-                    status="resolved",
-                    rationale="fixed",
-                    anchors=[
-                        CodeAnchor(
-                            side="head",
-                            file_path=f.file_path or "app/ra.py",
-                            start_line=1,
-                            end_line=1,
-                            quote=(request.worktree_path / (f.file_path or "app/ra.py"))
-                            .read_text(encoding="utf-8")
-                            .splitlines()[0],
-                        )
-                    ],
-                )
-                for f in request.prior_findings
-            ]
             return ReviewResult(
-                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+                summary="clean",
+                findings=[],
+                resolved_finding_ids=[f.id for f in request.prior_findings],
+                duration_ms=5,
             )
 
     cfg = load_config(temp_repo)
@@ -2840,8 +2744,6 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
             "max_autofix_rounds": 2,
             "review_policy": cfg.review_policy.model_copy(
                 update={
-                    "final_audit_on_truncation": True,
-                    "require_evidence_trace": False,
                     "skeptic_verifier_mode": "off",
                 }
             ),
@@ -2875,15 +2777,11 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
     run = runs[0]
     assert run.phase == RunPhase.MERGED
     assert pass2_failed_once is True
-    # FINAL_BLOCKER_AUDIT must have been claimed ONCE and ONLY on the final fixed commit H_fix!
-    assert final_audit_heads
-    assert set(final_audit_heads) == {run.head_sha}
-    started_audits = runtime_store.list_events_by_types(["review.final_audit_started"])
-    assert len(started_audits) == 1
-    assert started_audits[0].payload.get("head_sha") == run.head_sha
+    # FINAL_BLOCKER_AUDIT is retired (0 claims written) while Pass 1 + Pass 2 + AutoFix converge
+    assert final_audit_heads == []
     audit_state = runtime_store.get_review_audit_state(run.id)
-    assert audit_state.final_audit_status == FinalAuditStatus.COMPLETED
-    assert audit_state.final_audit_head_sha == run.head_sha
+    assert audit_state.had_tier1_truncation is True
+    assert audit_state.final_audit_status == FinalAuditStatus.NOT_REQUIRED
 
 
 def test_post_conflict_keep_ours_merge_commit_skips_autofix_tree_stagnation(
@@ -3127,11 +3025,8 @@ def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_d
 ) -> None:
     """Two-pass conflict re-entry persists merged findings at loop `round_num` without clobber."""
     from forgecruise.models import (
-        CodeAnchor,
         FindingDelta,
-        LedgerResolutionVerdict,
         ReviewFinding,
-        ReviewMode,
     )
 
     def _git(repo: Path, *args: str) -> str:
@@ -3209,8 +3104,8 @@ def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_d
                     ],
                     duration_ms=5,
                 )
-            # Post-conflict Pass 2 (DELTA at loop round 0): reports a blocking MAJOR finding
-            if request.review_mode == ReviewMode.DELTA_ATTACK and not pass2_reported:
+            # Post-conflict Pass 2 (scoped follow-up at loop round 0): reports a blocking MAJOR
+            if request.scoped_followup and not pass2_reported:
                 pass2_reported = True
                 return ReviewResult(
                     summary="pass2 delta found blocker",
@@ -3229,27 +3124,11 @@ def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_d
                     ],
                     duration_ms=5,
                 )
-            resolutions = [
-                LedgerResolutionVerdict(
-                    finding_id=f.id,
-                    status="resolved",
-                    rationale="fixed",
-                    anchors=[
-                        CodeAnchor(
-                            side="head",
-                            file_path=f.file_path or "app/rd.py",
-                            start_line=1,
-                            end_line=1,
-                            quote=(request.worktree_path / (f.file_path or "app/rd.py"))
-                            .read_text(encoding="utf-8")
-                            .splitlines()[0],
-                        )
-                    ],
-                )
-                for f in request.prior_findings
-            ]
             return ReviewResult(
-                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+                summary="clean",
+                findings=[],
+                resolved_finding_ids=[f.id for f in request.prior_findings],
+                duration_ms=5,
             )
 
     cfg = load_config(temp_repo).model_copy(
@@ -3304,7 +3183,6 @@ def test_conflict_reentry_preserves_pending_pass2_across_autofix_both_orders(
         CodeAnchor,
         LedgerResolutionVerdict,
         ReviewFinding,
-        ReviewMode,
     )
 
     def _git(repo: Path, *args: str) -> str:
@@ -3501,7 +3379,7 @@ def test_conflict_reentry_preserves_pending_pass2_across_autofix_both_orders(
                     ],
                     duration_ms=5,
                 )
-            if drifted_b and request.review_mode == ReviewMode.DELTA_ATTACK and not delta_failed_b:
+            if drifted_b and request.scoped_followup and not delta_failed_b:
                 delta_failed_b = True
                 return ReviewResult(
                     summary="pass1 delta found new defect",
@@ -3518,31 +3396,16 @@ def test_conflict_reentry_preserves_pending_pass2_across_autofix_both_orders(
                             detail="Merge introduced regression in PB.",
                         )
                     ],
+                    resolved_finding_ids=[f.id for f in request.prior_findings],
                     duration_ms=5,
                 )
             if drifted_b and request.prev_head_sha is None:
                 post_conflict_full_heads.append(request.head_sha)
-            resolutions = [
-                LedgerResolutionVerdict(
-                    finding_id=f.id,
-                    status="resolved",
-                    rationale="fixed",
-                    anchors=[
-                        CodeAnchor(
-                            side="head",
-                            file_path=f.file_path or "app/pb.py",
-                            start_line=1,
-                            end_line=1,
-                            quote=(request.worktree_path / (f.file_path or "app/pb.py"))
-                            .read_text(encoding="utf-8")
-                            .splitlines()[0],
-                        )
-                    ],
-                )
-                for f in request.prior_findings
-            ]
             return ReviewResult(
-                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+                summary="clean",
+                findings=[],
+                resolved_finding_ids=[f.id for f in request.prior_findings],
+                duration_ms=5,
             )
 
     spec_b = spec_store.create_spec(

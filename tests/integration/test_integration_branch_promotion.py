@@ -769,22 +769,25 @@ def test_promotion_final_blocker_audit_catches_cross_module_blocker_zero_provisi
                 }
             ),
             "PROMOTE-001": MockScenario(
-                # Round 0 holistic review misses the cross-module empty-token bug (0 findings),
-                # then FINAL_BLOCKER_AUDIT catches it; Auto-Fix round 1 fixes it cleanly.
-                findings_by_round={0: [], 1: []},
-                final_audit_findings=[
-                    MockFindingSpec(
-                        severity=FindingSeverity.BLOCKER,
-                        category="security",
-                        file_path="app/auth_core.py",
-                        line=2,
-                        title="Empty token bypasses cross-module auth check",
-                        detail="can_access('') passes verify_token('') because '' != 'bad'.",
-                        evidence_trace=(
-                            "app/auth_api.py:4 -> app/auth_core.py:2 -> verify_token('') is True"
-                        ),
-                    )
-                ],
+                # Round 0 holistic unified discovery catches cross-module empty-token bug;
+                # Auto-Fix round 1 fixes it cleanly and Round 1 scoped follow-up closes it.
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            category="security",
+                            file_path="app/auth_core.py",
+                            line=2,
+                            title="Empty token bypasses cross-module auth check",
+                            detail="can_access('') passes verify_token('') because '' != 'bad'.",
+                            evidence_trace=(
+                                "app/auth_api.py:4 -> app/auth_core.py:2 -> "
+                                "verify_token('') is True"
+                            ),
+                        )
+                    ],
+                    1: [],
+                },
                 autofix_files_by_round={
                     1: {
                         "app/auth_core.py": (
@@ -839,18 +842,15 @@ def test_promotion_final_blocker_audit_catches_cross_module_blocker_zero_provisi
     assert promo_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert promo_run.autofix_round == 1
 
-    # Exactly ONE FINAL_BLOCKER_AUDIT (Round 0) -> Auto-Fix -> LEDGER_AUDIT + DELTA_ATTACK (Round 1)
-    assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.FINAL_BLOCKER_AUDIT,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    # Unified Round 0 baseline DISCOVERY -> Auto-Fix -> Round 1 scoped follow-up DISCOVERY
+    assert [(c.review_mode, c.scoped_followup) for c in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
-    # Zero provisional clean PR comment in Round 0 before reporting the audit blocker!
+    # Zero provisional clean PR comment in Round 0 before reporting the blocker!
     r0_comments = [body for _pr, body in host.comments if "[Round 0 " in body]
     assert len(r0_comments) == 1
     assert "passed" not in r0_comments[0].lower()
-    assert "Final blocker audit reported 1 blocking finding" in r0_comments[0]
 
     # Strict 0-Lessons Epistemic Reviewer Isolation on all review steps; Auto-Fix gets LES-009
     detail = runtime_store.get_run_detail(promo_run.id)
@@ -862,11 +862,9 @@ def test_promotion_final_blocker_audit_catches_cross_module_blocker_zero_provisi
     assert len(autofix_steps) == 1
     assert autofix_steps[0].lessons_injected == ["LES-009"]
 
-    # Durable audit state records COMPLETED on the Round-0 head (preserved, not clobbered)
+    # Retired FINAL_BLOCKER_AUDIT writes zero CAS transitions
     audit_state = runtime_store.get_review_audit_state(promo_run.id)
-    assert audit_state.final_audit_status == FinalAuditStatus.COMPLETED
-    assert audit_state.final_audit_head_sha is not None
-    assert audit_state.final_audit_head_sha != promo_run.head_sha
+    assert audit_state.final_audit_status == FinalAuditStatus.NOT_REQUIRED
 
     merged = engine.approve_pr(promo.id, approver="lead")
     assert merged.phase == RunPhase.MERGED
@@ -1210,7 +1208,10 @@ def test_regular_spec_conflict_resolution_non_force_push_review_before_push_and_
     assert any(timeline.index(ev) < push_idx for ev in timeline if ev.startswith("review:"))
     # Full T -> candidate review covered the conflict resolution
     assert any(
-        req.review_mode == ReviewMode.FULL and req.base_sha == target_t for req in review_requests
+        req.review_mode == ReviewMode.DISCOVERY
+        and not req.scoped_followup
+        and req.base_sha == target_t
+        for req in review_requests
     )
 
     # Fresh human approval now lands cleanly!

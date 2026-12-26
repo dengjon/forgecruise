@@ -1321,6 +1321,10 @@ def _extract_result_resolved_ids(
         if isinstance(parsed, dict):
             target: dict[str, Any] = parsed
             structured = parsed.get("structured_output")
+            if not isinstance(structured, dict):
+                nested_result = parsed.get("result")
+                if isinstance(nested_result, dict):
+                    structured = nested_result.get("structured_output")
             if isinstance(structured, dict) and "resolved_finding_ids" in structured:
                 target = structured
             try:

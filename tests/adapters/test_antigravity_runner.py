@@ -843,3 +843,147 @@ def test_antigravity_review_capability_probing_review_only_and_binary_spawn_guar
     with pytest.raises(ModelUnavailableError) as err_mod:
         AntigravityRunner(runner_fn=run_model_err).run_review(review_req)
     assert err_mod.value.reason_code == "model_unavailable"
+
+
+@pytest.mark.parametrize("response_text", ["", "{}", "Looks good, all fixed."])
+def test_antigravity_and_codex_preserve_resolved_finding_ids_for_round1_reconciliation(
+    tmp_path: Path, response_text: str
+) -> None:
+    """Antigravity structured_output and Codex JSON verdicts propagate `resolved_finding_ids`."""
+    from forgecruise.models import FindingSeverity, ReviewFinding
+    from forgecruise.review import reconcile_prior_findings
+    from forgecruise.runners.codex import CodexRunner
+
+    spec = _sample_spec()
+    prior = ReviewFinding(
+        id="run-1-r0-f1",
+        run_id="run-1",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        category="correctness",
+        file_path="forgecruise/hosts/github.py",
+        line=12,
+        title="Missing retry guard",
+        detail="Retry loop lacks backoff.",
+    )
+    req = ReviewRequest(
+        run_id="run-1",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        prev_head_sha="b" * 40,
+        head_sha="c" * 40,
+        round_num=1,
+        review_mode=ReviewMode.DISCOVERY,
+        scoped_followup=True,
+        delta_changed_files=["forgecruise/hosts/github.py"],
+        prior_findings=[prior],
+    )
+
+    def agy_structured_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "response": response_text,
+            "structured_output": {
+                "summary": "Prior blocker fixed.",
+                "incomplete_reason": None,
+                "resolved_finding_ids": ["run-1-r0-f1"],
+                "findings": [],
+            },
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    agy_res = AntigravityRunner(agy_bin="agy", runner_fn=agy_structured_runner).run_review(req)
+    assert agy_res.resolved_finding_ids == ["run-1-r0-f1"]
+    assert "resolved_finding_ids" in agy_res.model_fields_set
+    retained, new_items, closed_ids, err = reconcile_prior_findings([prior], agy_res, round_num=1)
+    assert err is None
+    assert retained == []
+    assert new_items == []
+    assert closed_ids == ["run-1-r0-f1"]
+
+    # Defense-in-depth fallback: nested NDJSON `result.structured_output` in output_log also parses
+    nested_ndjson = _stream_json_stdout(
+        {
+            "status": "SUCCESS",
+            "response": "",
+            "structured_output": {
+                "summary": "Fixed.",
+                "resolved_finding_ids": ["run-1-r0-f1"],
+                "findings": [],
+            },
+        }
+    )
+    from forgecruise.models import ReviewResult
+
+    retained_fb, _, closed_fb, err_fb = reconcile_prior_findings(
+        [prior],
+        ReviewResult(summary="Fixed.", findings=[], output_log=nested_ndjson),
+        round_num=1,
+    )
+    assert err_fb is None
+    assert retained_fb == []
+    assert closed_fb == ["run-1-r0-f1"]
+
+    # CodexRunner JSON verdict also populates `resolved_finding_ids` directly
+    def codex_json_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "summary": "Fixed.",
+            "incomplete_reason": None,
+            "resolved_finding_ids": ["run-1-r0-f1"],
+            "findings": [],
+        }
+        stdout = (
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": json.dumps(payload)},
+                }
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    codex_res = CodexRunner(codex_bin="codex", runner_fn=codex_json_runner).run_review(req)
+    assert codex_res.resolved_finding_ids == ["run-1-r0-f1"]
+    assert "resolved_finding_ids" in codex_res.model_fields_set
+    retained_c, _, closed_c, err_c = reconcile_prior_findings([prior], codex_res, round_num=1)
+    assert err_c is None
+    assert retained_c == []
+    assert closed_c == ["run-1-r0-f1"]
+
+
+def test_ledger_audit_prompt_and_schema_stay_aligned(tmp_path: Path) -> None:
+    """Legacy `ReviewMode.LEDGER_AUDIT` keeps prompt instructions aligned with `resolutions`."""
+    from forgecruise.models import FindingSeverity, ReviewFinding
+    from forgecruise.runners._protocol import build_review_prompt, review_json_schema_for_mode
+
+    spec = _sample_spec()
+    prior = ReviewFinding(
+        id="run-1-r0-f1",
+        run_id="run-1",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        file_path="forgecruise/hosts/github.py",
+        line=12,
+        title="Missing retry guard",
+        detail="Retry loop lacks backoff.",
+    )
+    prompt = build_review_prompt(
+        ReviewRequest(
+            run_id="run-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            review_mode=ReviewMode.LEDGER_AUDIT,
+            delta_changed_files=["forgecruise/hosts/github.py"],
+            prior_findings=[prior],
+        )
+    )
+    schema = json.loads(review_json_schema_for_mode(ReviewMode.LEDGER_AUDIT))
+    assert "resolutions" in schema["properties"]
+    assert '"resolutions":' in prompt
+    assert '"resolved_finding_ids":' not in prompt

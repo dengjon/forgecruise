@@ -514,7 +514,7 @@ def test_skeptic_gating_matrix_dedicated_same_kind_effort_only_and_explicit_over
             diff_text=diff_text,
             changed_files=["app/calc.py"],
         )
-        assert [c.review_mode for c in mock_force.review_calls] == [ReviewMode.FULL]
+        assert [c.review_mode for c in mock_force.review_calls] == [ReviewMode.DISCOVERY]
 
         # mode="all" with MINOR finding -> force-runs Skeptic on MockRunner
         mock_force.review_calls.clear()
@@ -534,7 +534,7 @@ def test_skeptic_gating_matrix_dedicated_same_kind_effort_only_and_explicit_over
             changed_files=["app/calc.py"],
         )
         assert [c.review_mode for c in mock_force.review_calls] == [
-            ReviewMode.FULL,
+            ReviewMode.DISCOVERY,
             ReviewMode.SKEPTIC_VERIFY,
         ]
         assert res_all.findings[0].disposition == FindingDisposition.REFUTED_BY_VERIFIER
@@ -629,17 +629,13 @@ def test_always_on_deterministic_grounding_across_all_skeptic_modes(
         by_title = {item.title: item for item in res.findings}
 
         assert by_title["Valid grounded issue"].severity == FindingSeverity.MAJOR
-        assert by_title["Fabricated quote"].severity == FindingSeverity.MINOR
-        assert by_title["Fabricated quote"].original_severity == FindingSeverity.MAJOR
-        assert (
-            "Deterministic anchor grounding failed"
-            in by_title["Fabricated quote"].disposition_reason
-        )
+        # Verbatim CodeAnchor quote matching was retired by REFACTOR-010; existing file stays active
+        assert by_title["Fabricated quote"].severity == FindingSeverity.MAJOR
         assert by_title["Hallucinated file"].severity == FindingSeverity.MINOR
         assert "does not exist" in by_title["Hallucinated file"].disposition_reason
         assert by_title["Drifted line number"].severity == FindingSeverity.MAJOR
         assert "exceeds app/calc.py" in by_title["Drifted line number"].disposition_reason
-        assert "deterministic anchor grounding" in res.summary
+        assert "deterministic grounding" in res.summary
     finally:
         sandbox.cleanup_worktree(wt_path)
 
@@ -1194,9 +1190,11 @@ def test_skeptic_incomplete_status_duplicate_verdicts_and_single_pinned_anchor_r
         base_sha=base_sha,
         prev_head_sha=base_sha,
         diff_text=diff_text,
+        allow_worktree_head=False,
     )
     assert grounded[0].severity == FindingSeverity.MAJOR
-    assert read_calls.count((base_sha, "src/app.py")) == 1
+    # Head-side file-existence grounding reads `head_sha` once (no verbatim prev-quote matching)
+    assert read_calls.count((head_sha, "src/app.py")) == 1
 
     # Restore unmodified sandbox for orchestrator checks
     sandbox = GitWorktreeSandbox(repo, protected_paths=[])

@@ -28,17 +28,14 @@ from forgecruise.models import (
     AllowedPathsMode,
     BaseSyncStrategy,
     BoundaryApprovalGrant,
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     ControlIntentStatus,
     FindingSeverity,
-    LedgerResolutionVerdict,
     Lesson,
     MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
-    ReviewMode,
     ReviewRequest,
     ReviewResult,
     RunPhase,
@@ -1221,27 +1218,6 @@ def test_promotion_autofix_timeout_continuation_and_second_gate2_under_grant(
             if request.spec.id == "FEAT-001":
                 return ReviewResult(summary="member clean")
             self.promo_review_rounds.append(request.round_num)
-            if request.review_mode == ReviewMode.LEDGER_AUDIT:
-                return ReviewResult(
-                    summary="ledger resolved",
-                    ledger_resolutions=[
-                        LedgerResolutionVerdict(
-                            finding_id=item.id,
-                            status="resolved",
-                            rationale="Greeting updated to PromoFixed.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/service.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote='    return f"PromoFixed, {name}!"',
-                                )
-                            ],
-                        )
-                        for item in request.prior_findings
-                    ],
-                )
             if request.round_num == 0:
                 from forgecruise.models import ReviewFinding
 
@@ -1262,7 +1238,10 @@ def test_promotion_autofix_timeout_continuation_and_second_gate2_under_grant(
                         )
                     ],
                 )
-            return ReviewResult(summary="promotion clean")
+            return ReviewResult(
+                summary="promotion clean",
+                resolved_finding_ids=[item.id for item in request.prior_findings],
+            )
 
     with RuntimeStore(runtime_db_path(temp_repo)) as store:
         runner = _PromoTimeoutAndSecondGateRunner()

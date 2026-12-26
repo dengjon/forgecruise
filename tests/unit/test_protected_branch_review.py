@@ -1271,58 +1271,29 @@ def test_archived_collision_and_multi_active_ambiguity_rejected_while_protected_
 
 
 def test_metadata_promotion_verification_and_spoofing_rejection(tmp_path: Path) -> None:
-    # Valid self-reported metadata match
-    router_ok = FakeSubprocessRouter(
-        repo_root=tmp_path,
-        pr_payload=_make_pr_payload(
-            number=76,
-            title="PROMOTE-009: Promote integration wave",
-            body=_promotion_body(
-                spec_id="PROMOTE-009", head_ref="feat/wave", base_ref="test/basic_func_v0.0.1"
-            ),
-            head_ref="feat/wave",
-            base_ref="test/basic_func_v0.0.1",
+    # PR-body CommonMark scraping is retired: untrusted PR-body promotion claims NEVER trigger
+    # Promotion review without a trusted Spec contract or explicit `--promotion` CLI flag!
+    untrusted_bodies = [
+        _promotion_body(
+            spec_id="PROMOTE-009", head_ref="feat/wave", base_ref="test/basic_func_v0.0.1"
         ),
-    )
-    code, report = pbr.run_protected_branch_review(
-        pr_number=76,
-        seats=1,
-        dry_run=True,
-        cwd=tmp_path,
-        project_config=ProjectConfig(),
-        spec_store=None,
-        run_fn=router_ok,
-        which_fn=_fake_which({"git", "gh", "codex"}),
-        runner_factory=_clean_runner_factory(),
-    )
-    assert code == 0
-    assert "`metadata` (Spec `PROMOTE-009`)" in report
-    assert "`trusted_spec`" not in report
-
-    # Spoofed in fenced code block, blockquote, wrong branches, or missing marker -> all rejected!
-    spoof_bodies = [
-        # Fenced code block spoofing
         "## Summary (ELI5)\n```\n**Promotion:** `feat/wave` -> `test/basic_func_v0.0.1`\n```\n",
-        # Blockquote spoofing
         "## Summary (ELI5)\n> **Promotion:** `feat/wave` -> `test/basic_func_v0.0.1`\n",
-        # Mismatched branch pair
         _promotion_body(
             spec_id="PROMOTE-009", head_ref="feat/other", base_ref="test/basic_func_v0.0.1"
         ),
-        # Minimal body lacking promotion marker
         VALID_PR_BODY,
-        # Conflicting Spec ID in Summary
         _promotion_body(
             spec_id="PROMOTE-999", head_ref="feat/wave", base_ref="test/basic_func_v0.0.1"
         ),
     ]
-    for idx, bad_body in enumerate(spoof_bodies):
+    for idx, body in enumerate(untrusted_bodies):
         router_bad = FakeSubprocessRouter(
             repo_root=tmp_path,
             pr_payload=_make_pr_payload(
                 number=80 + idx,
-                title="PROMOTE-009: Spoofed",
-                body=bad_body,
+                title="PROMOTE-009: Untrusted body",
+                body=body,
                 head_ref="feat/wave",
                 base_ref="test/basic_func_v0.0.1",
             ),
@@ -1370,13 +1341,13 @@ def test_explicit_promotion_flag_and_protected_promotion_trigger(tmp_path: Path)
     assert "`explicit_cli`" in report
     assert "(Spec `" not in report
 
-    # 2. Combined protected_promotion trigger (Promotion targeting `main`)
+    # 2. Combined protected_promotion trigger (explicit `--promotion` targeting `main`)
     router_comb = FakeSubprocessRouter(
         repo_root=tmp_path,
         pr_payload=_make_pr_payload(
             number=91,
             title="PROMOTE-030: Promote to main",
-            body=_promotion_body(spec_id="PROMOTE-030", head_ref="feat/wave", base_ref="main"),
+            body=VALID_PR_BODY,
             head_ref="feat/wave",
             base_ref="main",
         ),
@@ -1385,6 +1356,7 @@ def test_explicit_promotion_flag_and_protected_promotion_trigger(tmp_path: Path)
         pr_number=91,
         seats=2,
         dry_run=True,
+        promotion=True,
         cwd=tmp_path,
         project_config=ProjectConfig(),
         run_fn=router_comb,

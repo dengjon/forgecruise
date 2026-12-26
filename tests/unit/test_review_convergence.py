@@ -11,7 +11,6 @@ from forgecruise.models import (
     CodingRequest,
     FindingDisposition,
     FindingSeverity,
-    LedgerResolutionVerdict,
     Lesson,
     LessonStatus,
     ReviewFinding,
