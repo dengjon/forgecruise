@@ -114,7 +114,6 @@ def test_build_review_and_coding_prompts_signals_and_test_integrity_off(tmp_path
         verification_control_files=["tests/conftest.py"],
         modified_or_deleted_test_files=["tests/test_service.py"],
         advisory_outside_allowed=["utils/extra.py", "github/workflows/ci.yml"],
-        dot_typo_roots=["github/"],
         diff_stats=DiffBudgetStats(
             files_changed=30,
             insertions=1100,
@@ -497,8 +496,11 @@ def test_round1_delta_attack_weakening_round0_test_with_skeptic_on_off_unicode_b
         assert len(seen_delta_req) == 1
         delta_bc = seen_delta_req[0].boundary_check
         assert delta_bc is not None
-        # Round-1 delta MUST flag the Round-0 test as modified_or_deleted_test_files!
+        # Round-1 delta MUST flag the Round-0 test as modified_or_deleted_test_files
+        # while preserving whole-candidate boundary evidence without shard/delta narrowing.
         assert "tests/test_round0_new.py" in delta_bc.modified_or_deleted_test_files
+        assert delta_bc.changed_files == cum_boundary.changed_files
+        assert delta_bc.added_test_files == cum_boundary.added_test_files
 
         active_paths = {
             f.file_path
@@ -615,7 +617,15 @@ def test_sharded_boundary_propagation_and_backward_compat_exports(temp_repo: Pat
     )
     assert res.passed
     assert len(shard_requests) == 1
-    # Pinned-ref inspection sends one unsharded FULL request with global boundary signals.
+    # Pinned-ref inspection sends one unsharded FULL request with global boundary signals,
+    # and obsolete shard/delta boundary projection helpers are removed.
+    import forgecruise.review as review_mod
+    import forgecruise.workspace as workspace_mod
+
+    assert not hasattr(review_mod, "_scope_boundary_check_for_shard")
+    assert not hasattr(review_mod, "_build_delta_boundary_check")
+    assert not hasattr(workspace_mod, "detect_dot_typo_roots")
+
     req = shard_requests[0]
     assert req.review_mode == ReviewMode.FULL
     assert req.boundary_check is not None
