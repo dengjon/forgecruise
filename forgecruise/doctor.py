@@ -185,36 +185,6 @@ def _validate_orca_stage_model_effort(cfg: ProjectConfig) -> str | None:
     )
 
 
-def _is_headless_council_runner_ready(
-    kind: RunnerKind,
-    *,
-    agy_bin: str | None,
-    codex_bin: str | None,
-    codex_caps: RunnerCapabilities,
-    agy_caps: RunnerCapabilities,
-) -> tuple[bool, str | None]:
-    """Return `(ready_for_readonly_review, error_detail)` aligned with `_runner_binary_ok`."""
-    if kind == RunnerKind.CODEX:
-        if codex_bin is None:
-            return False, redact_text(codex_caps.error or "Codex binary not found in PATH")
-        if codex_caps.binary is not None:
-            ready = bool(codex_caps.supports_readonly_review and codex_caps.review_flags)
-            return ready, None if ready else redact_text(
-                codex_caps.error or "Codex read-only review is unavailable"
-            )
-        return True, None
-    if kind == RunnerKind.ANTIGRAVITY:
-        if agy_bin is None:
-            return False, redact_text(agy_caps.error or "Antigravity binary not found in PATH")
-        if agy_caps.binary is not None:
-            ready = bool(agy_caps.supports_readonly_review and agy_caps.review_flags)
-            return ready, None if ready else redact_text(
-                agy_caps.error or "Antigravity read-only review is unavailable"
-            )
-        return True, None
-    return False, f"Unsupported Council runner {kind.value!r}"
-
-
 def _evaluate_council_readiness(
     cfg: ProjectConfig | None,
     *,
@@ -226,176 +196,65 @@ def _evaluate_council_readiness(
     """Evaluate local Council readiness using probed read-only capabilities (zero network)."""
     if cfg is None:
         return True, None
-
     policy = cfg.review_policy.council
-    converge_review_kind, _model, _effort, _source = resolve_stage_runner_config(
-        cfg, "review", execution_stage="converge"
-    )
-    codex_ready, codex_err = _is_headless_council_runner_ready(
-        RunnerKind.CODEX,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
-        codex_caps=codex_caps,
-        agy_caps=agy_caps,
-    )
-    agy_ready, agy_err = _is_headless_council_runner_ready(
-        RunnerKind.ANTIGRAVITY,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
-        codex_caps=codex_caps,
-        agy_caps=agy_caps,
-    )
-    ready_by_kind: dict[str, bool] = {
-        RunnerKind.CODEX.value: codex_ready,
-        RunnerKind.ANTIGRAVITY.value: agy_ready,
-    }
-    err_by_kind: dict[str, str | None] = {
-        RunnerKind.CODEX.value: codex_err,
-        RunnerKind.ANTIGRAVITY.value: agy_err,
-    }
-    ready_headless = [kind for kind, is_ok in ready_by_kind.items() if is_ok]
+    converge_kind, *_ = resolve_stage_runner_config(cfg, "review", execution_stage="converge")
 
-    inapplicable = (
+    ready_by_kind: dict[str, bool] = {}
+    err_by_kind: dict[str, str | None] = {}
+    for kind_val, binary, caps, label in (
+        (RunnerKind.CODEX.value, codex_bin, codex_caps, "Codex"),
+        (RunnerKind.ANTIGRAVITY.value, agy_bin, agy_caps, "Antigravity"),
+    ):
+        if binary is None:
+            ready_by_kind[kind_val] = False
+            err_by_kind[kind_val] = redact_text(caps.error or f"{label} binary not found in PATH")
+        elif caps.binary is not None:
+            ok = bool(caps.supports_readonly_review and caps.review_flags)
+            ready_by_kind[kind_val] = ok
+            err_by_kind[kind_val] = (
+                None if ok else redact_text(caps.error or f"{label} read-only review unavailable")
+            )
+        else:
+            ready_by_kind[kind_val], err_by_kind[kind_val] = True, None
+    ready_headless = [k for k, is_ok in ready_by_kind.items() if is_ok]
+
+    def _result(
+        ok: bool,
+        status: str,
+        *,
+        applicable: bool = True,
+        degraded: bool = False,
+        members: list[dict[str, Any]] | None = None,
+        warning: str | None = None,
+        error: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        return ok, {
+            "applicable": applicable,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": status,
+            "ready": ok,
+            "degraded": degraded,
+            "ready_headless_runners": ready_headless,
+            "members": members or [],
+            "warning": warning,
+            "error": error,
+        }
+
+    if (
         policy.mode == "off"
         or (not policy.on_protected_branches and not policy.on_promotion)
-        or (
-            policy.mode == "auto" and not policy.members and converge_review_kind == RunnerKind.MOCK
-        )
-    )
-    if inapplicable:
-        return True, {
-            "applicable": False,
-            "mode": policy.mode,
-            "seats": policy.seats,
-            "unavailable_seat_policy": policy.unavailable_seat_policy,
-            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-            "status": "inapplicable",
-            "ready": True,
-            "degraded": False,
-            "ready_headless_runners": ready_headless,
-            "members": [],
-            "warning": None,
-            "error": None,
-        }
+        or (policy.mode == "auto" and not policy.members and converge_kind == RunnerKind.MOCK)
+    ):
+        return _result(True, "inapplicable", applicable=False)
 
-    def _peer_kind(kind_val: str) -> str:
-        return (
-            RunnerKind.ANTIGRAVITY.value
-            if kind_val == RunnerKind.CODEX.value
-            else RunnerKind.CODEX.value
-        )
-
-    if policy.members:
-        configured_kinds = {m.runner.value for m in policy.members}
-        member_reports: list[dict[str, Any]] = []
-        missing_kinds: list[str] = []
-        for member in policy.members:
-            kind_val = member.runner.value
-            m_ready = ready_by_kind.get(kind_val, False)
-            member_reports.append(
-                {
-                    "runner": kind_val,
-                    "model": member.model,
-                    "effort": member.effort.value if member.effort else None,
-                    "ready": m_ready,
-                    "error": None if m_ready else err_by_kind.get(kind_val),
-                }
-            )
-            if not m_ready and kind_val not in missing_kinds:
-                missing_kinds.append(kind_val)
-
-        if not missing_kinds:
-            return True, {
-                "applicable": True,
-                "mode": policy.mode,
-                "seats": policy.seats,
-                "unavailable_seat_policy": policy.unavailable_seat_policy,
-                "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-                "status": "ready",
-                "ready": True,
-                "degraded": False,
-                "ready_headless_runners": ready_headless,
-                "members": member_reports,
-                "warning": None,
-                "error": None,
-            }
-
-        rescue_peers: list[str] = []
-        all_rescuable = policy.unavailable_seat_policy == "peer_runner"
-        if all_rescuable:
-            for missing in missing_kinds:
-                peer = _peer_kind(missing)
-                if peer in configured_kinds or converge_review_kind.value == peer:
-                    peer_eligible = ready_by_kind.get(peer, False)
-                else:
-                    peer_eligible = policy.auto_detect_peer_runner and ready_by_kind.get(
-                        peer, False
-                    )
-                if peer_eligible:
-                    if peer not in rescue_peers:
-                        rescue_peers.append(peer)
-                else:
-                    all_rescuable = False
-                    break
-
-        if all_rescuable and rescue_peers:
-            warning = (
-                f"Configured Council runner(s) unavailable ({', '.join(missing_kinds)}); "
-                f"unavailable_seat_policy=peer_runner can fill seats via "
-                f"{', '.join(rescue_peers)} (degraded homogeneity)."
-            )
-            return True, {
-                "applicable": True,
-                "mode": policy.mode,
-                "seats": policy.seats,
-                "unavailable_seat_policy": policy.unavailable_seat_policy,
-                "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-                "status": "degraded",
-                "ready": True,
-                "degraded": True,
-                "ready_headless_runners": ready_headless,
-                "members": member_reports,
-                "warning": warning,
-                "error": None,
-            }
-
-        error_msg = (
-            f"Council runner(s) unavailable ({', '.join(missing_kinds)}) under "
-            f"unavailable_seat_policy={policy.unavailable_seat_policy!r}"
-            + (
-                " with no eligible ready headless peer."
-                if policy.unavailable_seat_policy == "peer_runner"
-                else "."
-            )
-        )
-        return False, {
-            "applicable": True,
-            "mode": policy.mode,
-            "seats": policy.seats,
-            "unavailable_seat_policy": policy.unavailable_seat_policy,
-            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-            "status": "unavailable",
-            "ready": False,
-            "degraded": False,
-            "ready_headless_runners": ready_headless,
-            "members": member_reports,
-            "warning": None,
-            "error": error_msg,
-        }
-
-    # Empty `policy.members`: Council uses the effective converge review runner (+ optional peer).
-    if converge_review_kind == RunnerKind.MOCK:
-        return True, {
-            "applicable": True,
-            "mode": policy.mode,
-            "seats": policy.seats,
-            "unavailable_seat_policy": policy.unavailable_seat_policy,
-            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-            "status": "ready",
-            "ready": True,
-            "degraded": False,
-            "ready_headless_runners": ready_headless,
-            "members": [
+    if not policy.members and converge_kind == RunnerKind.MOCK:
+        return _result(
+            True,
+            "ready",
+            members=[
                 {
                     "runner": RunnerKind.MOCK.value,
                     "model": None,
@@ -404,78 +263,58 @@ def _evaluate_council_readiness(
                     "error": None,
                 }
             ],
-            "warning": None,
-            "error": None,
-        }
-
-    primary_val = converge_review_kind.value
-    primary_ready = ready_by_kind.get(primary_val, False)
-    primary_entry = {
-        "runner": primary_val,
-        "model": None,
-        "effort": None,
-        "ready": primary_ready,
-        "error": None if primary_ready else err_by_kind.get(primary_val),
-    }
-    if primary_ready:
-        return True, {
-            "applicable": True,
-            "mode": policy.mode,
-            "seats": policy.seats,
-            "unavailable_seat_policy": policy.unavailable_seat_policy,
-            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-            "status": "ready",
-            "ready": True,
-            "degraded": False,
-            "ready_headless_runners": ready_headless,
-            "members": [primary_entry],
-            "warning": None,
-            "error": None,
-        }
-
-    peer_val = _peer_kind(primary_val)
-    if (
-        policy.unavailable_seat_policy == "peer_runner"
-        and policy.auto_detect_peer_runner
-        and ready_by_kind.get(peer_val, False)
-    ):
-        warning = (
-            f"Primary Council review runner ({primary_val}) unavailable; "
-            f"unavailable_seat_policy=peer_runner can fill seats via {peer_val}."
         )
-        return True, {
-            "applicable": True,
-            "mode": policy.mode,
-            "seats": policy.seats,
-            "unavailable_seat_policy": policy.unavailable_seat_policy,
-            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-            "status": "degraded",
-            "ready": True,
-            "degraded": True,
-            "ready_headless_runners": ready_headless,
-            "members": [primary_entry],
-            "warning": warning,
-            "error": None,
-        }
 
-    error_msg = (
-        f"Primary Council review runner ({primary_val}) unavailable under "
-        f"unavailable_seat_policy={policy.unavailable_seat_policy!r}."
+    specs = (
+        [(m.runner.value, m.model, m.effort.value if m.effort else None) for m in policy.members]
+        if policy.members
+        else [(converge_kind.value, None, None)]
     )
-    return False, {
-        "applicable": True,
-        "mode": policy.mode,
-        "seats": policy.seats,
-        "unavailable_seat_policy": policy.unavailable_seat_policy,
-        "auto_detect_peer_runner": policy.auto_detect_peer_runner,
-        "status": "unavailable",
-        "ready": False,
-        "degraded": False,
-        "ready_headless_runners": ready_headless,
-        "members": [primary_entry],
-        "warning": None,
-        "error": error_msg,
-    }
+    members = [
+        {
+            "runner": r,
+            "model": m,
+            "effort": e,
+            "ready": ready_by_kind.get(r, False),
+            "error": None if ready_by_kind.get(r, False) else err_by_kind.get(r),
+        }
+        for r, m, e in specs
+    ]
+    missing = list(dict.fromkeys(r for r, _, _ in specs if not ready_by_kind.get(r, False)))
+    if not missing:
+        return _result(True, "ready", members=members)
+
+    configured = {r for r, _, _ in specs} | ({converge_kind.value} if policy.members else set())
+    if policy.unavailable_seat_policy == "peer_runner":
+        peers = [
+            RunnerKind.ANTIGRAVITY.value if m == RunnerKind.CODEX.value else RunnerKind.CODEX.value
+            for m in missing
+        ]
+        if all(
+            ready_by_kind.get(p, False) and (p in configured or policy.auto_detect_peer_runner)
+            for p in peers
+        ):
+            return _result(
+                True,
+                "degraded",
+                degraded=True,
+                members=members,
+                warning=(
+                    f"Council runner(s) unavailable ({', '.join(missing)}); "
+                    f"unavailable_seat_policy=peer_runner can fill seats via "
+                    f"{', '.join(dict.fromkeys(peers))}."
+                ),
+            )
+
+    return _result(
+        False,
+        "unavailable",
+        members=members,
+        error=(
+            f"Council runner(s) unavailable ({', '.join(missing)}) under "
+            f"unavailable_seat_policy={policy.unavailable_seat_policy!r}."
+        ),
+    )
 
 
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:

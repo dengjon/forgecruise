@@ -42,12 +42,6 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.projections import redact_text
-from forgecruise.review_context import (
-    _parse_diff_git_header,
-    _strip_ab_prefix,
-    _strip_diff_header_timestamp,
-    _unquote_diff_path,
-)
 from forgecruise.runners._protocol import (
     RunnerExecutionError,
     TransientRunnerError,
@@ -195,6 +189,123 @@ def _evaluate_binding_independence(
     if all(rel == "heterogeneous_runner" for rel in relations):
         return True, "heterogeneous_runner"
     return True, "heterogeneous_model"
+
+
+_GIT_SIMPLE_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
+
+
+def _unescape_git_c_quoted(inner: str) -> str:
+    raw = bytearray()
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if (
+                i + 3 < n
+                and "0" <= nxt <= "3"
+                and "0" <= inner[i + 2] <= "7"
+                and "0" <= inner[i + 3] <= "7"
+            ):
+                raw.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            if nxt in _GIT_SIMPLE_ESCAPES:
+                raw.append(_GIT_SIMPLE_ESCAPES[nxt])
+            else:
+                raw.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        raw.extend(ch.encode("utf-8"))
+        i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def _consume_quoted_token(text: str, start: int) -> tuple[str, int] | None:
+    if start >= len(text) or text[start] != '"':
+        return None
+    i, n = start + 1, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if text[i] == '"':
+            return _unescape_git_c_quoted(text[start + 1 : i]), i + 1
+        i += 1
+    return None
+
+
+def _unquote_diff_path(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        return _unescape_git_c_quoted(cleaned[1:-1])
+    return cleaned
+
+
+def _strip_ab_prefix(raw: str, prefix: str) -> str:
+    unquoted = _unquote_diff_path(raw)
+    return unquoted[len(prefix) :] if unquoted.startswith(prefix) else unquoted
+
+
+def _strip_diff_header_timestamp(candidate: str) -> str:
+    if candidate.startswith('"'):
+        parsed = _consume_quoted_token(candidate, 0)
+        if parsed is not None:
+            return f'"{candidate[1 : parsed[1] - 1]}"'
+    return candidate.split("\t", 1)[0] if "\t" in candidate else candidate
+
+
+def _parse_diff_git_header(line: str) -> tuple[str | None, str | None]:
+    rest = line[len("diff --git ") :]
+    if not rest:
+        return None, None
+    if rest.startswith('"'):
+        parsed_first = _consume_quoted_token(rest, 0)
+        if parsed_first is None:
+            return None, None
+        raw_a, pos = parsed_first
+        a_path = raw_a[2:] if raw_a.startswith("a/") else raw_a
+        if pos >= len(rest) or rest[pos] != " ":
+            return a_path, None
+        second_str = rest[pos + 1 :]
+        if second_str.startswith('"'):
+            parsed_second = _consume_quoted_token(second_str, 0)
+            if parsed_second is None:
+                return a_path, None
+            raw_b = parsed_second[0]
+        else:
+            raw_b = second_str
+        return a_path, raw_b[2:] if raw_b.startswith("b/") else raw_b
+    if rest.startswith("a/") and rest.endswith('"'):
+        idx = rest.rfind(' "b/')
+        if idx != -1:
+            parsed_second = _consume_quoted_token(rest, idx + 1)
+            if parsed_second is not None:
+                raw_b = parsed_second[0]
+                return rest[2:idx], raw_b[2:] if raw_b.startswith("b/") else raw_b
+    if rest.startswith("a/"):
+        splits: list[int] = []
+        pos = rest.find(" b/", 2)
+        while pos != -1:
+            splits.append(pos)
+            pos = rest.find(" b/", pos + 1)
+        if splits:
+            for sp in splits:
+                if rest[2:sp] == rest[sp + 3 :]:
+                    return rest[2:sp], rest[sp + 3 :]
+            sp = splits[-1]
+            return rest[2:sp], rest[sp + 3 :]
+    return None, None
 
 
 def _normalize_rel_path(path: str | None) -> str | None:
