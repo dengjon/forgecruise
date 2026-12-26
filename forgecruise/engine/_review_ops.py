@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,11 @@ from forgecruise.council import (
     format_engine_council_comment,
     format_judge_summary_markdown,
 )
-from forgecruise.engine._helpers import _excerpt
+from forgecruise.engine._helpers import (
+    _excerpt,
+    classify_review_failure_outcome,
+    elapsed_ms_since,
+)
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
@@ -42,6 +47,7 @@ from forgecruise.models import (
     SkepticExecutionSummary,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
 )
 from forgecruise.ports import AgentRunner
@@ -54,6 +60,7 @@ from forgecruise.review import (
     merge_and_dedupe_shard_findings,
     normalize_finding_fingerprint,
 )
+from forgecruise.runners._protocol import RunnerTimeoutError
 from forgecruise.store import FinalAuditClaimOutcome
 from forgecruise.workspace import resolve_subprocess_stop_event
 
@@ -1154,7 +1161,9 @@ def execute_review_step(
         StepStatus.RUNNING,
         f"Dispatching Independent Reviewer (round {round_num})",
         finished=False,
+        duration_measured=False,
     )
+    rev_started_mono = time.monotonic()
     pr_head_synced = current_pr is not None and (
         not current_pr.head_sha or current_pr.head_sha == head_sha
     )
@@ -1190,6 +1199,9 @@ def execute_review_step(
             on_council_completed=council_results.append,
         )
     except Exception as exc:
+        rev_elapsed_ms = elapsed_ms_since(rev_started_mono)
+        if isinstance(exc, RunnerTimeoutError):
+            rev_elapsed_ms = max(exc.elapsed_ms, rev_elapsed_ms)
         safe_err = redact_text(str(exc)) or type(exc).__name__
         if (
             isinstance(exc, CouncilIncompleteError)
@@ -1209,7 +1221,15 @@ def execute_review_step(
                 spec_id=spec.id,
                 run_id=run.id,
             )
-        runtime.finish_step(rev_step, StepStatus.FAILED, f"Independent review failed: {safe_err}")
+        runtime.finish_step(
+            rev_step,
+            StepStatus.FAILED,
+            f"Independent review failed: {safe_err}",
+            duration_ms=rev_elapsed_ms,
+            output_excerpt=_excerpt(safe_err),
+            outcome_code=classify_review_failure_outcome(exc, stop_event).value,
+            duration_measured=True,
+        )
         paused = runtime.pause_cb(
             spec,
             run,
@@ -1275,9 +1295,15 @@ def execute_review_step(
                 rev_step,
                 StepStatus.FAILED,
                 diag,
-                duration_ms=combined_duration_ms,
+                duration_ms=(
+                    combined_duration_ms
+                    if combined_duration_ms > 0
+                    else elapsed_ms_since(rev_started_mono)
+                ),
                 output_excerpt=_excerpt(combined_output_log or diag),
                 lessons_injected=[],
+                outcome_code=StepOutcomeCode.REVIEW_INCOMPLETE.value,
+                duration_measured=True,
             )
             run = runtime.store.update_run(
                 run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
@@ -1301,6 +1327,7 @@ def execute_review_step(
                     "revision": claim.revision,
                 },
             )
+            audit_started_mono = time.monotonic()
             try:
                 audit_res = run_convergent_review(
                     runtime,
@@ -1323,6 +1350,9 @@ def execute_review_step(
                     stop_event=stop_event,
                 )
             except Exception as exc:
+                audit_elapsed_ms = elapsed_ms_since(audit_started_mono)
+                if isinstance(exc, RunnerTimeoutError):
+                    audit_elapsed_ms = max(exc.elapsed_ms, audit_elapsed_ms)
                 runtime.store.complete_final_audit(
                     run.id,
                     status=FinalAuditStatus.INCOMPLETE,
@@ -1335,16 +1365,19 @@ def execute_review_step(
                 persist_annotated_findings(
                     runtime, run.id, round_num, combined_findings, stage=stage
                 )
+                total_review_ms = combined_duration_ms + audit_elapsed_ms
                 runtime.finish_step(
                     rev_step,
                     StepStatus.FAILED,
                     diag,
-                    duration_ms=combined_duration_ms,
+                    duration_ms=total_review_ms,
                     output_excerpt=_excerpt(str(exc)),
                     lessons_injected=[],
+                    outcome_code=classify_review_failure_outcome(exc, stop_event).value,
+                    duration_measured=True,
                 )
                 run = runtime.store.update_run(
-                    run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
+                    run.model_copy(update={"review_ms": run.review_ms + total_review_ms})
                 )
                 paused = runtime.pause_cb(
                     spec, run, diag, handoff_stage=handoff_stage, error_excerpt=str(exc)
@@ -1480,13 +1513,28 @@ def execute_review_step(
             spec_id=spec.id,
             run_id=run.id,
         )
+    if review_passed:
+        rev_outcome = StepOutcomeCode.PASSED
+    elif not is_complete:
+        rev_outcome = (
+            StepOutcomeCode.REVIEW_RUNNER_ERROR
+            if combined_completion_status == ReviewCompletionStatus.FAILED
+            else StepOutcomeCode.REVIEW_INCOMPLETE
+        )
+    else:
+        rev_outcome = StepOutcomeCode.REVIEW_BLOCKED
+    step_duration_ms = (
+        combined_duration_ms if combined_duration_ms > 0 else elapsed_ms_since(rev_started_mono)
+    )
     runtime.finish_step(
         rev_step,
         StepStatus.PASSED if review_passed else StepStatus.FAILED,
         combined_summary,
-        duration_ms=combined_duration_ms,
+        duration_ms=step_duration_ms,
         output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
+        outcome_code=rev_outcome.value,
+        duration_measured=True,
     )
     run_updates: dict[str, Any] = {"review_ms": run.review_ms + combined_duration_ms}
     if is_complete and boundary_check is not None:

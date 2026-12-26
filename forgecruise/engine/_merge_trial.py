@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from forgecruise.engine._helpers import (
     _excerpt,
     _format_local_verify_failure,
     call_with_optional_stop_event,
+    elapsed_ms_since,
+    is_interrupted_exception,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime, MergeTrial
@@ -24,11 +29,14 @@ from forgecruise.models import (
     PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
+    RunPhase,
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
+    utc_now_iso,
 )
 from forgecruise.projections import redact_text
 from forgecruise.workspace import (
@@ -288,7 +296,9 @@ def run_trial_merge_verify(
             f"({cur_target_sha[:8]}): {verify_cmd}"
         ),
         finished=False,
+        duration_measured=False,
     )
+    trial_t0 = time.monotonic()
     try:
         if trial is not None:
             res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
@@ -309,14 +319,16 @@ def run_trial_merge_verify(
             exit_code=1,
             stdout="",
             stderr=redact_text(str(exc)),
-            duration_ms=0,
+            duration_ms=elapsed_ms_since(trial_t0),
         )
+    step_duration_ms = res.duration_ms if res.duration_ms > 0 else elapsed_ms_since(trial_t0)
     transient = extract_transient_verify_failure(res)
     if res.succeeded:
         fail_log = ""
         summary = (
             f"Trial-merge verification passed against {spec.target_branch!r} ({cur_target_sha[:8]})"
         )
+        trial_outcome = StepOutcomeCode.PASSED
     elif transient is not None:
         transient_tag = (
             f"transient verification infra failure "
@@ -328,18 +340,23 @@ def run_trial_merge_verify(
             f"Trial-merge verification failed against {spec.target_branch!r} "
             f"({cur_target_sha[:8]}) due to {transient_tag} (exit={res.exit_code})"
         )
+        trial_outcome = StepOutcomeCode.VERIFY_TRANSIENT_INFRA
     else:
         fail_log = _format_local_verify_failure(res)
         summary = (
             f"Trial-merge verification failed against {spec.target_branch!r} "
             f"({cur_target_sha[:8]}, exit={res.exit_code})"
         )
+        trial_outcome = StepOutcomeCode.VERIFY_FAILED
     runtime.finish_step(
         step,
         StepStatus.PASSED if res.succeeded else StepStatus.FAILED,
         summary,
-        duration_ms=res.duration_ms,
+        duration_ms=step_duration_ms,
         output_excerpt=_excerpt(fail_log if not res.succeeded else res.combined_output),
+        outcome_code=trial_outcome.value,
+        local_exit_code=res.exit_code,
+        duration_measured=True,
     )
     run = runtime.store.update_run(
         run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
@@ -595,3 +612,137 @@ def format_trial_merge_pause_reason(
             f"{verify_cmd}); Auto-Fix skipped."
         )
     return f"Trial-merge verification failed against updated {target_branch!r} ({verify_cmd})."
+
+
+def execute_merge_step_in_lock(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    step_round: int,
+    cur_target_sha: str,
+    strategy: MergeStrategy,
+    cleanup_worktrees: Any,
+    stop_event: threading.Event | None = None,
+) -> tuple[RunRecord | None, str, str | None, bool]:
+    """Execute host PR merge + optional origin push while recording measured `StepKind.MERGE`."""
+    merge_step = runtime.record_step(
+        run.id,
+        step_round,
+        StepKind.MERGE,
+        StepStatus.RUNNING,
+        f"Merging ({strategy.value}) PR #{pr_number} into {spec.target_branch}",
+        finished=False,
+        duration_measured=False,
+    )
+    merge_t0 = time.monotonic()
+
+    def _end_merge(
+        status: StepStatus,
+        msg: str,
+        code: StepOutcomeCode,
+        *,
+        excerpt: str = "",
+    ) -> None:
+        runtime.finish_step(
+            merge_step,
+            status,
+            msg,
+            duration_ms=elapsed_ms_since(merge_t0),
+            output_excerpt=_excerpt(excerpt) if excerpt else None,
+            outcome_code=code.value,
+            duration_measured=True,
+        )
+
+    cleanup_worktrees()
+    merge_sha: str | None = None
+    merge_err: str | None = None
+    try:
+        merge = runtime.host.merge_pull_request
+        options: dict[str, Any] = {}
+        params = inspect.signature(merge).parameters
+        if "expected_head_sha" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            options["expected_head_sha"] = run.head_sha
+        if spec.is_promotion:
+            options["delete_source_branch"] = False
+        if "expected_target_sha" in params:
+            options["expected_target_sha"] = cur_target_sha
+        if stop_event is not None and stop_event.is_set():
+            _end_merge(StepStatus.FAILED, "Landing cancelled", StepOutcomeCode.MERGE_CANCELLED)
+            return None, "", "Landing cancelled", True
+        merge_sha = merge(
+            pr_number=pr_number,
+            target_branch=spec.target_branch,
+            commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
+            merge_strategy=strategy,
+            **options,
+        )
+    except Exception as exc:
+        rechecked_pr = runtime.safe_get_pull_request(
+            branch_name=run.branch_name,
+            pr_number=pr_number,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
+        if (
+            rechecked_pr is not None
+            and rechecked_pr.state == PullRequestState.MERGED
+            and not validate_pr_branch_identity(spec, run.branch_name, rechecked_pr)
+            and (not rechecked_pr.head_sha or rechecked_pr.head_sha == run.head_sha)
+            and (rechecked_pr.merge_sha or not isinstance(runtime.host, LocalGitAdapter))
+        ):
+            merge_sha = (rechecked_pr.merge_sha or "").strip() or "merged"
+            if not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin():
+                with contextlib.suppress(Exception):
+                    runtime.fetch_target_origin()
+        else:
+            code = (
+                StepOutcomeCode.MERGE_CANCELLED
+                if is_interrupted_exception(exc, stop_event)
+                else StepOutcomeCode.MERGE_ERROR
+            )
+            _end_merge(StepStatus.FAILED, f"Merge failed: {exc}", code, excerpt=str(exc))
+            merge_err = f"Failed to {strategy.value}-merge PR #{pr_number}: {exc}"
+
+    if merge_err is not None:
+        return None, "", merge_err, False
+
+    assert merge_sha is not None
+    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+        try:
+            runtime.push_target_branch_to_origin(runtime.repo_root, spec.target_branch, force=False)
+        except WorkspaceError as exc:
+            merge_err = (
+                f"Merged PR #{pr_number} locally into {spec.target_branch!r}, "
+                f"but failed to push {spec.target_branch!r} to origin: {exc}"
+            )
+            _end_merge(StepStatus.FAILED, merge_err, StepOutcomeCode.MERGE_ERROR, excerpt=merge_err)
+            return None, "", merge_err, False
+
+    merged_summary = f"Merged PR #{pr_number} into {spec.target_branch} ({merge_sha[:8]})"
+    now_ts = utc_now_iso()
+    _end_merge(StepStatus.PASSED, merged_summary, StepOutcomeCode.PASSED)
+    merged_run = runtime.store.update_run(
+        run.model_copy(
+            update={
+                "phase": RunPhase.MERGED,
+                "pr_approved": True,
+                "merge_sha": merge_sha,
+                "needs_human_gate": None,
+                "status_reason": f"Merged into {spec.target_branch} ({merge_sha[:8]}).",
+                "suggested_cli": None,
+                "finished_at": now_ts,
+            }
+        )
+    )
+    runtime.store.append_event(
+        "run.merged",
+        f"Merged {spec.id} into {spec.target_branch} ({merge_sha[:8]}).",
+        spec_id=spec.id,
+        run_id=run.id,
+        payload={"merge_sha": merge_sha, "pr_number": pr_number},
+    )
+    return merged_run, merged_summary, None, False
