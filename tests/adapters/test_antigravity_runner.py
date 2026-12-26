@@ -987,3 +987,527 @@ def test_ledger_audit_prompt_and_schema_stay_aligned(tmp_path: Path) -> None:
     assert "resolutions" in schema["properties"]
     assert '"resolutions":' in prompt
     assert '"resolved_finding_ids":' not in prompt
+
+
+def _run_152_ndjson_stdout(result_envelope: dict[str, Any]) -> str:
+    """Build synthetic NDJSON matching live run-152 with init and tool stream sentinels."""
+    events = [
+        {
+            "event": "init",
+            "conversation_id": "conv-run-152-sentinel",
+            "init": {"cwd": "/workspace/run-152-init-sentinel", "tools": ["view_file", "edit"]},
+        },
+        {
+            "event": "tool_use",
+            "conversation_id": "conv-run-152-sentinel",
+            "tool": {
+                "name": "run_command",
+                "payload": "tool-payload-sentinel-secret-details",
+            },
+        },
+        {"event": "result", "result": result_envelope},
+    ]
+    return "\n".join(json.dumps(ev) for ev in events) + "\n"
+
+
+def test_antigravity_fix_019_run_152_exit0_success_print_timeout_injected_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce run-152: exit-0 SUCCESS + print_timeout raises RunnerTimeoutError."""
+    from forgecruise.workspace import BoundedSubprocessResult
+
+    spec = _sample_spec()
+    req = CodingRequest(
+        run_id="run-152",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        timeout_sec=1800,
+    )
+    envelope = {
+        "conversation_id": "conv-run-152-sentinel",
+        "status": "SUCCESS",
+        "response": "",
+        "finished_reason": "print_timeout",
+    }
+    raw_stdout = _run_152_ndjson_stdout(envelope)
+    sentinels = (
+        "conv-run-152-sentinel",
+        "run-152-init-sentinel",
+        "tool-payload-sentinel-secret-details",
+        '"event": "init"',
+        '"event":"init"',
+    )
+
+    # 1. Injected runner_fn path: supervisor grace (+30s) only on subprocess, controlled elapsed_ms
+    seen_timeouts: list[int] = []
+    monotonic_ticks = iter([100.0, 101.25])
+    monkeypatch.setattr(
+        "forgecruise.runners.antigravity.time.monotonic", lambda: next(monotonic_ticks)
+    )
+
+    def fake_injected(
+        argv: list[str], *, timeout: int, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, stdout=raw_stdout, stderr="")
+
+    runner_inj = AntigravityRunner(agy_bin="agy", coding_timeout_sec=600, runner_fn=fake_injected)
+    with pytest.raises(RunnerTimeoutError) as exc_inj:
+        runner_inj.run_coding(req, [])
+
+    assert type(exc_inj.value) is RunnerTimeoutError
+    assert seen_timeouts == [1830]
+    assert exc_inj.value.timeout_sec == 1800
+    assert exc_inj.value.elapsed_ms == 1250
+    assert "agy print_timeout" in str(exc_inj.value)
+    assert exc_inj.value.partial_output == "agy print_timeout without response"
+    for sentinel in sentinels:
+        assert sentinel not in str(exc_inj.value)
+        assert sentinel not in exc_inj.value.partial_output
+
+    # 2. Bounded subprocess executor path: supervisor grace (+30s) and exact duration_ms
+    bounded_timeouts: list[int] = []
+
+    def fake_bounded(
+        argv: list[str],
+        *,
+        timeout_sec: int,
+        **_kwargs: Any,
+    ) -> BoundedSubprocessResult:
+        bounded_timeouts.append(timeout_sec)
+        return BoundedSubprocessResult(
+            returncode=0,
+            stdout=raw_stdout,
+            stderr="",
+            duration_ms=1_805_287,
+        )
+
+    monkeypatch.setattr("forgecruise.runners.antigravity.run_subprocess_bounded", fake_bounded)
+    runner_bounded = AntigravityRunner(agy_bin="agy", coding_timeout_sec=600)
+    with pytest.raises(RunnerTimeoutError) as exc_bounded:
+        runner_bounded.run_coding(req, [])
+
+    assert type(exc_bounded.value) is RunnerTimeoutError
+    assert bounded_timeouts == [1830]
+    assert exc_bounded.value.timeout_sec == 1800
+    assert exc_bounded.value.elapsed_ms == 1_805_287
+    assert "agy print_timeout" in str(exc_bounded.value)
+    assert exc_bounded.value.partial_output == "agy print_timeout without response"
+    for sentinel in sentinels:
+        assert sentinel not in str(exc_bounded.value)
+        assert sentinel not in exc_bounded.value.partial_output
+
+
+@pytest.mark.parametrize("envelope_format", ["flat", "wrapped", "ndjson"])
+@pytest.mark.parametrize(
+    "finished_reason", ["print_timeout", "  PRINT_TIMEOUT  ", "\tPrint_Timeout\n"]
+)
+@pytest.mark.parametrize("status_case", ["SUCCESS", "", "   ", None])
+def test_antigravity_fix_019_print_timeout_envelope_variants(
+    tmp_path: Path,
+    envelope_format: str,
+    finished_reason: str,
+    status_case: str | None,
+) -> None:
+    """Exit-0 print_timeout raises across flat/wrapped/NDJSON shapes, casing, and blank status."""
+    envelope: dict[str, Any] = {
+        "conversation_id": "conv-variant-sentinel",
+        "response": "",
+        "finished_reason": finished_reason,
+    }
+    if status_case is not None:
+        envelope["status"] = status_case
+
+    if envelope_format == "flat":
+        stdout = json.dumps(envelope)
+    elif envelope_format == "wrapped":
+        stdout = json.dumps({"event": "result", "result": envelope})
+    else:
+        stdout = _run_152_ndjson_stdout(envelope)
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", coding_timeout_sec=450, runner_fn=fake_runner)
+    req = CodingRequest(
+        run_id="run-var",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_info:
+        runner.run_coding(req, [])
+
+    assert type(exc_info.value) is RunnerTimeoutError
+    assert exc_info.value.timeout_sec == 450
+    assert "agy print_timeout" in str(exc_info.value)
+    assert "conv-variant-sentinel" not in str(exc_info.value)
+    assert exc_info.value.partial_output == "agy print_timeout without response"
+
+
+@pytest.mark.parametrize("empty_response", ["", "   \n\t  ", None, "<MISSING>"])
+def test_antigravity_fix_019_print_timeout_empty_whitespace_missing_response(
+    tmp_path: Path, empty_response: str | None
+) -> None:
+    """Empty, whitespace, None, or missing response on print_timeout yields fixed diagnostic."""
+    envelope: dict[str, Any] = {
+        "status": "SUCCESS",
+        "finished_reason": "print_timeout",
+    }
+    if empty_response != "<MISSING>":
+        envelope["response"] = empty_response
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_run_152_ndjson_stdout(envelope), stderr=""
+        )
+
+    runner = AntigravityRunner(agy_bin="agy", coding_timeout_sec=300, runner_fn=fake_runner)
+    req = CodingRequest(
+        run_id="run-empty-to",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_info:
+        runner.run_coding(req, [])
+
+    assert exc_info.value.partial_output == "agy print_timeout without response"
+    assert "run-152-init-sentinel" not in exc_info.value.partial_output
+    assert "tool-payload-sentinel" not in exc_info.value.partial_output
+
+
+def test_antigravity_fix_019_print_timeout_partial_output_redaction_and_bounding(
+    tmp_path: Path,
+) -> None:
+    """Non-empty response on print_timeout is redacted before bounding to 2,400 chars tail-first."""
+    req = CodingRequest(
+        run_id="run-partial-to",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+
+    # 1. Short progress survives intact (with secret redacted) and stays out of exception text
+    short_secret = "ghp_" + "1234567890abcdef123456"
+    short_response = f"Patched retry loop using token {short_secret} before timeout."
+
+    def short_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "finished_reason": "print_timeout",
+            "response": f"  {short_response}  ",
+        }
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_run_152_ndjson_stdout(envelope), stderr=""
+        )
+
+    runner_short = AntigravityRunner(agy_bin="agy", coding_timeout_sec=300, runner_fn=short_runner)
+    with pytest.raises(RunnerTimeoutError) as exc_short:
+        runner_short.run_coding(req, [])
+
+    assert "Patched retry loop" in exc_short.value.partial_output
+    assert "[REDACTED]" in exc_short.value.partial_output
+    assert short_secret not in exc_short.value.partial_output
+    assert "Patched retry loop" not in str(exc_short.value)
+    assert short_secret not in str(exc_short.value)
+
+    # 2. Oversized response with credentials is redacted first, bounded <= 2,400 chars, tail kept
+    bearer_secret = "Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    url_secret = "https://alice:supersecretpass@git.example.com/org/repo.git"
+    openai_secret = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz012345"
+    tail_sentinel = "TAIL-PROGRESS-SENTINEL-LINE-999"
+    oversized_response = (
+        f"HEAD-LINE auth={bearer_secret}\n"
+        + "\n".join(f"progress line {i}: " + ("x" * 60) for i in range(60))
+        + f"\nclone={url_secret}\napi={openai_secret}\n{tail_sentinel}"
+    )
+    assert len(oversized_response) > 4000
+
+    def big_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "finished_reason": "print_timeout",
+            "response": oversized_response,
+        }
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_run_152_ndjson_stdout(envelope), stderr=""
+        )
+
+    runner_big = AntigravityRunner(agy_bin="agy", coding_timeout_sec=300, runner_fn=big_runner)
+    with pytest.raises(RunnerTimeoutError) as exc_big:
+        runner_big.run_coding(req, [])
+
+    partial = exc_big.value.partial_output
+    assert len(partial) <= 2400
+    assert tail_sentinel in partial
+    assert "[REDACTED]" in partial
+    for secret in ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "alice:supersecretpass", openai_secret):
+        assert secret not in partial
+        assert secret not in str(exc_big.value)
+    assert tail_sentinel not in str(exc_big.value)
+
+
+@pytest.mark.parametrize(
+    ("review_mode", "structured_payload"),
+    [
+        (
+            ReviewMode.FULL,
+            {"summary": "Looks clean.", "findings": []},
+        ),
+        (
+            ReviewMode.SKEPTIC_VERIFY,
+            {
+                "summary": "Verified.",
+                "verdicts": [
+                    {
+                        "finding_id": "run-1-r0-f1",
+                        "confirmed": True,
+                        "adjusted_severity": None,
+                        "rationale": "Confirmed issue.",
+                    }
+                ],
+            },
+        ),
+        (
+            ReviewMode.LEDGER_AUDIT,
+            {
+                "summary": "Audited.",
+                "resolutions": [
+                    {
+                        "finding_id": "run-1-r0-f1",
+                        "status": "resolved",
+                        "rationale": "Fixed in commit.",
+                        "anchors": [],
+                    }
+                ],
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("include_structured", [False, True])
+def test_antigravity_fix_019_review_modes_print_timeout_precedes_parsing_and_cleans_patch(
+    tmp_path: Path,
+    review_mode: ReviewMode,
+    structured_payload: dict[str, Any],
+    include_structured: bool,
+) -> None:
+    """print_timeout raises RunnerTimeoutError before structured parsing across review modes."""
+    spec = _sample_spec()
+    large_diff = ("+line_for_patch_file_" + ("z" * 100) + "\n") * 1000
+    seen_patches: list[Path] = []
+
+    def timeout_review_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        prompt_text = json.loads(input)["message"]["content"]
+        for line in prompt_text.splitlines():
+            if "Full Diff Patch File (read-only, outside worktree):" in line:
+                patch_path = Path(line.split("`")[1])
+                seen_patches.append(patch_path)
+                assert patch_path.exists()
+        envelope: dict[str, Any] = {
+            "status": "SUCCESS",
+            "response": "",
+            "finished_reason": "print_timeout",
+        }
+        if include_structured:
+            envelope["structured_output"] = structured_payload
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_run_152_ndjson_stdout(envelope), stderr=""
+        )
+
+    req = ReviewRequest(
+        run_id="run-rev-to",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        prev_head_sha="b" * 40,
+        head_sha="c" * 40,
+        round_num=1,
+        diff_text=large_diff,
+        delta_diff_text=large_diff,
+        changed_files=["forgecruise/hosts/github.py"],
+        delta_changed_files=["forgecruise/hosts/github.py"],
+        review_mode=review_mode,
+        timeout_sec=900,
+    )
+
+    runner_to = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=timeout_review_runner,
+        allow_shell_inspection=False,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_info:
+        runner_to.run_review(req)
+
+    assert type(exc_info.value) is RunnerTimeoutError
+    assert exc_info.value.timeout_sec == 900
+    assert "agy print_timeout" in str(exc_info.value)
+    assert exc_info.value.partial_output == "agy print_timeout without response"
+    assert len(seen_patches) == 1
+    assert not seen_patches[0].exists()
+
+    # Ordinary structured success without finished_reason="print_timeout" still parses cleanly
+    def ok_review_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "response": "",
+            "structured_output": structured_payload,
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner_ok = AntigravityRunner(agy_bin="agy", runner_fn=ok_review_runner)
+    res_ok = runner_ok.run_review(req)
+    assert res_ok.summary == structured_payload["summary"]
+    if review_mode == ReviewMode.FULL:
+        assert res_ok.passed is True
+    elif review_mode == ReviewMode.SKEPTIC_VERIFY:
+        assert len(res_ok.verdicts) == 1
+    else:
+        assert len(res_ok.ledger_resolutions) == 1
+
+
+@pytest.mark.parametrize("empty_response", ["", "   \n\t  ", None, "<MISSING>"])
+def test_antigravity_fix_019_clean_empty_coding_success_omits_raw_stream(
+    tmp_path: Path, empty_response: str | None
+) -> None:
+    """Clean empty coding response returns default summary and empty output_log without NDJSON."""
+    envelope: dict[str, Any] = {
+        "conversation_id": "conv-clean-empty",
+        "status": "SUCCESS",
+    }
+    if empty_response != "<MISSING>":
+        envelope["response"] = empty_response
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_run_152_ndjson_stdout(envelope), stderr=""
+        )
+
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=fake_runner)
+    res = runner.run_coding(
+        CodingRequest(
+            run_id="run-clean-empty",
+            spec=_sample_spec(),
+            worktree_path=tmp_path,
+            base_sha="0" * 40,
+        ),
+        [],
+    )
+    assert res.summary == "Antigravity coding completed"
+    assert res.output_log == ""
+    assert "init" not in res.summary
+    assert "conv-run-152-sentinel" not in res.summary
+
+
+def test_antigravity_fix_019_multiline_coding_summary_and_zero_false_positives(
+    tmp_path: Path,
+) -> None:
+    """Multiline coding keeps 160-char first line & PR notes; non-timeout mentions do not raise."""
+    spec = _sample_spec()
+    req = CodingRequest(
+        run_id="run-clean-multi",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+
+    # 1. Multiline response: first stripped non-empty line capped at 160 chars + full PR notes kept
+    long_first_line = "Implemented jittered backoff " + ("A" * 200)
+    pr_notes_block = (
+        "```forgecruise-pr-notes\n"
+        '{"eli5": "Added retry backoff.", "what_changed": ["Updated retry loop"]}\n'
+        "```"
+    )
+    full_response = f"\n  \n  {long_first_line}  \nSecond detail line.\n{pr_notes_block}\n"
+
+    def multi_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {"status": "SUCCESS", "response": full_response}
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    res_multi = AntigravityRunner(agy_bin="agy", runner_fn=multi_runner).run_coding(req, [])
+    assert res_multi.summary == long_first_line[:160]
+    assert len(res_multi.summary) == 160
+    assert pr_notes_block in res_multi.output_log
+    assert "Second detail line." in res_multi.output_log
+
+    # 2. Zero false positives when response/stderr/earlier stream mention timeout or unknown reason
+    false_positive_cases: list[tuple[str, str]] = [
+        # Response text mentions "print timeout" and "print_timeout"
+        (
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": "Fixed print timeout and print_timeout handling in adapter.",
+                }
+            ),
+            "",
+        ),
+        # stderr mentions "print timeout" on clean exit-0 success
+        (
+            _stream_json_stdout({"status": "SUCCESS", "response": "Completed cleanly."}),
+            "warning: --print-timeout print timeout flag notice",
+        ),
+        # Earlier stream event mentions print_timeout before clean terminal result event
+        (
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"event": "init", "init": {"note": "print timeout"}},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "text_delta": "checking print timeout",
+                            "finished_reason": "print_timeout",
+                        },
+                    },
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "response": "Finished after inspecting timeout logic.",
+                        },
+                    },
+                )
+            )
+            + "\n",
+            "",
+        ),
+        # Unknown/absent finished_reason values must NOT map to RunnerTimeoutError
+        (
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": "Done with stop reason.",
+                    "finished_reason": "stop",
+                }
+            ),
+            "",
+        ),
+        (
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": "Done with max_turns.",
+                    "finished_reason": "max_turns",
+                }
+            ),
+            "",
+        ),
+    ]
+
+    for idx, (stdout_payload, stderr_payload) in enumerate(false_positive_cases):
+
+        def clean_runner(
+            argv: list[str],
+            out: str = stdout_payload,
+            err: str = stderr_payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=err)
+
+        res = AntigravityRunner(agy_bin="agy", runner_fn=clean_runner).run_coding(req, [])
+        assert res.summary, f"Case {idx} should succeed without raising RunnerTimeoutError"
+        assert res.output_log, f"Case {idx} should preserve response text"

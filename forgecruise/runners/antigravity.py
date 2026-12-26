@@ -24,6 +24,7 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
 )
+from forgecruise.projections import redact_text
 from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
@@ -64,6 +65,8 @@ AGY_EXTRA_ENV_KEYS: frozenset[str] = RUNNER_PROXY_ENV_KEYS | frozenset(
 # Narrowly match only `agy`'s own `--print-timeout` diagnostic so fast-fail upstream/network
 # errors (e.g. "connection timed out", "DEADLINE_EXCEEDED") are not misclassified as turn timeouts.
 _AGY_PRINT_TIMEOUT_RE = re.compile(r"\bprint\s+timeout\b", re.IGNORECASE)
+_AGY_PRINT_TIMEOUT_MESSAGE = "agy timed out: agy print_timeout"
+_AGY_PRINT_TIMEOUT_EMPTY_PARTIAL = "agy print_timeout without response"
 
 
 def _encode_stream_json_prompt(prompt: str) -> str:
@@ -395,6 +398,18 @@ class AntigravityRunner:
                     partial_output=partial,
                 )
             raise invocation_error(f"agy returned {status_val} status: {err_detail}", code=err_code)
+        if _is_agy_print_timeout("", envelope):
+            if envelope_response:
+                clean_response = redact_text(envelope_response)
+                timeout_partial = format_timeout_partial_output(clean_response, None)
+            else:
+                timeout_partial = _AGY_PRINT_TIMEOUT_EMPTY_PARTIAL
+            raise RunnerTimeoutError(
+                _AGY_PRINT_TIMEOUT_MESSAGE,
+                timeout_sec=timeout_sec,
+                elapsed_ms=elapsed_ms,
+                partial_output=timeout_partial,
+            )
         return envelope, stdout, elapsed_ms
 
     def run_coding(
@@ -427,15 +442,17 @@ class AntigravityRunner:
             ),
             *coding_flags,
         ]
-        envelope, raw_stdout, elapsed_ms = self._invoke(
+        envelope, _raw_stdout, elapsed_ms = self._invoke(
             argv,
             prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
             stop_event=stop_event,
         )
-        text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
-        summary_line = text.splitlines()[0][:160] if text else "Antigravity coding completed"
+        text = str(envelope.get("response") or "").strip()
+        summary_line = (
+            text.splitlines()[0].strip()[:160] if text else "Antigravity coding completed"
+        )
         return CodingResult(
             summary=summary_line,
             output_log=text,
