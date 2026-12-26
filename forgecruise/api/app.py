@@ -40,7 +40,7 @@ from forgecruise.config import (
 )
 from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
 from forgecruise.engine._helpers import resolve_effective_runner_identity
-from forgecruise.harness.diagnostics import build_harness_snapshot
+from forgecruise.harness.diagnostics import build_harness_snapshot, merge_failure_clusters
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
@@ -62,19 +62,18 @@ from forgecruise.models import (
     SpecView,
     Suggestion,
     TestIntegrityMode,
-    TimelineStep,
 )
 from forgecruise.projections import (
-    _HARNESS_EVENT_TYPES,
     HandoffSnapshotResult,
     ReadOnlyStoreResult,
+    hydrate_cluster_evidence_excerpts,
     load_handoff_envelopes_readonly,
+    load_project_harness_data,
     matches_owner_filter,
     open_readonly_runtime_store,
     pick_newer_iso,
     query_project_harness_snapshot,
     query_project_spec_views,
-    read_project_specs,
     redact_harness_snapshot,
     redact_repo_url,
     redact_run_detail,
@@ -1465,92 +1464,44 @@ def _build_unified_app(
         all_runs: list[RunRecord] = []
         all_findings: list[ReviewFinding] = []
         all_events: list[RuntimeEvent] = []
-        merged_clusters: dict[str, dict[str, Any]] = {}
+        per_project_clusters: list[FailureCluster] = []
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
-            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            specs = read_project_specs(ctx)
-            resolved_spec_ids = {
-                s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            }
             store_res = runtime.open_store_for_context(ctx)
-
-            runs: list[RunRecord] = []
-            findings: list[ReviewFinding] = []
-            steps: list[TimelineStep] = []
-            events: list[RuntimeEvent] = []
-            if store_res.store is not None:
-                try:
-                    raw_runs = store_res.store.list_runs()
-                    if target_owner is not None:
-                        matching_ids = {
-                            s.id for s in specs if matches_owner_filter(s.owner, target_owner)
-                        }
-                        raw_runs = [r for r in raw_runs if r.spec_id in matching_ids]
-                    runs = [r.model_copy(update={"project_id": proj_id}) for r in raw_runs]
-                    run_ids = {r.id for r in runs}
-                    findings = [
-                        f.model_copy(update={"project_id": proj_id})
-                        for f in store_res.store.list_all_findings()
-                        if f.run_id in run_ids
-                    ]
-                    steps = [s for s in store_res.store.list_all_steps() if s.run_id in run_ids]
-                    events = [
-                        ev.model_copy(update={"project_id": proj_id})
-                        for ev in store_res.store.list_events_by_types(
-                            _HARNESS_EVENT_TYPES,
-                            run_ids=sorted(run_ids),
-                        )
-                    ]
-                except Exception as exc:
-                    logger.warning(
-                        "Isolated runtime DB read error for %s in get_harness: %s",
-                        proj_id,
-                        exc,
-                    )
-
-            lessons = [
-                lesson.model_copy(update={"project_id": proj_id})
-                for lesson in lesson_store.list_lessons(strict=False)
-            ]
-            all_lessons.extend(lessons)
-            all_runs.extend(runs)
-            all_findings.extend(findings)
-            all_events.extend(events)
+            data = load_project_harness_data(
+                ctx,
+                store=store_res.store,
+                owner=target_owner,
+                project_id_override=proj_id,
+                include_steps=True,
+                include_lessons=True,
+            )
+            all_lessons.extend(data.lessons)
+            all_runs.extend(data.runs)
+            all_findings.extend(data.findings)
+            all_events.extend(data.events)
 
             coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
             review_identity = resolve_effective_runner_identity(ctx.config, "review")
 
             snap = build_harness_snapshot(
-                runs=runs,
-                findings=findings,
-                lessons=lessons,
-                steps=steps,
-                events=events,
+                runs=data.runs,
+                findings=data.findings,
+                lessons=data.lessons,
+                steps=data.failed_steps,
+                events=data.events,
                 coding_identity=coding_identity,
                 review_identity=review_identity,
                 cli_project_flag=ctx.cli_project_flag,
-                resolved_spec_ids=resolved_spec_ids,
+                resolved_spec_ids=data.resolved_spec_ids,
+                merged_spec_ids=data.merged_spec_ids,
                 project_id=proj_id,
             )
-            for cluster in snap.clusters:
-                entry = merged_clusters.setdefault(
-                    cluster.cluster_key,
-                    {
-                        "category": cluster.category,
-                        "count": 0,
-                        "affected_specs": set(),
-                        "projects": set(),
-                        "sample_title": cluster.sample_title,
-                        "sample_reason": cluster.sample_reason,
-                    },
-                )
-                entry["count"] += cluster.count
-                entry["affected_specs"].update(cluster.affected_specs)
-                entry["projects"].add(proj_id)
+            hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
+            per_project_clusters.extend(hydrated_clusters)
 
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1
@@ -1564,23 +1515,7 @@ def _build_unified_app(
                 )
 
         telemetry = compute_telemetry(all_runs, all_findings, events=all_events)
-        clusters = sorted(
-            [
-                FailureCluster(
-                    cluster_key=key,
-                    project_id=(
-                        next(iter(data["projects"])) if len(data["projects"]) == 1 else None
-                    ),
-                    category=str(data["category"]),
-                    count=int(data["count"]),
-                    affected_specs=sorted(data["affected_specs"]),
-                    sample_title=str(data["sample_title"]),
-                    sample_reason=str(data["sample_reason"]),
-                )
-                for key, data in merged_clusters.items()
-            ],
-            key=lambda item: (-item.count, item.cluster_key),
-        )
+        clusters = merge_failure_clusters(per_project_clusters)
         return redact_harness_snapshot(
             HarnessSnapshot(
                 telemetry=telemetry,

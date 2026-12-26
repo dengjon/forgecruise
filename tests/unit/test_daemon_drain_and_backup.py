@@ -871,8 +871,19 @@ def test_inspect_daemon_status_guards_stale_state_and_wait_receipt_checks(
 
     # 6. `run drain --wait` fails honestly when lock unlocks WITHOUT a matching clean receipt
     #    (simulating crash / SIGTERM exit) and exits 124 on timeout without killing holder.
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    drain_signaled: list[bool] = []
+    stop_releaser: list[bool] = []
+
     def _hold_then_crash(lock_obj: ProcessFileLock) -> None:
-        time.sleep(0.15)
+        if sigusr1 is not None:
+            deadline = time.monotonic() + 10.0
+            while not drain_signaled and not stop_releaser and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not stop_releaser:
+                time.sleep(0.05)
+        else:
+            time.sleep(0.15)
         lock_obj.release()
 
     crash_lock = ProcessFileLock(lock_path, mode="daemon", scope="project:demo-app").acquire()
@@ -890,8 +901,8 @@ def test_inspect_daemon_status_guards_stale_state_and_wait_receipt_checks(
         state_dir=state_dir,
     )
     # Install a no-op SIGUSR1 handler in this test process while holding the simulated lock
-    sigusr1 = getattr(signal, "SIGUSR1", None)
     prev_handler = signal.signal(sigusr1, lambda _s, _f: None) if sigusr1 is not None else None
+    releaser: threading.Thread | None = None
     try:
         # 6a. Timeout -> exit 124, lock STILL held
         timeout_res = cli_runner.invoke(
@@ -916,6 +927,10 @@ def test_inspect_daemon_status_guards_stale_state_and_wait_receipt_checks(
         assert crash_lock.locked is True
 
         # 6b. Holder releases without writing a matching clean drain receipt -> exit 1
+        # Wait for SIGUSR1 from `run drain` before releasing the lock so slow CLI/workspace
+        # startup under heavy parallel load cannot release the lock before drain inspects it.
+        if sigusr1 is not None:
+            signal.signal(sigusr1, lambda _s, _f: drain_signaled.append(True))
         releaser = threading.Thread(target=_hold_then_crash, args=(crash_lock,), daemon=True)
         releaser.start()
         crash_res = cli_runner.invoke(
@@ -933,12 +948,16 @@ def test_inspect_daemon_status_guards_stale_state_and_wait_receipt_checks(
                 "--json",
             ],
         )
+        stop_releaser.append(True)
         releaser.join(timeout=5.0)
         assert crash_res.exit_code == 1
         crash_data = json.loads(crash_res.stdout)
         assert crash_data["ok"] is False
         assert crash_data["drained"] is False
     finally:
+        stop_releaser.append(True)
+        if releaser is not None:
+            releaser.join(timeout=5.0)
         crash_lock.release()
         if sigusr1 is not None:
             signal.signal(sigusr1, prev_handler)

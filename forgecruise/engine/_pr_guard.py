@@ -12,6 +12,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     utc_now_iso,
 )
@@ -103,6 +104,9 @@ def record_external_merge(
         StepKind.MERGE,
         StepStatus.PASSED,
         f"Observed PR #{pr.number} already merged into {spec.target_branch}",
+        outcome_code=StepOutcomeCode.PASSED.value,
+        duration_ms=0,
+        duration_measured=False,
     )
     if run.worktree_path:
         runtime.safe_report_worktree_status(

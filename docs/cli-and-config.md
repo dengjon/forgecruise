@@ -499,6 +499,8 @@ forgecruise lesson activate <LES-ID> [--path .] [--json]
 forgecruise lesson archive <LES-ID> [--path .] [--json]
 ```
 
+> **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, and `lessons`. Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
+
 ### Read-Only Web Engineering Console Server
 
 ```bash

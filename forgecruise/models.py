@@ -386,6 +386,30 @@ class StepStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+class StepOutcomeCode(StrEnum):
+    """Canonical machine-readable step outcome codes layered on top of `StepKind`."""
+
+    PASSED = "passed"
+    CODING_TIMEOUT = "coding_timeout"
+    CODING_INTERRUPTED = "coding_interrupted"
+    RUNNER_ERROR = "runner_error"
+    BOUNDARY_VIOLATION = "boundary_violation"
+    PR_SYNC_ERROR = "pr_sync_error"
+    PR_MERGE_CONFLICT = "pr_merge_conflict"
+    REVIEW_BLOCKED = "review_blocked"
+    REVIEW_INCOMPLETE = "review_incomplete"
+    REVIEW_TIMEOUT = "review_timeout"
+    REVIEW_RUNNER_ERROR = "review_runner_error"
+    REVIEW_INTERRUPTED = "review_interrupted"
+    VERIFY_FAILED = "verify_failed"
+    VERIFY_TRANSIENT_INFRA = "verify_transient_infra"
+    MERGE_CANCELLED = "merge_cancelled"
+    MERGE_ERROR = "merge_error"
+    INTERRUPTED_RECOVERY = "interrupted_recovery"
+    CONFLICT_RESOLVE_ABORTED = "conflict_resolve_aborted"
+    CONFLICT_RESOLVE_FAILED = "conflict_resolve_failed"
+
+
 class PullRequestState(StrEnum):
     """Normalized Pull Request state across Local and GitHub hosts."""
 
@@ -970,6 +994,7 @@ class TimelineStep(BaseModel):
 
     id: str
     run_id: str
+    seq: int = Field(default_factory=lambda: 0, ge=0)
     round_num: int = Field(default=0, ge=0)
     kind: StepKind
     status: StepStatus
@@ -980,6 +1005,11 @@ class TimelineStep(BaseModel):
     lessons_injected: list[str] = Field(default_factory=list)
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+    outcome_code: str | None = None
+    continuation_index: int | None = Field(default=None, ge=0)
+    local_exit_code: int | None = None
+    remote_checks_status: CheckStatus | None = None
+    duration_measured: bool = Field(default_factory=lambda: True)
 
 
 class RunRecord(BaseModel):
@@ -1348,6 +1378,25 @@ class TelemetryReport(BaseModel):
     verify_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
 
 
+class ClusterEvidence(BaseModel):
+    """Bounded read-only evidence item linked to a `FailureCluster`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str | None = None
+    spec_id: str
+    run_id: str
+    step_id: str | None = None
+    step_kind: StepKind | None = None
+    outcome_code: str | None = None
+    round_num: int | None = None
+    summary: str = Field(default_factory=lambda: "")
+    excerpt: str = Field(default_factory=lambda: "")
+    duration_ms: int | None = Field(default=None, ge=0)
+    duration_measured: bool = Field(default_factory=lambda: False)
+    occurred_at: str | None = None
+
+
 class FailureCluster(BaseModel):
     """Cluster of recurring failures or bottlenecks identified by Harness diagnostics."""
 
@@ -1360,6 +1409,13 @@ class FailureCluster(BaseModel):
     affected_specs: list[str] = Field(default_factory=list)
     sample_title: str = ""
     sample_reason: str
+    occurrence_count: int = Field(default_factory=lambda: 0, ge=0)
+    affected_attempts: int = Field(default_factory=lambda: 0, ge=0)
+    affected_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    merged_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    measured_ms: int = Field(default_factory=lambda: 0, ge=0)
+    measured_count: int = Field(default_factory=lambda: 0, ge=0)
+    latest_evidence: list[ClusterEvidence] = Field(default_factory=list)
 
 
 class Suggestion(BaseModel):

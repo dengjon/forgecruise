@@ -1195,4 +1195,119 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     expect(within(sdCluster).getByText("scope_drift").closest("span")).toHaveClass("fc-pill-amber");
     expect(within(sdCluster).getByText("forgecruise harness diagnose")).toBeInTheDocument();
   });
+
+  it("falls back to activeProject when latest_evidence.project_id is absent and reveals additional evidence items on expand", () => {
+    const onOpenRun = vi.fn();
+    const harness: HarnessSnapshot = {
+      telemetry: {
+        total_runs: 4,
+        merged_runs: 2,
+        active_runs: 0,
+        needs_human_runs: 2,
+        aborted_runs: 0,
+        first_pass_review_rate: 0.5,
+        avg_autofix_rounds: 1,
+        human_intervention_rate: 0.5,
+        findings_refuted_count: 0,
+        false_positive_filter_rate: 0,
+        blocking_findings_evaluated_count: 0,
+        human_intervened_runs_count: 2,
+        reviewed_runs_count: 4,
+        scope_downgraded_findings_count: 0,
+      },
+      clusters: [
+        {
+          cluster_key: "step:merge:merge_conflict",
+          category: "merge",
+          count: 2,
+          affected_deliveries: 2,
+          merged_deliveries: 2,
+          measured_ms: 12_000,
+          measured_count: 1,
+          affected_specs: ["FEAT-050", "FEAT-051"],
+          sample_title: "Merge conflict during trial merge",
+          sample_reason: "Trial merge conflicted with main.",
+          latest_evidence: [
+            {
+              project_id: null,
+              spec_id: "FEAT-051",
+              run_id: "run-latest-51",
+              step_id: "step-m-2",
+              step_kind: "merge",
+              outcome_code: "merge_conflict",
+              round_num: 0,
+              summary: "Conflict on forgecruise/engine/merge_queue.py",
+              excerpt: "CONFLICT (content): Merge conflict in merge_queue.py",
+              duration_ms: 12_000,
+              duration_measured: true,
+              occurred_at: "2026-12-26T07:05:00Z",
+            },
+            {
+              project_id: "explicit-proj",
+              spec_id: "FEAT-050",
+              run_id: "run-older-50",
+              step_id: "step-m-1",
+              step_kind: "merge",
+              outcome_code: "merge_conflict",
+              round_num: 0,
+              summary: "Earlier merge conflict",
+              excerpt: "CONFLICT (content): Merge conflict in store.py",
+              duration_ms: 0,
+              duration_measured: false,
+              occurred_at: "2026-12-26T06:00:00Z",
+            },
+          ],
+        },
+      ],
+      suggestions: [],
+      lessons: [],
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        activeProject="scoped-proj"
+        onSelectSpec={vi.fn()}
+        onOpenRun={onOpenRun}
+      />,
+    );
+
+    const cluster = document.querySelector(
+      '[data-failure-cluster="step:merge:merge_conflict"]',
+    ) as HTMLElement;
+
+    expect(
+      within(cluster).getByText("Later merged: 2/2 deliveries (100%)"),
+    ).toHaveClass("fc-pill-emerald");
+    expect(
+      within(cluster).getByText("Effort: 12s (1 measured step)"),
+    ).toBeInTheDocument();
+
+    // First evidence item visible by default; falls back to activeProject="scoped-proj"
+    fireEvent.click(
+      within(cluster).getByRole("button", {
+        name: "Inspect failing attempt run-latest-51",
+      }),
+    );
+    expect(onOpenRun).toHaveBeenCalledWith("run-latest-51", "scoped-proj");
+
+    // Second evidence item is hidden until expanded, then preserves explicit project_id
+    expect(
+      within(cluster).queryByRole("button", {
+        name: "Inspect failing attempt run-older-50",
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      within(cluster).getByRole("button", {
+        name: "Show 1 more failing attempt",
+      }),
+    );
+
+    const olderBtn = within(cluster).getByRole("button", {
+      name: "Inspect failing attempt run-older-50",
+    });
+    fireEvent.click(olderBtn);
+    expect(onOpenRun).toHaveBeenCalledWith("run-older-50", "explicit-proj");
+  });
 });

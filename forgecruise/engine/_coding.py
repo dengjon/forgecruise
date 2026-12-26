@@ -6,6 +6,7 @@ import contextlib
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ from forgecruise._safe_files import read_checked, replace_checked
 from forgecruise.engine._helpers import (
     _excerpt,
     call_with_optional_stop_event,
+    classify_coding_failure_outcome,
+    elapsed_ms_since,
     resolve_verify_cmd,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -27,6 +30,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
 )
@@ -255,6 +259,8 @@ class CodingExecutor:
                     summary,
                     lessons_injected=lesson_ids,
                     finished=False,
+                    continuation_index=attempt,
+                    duration_measured=False,
                 )
                 before_snapshot = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
                 current_head_sha: str | None = run.head_sha
@@ -290,8 +296,10 @@ class CodingExecutor:
                 coding_res: CodingResult | None = None
                 caught_exc: Exception | None = None
                 guard_detail: tuple[str, BoundaryNonWaivableReason] | None = None
+                call_started_mono = time.monotonic()
                 try:
                     with sem_ctx:
+                        call_started_mono = time.monotonic()
                         coding_res = call_with_optional_stop_event(
                             effective_runner.run_coding,
                             request,
@@ -308,7 +316,15 @@ class CodingExecutor:
                 guard_reason_enum = guard_detail[1] if guard_detail is not None else None
 
                 if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
-                    self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
+                    self.runtime.finish_step(
+                        attempt_step,
+                        StepStatus.FAILED,
+                        str(caught_exc),
+                        duration_ms=elapsed_ms_since(call_started_mono),
+                        output_excerpt=_excerpt(str(caught_exc)),
+                        outcome_code=classify_coding_failure_outcome(caught_exc, stop_event).value,
+                        duration_measured=True,
+                    )
                     if guard_violation is not None:
                         return self.trip_path_violation(
                             target_spec,
@@ -329,10 +345,13 @@ class CodingExecutor:
                         handoff_stage=handoff_stage,
                     ), False
                 if isinstance(caught_exc, RunnerTimeoutError):
-                    total_elapsed_ms += caught_exc.elapsed_ms
+                    step_elapsed_ms = max(
+                        caught_exc.elapsed_ms, elapsed_ms_since(call_started_mono)
+                    )
+                    total_elapsed_ms += step_elapsed_ms
                     cur_ms = run.autofix_ms if is_autofix else run.coding_ms
                     run = self.runtime.store.update_run(
-                        run.model_copy(update={duration_field: cur_ms + caught_exc.elapsed_ms})
+                        run.model_copy(update={duration_field: cur_ms + step_elapsed_ms})
                     )
                     self.runtime.finish_step(
                         attempt_step,
@@ -341,8 +360,10 @@ class CodingExecutor:
                             f"{stage_label} timed out after {caught_exc.timeout_sec}s "
                             f"(attempt {attempt + 1})"
                         ),
-                        duration_ms=caught_exc.elapsed_ms,
+                        duration_ms=step_elapsed_ms,
                         output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
+                        outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+                        duration_measured=True,
                     )
                     boundary = self.runtime.sandbox.check_path_boundaries(
                         worktree_path,
@@ -476,7 +497,13 @@ class CodingExecutor:
 
                 if caught_exc is not None:
                     self.runtime.finish_step(
-                        attempt_step, StepStatus.FAILED, f"{stage_label} failed: {caught_exc}"
+                        attempt_step,
+                        StepStatus.FAILED,
+                        f"{stage_label} failed: {caught_exc}",
+                        duration_ms=elapsed_ms_since(call_started_mono),
+                        output_excerpt=_excerpt(str(caught_exc)),
+                        outcome_code=classify_coding_failure_outcome(caught_exc, stop_event).value,
+                        duration_measured=True,
                     )
                     if guard_violation is not None:
                         return self.trip_path_violation(
@@ -498,12 +525,19 @@ class CodingExecutor:
 
                 assert coding_res is not None
                 self._capture_coding_notes(run.id, coding_res.output_log)
+                step_duration_ms = (
+                    coding_res.duration_ms
+                    if coding_res.duration_ms > 0
+                    else elapsed_ms_since(call_started_mono)
+                )
                 self.runtime.finish_step(
                     attempt_step,
                     StepStatus.PASSED,
                     coding_res.summary,
-                    duration_ms=coding_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(coding_res.output_log),
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    duration_measured=True,
                 )
                 cur_ms = run.autofix_ms if is_autofix else run.coding_ms
                 updates: dict[str, Any] = {duration_field: cur_ms + coding_res.duration_ms}
@@ -567,7 +601,16 @@ class CodingExecutor:
                 reason=reason,
                 nonwaivable_reasons=nw_reasons,
             )
-        self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, reason)
+        self.runtime.record_step(
+            run.id,
+            round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            reason,
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_ms=0,
+            duration_measured=False,
+        )
         return self.runtime.pause_path(
             spec,
             run,

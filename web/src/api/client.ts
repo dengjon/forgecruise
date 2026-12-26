@@ -16,6 +16,7 @@ export type TimelineStep = components["schemas"]["TimelineStep"];
 export type ReviewFinding = components["schemas"]["ReviewFinding"];
 export type HarnessSnapshot = components["schemas"]["HarnessSnapshot"];
 export type TelemetryReport = components["schemas"]["TelemetryReport"];
+export type ClusterEvidence = components["schemas"]["ClusterEvidence"];
 export type FailureCluster = components["schemas"]["FailureCluster"];
 export type Suggestion = components["schemas"]["Suggestion"];
 export type Lesson = components["schemas"]["Lesson"];

@@ -784,3 +784,278 @@ def test_lessons_ts_matching_corrupt_yaml_isolation_parent_glob_and_concurrent_d
         results = list(pool.map(lambda d: store.distill_from_run(d, web_spec), concurrent_details))
     distilled_ids = [item.id for item in results]
     assert len(set(distilled_ids)) == 6
+
+
+def test_harness_step_failure_clustering_advisories_and_deterministic_tiebreak() -> None:
+    """Verify known step advisories, unknown inspection links, tie-breaking, and redaction."""
+    from forgecruise.harness.diagnostics import merge_failure_clusters
+    from forgecruise.models import (
+        CheckStatus,
+        ClusterEvidence,
+        FailureCluster,
+        HarnessSnapshot,
+        StepOutcomeCode,
+        StepStatus,
+        TelemetryReport,
+        TimelineStep,
+    )
+    from forgecruise.projections import redact_harness_snapshot
+
+    runs = [
+        RunRecord(
+            id="run-001",
+            project_id="proj-a",
+            spec_id="FEAT-001",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="Verify failed after 2 rounds",
+            started_at="2026-12-26T10:00:00Z",
+            updated_at="2026-12-26T10:05:00Z",
+            finished_at="2026-12-26T10:05:00Z",
+        ),
+        RunRecord(
+            id="run-002",
+            project_id="proj-a",
+            spec_id="FEAT-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            started_at="2026-12-26T11:00:00Z",
+            updated_at="2026-12-26T11:05:00Z",
+            finished_at="2026-12-26T11:05:00Z",
+        ),
+        RunRecord(
+            id="run-003",
+            project_id="proj-a",
+            spec_id="FEAT-002",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FEAT-002",
+            target_branch="main",
+            started_at="2026-12-26T12:00:00Z",
+            updated_at="2026-12-26T12:05:00Z",
+            finished_at="2026-12-26T12:05:00Z",
+        ),
+    ]
+
+    steps = [
+        # Known 1: verify_failed with dual local + remote failure -> counted ONCE with both facets
+        TimelineStep(
+            id="st-verify",
+            run_id="run-001",
+            seq=4,
+            round_num=1,
+            kind=StepKind.VERIFY,
+            status=StepStatus.FAILED,
+            summary="Verification failed",
+            duration_ms=1200,
+            output_excerpt="pytest failed with token ghp_secret1234567890",
+            started_at="2026-12-26T10:04:00Z",
+            finished_at="2026-12-26T10:05:00Z",
+            outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            local_exit_code=1,
+            remote_checks_status=CheckStatus.FAILED,
+            duration_measured=True,
+        ),
+        # Known 2: pr_sync_error
+        TimelineStep(
+            id="st-prsync",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.PR_SYNC,
+            status=StepStatus.FAILED,
+            summary="Failed to synchronize PR: 502",
+            duration_ms=300,
+            started_at="2026-12-26T10:02:00Z",
+            finished_at="2026-12-26T10:02:01Z",
+            outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+            duration_measured=True,
+        ),
+        # Known 3: review_runner_error
+        TimelineStep(
+            id="st-rev",
+            run_id="run-003",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            summary="Review CLI exited non-zero",
+            duration_ms=450,
+            started_at="2026-12-26T12:02:00Z",
+            finished_at="2026-12-26T12:02:05Z",
+            outcome_code=StepOutcomeCode.REVIEW_RUNNER_ERROR.value,
+            duration_measured=True,
+        ),
+        # Known 4: coding_timeout (two ties at exact same timestamp to test (run_uid, seq, item_id))
+        TimelineStep(
+            id="st-timeout-a",
+            run_id="run-003",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding timed out (earlier seq)",
+            duration_ms=60000,
+            started_at="2026-12-26T12:01:00Z",
+            finished_at="2026-12-26T12:01:30Z",
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            duration_measured=True,
+        ),
+        TimelineStep(
+            id="st-timeout-b",
+            run_id="run-003",
+            seq=3,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding timed out (later seq)",
+            duration_ms=60000,
+            started_at="2026-12-26T12:01:00Z",
+            finished_at="2026-12-26T12:01:30Z",
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            duration_measured=True,
+        ),
+        # Known 5: coding_interrupted (unmeasured)
+        TimelineStep(
+            id="st-int",
+            run_id="run-003",
+            seq=4,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding interrupted by drain",
+            duration_ms=0,
+            started_at="2026-12-26T12:03:00Z",
+            finished_at="2026-12-26T12:03:00Z",
+            outcome_code=StepOutcomeCode.CODING_INTERRUPTED.value,
+            duration_measured=False,
+        ),
+        # Legacy unknown step (outcome_code=None, duration_measured=False; zero regex inference!)
+        TimelineStep(
+            id="st-legacy",
+            run_id="run-003",
+            seq=5,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="PR sync timeout error in legacy row",
+            duration_ms=999,
+            started_at="2026-12-26T12:04:00Z",
+            finished_at="2026-12-26T12:04:01Z",
+            outcome_code=None,
+            duration_measured=False,
+        ),
+    ]
+
+    snap_fwd = build_harness_snapshot(runs=runs, findings=[], lessons=[], steps=steps)
+    snap_rev = build_harness_snapshot(
+        runs=runs, findings=[], lessons=[], steps=list(reversed(steps))
+    )
+    # Deterministic tie-breaking independent of step ordering
+    assert [c.model_dump() for c in snap_fwd.clusters] == [
+        c.model_dump() for c in snap_rev.clusters
+    ]
+
+    by_key = {c.cluster_key: c for c in snap_fwd.clusters}
+    # Non-mixing: gate and step clusters coexist separately
+    assert "gate:circuit_breaker:verify" in by_key
+    assert "step:verify:verify_failed" in by_key
+    assert by_key["gate:circuit_breaker:verify"].count == 1
+    assert by_key["gate:circuit_breaker:verify"].measured_count == 0
+
+    verify_c = by_key["step:verify:verify_failed"]
+    assert verify_c.occurrence_count == 1
+    assert verify_c.affected_attempts == 1
+    assert verify_c.affected_deliveries == 1
+    assert verify_c.merged_deliveries == 1
+    assert verify_c.measured_ms == 1200
+    assert verify_c.measured_count == 1
+    assert verify_c.latest_evidence[0].run_id == "run-001"
+    assert "local_exit_code=1" in verify_c.latest_evidence[0].summary
+    assert "remote_checks=failed" in verify_c.latest_evidence[0].summary
+    assert "ghp_secret1234567890" not in verify_c.latest_evidence[0].excerpt
+
+    # Tie-breaker selects higher seq (st-timeout-b before st-timeout-a)
+    timeout_c = by_key["step:coding:coding_timeout"]
+    assert timeout_c.occurrence_count == 2
+    assert timeout_c.affected_attempts == 1
+    assert timeout_c.measured_ms == 120000
+    assert timeout_c.measured_count == 2
+    assert [ev.step_id for ev in timeout_c.latest_evidence] == ["st-timeout-b", "st-timeout-a"]
+
+    # Legacy unknown row: zero regex inference, unmeasured duration honest
+    legacy_c = by_key["step:coding:unknown"]
+    assert legacy_c.occurrence_count == 1
+    assert legacy_c.measured_count == 0
+    assert legacy_c.measured_ms == 0
+    assert legacy_c.latest_evidence[0].outcome_code is None
+    assert legacy_c.latest_evidence[0].duration_measured is False
+    assert legacy_c.latest_evidence[0].duration_ms is None
+
+    # All 5 known modes emit concrete advisories + unknown emits inspection-only LOW suggestion
+    sug_by_cat = {s.category: s for s in snap_fwd.suggestions}
+    assert {
+        "verification",
+        "pr_sync",
+        "review_runner",
+        "coding_timeout",
+        "coding_interrupted",
+        "step_inspection",
+    } <= set(sug_by_cat)
+    assert sug_by_cat["step_inspection"].severity.value == "low"
+    assert "no automated root-cause guidance" in sug_by_cat["step_inspection"].action_hint
+
+    # Cross-project cluster merging preserves ALL additive fields
+    other_proj_verify = FailureCluster(
+        cluster_key="step:verify:verify_failed",
+        project_id="proj-b",
+        category="verification",
+        count=2,
+        affected_specs=["FEAT-001", "FEAT-009"],
+        sample_title="Verify failed on proj-b",
+        sample_reason="Verify failed on proj-b",
+        occurrence_count=2,
+        affected_attempts=2,
+        affected_deliveries=2,
+        merged_deliveries=0,
+        measured_ms=2500,
+        measured_count=2,
+        latest_evidence=[
+            ClusterEvidence(
+                project_id="proj-b",
+                spec_id="FEAT-009",
+                run_id="run-010",
+                step_id="st-b-1",
+                step_kind=StepKind.VERIFY,
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                round_num=0,
+                summary="Verify failed on proj-b",
+                excerpt="Bearer raw_secret_token_999999",
+                duration_ms=1500,
+                duration_measured=True,
+                occurred_at="2026-12-26T13:00:00Z",
+            )
+        ],
+    )
+    merged = merge_failure_clusters([verify_c, other_proj_verify])
+    assert len(merged) == 1
+    mc = merged[0]
+    assert mc.project_id is None
+    assert mc.count == 3
+    assert mc.occurrence_count == 3
+    assert mc.affected_attempts == 3
+    assert mc.affected_deliveries == 3
+    assert mc.merged_deliveries == 1
+    assert mc.measured_ms == 3700
+    assert mc.measured_count == 3
+    assert mc.latest_evidence[0].run_id == "run-010"  # newer timestamp first
+    assert mc.latest_evidence[1].run_id == "run-001"
+
+    # Read-side redaction scrubs raw secrets inside latest_evidence.excerpt and summary
+    redacted_snap = redact_harness_snapshot(
+        HarnessSnapshot(telemetry=TelemetryReport(), clusters=merged)
+    )
+    assert "raw_secret_token_999999" not in redacted_snap.clusters[0].latest_evidence[0].excerpt
+    assert "[REDACTED]" in redacted_snap.clusters[0].latest_evidence[0].excerpt

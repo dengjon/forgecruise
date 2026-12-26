@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from forgecruise.api.app import create_app
@@ -22,6 +23,7 @@ from forgecruise.config import (
 from forgecruise.engine._helpers import resolve_fast_verify_cmd
 from forgecruise.engine.convergence import ConvergenceConfig, SpecImmutabilityGuard
 from forgecruise.engine.workflow import WorkflowEngine
+from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodingRequest,
@@ -43,6 +45,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
 )
@@ -58,7 +61,7 @@ from forgecruise.specs import (
     render_spec_markdown,
 )
 from forgecruise.store import LATEST_SCHEMA_VERSION, RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace import GitWorktreeSandbox, _VerifyExecutionResult
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -171,7 +174,7 @@ def test_fast_verify_cmd_config_spec_sha_and_precedence() -> None:
 
 
 def test_sqlite_v5_to_v6_migration_and_readonly_pre_migration_safety(tmp_path: Path) -> None:
-    assert LATEST_SCHEMA_VERSION == 6
+    assert LATEST_SCHEMA_VERSION >= 6
     db_path = tmp_path / "v5_runtime.db"
 
     legacy_spec = SpecContract(
@@ -232,7 +235,11 @@ def test_sqlite_v5_to_v6_migration_and_readonly_pre_migration_safety(tmp_path: P
 
     ro_res = open_readonly_runtime_store(db_path)
     assert ro_res.status == "migration_required"
-    assert ro_res.error is not None and "v5" in ro_res.error and "v6" in ro_res.error
+    assert (
+        ro_res.error is not None
+        and "v5" in ro_res.error
+        and f"v{LATEST_SCHEMA_VERSION}" in ro_res.error
+    )
 
     # Verify user_version remained 5 after read-only checks
     verify_conn = sqlite3.connect(str(db_path))
@@ -243,7 +250,7 @@ def test_sqlite_v5_to_v6_migration_and_readonly_pre_migration_safety(tmp_path: P
 
     # 2. Read-write open migrates v5 -> v6 idempotently and persists fast_verify_cmd
     with RuntimeStore(db_path) as migrated:
-        assert migrated.schema_version() == 6
+        assert migrated.schema_version() == LATEST_SCHEMA_VERSION
         assert migrated.verification_matches("run-001", "fp-v5-preserved") is True
 
         reloaded_legacy = migrated.get_indexed_spec("FEAT-421")
@@ -574,6 +581,13 @@ def test_fast_verify_short_circuits_before_pr_sync_and_review_then_enters_review
 
         # Timeline reuses StepKind.VERIFY and shows no PR_SYNC/REVIEW in round 0
         steps = store.list_steps(run.id)
+        failed, passed, _full = [s for s in steps if s.kind == StepKind.VERIFY]
+        assert (failed.outcome_code, failed.local_exit_code) == (StepOutcomeCode.VERIFY_FAILED, 1)
+        assert (passed.outcome_code, passed.local_exit_code) == (StepOutcomeCode.PASSED, 0)
+        assert failed.duration_measured and passed.duration_measured
+        snapshot = build_harness_snapshot(runs=[run], findings=[], lessons=[], steps=steps)
+        assert "step:verify:verify_failed" in {c.cluster_key for c in snapshot.clusters}
+        assert "verification" in {s.category for s in snapshot.suggestions}
         round0_steps = [(s.kind, s.status) for s in steps if s.round_num == 0]
         assert (StepKind.VERIFY, StepStatus.FAILED) in round0_steps
         assert not any(k in {StepKind.PR_SYNC, StepKind.REVIEW} for k, _ in round0_steps)
@@ -593,6 +607,39 @@ def test_fast_verify_short_circuits_before_pr_sync_and_review_then_enters_review
             "SELECT COUNT(*) FROM verified_runs WHERE run_id = ?", (run.id,)
         ).fetchone()
         assert row is not None and int(row[0]) == 1
+    finally:
+        store.close()
+
+
+def test_fast_verify_transient_failure_records_measured_infra_incident(tmp_path: Path) -> None:
+    engine, spec, store, runner, host, sandbox = _build_engine_harness(
+        tmp_path, fast_verify_cmd="fast", default_verify_cmd="full"
+    )
+    result = _VerifyExecutionResult.create(
+        command="fast",
+        exit_code=7,
+        duration_ms=0,
+        transient_reason_code="ECONNRESET",
+        transient_exhausted=True,
+    )
+    try:
+        with (
+            patch.object(sandbox, "run_verify", return_value=result),
+            patch("forgecruise.engine._convergence_ops.elapsed_ms_since", return_value=37),
+        ):
+            run = engine.execute_spec(spec)
+        assert run is not None and run.phase == RunPhase.NEEDS_HUMAN
+        assert run.autofix_round == 0 and not runner.review_requests and not host.ensure_pr_calls
+        steps = store.list_steps(run.id)
+        (step,) = [s for s in steps if s.kind == StepKind.VERIFY]
+        assert step.status == StepStatus.FAILED
+        assert step.outcome_code == StepOutcomeCode.VERIFY_TRANSIENT_INFRA
+        assert step.local_exit_code == 7
+        assert step.duration_measured and step.duration_ms == 37
+        assert run.verify_ms == step.duration_ms
+        snapshot = build_harness_snapshot(runs=[run], findings=[], lessons=[], steps=steps)
+        assert "step:verify:verify_transient_infra" in {c.cluster_key for c in snapshot.clusters}
+        assert "verification" in {s.category for s in snapshot.suggestions}
     finally:
         store.close()
 
