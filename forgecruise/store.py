@@ -496,14 +496,14 @@ class RuntimeStore:
                 self._tx_depth -= 1
 
     def _table_columns(self, table: str) -> frozenset[str]:
-        """Return cached column names for an allowlisted SQLite table (read-only PRAGMA)."""
+        """Return cached column names for an allowlisted SQLite table via zero-row SELECT."""
         if table not in _ALLOWED_INTROSPECT_TABLES:
             raise ValueError(f"Unsupported table for column introspection: {table!r}")
         cached = self._table_columns_cache.get(table)
         if cached is not None:
             return cached
-        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
-        cols = frozenset(str(row["name"]) for row in rows)
+        cursor = self._conn.execute(f"SELECT * FROM {table} LIMIT 0")
+        cols = frozenset(str(desc[0]) for desc in (cursor.description or ()))
         self._table_columns_cache[table] = cols
         return cols
 
@@ -1932,21 +1932,64 @@ class RuntimeStore:
         self,
         *,
         spec_id: str | None = None,
+        spec_ids: Sequence[str] | None = None,
         phases: list[RunPhase] | None = None,
         limit: int | None = None,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
     ) -> list[RunRecord]:
-        """List runs newest-first, optionally filtered by `spec_id`, `phases`, or `limit`."""
+        """List runs newest-first, optionally filtered by `spec_id`/`spec_ids`, `phases`/`limit`."""
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         if limit is not None and limit <= 0:
             return []
-        clauses: list[str] = []
-        params: list[Any] = []
+
+        phase_values = list(dict.fromkeys(phase.value for phase in phases)) if phases else []
+        if phases is not None and not phase_values:
+            return []
+
+        if spec_ids is not None:
+            clean_specs = _dedupe_non_empty([s.upper() for s in spec_ids])
+            if spec_id is not None:
+                target = spec_id.strip().upper()
+                clean_specs = [s for s in clean_specs if s == target]
+            if not clean_specs:
+                return []
+
+            ordered_pairs: list[tuple[int, RunRecord]] = []
+            with self._lock:
+                for idx in range(0, len(clean_specs), chunk_size):
+                    chunk = clean_specs[idx : idx + chunk_size]
+                    clauses = [f"spec_id IN ({','.join('?' for _ in chunk)})"]
+                    params: list[Any] = list(chunk)
+                    if phase_values:
+                        clauses.append(f"phase IN ({','.join('?' for _ in phase_values)})")
+                        params.extend(phase_values)
+                    sql = (
+                        f"SELECT rowid AS _fc_rowid, * FROM runs "
+                        f"WHERE {' AND '.join(clauses)} "
+                        "ORDER BY rowid DESC"
+                    )
+                    if limit is not None and len(clean_specs) <= chunk_size:
+                        sql += " LIMIT ?"
+                        params.append(int(limit))
+                    rows = self._conn.execute(sql, params).fetchall()
+                    for row in rows:
+                        ordered_pairs.append((int(row["_fc_rowid"]), self._row_to_run(row)))
+            if len(clean_specs) > chunk_size:
+                ordered_pairs.sort(key=lambda pair: pair[0], reverse=True)
+                if limit is not None:
+                    ordered_pairs = ordered_pairs[: int(limit)]
+            return [run for _, run in ordered_pairs]
+
+        clauses = []
+        params = []
         if spec_id is not None:
             clauses.append("spec_id = ?")
             params.append(spec_id.strip().upper())
-        if phases:
-            placeholders = ",".join("?" for _ in phases)
+        if phase_values:
+            placeholders = ",".join("?" for _ in phase_values)
             clauses.append(f"phase IN ({placeholders})")
-            params.extend(phase.value for phase in phases)
+            params.extend(phase_values)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_clause = ""
@@ -2782,46 +2825,56 @@ class RuntimeStore:
         *,
         run_ids: Sequence[str] | None = None,
         limit: int | None = None,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
     ) -> list[RuntimeEvent]:
         """List events matching `event_types` (optionally scoped to `run_ids`), ascending."""
-        clean_types = [t.strip() for t in event_types if t and t.strip()]
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        clean_types = _dedupe_non_empty(event_types)
         if not clean_types:
             return []
         if limit is not None and limit <= 0:
             return []
         clean_runs: list[str] | None = None
         if run_ids is not None:
-            clean_runs = [r.strip() for r in run_ids if r and r.strip()]
+            clean_runs = _dedupe_non_empty(run_ids)
             if not clean_runs:
                 return []
 
-        clauses: list[str] = []
-        params: list[Any] = []
         type_placeholders = ",".join("?" for _ in clean_types)
-        clauses.append(f"event_type IN ({type_placeholders})")
-        params.extend(clean_types)
-
-        filter_runs_in_python = clean_runs is not None and len(clean_runs) > 500
-        if clean_runs is not None and not filter_runs_in_python:
-            run_placeholders = ",".join("?" for _ in clean_runs)
-            clauses.append(f"run_id IN ({run_placeholders})")
-            params.extend(clean_runs)
-
-        where = f"WHERE {' AND '.join(clauses)}"
-        limit_clause = ""
-        if limit is not None and not filter_runs_in_python:
-            limit_clause = " LIMIT ?"
-            params.append(int(limit))
-
-        sql = f"SELECT * FROM events {where} ORDER BY id ASC{limit_clause}"
+        rows: list[sqlite3.Row] = []
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+            if clean_runs is None:
+                params: list[Any] = list(clean_types)
+                limit_clause = ""
+                if limit is not None:
+                    limit_clause = " LIMIT ?"
+                    params.append(int(limit))
+                sql = (
+                    f"SELECT * FROM events WHERE event_type IN ({type_placeholders}) "
+                    f"ORDER BY id ASC{limit_clause}"
+                )
+                rows = self._conn.execute(sql, params).fetchall()
+            else:
+                single_chunk = len(clean_runs) <= chunk_size
+                for idx in range(0, len(clean_runs), chunk_size):
+                    chunk = clean_runs[idx : idx + chunk_size]
+                    run_placeholders = ",".join("?" for _ in chunk)
+                    params = [*clean_types, *chunk]
+                    limit_clause = ""
+                    if limit is not None and single_chunk:
+                        limit_clause = " LIMIT ?"
+                        params.append(int(limit))
+                    sql = (
+                        f"SELECT * FROM events "
+                        f"WHERE event_type IN ({type_placeholders}) "
+                        f"AND run_id IN ({run_placeholders}) "
+                        f"ORDER BY id ASC{limit_clause}"
+                    )
+                    rows.extend(self._conn.execute(sql, params).fetchall())
 
-        run_id_set = set(clean_runs) if filter_runs_in_python and clean_runs is not None else None
         events: list[RuntimeEvent] = []
         for row in rows:
-            if run_id_set is not None and row["run_id"] not in run_id_set:
-                continue
             try:
                 parsed_payload = json.loads(row["payload_json"])
                 if not isinstance(parsed_payload, dict):
@@ -2839,8 +2892,11 @@ class RuntimeStore:
                 )
             except (ValueError, TypeError):
                 continue
-            if limit is not None and len(events) >= limit:
-                break
+
+        if clean_runs is not None and len(clean_runs) > chunk_size:
+            events.sort(key=lambda item: item.id)
+        if limit is not None:
+            events = events[: int(limit)]
         return events
 
     def latest_event_id(self) -> int:

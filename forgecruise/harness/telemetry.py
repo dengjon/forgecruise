@@ -27,6 +27,16 @@ def compute_percentiles(values: list[int]) -> StageLatencyStats:
     return StageLatencyStats(p50_ms=ordered[idx50], p95_ms=ordered[idx95])
 
 
+def compute_latency_sample_counts(runs: Sequence[RunRecord]) -> dict[str, int]:
+    """Return positive-duration sample counts per stage aligned with `compute_telemetry`."""
+    return {
+        "coding": sum(1 for run in runs if run.coding_ms > 0),
+        "review": sum(1 for run in runs if run.review_ms > 0),
+        "autofix": sum(1 for run in runs if run.autofix_ms > 0),
+        "verify": sum(1 for run in runs if run.verify_ms > 0),
+    }
+
+
 def _run_key(project_id: str | None, run_id: str) -> tuple[str, str]:
     return ((project_id or "").strip(), run_id)
 
