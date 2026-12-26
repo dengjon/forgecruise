@@ -40,6 +40,7 @@ DEFAULT_REVIEW_TIMEOUT_SEC = 900
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
 MAX_AUTOFIX_FINDINGS_BYTES = 24 * 1024
+MAX_FINDING_CATEGORY_BYTES = 128
 MAX_FINDING_TITLE_BYTES = 512
 MAX_FINDING_DETAIL_BYTES = 2 * 1024
 MAX_FINDING_EVIDENCE_BYTES = 2 * 1024
@@ -733,7 +734,7 @@ def _prompt_text(text: str) -> str:
 
 
 def _prompt_token(value: str) -> str:
-    """Keep short identifier/category tokens single-line and free of control chars/backticks."""
+    """Keep identifiers single-line and free of control chars/backticks."""
     cleaned = value.strip()
     if any(ord(ch) < 0x20 or ord(ch) in _EXTRA_PROMPT_ESCAPES for ch in cleaned):
         return _prompt_text(cleaned)
@@ -747,16 +748,46 @@ def _format_finding_location(file_path: str | None, line: int | None) -> str:
     return f" (`{_prompt_path(loc_raw)}`)"
 
 
-def _format_bounded_untrusted_text(text: str, *, max_bytes: int) -> str:
-    """Truncate untrusted text by UTF-8 bytes and wrap it inside a delimited inline data span."""
+def _escaped_size(text: str, quote: Callable[[str], str] = _prompt_text) -> int:
+    """Measure the escaped UTF-8 payload, excluding the two JSON quotes."""
+    return len(quote(text).encode("utf-8")) - 2
+
+
+def _format_bounded_untrusted_text(
+    text: str, *, max_bytes: int, quote: Callable[[str], str] = _prompt_text
+) -> str:
+    """Bound the escaped payload without splitting a codepoint or JSON escape."""
     cleaned = text.strip()
     if not cleaned:
         return ""
-    bounded, was_cut, omitted = truncate_utf8_bytes(cleaned, max_bytes)
-    rendered = f"`{_prompt_text(bounded)}`"
-    if was_cut:
+    # Search source prefixes. Each character costs at least one byte after escaping.
+    low, high = 0, min(len(cleaned), max_bytes)
+    if _escaped_size(cleaned[:high], quote) > max_bytes:
+        while low < high:
+            mid = (low + high + 1) // 2
+            if _escaped_size(cleaned[:mid], quote) <= max_bytes:
+                low = mid
+            else:
+                high = mid - 1
+    rendered = f"`{quote(cleaned[:high])}`"
+    if high < len(cleaned):
+        omitted = len(cleaned[high:].encode("utf-8"))
         return f"{rendered} [truncated: omitted {omitted} UTF-8 bytes]"
     return rendered
+
+
+def _format_finding_category(category: str) -> str:
+    """Only short, plain category names may appear inside the header brackets."""
+    category = category.strip()
+    if len(category) <= MAX_FINDING_CATEGORY_BYTES and re.fullmatch(r"[a-zA-Z0-9_-]+", category):
+        return f"[{category}]"
+
+    def quote_category(value: str) -> str:
+        return _prompt_text(value).replace("[", r"\u005b").replace("]", r"\u005d")
+
+    return "category=" + _format_bounded_untrusted_text(
+        category, max_bytes=MAX_FINDING_CATEGORY_BYTES, quote=quote_category
+    )
 
 
 def _allocate_field_budgets(
@@ -772,7 +803,7 @@ def _allocate_field_budgets(
         if not cleaned:
             budgets[name] = 0
             continue
-        needs[name] = min(len(cleaned.encode("utf-8")), max(0, cap))
+        needs[name] = min(_escaped_size(cleaned[:cap]), cap)
 
     remaining_budget = max(0, total_budget)
     unassigned = list(needs.keys())
@@ -816,7 +847,7 @@ def _format_autofix_findings(
         )
         lines.append(
             f"- finding_id=`{_prompt_token(finding.id)}`{origin_part} "
-            f"[{finding.severity.value.upper()}] [{_prompt_token(finding.category)}] "
+            f"[{finding.severity.value.upper()}] {_format_finding_category(finding.category)} "
             f"{rendered_title}{loc}"
         )
         field_specs: list[tuple[str, str, int]] = [
@@ -909,6 +940,9 @@ def build_coding_prompt(
             if lesson.counterexample:
                 lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
 
+    # Conflict-only repairs also carry a summary in verify_failure_output, but have
+    # no verification command or log. Their scoped contract defines the only edits.
+    has_verification = bool(request.verify_cmd or request.verify_log_path)
     if request.is_autofix:
         lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
         lines.append(f"- Base SHA: `{request.base_sha}`")
@@ -932,7 +966,9 @@ def build_coding_prompt(
             verify_text, was_cut, omitted = truncate_utf8_head_tail(raw_verify, max_verify_bytes)
             lines.extend(
                 [
-                    "Verification failed with output (head+tail preserved):",
+                    "Verification failed with output (head+tail preserved):"
+                    if has_verification
+                    else "Auto-Fix context (head+tail preserved):",
                     "```text",
                     verify_text,
                     "```",
@@ -1004,7 +1040,7 @@ def build_coding_prompt(
             ]
         )
 
-    if request.is_autofix:
+    if request.is_autofix and (request.prior_findings or has_verification):
         lines.extend(
             [
                 "",
@@ -1105,7 +1141,7 @@ def _format_prior_findings_ledger(
         )
         header = (
             f"- [{_prompt_token(finding.id)}] [{finding.severity.value.upper()}] "
-            f"[{_prompt_token(finding.category)}] {rendered_title}{loc}"
+            f"{_format_finding_category(finding.category)} {rendered_title}{loc}"
         )
         lines.append(f"{header}: {rendered_detail}" if rendered_detail else header)
         if finding.evidence_trace.strip():
