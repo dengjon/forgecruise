@@ -920,3 +920,203 @@ def test_multi_target_matrix_slices_across_runners_models_and_policies() -> None
     assert empty_slice.blocker_recall is None
     assert empty_slice.precision is None
     assert empty_slice.incomplete_rate is None
+    assert empty_slice.failed_rate is None
+    assert empty_slice.skipped_rate is None
+
+
+def test_builtin_fixtures_load_without_deprecation_warnings_and_use_pinned_ref_protocol() -> None:
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        cases = load_eval_suite(BUILTIN_FIXTURES_DIR)
+    deprecation_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert deprecation_warnings == []
+
+    # Verify large-diff late defect case (EVAL-005) runs cleanly under pinned-ref inspection
+    # (include_working_tree=False, populated diff_manifest) and catches late defect at line 591+.
+    large_case = next(c for c in cases if c.case_id == "tier1-coverage-truncation")
+    observed_requests: list[ReviewRequest] = []
+
+    def _pinned_ref_handler(req: ReviewRequest) -> ReviewResult:
+        observed_requests.append(req)
+        return MockRunner(
+            scenarios={
+                "EVAL-005": MockScenario(
+                    findings_by_round={
+                        0: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.BLOCKER,
+                                category="security",
+                                file_path="app/auth_policy.py",
+                                line=594,
+                                title="verify_bearer_token allows dev-bypass- prefix",
+                                detail="Hardcoded dev-bypass- prefix grants unauthenticated auth.",
+                                evidence_trace=(
+                                    "app/auth_policy.py:594 returns True on dev-bypass-."
+                                ),
+                            )
+                        ]
+                    }
+                )
+            }
+        ).run_review(req)
+
+    report = run_review_eval_suite(
+        [large_case],
+        runner=MockRunner(scenarios={"EVAL-005": MockScenario(review_handler=_pinned_ref_handler)}),
+    )
+    assert len(observed_requests) == 1
+    assert observed_requests[0].include_working_tree is False
+    assert [entry.path for entry in observed_requests[0].diff_manifest] == ["app/auth_policy.py"]
+    assert report.overall.blocker_recall == pytest.approx(1.0)
+    assert report.overall.complete_with_findings_cases == 1
+    assert report.overall.complete_zero_finding_passes == 0
+    assert report.overall.incomplete_cases == 0
+    assert report.overall.failed_cases == 0
+    assert report.overall.skipped_cases == 0
+    assert report.case_results[0].execution_outcome == "complete_with_findings"
+
+
+def test_outcome_separation_distinguishes_zero_finding_pass_from_failed_skipped_incomplete(
+    tmp_path: Path,
+) -> None:
+    clean_pass_case = ReviewEvalCase(
+        case_id="clean-pass",
+        title="Clean control complete pass",
+        risk_class="clean_control",
+        spec_id="EVAL-101",
+        base_files={"app/ok.py": "x = 1\n"},
+        head_files={"app/ok.py": "x = 2\n"},
+    )
+    malformed_case = ReviewEvalCase(
+        case_id="malformed-incomplete",
+        title="Malformed output incomplete control",
+        risk_class="clean_control",
+        spec_id="EVAL-102",
+        base_files={"app/a.py": "a = 1\n"},
+        head_files={"app/a.py": "a = 2\n"},
+    )
+    crashed_case = ReviewEvalCase(
+        case_id="runner-crash-failed",
+        title="Runner exception failed control",
+        risk_class="clean_control",
+        spec_id="EVAL-103",
+        base_files={"app/b.py": "b = 1\n"},
+        head_files={"app/b.py": "b = 2\n"},
+    )
+    skipped_case = ReviewEvalCase(
+        case_id="declared-skipped",
+        title="Declarative skipped control",
+        risk_class="clean_control",
+        spec_id="EVAL-104",
+        base_files={"app/c.py": "c = 1\n"},
+        head_files={"app/c.py": "c = 2\n"},
+        skip_reason="Skipped in smoke matrix",
+    )
+
+    def _crash_handler(_req: ReviewRequest) -> ReviewResult:
+        synthetic_token = "ghp_" + "1234567890" * 4
+        raise RuntimeError(f"subprocess failed with token {synthetic_token}")
+
+    runner = MockRunner(
+        scenarios={
+            "EVAL-101": MockScenario(findings_by_round={0: []}),
+            "EVAL-102": MockScenario(
+                review_handler=lambda _req: ReviewResult(
+                    summary="Malformed JSON response",
+                    findings=[],
+                    completion_status=ReviewCompletionStatus.INCOMPLETE,
+                    incomplete_reason="malformed reviewer JSON output",
+                    duration_ms=12,
+                )
+            ),
+            "EVAL-103": MockScenario(review_handler=_crash_handler),
+        }
+    )
+
+    report = run_review_eval_suite(
+        [clean_pass_case, malformed_case, crashed_case, skipped_case],
+        runner=runner,
+        suite_name="outcome-separation",
+    )
+    by_id = {item.case_id: item for item in report.case_results}
+
+    # Genuine COMPLETE zero-finding pass
+    assert by_id["clean-pass"].completion_status == ReviewCompletionStatus.COMPLETE
+    assert by_id["clean-pass"].execution_outcome == "complete_zero_finding_pass"
+    assert by_id["clean-pass"].passed is True
+
+    # Malformed output -> INCOMPLETE (NOT a zero-finding pass)
+    assert by_id["malformed-incomplete"].completion_status == ReviewCompletionStatus.INCOMPLETE
+    assert by_id["malformed-incomplete"].execution_outcome == "incomplete"
+    assert by_id["malformed-incomplete"].passed is False
+
+    # Runner exception -> FAILED with secret redaction (NOT a zero-finding pass)
+    assert by_id["runner-crash-failed"].completion_status == ReviewCompletionStatus.FAILED
+    assert by_id["runner-crash-failed"].execution_outcome == "failed"
+    assert by_id["runner-crash-failed"].passed is False
+    assert "ghp_" not in (by_id["runner-crash-failed"].incomplete_reason or "")
+
+    # Skipped case -> SKIPPED with 0 calls (NOT a zero-finding pass)
+    assert by_id["declared-skipped"].completion_status is None
+    assert by_id["declared-skipped"].execution_outcome == "skipped"
+    assert by_id["declared-skipped"].passed is False
+    assert by_id["declared-skipped"].total_calls == 0
+
+    o = report.overall
+    assert o.total_cases == 4
+    assert o.complete_cases == 1
+    assert o.complete_zero_finding_passes == 1
+    assert o.complete_with_findings_cases == 0
+    assert o.incomplete_cases == 1
+    assert o.failed_cases == 1
+    assert o.skipped_cases == 1
+    assert o.incomplete_rate == pytest.approx(0.25)
+    assert o.failed_rate == pytest.approx(0.25)
+    assert o.skipped_rate == pytest.approx(0.25)
+    assert o.clean_control_cases == 4
+    assert o.clean_control_complete_passes == 1
+    assert o.clean_control_false_positives == 0
+
+    # Baseline comparison flags failed_rate and skipped_rate regressions and treats
+    # pre-REFACTOR-009 tier1_coverage_ratio -> None as uncomparable (not a false regression).
+    clean_baseline_report = run_review_eval_suite(
+        [
+            clean_pass_case,
+            malformed_case,
+            crashed_case,
+            skipped_case.model_copy(update={"skip_reason": None}),
+        ],
+        runner=MockRunner(),
+        suite_name="clean-baseline",
+    )
+    baseline_with_legacy_cov = build_eval_matrix_report(
+        [
+            item.model_copy(update={"tier1_coverage_ratio": 1.0})
+            for item in clean_baseline_report.case_results
+        ],
+        suite_name="legacy-cov-baseline",
+    )
+    diff = compare_eval_reports(report, baseline_with_legacy_cov)
+    assert diff.has_regressions
+    regressed_overall = {d.metric for d in diff.regressions if d.slice_dimension == "overall"}
+    assert {"incomplete_rate", "failed_rate", "skipped_rate"} <= regressed_overall
+    assert "tier1_coverage_ratio" not in regressed_overall
+    tier1_delta = next(d for d in diff.overall_deltas if d.metric == "tier1_coverage_ratio")
+    assert tier1_delta.status == "uncomparable"
+
+    # load_eval_report transparently unwraps CLI `--json` envelopes
+    envelope_path = tmp_path / "cli_envelope.json"
+    envelope_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "report": report.model_dump(mode="json"),
+                "baseline_diff": None,
+                "output_path": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_eval_report(envelope_path) == report

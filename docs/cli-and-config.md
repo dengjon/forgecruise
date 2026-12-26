@@ -485,17 +485,22 @@ forgecruise run abort <ID> [--path .] [--json]
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
 ```
 
-### Harness Telemetry & Lessons
+### Harness Telemetry, Offline Review Eval & Lessons
 
 ```bash
 forgecruise harness report [--path .] [--json]
 forgecruise harness diagnose [--path .] [--json]
+forgecruise harness eval --suite <path> [--runner mock|codex|antigravity] [--model <id>] \
+  [--effort <level>] [--policy-profile <label>] [--case <case-id>]... \
+  [--out <report.json>] [--baseline <report.json>] [--path .] [--project <id>] [--json]
 
 forgecruise lesson list [--status active|candidate|archived] [--path .] [--json]
 forgecruise lesson distill [--run run-001] [--path .] [--json]
 forgecruise lesson activate <LES-ID> [--path .] [--json]
 forgecruise lesson archive <LES-ID> [--path .] [--json]
 ```
+
+> `forgecruise harness eval` runs strictly blinded, 0-Lessons offline review benchmarks against pinned-ref temporary repositories (usable standalone even without `.forgecruise/config.yaml`), rejects `orca` with exit `2`, clearly separates `COMPLETE` zero-finding passes from `INCOMPLETE`, `FAILED`, and `SKIPPED` outcomes, and exits `1` when `--baseline <report.json>` detects metric regressions. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
 
 ### Read-Only Web Engineering Console Server
 

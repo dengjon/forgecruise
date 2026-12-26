@@ -85,4 +85,25 @@ flowchart LR
 - `AgentRunner.run_coding(request, lessons)` 显式接收匹配的激活经验列表；
 - `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，让“独立审查零污染”在测试断言与 Web 控制台中随时可验证。
 
+---
+
+## 五、盲测离线审查评测（`forgecruise harness eval`）
+
+当重构审查协议或更换模型时，可以通过 [`forgecruise/harness/review_eval.py`](../../forgecruise/harness/review_eval.py) 与 `forgecruise harness eval` 在固定缺陷集与干净对照组（clean control）上开展可复现的盲测离线回归评测（完全独立于单工作树命令 `forgecruise review`，且绝不自动修改配置或提示词）：
+
+```bash
+# 在无 .forgecruise/config.yaml 的纯仓库目录也可离线运行并保存基线报告
+forgecruise harness eval --suite tests/fixtures/review_eval --runner mock --out baseline.json --json
+
+# 对比候选审查器与基线报告（出现回归时以退出码 1 返回）
+forgecruise harness eval --suite tests/fixtures/review_eval --runner codex --model gpt-5-codex \
+  --baseline baseline.json --json
+```
+
+核心评测保障：
+
+1. **零经验、零真值盲测隔离**：每个用例都在禁用 Git hooks 的临时隔离仓库中基于固定提交范围（`base_sha..head_sha`，`include_working_tree=False`）物化，不向审查提示词注入任何经验、真值标签或后续修复提交；仅允许无头审查后端（传入 `--runner orca` 直接以退出码 `2` 拒绝）。
+2. **显式结果态分离**：单用例与分组矩阵指标严格区分真正的 `COMPLETE` 零发现通过（`complete_zero_finding_pass` / `clean_control_complete_passes`）、`COMPLETE` 检出阻塞缺陷（`complete_with_findings`）、格式异常或未完整审查（`INCOMPLETE`）、执行崩溃（`FAILED`）与跳过用例（`SKIPPED`），防止异常/跳过被误计为干净通过。
+3. **确定性基线 A/B 对比**：`--baseline` 既可直接读取 `--out` 生成的规范报告，也兼容直接读取 `forgecruise harness eval --json` 保存的输出，自动按总体与风险类别、变更体量、Runner、模型、策略配置维度对比召回率、精确率、对照组误报及 `incomplete_rate` / `failed_rate` / `skipped_rate`。
+
 您也可以直接双击打开上级目录中的 [`docs/showcase.html`](../showcase.html)，在交互式展板中动态体验完整的架构拓扑、遥测诊断与经验隔离流转。
