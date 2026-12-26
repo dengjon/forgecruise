@@ -2507,3 +2507,580 @@ def test_sse_default_poll_interval_watermark_wait_cap_and_factory_overrides(
         ws_default.state.runtime.close()
         ws_custom.state.runtime.close()
         ws_clamped.state.runtime.close()
+
+
+def test_harness_incident_oracle_trial_merge(tmp_path: Path) -> None:
+    """End-to-end local incident oracle for FEAT-034.
+
+    Proves:
+    - Failed attempt R1 + later merged retry R2 preserves R1 incident
+      (`affected_deliveries == 1`, `merged_deliveries == 1`, `latest_evidence[0].run_id == R1`).
+    - Dual local+remote verification failure is counted ONCE carrying both facets.
+    - Non-mixing accounting across `gate:*`, `review:*`, and `step:*` clusters.
+    - Mixed legacy (`outcome_code=None`, `duration_measured=False`) + current records.
+    - Bounded chunked SQL query count with zero full-table loads when owner-scoped,
+      fetching `output_excerpt` ONLY for selected `latest_evidence` step IDs.
+    - Read-side redaction of `latest_evidence.excerpt` and `mode=ro` zero DDL/DML.
+    - Byte-for-byte parity between `GET /api/harness` and `forgecruise harness diagnose --json`,
+      plus `harness report` JSON backward compatibility & latency sample counts in text.
+    - Zero Independent Reviewer exposure (Epistemic Reviewer Isolation).
+    """
+    import json
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import ProjectConfig, RunnerKind, save_config
+    from forgecruise.models import (
+        CheckStatus,
+        FindingDisposition,
+        FindingSeverity,
+        ReviewFinding,
+        ReviewRequest,
+        SpecStatus,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+    from typer.testing import CliRunner
+
+    repo = tmp_path / "incident-oracle-repo"
+    repo.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="oracle-demo",
+            runner=RunnerKind.MOCK,
+            default_branch="main",
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_a1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="trial-merge-retry",
+        title="Feature merged on retry R2 after R1 failure",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_a1 = spec_store.save_spec(spec_a1.model_copy(update={"status": SpecStatus.MERGED}))
+    spec_a2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-unknown-step",
+        title="Legacy unmeasured step failure",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_bob = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bob-noise",
+        title="Other owner noise runs",
+        target_branch="main",
+        owner="bob",
+        allowed_paths=["app/"],
+    )
+
+    secret_verify = "ghp_VerifySecretToken9876543210"
+    secret_prsync = "Bearer prsync_secret_bearer_token_42"
+
+    with RuntimeStore(runtime_db_path(repo)) as writer:
+        # 1. R1 (failed attempt on FEAT-001) with circuit breaker + dual verify + pr_sync + finding
+        writer.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec_a1.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{spec_a1.id}",
+                target_branch="main",
+                autofix_round=2,
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason="Verification failed after 2 autofix rounds.",
+                coding_ms=500,
+                review_ms=300,
+                autofix_ms=200,
+                verify_ms=1450,
+                started_at="2026-12-26T09:00:00Z",
+                updated_at="2026-12-26T09:05:00Z",
+                finished_at="2026-12-26T09:05:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r1-prsync",
+                run_id="run-001",
+                round_num=0,
+                kind=StepKind.PR_SYNC,
+                status=StepStatus.FAILED,
+                summary="Failed to push branch to remote",
+                duration_ms=320,
+                output_excerpt=f"remote auth error: {secret_prsync}",
+                started_at="2026-12-26T09:01:00Z",
+                finished_at="2026-12-26T09:01:01Z",
+                outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+                duration_measured=True,
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r1-verify",
+                run_id="run-001",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest and remote CI checks failed",
+                duration_ms=1450,
+                output_excerpt=f"FAILED test_core.py token={secret_verify}",
+                started_at="2026-12-26T09:04:00Z",
+                finished_at="2026-12-26T09:05:00Z",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                local_exit_code=2,
+                remote_checks_status=CheckStatus.FAILED,
+                duration_measured=True,
+            )
+        )
+        writer.add_findings(
+            [
+                ReviewFinding(
+                    id="f-r1-1",
+                    run_id="run-001",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="correctness",
+                    title="Missing null check",
+                    detail="Handle None input before dereferencing.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+
+        # 2. R2 (later retry of FEAT-001 that cleanly merged!)
+        writer.create_run(
+            RunRecord(
+                id="run-002",
+                spec_id=spec_a1.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{spec_a1.id}",
+                target_branch="main",
+                autofix_round=0,
+                coding_ms=420,
+                review_ms=260,
+                verify_ms=900,
+                started_at="2026-12-26T10:00:00Z",
+                updated_at="2026-12-26T10:03:00Z",
+                finished_at="2026-12-26T10:03:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r2-verify-ok",
+                run_id="run-002",
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.PASSED,
+                summary="pytest passed",
+                duration_ms=900,
+                output_excerpt="10 passed",
+                started_at="2026-12-26T10:02:00Z",
+                finished_at="2026-12-26T10:03:00Z",
+                outcome_code=StepOutcomeCode.PASSED.value,
+                local_exit_code=0,
+                remote_checks_status=CheckStatus.PASSED,
+                duration_measured=True,
+            )
+        )
+
+        # 3. Legacy row on alice's FEAT-002 (`outcome_code=None`, `duration_measured=False`)
+        writer.create_run(
+            RunRecord(
+                id="run-003",
+                spec_id=spec_a2.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{spec_a2.id}",
+                target_branch="main",
+                started_at="2026-12-26T11:00:00Z",
+                updated_at="2026-12-26T11:01:00Z",
+                finished_at="2026-12-26T11:01:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r3-legacy",
+                run_id="run-003",
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.FAILED,
+                summary="timeout pushing PR in legacy schema",
+                duration_ms=999,
+                output_excerpt="legacy raw stderr",
+                started_at="2026-12-26T11:00:10Z",
+                finished_at="2026-12-26T11:01:00Z",
+                outcome_code=None,
+                duration_measured=False,
+            )
+        )
+
+        # 4. Bob's 25 background runs (must NOT be loaded when filtering owner=alice!)
+        for idx in range(4, 29):
+            rid = f"run-{idx:03d}"
+            writer.create_run(
+                RunRecord(
+                    id=rid,
+                    spec_id=spec_bob.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{spec_bob.id}",
+                    target_branch="main",
+                    started_at=f"2026-12-26T12:{idx:02d}:00Z",
+                    updated_at=f"2026-12-26T12:{idx:02d}:30Z",
+                )
+            )
+            writer.add_step(
+                TimelineStep(
+                    id=f"step-bob-{idx}",
+                    run_id=rid,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.FAILED,
+                    summary="Bob coding timeout",
+                    duration_ms=5000,
+                    output_excerpt="bob huge stderr " + ("Z" * 1000),
+                    outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+                    duration_measured=True,
+                )
+            )
+            writer.add_findings(
+                [
+                    ReviewFinding(
+                        id=f"f-bob-{idx}",
+                        run_id=rid,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="bob_only",
+                        title="Bob finding",
+                        detail="Bob detail",
+                        disposition=FindingDisposition.ACTIVE,
+                    )
+                ]
+            )
+
+    # Strict mode=ro SQLite authorizer + SQL trace asserting bounded queries & zero writes
+    ro_store = RuntimeStore(runtime_db_path(repo), read_only=True)
+    disallowed_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_REINDEX,
+    }
+    write_attempts: list[tuple[int, str | None, str | None]] = []
+    traced_sql: list[str] = []
+
+    def _ro_authorizer(
+        action: int,
+        arg1: str | None,
+        arg2: str | None,
+        _db: str | None,
+        _trigger: str | None,
+    ) -> int:
+        if action in disallowed_actions:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA and arg1 and arg2 is not None:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    ro_store._conn.set_authorizer(_ro_authorizer)  # noqa: SLF001
+    try:
+        api_app = create_app(
+            repo,
+            store=ro_store,
+            web_dist_dir=tmp_path / "no-dist",
+            poll_interval_sec=60.0,
+        )
+        with TestClient(api_app) as client:
+            api_app.state.runtime.ensure_initialized()
+            # Trace strictly the owner=alice /api/harness request
+            ro_store._conn.set_trace_callback(traced_sql.append)  # noqa: SLF001
+            resp_alice = client.get("/api/harness", params={"owner": "alice"})
+            ro_store._conn.set_trace_callback(None)  # noqa: SLF001
+            assert resp_alice.status_code == 200
+            alice_api = resp_alice.json()
+
+            resp_all = client.get("/api/harness")
+            assert resp_all.status_code == 200
+            all_api = resp_all.json()
+
+        assert write_attempts == [], f"Unexpected DDL/DML in mode=ro: {write_attempts}"
+
+        # Assert bounded SQL query count & zero full-table loads when owner-scoped
+        data_selects = [
+            sql
+            for sql in traced_sql
+            if sql.lstrip().upper().startswith("SELECT ") and "LIMIT 0" not in sql.upper()
+        ]
+        # Bounded: runs(1) + findings(1) + failed_steps(1) + events(1) + targeted_excerpts(1) = 5
+        assert len(data_selects) <= 5, f"Expected <=5 bounded queries, got: {data_selects}"
+        runs_selects = [s for s in data_selects if "FROM RUNS" in s.upper()]
+        assert len(runs_selects) == 1 and "SPEC_ID IN (" in runs_selects[0].upper()
+        step_selects = [s for s in data_selects if "FROM TIMELINE_STEPS" in s.upper()]
+        assert len(step_selects) == 2  # 1 projected failed-steps query + 1 targeted excerpt lookup
+        projected_step_sql = [s for s in step_selects if "RUN_ID IN (" in s.upper()][0]
+        assert "output_excerpt" not in projected_step_sql.lower()
+        assert "status in (" in projected_step_sql.lower()
+        excerpt_sql = [s for s in step_selects if "WHERE ID IN (" in s.upper()][0]
+        assert "output_excerpt" in excerpt_sql.lower()
+        assert "step-bob-" not in excerpt_sql
+
+        # Verify alice scope excludes bob completely
+        assert alice_api["telemetry"]["total_runs"] == 3
+        alice_clusters = {c["cluster_key"]: c for c in alice_api["clusters"]}
+        assert "review:bob_only" not in alice_clusters
+        assert "step:coding:coding_timeout" not in alice_clusters
+
+        # Non-mixing: gate, finding, and step clusters coexist separately with exact counts
+        assert alice_clusters["gate:circuit_breaker:verify"]["occurrence_count"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["affected_deliveries"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["merged_deliveries"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["latest_evidence"][0]["run_id"] == (
+            "run-001"
+        )
+        assert alice_clusters["review:correctness"]["occurrence_count"] == 1
+        assert alice_clusters["review:correctness"]["affected_deliveries"] == 1
+        assert alice_clusters["review:correctness"]["merged_deliveries"] == 1
+        assert alice_clusters["review:correctness"]["latest_evidence"][0]["run_id"] == "run-001"
+
+        # Failed-attempt retention after R2 merge + dual local+remote verify counted ONCE
+        verify_c = alice_clusters["step:verify:verify_failed"]
+        assert verify_c["count"] == 1
+        assert verify_c["occurrence_count"] == 1
+        assert verify_c["affected_attempts"] == 1
+        assert verify_c["affected_deliveries"] == 1
+        assert verify_c["merged_deliveries"] == 1
+        assert verify_c["measured_ms"] == 1450
+        assert verify_c["measured_count"] == 1
+        assert len(verify_c["latest_evidence"]) == 1
+        v_ev = verify_c["latest_evidence"][0]
+        assert v_ev["run_id"] == "run-001"  # Points directly to failing attempt R1, NOT merged R2!
+        assert v_ev["step_id"] == "step-r1-verify"
+        assert v_ev["duration_ms"] == 1450
+        assert v_ev["duration_measured"] is True
+        assert "local_exit_code=2" in v_ev["summary"]
+        assert "remote_checks=failed" in v_ev["summary"]
+        assert secret_verify not in v_ev["excerpt"]
+        assert "[REDACTED]" in v_ev["excerpt"]
+
+        # Known pr_sync_error cluster & read-side redaction
+        prsync_c = alice_clusters["step:pr_sync:pr_sync_error"]
+        assert prsync_c["affected_deliveries"] == 1
+        assert prsync_c["merged_deliveries"] == 1
+        assert prsync_c["latest_evidence"][0]["run_id"] == "run-001"
+        assert secret_prsync not in prsync_c["latest_evidence"][0]["excerpt"]
+        assert "[REDACTED]" in prsync_c["latest_evidence"][0]["excerpt"]
+
+        # Legacy unknown + unmeasured honesty (zero regex inference!)
+        legacy_c = alice_clusters["step:coding:unknown"]
+        assert legacy_c["occurrence_count"] == 1
+        assert legacy_c["affected_deliveries"] == 1
+        assert legacy_c["merged_deliveries"] == 0
+        assert legacy_c["measured_count"] == 0
+        assert legacy_c["measured_ms"] == 0
+        l_ev = legacy_c["latest_evidence"][0]
+        assert l_ev["run_id"] == "run-003"
+        assert l_ev["outcome_code"] is None
+        assert l_ev["duration_measured"] is False
+        assert l_ev["duration_ms"] is None
+
+        # Secrets never appear anywhere in API response text
+        alice_serialized = json.dumps(alice_api)
+        assert secret_verify not in alice_serialized
+        assert secret_prsync not in alice_serialized
+
+        # CLI-vs-API parity for both unfiltered and --owner alice scopes
+        cli_runner = CliRunner()
+        cli_alice_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--owner", "alice", "--json"]
+        )
+        assert cli_alice_res.exit_code == 0, cli_alice_res.stdout
+        assert json.loads(cli_alice_res.stdout) == alice_api
+
+        cli_all_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--json"]
+        )
+        assert cli_all_res.exit_code == 0, cli_all_res.stdout
+        assert json.loads(cli_all_res.stdout) == all_api
+
+        # `harness report --json` preserves TelemetryReport backward compatibility,
+        # and human-readable text displays latencies alongside exact sample counts
+        rep_json_res = cli_runner.invoke(
+            cli_app, ["harness", "report", "--path", str(repo), "--owner", "alice", "--json"]
+        )
+        assert rep_json_res.exit_code == 0, rep_json_res.stdout
+        assert json.loads(rep_json_res.stdout) == alice_api["telemetry"]
+
+        rep_text_res = cli_runner.invoke(
+            cli_app, ["harness", "report", "--path", str(repo), "--owner", "alice"]
+        )
+        assert rep_text_res.exit_code == 0, rep_text_res.stdout
+        assert "coding" in rep_text_res.stdout and "(n=2)" in rep_text_res.stdout
+        assert "autofix" in rep_text_res.stdout and "(n=1)" in rep_text_res.stdout
+        assert "verify" in rep_text_res.stdout
+
+        diag_text_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--owner", "alice"]
+        )
+        assert diag_text_res.exit_code == 0, diag_text_res.stdout
+        assert "step:verify:verify_failed" in diag_text_res.stdout
+        assert "run-001" in diag_text_res.stdout
+        assert secret_verify not in diag_text_res.stdout
+
+        # Zero Independent Reviewer exposure: ReviewRequest exposes no clusters/suggestions/lessons
+        forbidden_review_fields = {
+            "clusters",
+            "failure_clusters",
+            "latest_evidence",
+            "suggestions",
+            "lessons",
+            "harness_snapshot",
+        }
+        assert forbidden_review_fields.isdisjoint(set(ReviewRequest.model_fields.keys()))
+    finally:
+        ro_store.close()
+
+
+def test_harness_multi_project_merge_preserves_additive_cluster_fields(tmp_path: Path) -> None:
+    """Multi-project GET /api/harness merges additive FailureCluster fields & redacts excerpts."""
+    import json
+
+    import yaml
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import (
+        HostKind,
+        RunnerKind,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.models import SpecStatus, StepKind, StepOutcomeCode, StepStatus, TimelineStep
+    from typer.testing import CliRunner
+
+    ws = tmp_path / "multi-harness-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid, merged_retry, ts, dur_ms, token in (
+        ("alpha", True, "2026-12-26T09:00:00Z", 1100, "ghp_AlphaSecret000001"),
+        ("beta", False, "2026-12-26T10:00:00Z", 2300, "ghp_BetaSecret0000002"),
+    ):
+        repo_dir = tmp_path / f"{pid}-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        sp_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        sp_store.ensure_dirs()
+        sp = sp_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-fix",
+            title=f"{pid} fix",
+            target_branch="main",
+            owner="alice",
+        )
+        if merged_retry:
+            sp_store.save_spec(sp.model_copy(update={"status": SpecStatus.MERGED}))
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.create_run(
+                RunRecord(
+                    id="run-001",
+                    spec_id=sp.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{sp.id}",
+                    target_branch="main",
+                    started_at=ts,
+                    updated_at=ts,
+                    finished_at=ts,
+                )
+            )
+            st.add_step(
+                TimelineStep(
+                    id=f"step-{pid}-v1",
+                    run_id="run-001",
+                    round_num=0,
+                    kind=StepKind.VERIFY,
+                    status=StepStatus.FAILED,
+                    summary=f"{pid} verify failed",
+                    duration_ms=dur_ms,
+                    output_excerpt=f"stderr token={token}",
+                    started_at=ts,
+                    finished_at=ts,
+                    outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                    local_exit_code=1,
+                    duration_measured=True,
+                )
+            )
+            if merged_retry:
+                st.create_run(
+                    RunRecord(
+                        id="run-002",
+                        spec_id=sp.id,
+                        phase=RunPhase.MERGED,
+                        branch_name=f"fc/{sp.id}",
+                        target_branch="main",
+                        started_at="2026-12-26T11:00:00Z",
+                        updated_at="2026-12-26T11:05:00Z",
+                        finished_at="2026-12-26T11:05:00Z",
+                    )
+                )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged_resp = client.get("/api/harness")
+        assert merged_resp.status_code == 200
+        merged_data = merged_resp.json()
+        assert "ghp_AlphaSecret000001" not in merged_resp.text
+        assert "ghp_BetaSecret0000002" not in merged_resp.text
+
+        v_cluster = next(
+            c for c in merged_data["clusters"] if c["cluster_key"] == "step:verify:verify_failed"
+        )
+        assert v_cluster["project_id"] is None
+        assert v_cluster["count"] == 2
+        assert v_cluster["occurrence_count"] == 2
+        assert v_cluster["affected_attempts"] == 2
+        assert v_cluster["affected_deliveries"] == 2
+        assert v_cluster["merged_deliveries"] == 1
+        assert v_cluster["measured_ms"] == 3400
+        assert v_cluster["measured_count"] == 2
+        assert [ev["project_id"] for ev in v_cluster["latest_evidence"]] == ["beta", "alpha"]
+        assert all("[REDACTED]" in ev["excerpt"] for ev in v_cluster["latest_evidence"])
+
+        # Per-project CLI-vs-API parity
+        alpha_api = client.get("/api/harness", params={"project": "alpha", "owner": "alice"}).json()
+        cli_alpha = CliRunner().invoke(
+            cli_app,
+            [
+                "harness",
+                "diagnose",
+                "--path",
+                str(ws),
+                "--project",
+                "alpha",
+                "--owner",
+                "alice",
+                "--json",
+            ],
+        )
+        assert cli_alpha.exit_code == 0, cli_alpha.stdout
+        assert json.loads(cli_alpha.stdout) == alpha_api

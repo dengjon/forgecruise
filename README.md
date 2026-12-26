@@ -102,7 +102,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 | Surface | Mode | What You Get |
 | --- | --- | --- |
-| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Specs` (5 flow lanes, `Needs You` banner with `boundary_pause` offending paths, host ownership, non-waivable reason pills, and remote Dispatch callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, Boundary & Integrity Telemetry distinguishing detected vs 0-Lesson audited signals and active vs historical grants, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, `allowed_paths_mode`/`test_integrity_mode` policy badges, `test_integrity`/`scope_drift` clusters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
+| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Specs` (5 flow lanes, `Needs You` banner with `boundary_pause` offending paths, host ownership, non-waivable reason pills, and remote Dispatch callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, Boundary & Integrity Telemetry distinguishing detected vs 0-Lesson audited signals and active vs historical grants, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, `allowed_paths_mode`/`test_integrity_mode` policy badges, recurring failure clusters with local structured incident evidence, delivery recovery counts separating later merge from underlying defect resolution, measured step effort, direct failing-attempt drill-down into `Runs`, `test_integrity`/`scope_drift` clusters, advisory suggestions, and lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
 | **Static Interactive Showcase** ([`docs/showcase.html`](docs/showcase.html)) | 100% Air-Gapped HTML | Single-file, zero-external-URL architecture showcase featuring an interactive system panorama, SVG state machine sandbox, 4-layer cross-section map, 4-gate pipeline simulator, and live lesson routing lab. |
 
 ---
@@ -229,7 +229,7 @@ Optionally export `FORGECRUISE_WORKSPACE=/path/to/engineering-specs` so running 
 
 ## Harness Evolution & Epistemic Reviewer Isolation
 
-ForgeCruise continuously aggregates run telemetry (`first_pass_review_rate`, `avg_autofix_rounds`, `human_intervention_rate`, and `P50`/`P95` stage latencies), clusters recurring failure modes, and surfaces deterministic read-only **Improvement Suggestions**.
+ForgeCruise continuously aggregates run telemetry (`first_pass_review_rate`, `avg_autofix_rounds`, `human_intervention_rate`, and `P50`/`P95` stage latencies), clusters recurring local structured step outcomes and gate failures with delivery recovery visibility (`affected_deliveries` vs. `merged_deliveries`—explicitly separating later delivery merge from underlying defect resolution), honest measured step effort (`measured_ms` across `measured_count` measured steps), and bounded redacted `latest_evidence` for direct failing-attempt drill-down into `Runs`, and surfaces deterministic read-only **Improvement Suggestions** across both `forgecruise harness diagnose --json` and `GET /api/harness`.
 
 When an Auto-Fix round reveals a reusable engineering rule, distill and curate it as a Git-versioned YAML record under `specs/lessons/<LES-ID>.yaml`:
 

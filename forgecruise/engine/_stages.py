@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,7 +13,7 @@ from forgecruise.engine._conflict_resolve import has_committed_conflict_resoluti
 from forgecruise.engine._converge_stage import run_converge_stage
 from forgecruise.engine._convergence_ops import build_post_convergence_pr_context
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
-from forgecruise.engine._helpers import _excerpt, _normalize_worker_role
+from forgecruise.engine._helpers import _excerpt, _normalize_worker_role, elapsed_ms_since
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
@@ -29,6 +30,7 @@ from forgecruise.models import (
     SpecContract,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
     utc_now_iso,
@@ -115,6 +117,7 @@ def _finalize_dispatch_handoff(
     run = out.run
     head_sha = out.head_sha
     spec_sha = compute_spec_sha(spec)
+    recheck_t0 = time.monotonic()
     recheck = runtime.sandbox.check_path_boundaries(
         wt,
         out.base_sha,
@@ -130,6 +133,9 @@ def _finalize_dispatch_handoff(
             StepKind.PATH_CHECK,
             StepStatus.FAILED,
             recheck.reason,
+            duration_ms=elapsed_ms_since(recheck_t0),
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_measured=True,
         )
         return runtime.pause_path(
             spec,
@@ -159,6 +165,7 @@ def _finalize_dispatch_handoff(
         coding_notes=coding_executor.get_coding_notes(run.id),
         dispatch_only=True,
     )
+    sync_t0 = time.monotonic()
     try:
         envelope, pr_info = open_pr_and_build_handoff(
             runtime,
@@ -188,6 +195,10 @@ def _finalize_dispatch_handoff(
             StepKind.PR_SYNC,
             StepStatus.FAILED,
             f"Failed to open PR or prepare handoff: {exc}",
+            duration_ms=elapsed_ms_since(sync_t0),
+            output_excerpt=_excerpt(str(exc)),
+            outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+            duration_measured=True,
         )
         return runtime.pause_cb(
             spec,
@@ -204,7 +215,14 @@ def _finalize_dispatch_handoff(
             StepKind.PR_SYNC,
             StepStatus.PASSED if pr_info.mergeable else StepStatus.FAILED,
             f"Synchronized PR #{pr_info.number} at {head_sha[:8]}",
+            duration_ms=elapsed_ms_since(sync_t0),
             diff_excerpt=_excerpt(out.diff_text),
+            outcome_code=(
+                StepOutcomeCode.PASSED.value
+                if pr_info.mergeable
+                else StepOutcomeCode.PR_MERGE_CONFLICT.value
+            ),
+            duration_measured=True,
         )
         run = runtime.store.update_run(
             run.model_copy(

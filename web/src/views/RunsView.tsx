@@ -379,21 +379,22 @@ export function RunsView({
     [runs, phaseFilter, searchQuery],
   );
 
-  const activeRun =
-    (selectedRunId
-      ? runs.find(
-          (r) =>
-            r.id === selectedRunId &&
-            (selectedRunProjectId != null
-              ? (r.project_id ?? null) === selectedRunProjectId
-              : true),
-        )
-      : null) ??
-    filteredRuns[0] ??
-    runs[0] ??
-    null;
+  const matchedRun = selectedRunId
+    ? runs.find(
+        (r) =>
+          r.id === selectedRunId &&
+          (selectedRunProjectId != null
+            ? (r.project_id ?? null) === selectedRunProjectId
+            : true),
+      )
+    : null;
 
-  const activeId = activeRun?.id ?? null;
+  const activeRun =
+    matchedRun ??
+    (selectedRunId ? null : (filteredRuns[0] ?? runs[0] ?? null));
+
+  const activeId =
+    activeRun?.id ?? (runs.length > 0 ? selectedRunId : null) ?? null;
   const activeProject = activeRun?.project_id ?? selectedRunProjectId ?? null;
   const activeKey = activeId ? runScopeKey(activeProject, activeId) : null;
 
@@ -430,7 +431,7 @@ export function RunsView({
   const detail =
     rawDetail &&
     rawDetail.id === activeId &&
-    (rawDetail.project_id ?? null) === (activeProject ?? null)
+    (activeProject == null || (rawDetail.project_id ?? null) === activeProject)
       ? rawDetail
       : null;
 

@@ -60,7 +60,6 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
-    StepStatus,
     compute_spec_sha,
     utc_now_iso,
 )
@@ -1351,12 +1350,18 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
+        retry_ts = utc_now_iso()
+        runtime.reconcile_running_steps(
+            latest.id,
+            summary_suffix=" (superseded by retry)",
+            finished_at=retry_ts,
+        )
         runtime.store.update_run(
             latest.model_copy(
                 update={
                     "phase": RunPhase.ABORTED,
                     "status_reason": "Superseded by human retry.",
-                    "finished_at": utc_now_iso(),
+                    "finished_at": retry_ts,
                 }
             )
         )
@@ -1398,12 +1403,18 @@ def run_abort_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     if latest is not None and latest.phase not in {RunPhase.MERGED, RunPhase.ABORTED}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
+        abort_ts = utc_now_iso()
+        runtime.reconcile_running_steps(
+            latest.id,
+            summary_suffix=" (aborted by engineer)",
+            finished_at=abort_ts,
+        )
         runtime.store.update_run(
             latest.model_copy(
                 update={
                     "phase": RunPhase.ABORTED,
                     "status_reason": "Aborted by engineer.",
-                    "finished_at": utc_now_iso(),
+                    "finished_at": abort_ts,
                 }
             )
         )
@@ -1428,9 +1439,11 @@ def reconcile_worker_exception(
     err_msg = f"Worker failed unexpectedly on {spec.id} ({run.id}): {exc}"
     now = utc_now_iso()
     with contextlib.suppress(Exception):
-        for step in runtime.store.list_steps(run.id):
-            if step.status == StepStatus.RUNNING:
-                runtime.finish_step(step, StepStatus.FAILED, f"{step.summary} (aborted: {exc})")
+        runtime.reconcile_running_steps(
+            run.id,
+            summary_suffix=f" (aborted: {exc})",
+            finished_at=now,
+        )
     latest = runtime.store.get_run(run.id) or run
     if not latest.phase.is_transient:
         return latest

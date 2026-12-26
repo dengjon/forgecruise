@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,13 @@ from forgecruise.council import (
     format_engine_council_comment,
 )
 from forgecruise.engine._coding import SpecImmutabilityGuard
-from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
+from forgecruise.engine._helpers import (
+    _excerpt,
+    call_with_optional_stop_event,
+    classify_coding_failure_outcome,
+    classify_review_failure_outcome,
+    elapsed_ms_since,
+)
 from forgecruise.engine._review_ops import (
     CoverageWarningTracker,
     _format_tier1_warning_note,
@@ -47,6 +54,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
 )
 from forgecruise.ports import AgentRunner
@@ -56,6 +64,7 @@ from forgecruise.review import (
     merge_and_dedupe_shard_findings,
     normalize_finding_fingerprint,
 )
+from forgecruise.runners._protocol import RunnerTimeoutError
 from forgecruise.store import FinalAuditClaimOutcome
 from forgecruise.workspace import (
     ActiveConflictMerge,
@@ -494,7 +503,14 @@ def resolve_merge_conflict(
     )
     if not pre_boundary.passed:
         runtime.record_step(
-            run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, pre_boundary.reason
+            run.id,
+            round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            pre_boundary.reason,
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         return _fail_outcome(pre_boundary.reason, path_violation=True, boundary_check=pre_boundary)
 
@@ -534,7 +550,14 @@ def resolve_merge_conflict(
     if not active_boundary.passed:
         runtime.sandbox.abort_conflict_merge(active_merge)
         runtime.record_step(
-            run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, active_boundary.reason
+            run.id,
+            round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            active_boundary.reason,
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         return _fail_outcome(
             active_boundary.reason, path_violation=True, boundary_check=active_boundary
@@ -613,7 +636,9 @@ def resolve_merge_conflict(
         ),
         lessons_injected=lesson_ids,
         finished=False,
+        duration_measured=False,
     )
+    cr_started_mono = time.monotonic()
 
     # 8. Invoke Coding Runner under agent_call_semaphore + SpecImmutabilityGuard in try/finally.
     request = _build_conflict_coding_request(
@@ -637,10 +662,18 @@ def resolve_merge_conflict(
         if acq_state != "acquired":
             runtime.sandbox.abort_conflict_merge(active_merge)
             msg = f"Conflict resolution cancelled before acquiring agent slot ({acq_state})."
-            runtime.finish_step(step, StepStatus.FAILED, msg)
+            runtime.finish_step(
+                step,
+                StepStatus.FAILED,
+                msg,
+                duration_ms=elapsed_ms_since(cr_started_mono),
+                outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+                duration_measured=True,
+            )
             _emit_result("aborted", reason=msg)
             return _fail_outcome(msg)
         sem_acquired = runtime.agent_call_semaphore is not None
+        cr_started_mono = time.monotonic()
         coding_res = call_with_optional_stop_event(
             coding_runner.run_coding,
             request,
@@ -656,9 +689,23 @@ def resolve_merge_conflict(
 
     if guard_violation is not None:
         runtime.sandbox.abort_conflict_merge(active_merge)
-        runtime.finish_step(step, StepStatus.FAILED, guard_violation)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            guard_violation,
+            duration_ms=elapsed_ms_since(cr_started_mono),
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_measured=True,
+        )
         runtime.record_step(
-            run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, guard_violation
+            run.id,
+            round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            guard_violation,
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         _emit_result("path_violation", reason=guard_violation)
         return _fail_outcome(guard_violation, path_violation=True)
@@ -667,23 +714,51 @@ def resolve_merge_conflict(
         runtime.sandbox.abort_conflict_merge(active_merge)
         safe_err = redact_text(str(caught_exc)) or type(caught_exc).__name__
         msg = f"Conflict resolution runner failed: {safe_err}"
-        runtime.finish_step(step, StepStatus.FAILED, msg, output_excerpt=_excerpt(safe_err))
+        cr_ms = elapsed_ms_since(cr_started_mono)
+        if isinstance(caught_exc, RunnerTimeoutError):
+            cr_ms = max(caught_exc.elapsed_ms, cr_ms)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=cr_ms,
+            output_excerpt=_excerpt(safe_err),
+            outcome_code=classify_coding_failure_outcome(caught_exc, stop_event).value,
+            duration_measured=True,
+        )
         _emit_result("failed", reason=msg)
         return _fail_outcome(msg, error_excerpt=safe_err)
 
     assert coding_res is not None
+    cr_step_ms = (
+        coding_res.duration_ms if coding_res.duration_ms > 0 else elapsed_ms_since(cr_started_mono)
+    )
 
     # 9. Re-check stop_event & lease BEFORE staging or committing.
     if _is_stop_requested(stop_event):
         runtime.sandbox.abort_conflict_merge(active_merge)
         msg = f"Conflict resolution aborted before staging/commit due to shutdown ({spec.id})."
-        runtime.finish_step(step, StepStatus.FAILED, msg, duration_ms=coding_res.duration_ms)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=cr_step_ms,
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+            duration_measured=True,
+        )
         _emit_result("aborted", reason=msg)
         return _fail_outcome(msg)
     if lease_err := check_run_lease_valid(runtime, run):
         runtime.sandbox.abort_conflict_merge(active_merge)
         msg = f"Conflict resolution aborted before staging/commit: {lease_err}"
-        runtime.finish_step(step, StepStatus.FAILED, msg, duration_ms=coding_res.duration_ms)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=cr_step_ms,
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+            duration_measured=True,
+        )
         _emit_result("aborted", reason=msg)
         return _fail_outcome(msg, lease_lost=True)
 
@@ -695,12 +770,25 @@ def resolve_merge_conflict(
             step,
             StepStatus.FAILED,
             stage_res.reason,
-            duration_ms=coding_res.duration_ms,
+            duration_ms=cr_step_ms,
             output_excerpt=_excerpt(stage_res.reason),
+            outcome_code=(
+                StepOutcomeCode.BOUNDARY_VIOLATION.value
+                if stage_res.path_boundary_violation
+                else StepOutcomeCode.CONFLICT_RESOLVE_FAILED.value
+            ),
+            duration_measured=True,
         )
         if stage_res.path_boundary_violation:
             runtime.record_step(
-                run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, stage_res.reason
+                run.id,
+                round_num,
+                StepKind.PATH_CHECK,
+                StepStatus.FAILED,
+                stage_res.reason,
+                outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+                duration_ms=0,
+                duration_measured=False,
             )
             _emit_result(
                 "path_violation",
@@ -719,13 +807,27 @@ def resolve_merge_conflict(
     if _is_stop_requested(stop_event):
         runtime.sandbox.abort_conflict_merge(active_merge)
         msg = f"Conflict resolution aborted before commit due to shutdown ({spec.id})."
-        runtime.finish_step(step, StepStatus.FAILED, msg, duration_ms=coding_res.duration_ms)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=cr_step_ms,
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+            duration_measured=True,
+        )
         _emit_result("aborted", reason=msg, result_tree_sha=candidate_tree_oid)
         return _fail_outcome(msg)
     if lease_err := check_run_lease_valid(runtime, run):
         runtime.sandbox.abort_conflict_merge(active_merge)
         msg = f"Conflict resolution aborted before commit: {lease_err}"
-        runtime.finish_step(step, StepStatus.FAILED, msg, duration_ms=coding_res.duration_ms)
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=cr_step_ms,
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+            duration_measured=True,
+        )
         _emit_result("aborted", reason=msg, result_tree_sha=candidate_tree_oid)
         return _fail_outcome(msg, lease_lost=True)
 
@@ -746,8 +848,10 @@ def resolve_merge_conflict(
             step,
             StepStatus.FAILED,
             commit_res.reason,
-            duration_ms=coding_res.duration_ms,
+            duration_ms=cr_step_ms,
             output_excerpt=_excerpt(commit_res.reason),
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_FAILED.value,
+            duration_measured=True,
         )
         _emit_result(
             status_label,
@@ -788,8 +892,10 @@ def resolve_merge_conflict(
         step,
         StepStatus.PASSED,
         success_summary,
-        duration_ms=coding_res.duration_ms,
+        duration_ms=cr_step_ms,
         output_excerpt=_excerpt(coding_res.output_log or success_summary),
+        outcome_code=StepOutcomeCode.PASSED.value,
+        duration_measured=True,
     )
     _emit_result(
         "committed",
@@ -1022,7 +1128,9 @@ def _run_reentry_single_pass(
         StepStatus.RUNNING,
         f"Dispatching Independent Reviewer (round {persist_round_num})",
         finished=False,
+        duration_measured=False,
     )
+    rev_started_mono = time.monotonic()
     pr_head_synced = current_pr is not None and (
         not current_pr.head_sha or current_pr.head_sha == head_sha
     )
@@ -1048,6 +1156,9 @@ def _run_reentry_single_pass(
             on_council_completed=council_results.append,
         )
     except Exception as exc:
+        rev_elapsed_ms = elapsed_ms_since(rev_started_mono)
+        if isinstance(exc, RunnerTimeoutError):
+            rev_elapsed_ms = max(exc.elapsed_ms, rev_elapsed_ms)
         safe_err = redact_text(str(exc)) or type(exc).__name__
         if (
             isinstance(exc, CouncilIncompleteError)
@@ -1073,7 +1184,15 @@ def _run_reentry_single_pass(
             persist_annotated_findings(
                 runtime, run.id, persist_round_num, prior_combined, stage=cfg.stage
             )
-        runtime.finish_step(rev_step, StepStatus.FAILED, f"Independent review failed: {safe_err}")
+        runtime.finish_step(
+            rev_step,
+            StepStatus.FAILED,
+            f"Independent review failed: {safe_err}",
+            duration_ms=rev_elapsed_ms,
+            output_excerpt=_excerpt(safe_err),
+            outcome_code=classify_review_failure_outcome(exc, stop_event).value,
+            duration_measured=True,
+        )
         paused = runtime.pause_cb(
             spec,
             run,
@@ -1143,9 +1262,15 @@ def _run_reentry_single_pass(
                     rev_step,
                     StepStatus.FAILED,
                     diag,
-                    duration_ms=combined_duration_ms,
+                    duration_ms=(
+                        combined_duration_ms
+                        if combined_duration_ms > 0
+                        else elapsed_ms_since(rev_started_mono)
+                    ),
                     output_excerpt=_excerpt(combined_output_log or diag),
                     lessons_injected=[],
+                    outcome_code=StepOutcomeCode.REVIEW_INCOMPLETE.value,
+                    duration_measured=True,
                 )
                 run = runtime.store.update_run(
                     run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
@@ -1172,6 +1297,7 @@ def _run_reentry_single_pass(
                         "revision": claim.revision,
                     },
                 )
+                audit_started_mono = time.monotonic()
                 try:
                     audit_res = run_convergent_review(
                         runtime,
@@ -1194,6 +1320,9 @@ def _run_reentry_single_pass(
                         stop_event=stop_event,
                     )
                 except Exception as exc:
+                    audit_elapsed_ms = elapsed_ms_since(audit_started_mono)
+                    if isinstance(exc, RunnerTimeoutError):
+                        audit_elapsed_ms = max(exc.elapsed_ms, audit_elapsed_ms)
                     runtime.store.complete_final_audit(
                         run.id,
                         status=FinalAuditStatus.INCOMPLETE,
@@ -1209,16 +1338,19 @@ def _run_reentry_single_pass(
                     persist_annotated_findings(
                         runtime, run.id, persist_round_num, merged_pre, stage=cfg.stage
                     )
+                    total_review_ms = combined_duration_ms + audit_elapsed_ms
                     runtime.finish_step(
                         rev_step,
                         StepStatus.FAILED,
                         diag,
-                        duration_ms=combined_duration_ms,
+                        duration_ms=total_review_ms,
                         output_excerpt=_excerpt(str(exc)),
                         lessons_injected=[],
+                        outcome_code=classify_review_failure_outcome(exc, stop_event).value,
+                        duration_measured=True,
                     )
                     run = runtime.store.update_run(
-                        run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
+                        run.model_copy(update={"review_ms": run.review_ms + total_review_ms})
                     )
                     paused = runtime.pause_cb(
                         spec, run, diag, handoff_stage=cfg.handoff_stage, error_excerpt=str(exc)
@@ -1345,13 +1477,28 @@ def _run_reentry_single_pass(
             spec_id=spec.id,
             run_id=run.id,
         )
+    if review_passed:
+        rev_outcome = StepOutcomeCode.PASSED
+    elif not is_complete:
+        rev_outcome = (
+            StepOutcomeCode.REVIEW_RUNNER_ERROR
+            if combined_completion_status == ReviewCompletionStatus.FAILED
+            else StepOutcomeCode.REVIEW_INCOMPLETE
+        )
+    else:
+        rev_outcome = StepOutcomeCode.REVIEW_BLOCKED
+    step_duration_ms = (
+        combined_duration_ms if combined_duration_ms > 0 else elapsed_ms_since(rev_started_mono)
+    )
     runtime.finish_step(
         rev_step,
         StepStatus.PASSED if review_passed else StepStatus.FAILED,
         combined_summary,
-        duration_ms=combined_duration_ms,
+        duration_ms=step_duration_ms,
         output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
+        outcome_code=rev_outcome.value,
+        duration_measured=True,
     )
     run_updates: dict[str, Any] = {"review_ms": run.review_ms + combined_duration_ms}
     if is_complete and boundary_check is not None:

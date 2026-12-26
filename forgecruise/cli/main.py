@@ -78,6 +78,7 @@ from forgecruise.harness.lessons import (
     LessonNotFoundError,
     LessonValidationError,
 )
+from forgecruise.harness.telemetry import compute_latency_sample_counts, compute_telemetry
 from forgecruise.hosts.github import GitHostError
 from forgecruise.models import (
     BaseSyncStrategy,
@@ -102,6 +103,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import (
+    load_project_harness_data,
     open_readonly_runtime_store,
     query_project_harness_snapshot,
     query_project_spec_views,
@@ -4107,13 +4109,16 @@ def cmd_harness_report(
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
     store_res = open_readonly_runtime_store(ctx.runtime_db)
     try:
-        snapshot = query_project_harness_snapshot(
+        data = load_project_harness_data(
             ctx,
             specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             owner=resolved_owner,
-            redact=True,
+            include_steps=False,
+            include_lessons=False,
         )
+        t = compute_telemetry(data.runs, data.findings, events=data.events)
+        sample_counts = compute_latency_sample_counts(data.runs)
     except (SpecValidationError, OSError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -4122,16 +4127,38 @@ def cmd_harness_report(
             store_res.store.close()
 
     if json_mode:
-        _emit_json(snapshot.telemetry.model_dump(mode="json"))
+        _emit_json(t.model_dump(mode="json"))
         return
 
-    t = snapshot.telemetry
+    def _fmt_latency(name: str, p50_ms: int, p95_ms: int, count: int) -> str:
+        if count <= 0:
+            return f"{name} n/a (n=0)"
+        return f"{name} {p50_ms}ms/{p95_ms}ms (n={count})"
+
     proj = rich_escape(ctx.config.project_name)
     console.print(
         f"[bold]Harness Telemetry ({proj})[/bold] — Total Runs: {t.total_runs} | "
         f"Merged: {t.merged_runs} | First-Pass Review: {t.first_pass_review_rate:.0%} "
         f"({t.reviewed_runs_count} reviewed) | Avg Auto-Fix Rounds: {t.avg_autofix_rounds}"
     )
+    latency_parts = [
+        _fmt_latency(
+            "coding", t.coding_latency.p50_ms, t.coding_latency.p95_ms, sample_counts["coding"]
+        ),
+        _fmt_latency(
+            "review", t.review_latency.p50_ms, t.review_latency.p95_ms, sample_counts["review"]
+        ),
+        _fmt_latency(
+            "autofix",
+            t.autofix_latency.p50_ms,
+            t.autofix_latency.p95_ms,
+            sample_counts["autofix"],
+        ),
+        _fmt_latency(
+            "verify", t.verify_latency.p50_ms, t.verify_latency.p95_ms, sample_counts["verify"]
+        ),
+    ]
+    console.print(f"  Stage Latencies (P50/P95): {' | '.join(latency_parts)}")
 
 
 @harness_app.command("diagnose")
@@ -4167,9 +4194,34 @@ def cmd_harness_diagnose(
         _emit_json(snapshot.model_dump(mode="json"))
         return
 
-    if not snapshot.suggestions:
+    if not snapshot.clusters and not snapshot.suggestions:
         console.print("[green]No recurring failure clusters or improvement advisories.[/green]")
         return
+
+    if snapshot.clusters:
+        console.print("[bold]Failure Clusters[/bold]")
+        for cluster in snapshot.clusters:
+            occ = cluster.occurrence_count or cluster.count
+            merged_note = (
+                f", {cluster.merged_deliveries} merged" if cluster.merged_deliveries > 0 else ""
+            )
+            dur_note = (
+                f" | {cluster.measured_ms}ms ({cluster.measured_count} measured)"
+                if cluster.measured_count > 0
+                else ""
+            )
+            latest_ev = cluster.latest_evidence[0] if cluster.latest_evidence else None
+            ev_note = (
+                f"\n  Latest: {rich_escape(latest_ev.run_id)} ({rich_escape(latest_ev.spec_id)}) — "
+                f"{rich_escape(latest_ev.summary)}"
+                if latest_ev is not None
+                else ""
+            )
+            console.print(
+                f"  [bold]{rich_escape(cluster.cluster_key)}[/bold] — "
+                f"{occ} occurrence(s), {cluster.affected_attempts} attempt(s), "
+                f"{cluster.affected_deliveries} delivery(ies){merged_note}{dur_note}{ev_note}"
+            )
 
     for sug in snapshot.suggestions:
         console.print(
