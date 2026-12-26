@@ -53,7 +53,7 @@ from forgecruise.models import (
 )
 from forgecruise.projections import parse_iso_utc, redact_text
 
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
 BULK_QUERY_CHUNK_SIZE = 400
@@ -193,6 +193,7 @@ _V1_DDL_STATEMENTS: tuple[str, ...] = (
         allowed_paths_json TEXT NOT NULL,
         authorized_protected_paths_json TEXT NOT NULL,
         verify_cmd TEXT,
+        fast_verify_cmd TEXT,
         owner TEXT,
         reviewers_json TEXT NOT NULL DEFAULT '[]',
         dispatch_mode TEXT NOT NULL DEFAULT 'any',
@@ -369,6 +370,11 @@ _V5_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 _V6_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (("fast_verify_cmd", "TEXT"),),
+}
+
+_V7_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (("fast_verify_cmd", "TEXT"),),
     "timeline_steps": (
         ("outcome_code", "TEXT"),
         ("continuation_index", "INTEGER"),
@@ -626,6 +632,12 @@ class RuntimeStore:
 
             if version < 6:
                 for table, cols in _V6_COLUMNS.items():
+                    self._ensure_columns(table, cols)
+                self._conn.execute("PRAGMA user_version = 6;")
+                version = 6
+
+            if version < 7:
+                for table, cols in _V7_COLUMNS.items():
                     self._ensure_columns(table, cols)
                 self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
                 version = LATEST_SCHEMA_VERSION
@@ -1010,13 +1022,13 @@ class RuntimeStore:
                     merge_strategy, integration_review, base_sync_strategy,
                     spec_review, spec_approved, depends_on_json,
                     allowed_paths_json, authorized_protected_paths_json,
-                    verify_cmd, owner, reviewers_json, dispatch_mode,
+                    verify_cmd, fast_verify_cmd, owner, reviewers_json, dispatch_mode,
                     coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                     coding_model, coding_effort, review_model, review_effort,
                     file_path, archived, body_markdown, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
@@ -1036,6 +1048,7 @@ class RuntimeStore:
                     allowed_paths_json=excluded.allowed_paths_json,
                     authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                     verify_cmd=excluded.verify_cmd,
+                    fast_verify_cmd=excluded.fast_verify_cmd,
                     owner=excluded.owner,
                     reviewers_json=excluded.reviewers_json,
                     dispatch_mode=excluded.dispatch_mode,
@@ -1070,6 +1083,7 @@ class RuntimeStore:
                     json.dumps(spec.allowed_paths),
                     json.dumps(spec.authorized_protected_paths),
                     spec.verify_cmd,
+                    spec.fast_verify_cmd,
                     spec.owner,
                     json.dumps(spec.reviewers),
                     spec.dispatch_mode.value,
@@ -1111,13 +1125,13 @@ class RuntimeStore:
                         merge_strategy, integration_review, base_sync_strategy,
                         spec_review, spec_approved, depends_on_json,
                         allowed_paths_json, authorized_protected_paths_json,
-                        verify_cmd, owner, reviewers_json, dispatch_mode,
+                        verify_cmd, fast_verify_cmd, owner, reviewers_json, dispatch_mode,
                         coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                         coding_model, coding_effort, review_model, review_effort,
                         file_path, archived, body_markdown, updated_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
@@ -1137,6 +1151,7 @@ class RuntimeStore:
                         allowed_paths_json=excluded.allowed_paths_json,
                         authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                         verify_cmd=excluded.verify_cmd,
+                        fast_verify_cmd=excluded.fast_verify_cmd,
                         owner=excluded.owner,
                         reviewers_json=excluded.reviewers_json,
                         dispatch_mode=excluded.dispatch_mode,
@@ -1170,6 +1185,7 @@ class RuntimeStore:
                         OR specs_index.authorized_protected_paths_json
                             IS NOT excluded.authorized_protected_paths_json
                         OR specs_index.verify_cmd IS NOT excluded.verify_cmd
+                        OR specs_index.fast_verify_cmd IS NOT excluded.fast_verify_cmd
                         OR specs_index.owner IS NOT excluded.owner
                         OR specs_index.reviewers_json IS NOT excluded.reviewers_json
                         OR specs_index.dispatch_mode IS NOT excluded.dispatch_mode
@@ -1204,6 +1220,7 @@ class RuntimeStore:
                         json.dumps(spec.allowed_paths),
                         json.dumps(spec.authorized_protected_paths),
                         spec.verify_cmd,
+                        spec.fast_verify_cmd,
                         spec.owner,
                         json.dumps(spec.reviewers),
                         spec.dispatch_mode.value,
@@ -1248,6 +1265,7 @@ class RuntimeStore:
             allowed_paths=json.loads(row["allowed_paths_json"]),
             authorized_protected_paths=json.loads(row["authorized_protected_paths_json"]),
             verify_cmd=row["verify_cmd"],
+            fast_verify_cmd=row["fast_verify_cmd"] if "fast_verify_cmd" in keys else None,
             owner=row["owner"],
             reviewers=json.loads(row["reviewers_json"] or "[]"),
             dispatch_mode=DispatchMode(row["dispatch_mode"] or DispatchMode.ANY.value),

@@ -1094,6 +1094,8 @@ export interface components {
             dispatch_mode: components["schemas"]["DispatchMode"];
             /** Executor Host */
             executor_host?: string | null;
+            /** Fast Verify Cmd */
+            fast_verify_cmd?: string | null;
             /**
              * File Path
              * @default

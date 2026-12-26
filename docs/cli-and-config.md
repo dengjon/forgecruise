@@ -64,6 +64,7 @@ shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTE
 max_autofix_rounds: 2
 coding_timeout_sec: 1800
 review_timeout_sec: 900
+verify_timeout_sec: 300             # per-attempt verify_cmd timeout in seconds (30..3600; optional e.g. 600 override)
 max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
 host: github                        # local | github | gitlab | bitbucket
@@ -202,6 +203,7 @@ host: local           # local | github
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
 | `coding_timeout_sec` | `1800` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
 | `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
+| `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |

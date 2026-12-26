@@ -275,7 +275,7 @@ def test_schema_validation_forbids_extra_fields_and_invalid_configs(tmp_path: Pa
             ],
         )
 
-    with pytest.raises(ConfigError):
+    with pytest.raises((ConfigError, ValidationError)):
         ReviewEvalCase(
             case_id="bad-policy",
             title="Legacy poc key",

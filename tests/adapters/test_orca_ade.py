@@ -53,7 +53,7 @@ from forgecruise.runners.codex import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace import BoundedSubprocessResult, GitWorktreeSandbox, WorkspaceError
 
 
 def _sample_spec() -> SpecContract:
@@ -1377,6 +1377,7 @@ def test_factory_passes_identical_verify_env_and_retry_settings_to_git_and_orca_
         project_name="dual-verify",
         default_branch="main",
         protected_paths=["tests/"],
+        verify_timeout_sec=600,
         verify_env_allowlist=["NO_PROXY", "npm_config_prefer_offline"],
         verify_proxy_url="http://127.0.0.1:10808",
         verify_cache_dir=cache_dir,
@@ -1410,6 +1411,7 @@ def test_factory_passes_identical_verify_env_and_retry_settings_to_git_and_orca_
     assert isinstance(git_sb, GitWorktreeSandbox)
     assert isinstance(orca_sb, OrcaWorktreeSandbox)
     for attr in (
+        "verify_timeout_sec",
         "verify_env_allowlist",
         "verify_proxy_url",
         "verify_cache_dir",
@@ -1417,6 +1419,8 @@ def test_factory_passes_identical_verify_env_and_retry_settings_to_git_and_orca_
         "verify_total_budget_sec",
     ):
         assert getattr(git_sb, attr) == getattr(orca_sb, attr)
+    assert git_sb.verify_timeout_sec == 600
+    assert orca_sb.verify_timeout_sec == 600
     assert git_sb.verify_env_allowlist == ("NO_PROXY", "npm_config_prefer_offline")
     assert git_sb.verify_proxy_url == "http://127.0.0.1:10808"
     assert git_sb.verify_cache_dir == cache_dir
@@ -2277,3 +2281,97 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             ),
             [],
         )
+
+
+def test_factory_verify_timeout_sec_parity_and_budget_cap_without_sleeping(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both factory sandboxes honor verify_timeout_sec=600 and cap to smaller total budget."""
+    import forgecruise.workspace as ws_mod
+
+    def _build_ctx(kind: SandboxKind, total_budget: int | None) -> WorkspaceContext:
+        cfg = ProjectConfig(
+            project_name="verify-timeout-parity",
+            default_branch="main",
+            protected_paths=["tests/"],
+            sandbox=kind,
+            verify_timeout_sec=600,
+            verify_total_budget_sec=total_budget,
+            orca=OrcaConfig(cli_bin="orca-ide"),
+        )
+        state_dir = tmp_path / f"state-{kind.value}-{total_budget}"
+        return WorkspaceContext(
+            mode=WorkspaceMode.SINGLE_REPO,
+            workspace_root=temp_repo,
+            control_root=temp_repo,
+            project_id=None,
+            config=cfg,
+            specs_root=temp_repo / "specs",
+            lessons_dir=temp_repo / "specs" / "lessons",
+            state_dir=state_dir,
+            runtime_db=state_dir / "runtime.db",
+            worktrees_dir=state_dir / "worktrees",
+            managed_repo_dir=None,
+            target_repo=temp_repo,
+            is_managed_checkout=False,
+        )
+
+    orig_run_subprocess_bounded = ws_mod.run_subprocess_bounded
+    observed_timeouts: list[float] = []
+    mock_result: list[BoundedSubprocessResult] = [
+        BoundedSubprocessResult(returncode=0, stdout="ok\n", stderr="", duration_ms=10)
+    ]
+
+    def fake_bounded(
+        cmd: list[str] | tuple[str, ...],
+        *,
+        timeout_sec: float,
+        **kwargs: Any,
+    ) -> BoundedSubprocessResult:
+        if cmd and cmd[0] == "/bin/sh":
+            observed_timeouts.append(timeout_sec)
+            return mock_result[0]
+        return orig_run_subprocess_bounded(cmd, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(ws_mod, "run_subprocess_bounded", fake_bounded)
+    monkeypatch.setattr(ws_mod.time, "monotonic", lambda: 1000.0)
+
+    git_capped = EngineFactory.build_sandbox(_build_ctx(SandboxKind.GIT, total_budget=240))
+    orca_capped = EngineFactory.build_sandbox(_build_ctx(SandboxKind.ORCA, total_budget=240))
+    wt, _ = git_capped.prepare_worktree("FIX-402", "fc/FIX-402-verify-timeout", "main")
+
+    # 1. Capped by smaller verify_total_budget_sec=240 on both Git and Orca sandboxes
+    for sb in (git_capped, orca_capped):
+        assert sb.verify_timeout_sec == 600
+        assert sb.verify_total_budget_sec == 240
+
+        observed_timeouts.clear()
+        mock_result[0] = BoundedSubprocessResult(
+            returncode=124, stdout="", stderr="", duration_ms=5, timed_out=True
+        )
+        res_capped = sb.run_verify(wt, "pytest -q")
+        assert observed_timeouts == [pytest.approx(240.0)]
+        assert res_capped.exit_code == 124
+        assert "total budget (240s)" in res_capped.stderr
+
+    # 2. Uncapped verify_timeout_sec=600 when verify_total_budget_sec is None
+    for kind in (SandboxKind.GIT, SandboxKind.ORCA):
+        sb = EngineFactory.build_sandbox(_build_ctx(kind, total_budget=None))
+        assert sb.verify_timeout_sec == 600
+        assert sb.verify_total_budget_sec is None
+
+        observed_timeouts.clear()
+        mock_result[0] = BoundedSubprocessResult(
+            returncode=124, stdout="", stderr="", duration_ms=5, timed_out=True
+        )
+        res_uncapped = sb.run_verify(wt, "pytest -q")
+        assert observed_timeouts == [600.0]
+        assert res_uncapped.exit_code == 124
+        assert "after 600s" in res_uncapped.stderr
+
+        # Cancellation still yields exit 143 cleanly
+        mock_result[0] = BoundedSubprocessResult(
+            returncode=143, stdout="", stderr="", duration_ms=2, cancelled=True
+        )
+        res_cancel = sb.run_verify(wt, "pytest -q")
+        assert res_cancel.exit_code == 143

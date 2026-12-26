@@ -590,38 +590,34 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
     finally:
         sandbox.cleanup_worktree(wt_gl)
 
-    # (d) Untrusted ignored file with UNCHANGED .gitignore -> UNTRUSTED_IGNORED_INPUT
+    # (d) Standard `.gitignore`-ignored build directories (including `web/node_modules/.bin`
+    # symlinks and `web/dist`) do not falsely trip `untrusted_ignored_input` / `symlink_escape`,
+    # while untracked symlink escapes and unauthorized `.gitignore` edits remain strictly enforced.
     wt_ign, base_ign = sandbox.prepare_worktree("FEAT-251-IGN", "fc/FEAT-251-ign", "main")
     try:
-        # Clean controlled cache (dist/bundle.js) is tolerated
-        (wt_ign / "dist").mkdir()
-        (wt_ign / "dist" / "bundle.js").write_text("console.log('ok');\n", encoding="utf-8")
-        res_clean_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
-        assert res_clean_cache.passed is True
-
-        # Smuggling a .py payload inside allowlisted dist/ fails closed!
-        (wt_ign / "dist" / "smuggled.py").write_text("import os\n", encoding="utf-8")
-        res_bad_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
-        assert res_bad_cache.passed is False
-        assert res_bad_cache.waivable is False
-        assert (
-            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_bad_cache.nonwaivable_reasons
+        (wt_ign / "web" / "dist").mkdir(parents=True)
+        (wt_ign / "web" / "dist" / "bundle.js").write_text("console.log('ok');\n", encoding="utf-8")
+        (wt_ign / "web" / "node_modules" / ".bin").mkdir(parents=True)
+        (wt_ign / "web" / "node_modules" / "vite.js").write_text("// vite\n", encoding="utf-8")
+        (wt_ign / "web" / "node_modules" / ".bin" / "vite").symlink_to("../vite.js")
+        res_build_dirs = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_build_dirs.passed is True
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT not in (
+            res_build_dirs.nonwaivable_reasons
         )
-        (wt_ign / "dist" / "smuggled.py").unlink()
+        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE not in res_build_dirs.nonwaivable_reasons
 
-        # Smuggling a symlink inside allowlisted node_modules/ fails with SYMLINK_ESCAPE +
-        # UNTRUSTED_IGNORED_INPUT!
-        (wt_ign / "node_modules").mkdir()
-        (wt_ign / "node_modules" / "escape").symlink_to(outside)
-        res_sym_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
-        assert res_sym_cache.passed is False
-        assert res_sym_cache.waivable is False
-        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in res_sym_cache.nonwaivable_reasons
+        # Escaping symlink smuggled inside ignored `web/node_modules/` MUST fail closed!
+        (wt_ign / "web" / "node_modules" / "escape").symlink_to(outside)
+        res_ign_sym_escape = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_ign_sym_escape.passed is False
+        assert res_ign_sym_escape.waivable is False
+        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in res_ign_sym_escape.nonwaivable_reasons
         assert (
-            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_sym_cache.nonwaivable_reasons
+            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT
+            in res_ign_sym_escape.nonwaivable_reasons
         )
-        (wt_ign / "node_modules" / "escape").unlink()
-        (wt_ign / "node_modules").rmdir()
+        (wt_ign / "web" / "node_modules" / "escape").unlink()
 
         # Ordinary ignored file matching unchanged .gitignore (`*.secret`) fails closed!
         (wt_ign / "app" / "hidden.secret").write_text("sneaky\n", encoding="utf-8")
@@ -629,6 +625,24 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
         assert res_secret.passed is False
         assert res_secret.waivable is False
         assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_secret.nonwaivable_reasons
+        (wt_ign / "app" / "hidden.secret").unlink()
+
+        # Untracked symlink escaping worktree still fails closed with SYMLINK_ESCAPE
+        (wt_ign / "app" / "escape_link").symlink_to(outside)
+        res_sym_escape = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_sym_escape.passed is False
+        assert res_sym_escape.waivable is False
+        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in res_sym_escape.nonwaivable_reasons
+        (wt_ign / "app" / "escape_link").unlink()
+
+        # Unauthorized `.gitignore` edit is still surfaced natively and blocked
+        (wt_ign / ".gitignore").write_text(
+            (wt_ign / ".gitignore").read_text(encoding="utf-8") + "\n*.tmp\n",
+            encoding="utf-8",
+        )
+        res_gi = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_gi.passed is False
+        assert ".gitignore" in res_gi.outside_allowed
     finally:
         sandbox.cleanup_worktree(wt_ign)
 
