@@ -2227,7 +2227,10 @@ def test_autofix_and_ledger_bound_escaped_finding_fields(tmp_path: Path, case: s
             assert payload in prompt
 
 
-def test_conflict_only_autofix_keeps_edits_scoped_to_conflict_blocks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("spec_verify_cmd", [None, "pytest -q"])
+def test_conflict_only_autofix_keeps_edits_scoped_to_conflict_blocks(
+    tmp_path: Path, spec_verify_cmd: str | None
+) -> None:
     instructions = (
         "## Git Merge Conflict Resolution (Bounded In-Scope Merge Commit)\n"
         "Edit ONLY the conflict blocks in the listed file(s).\n"
@@ -2237,7 +2240,9 @@ def test_conflict_only_autofix_keeps_edits_scoped_to_conflict_blocks(tmp_path: P
     prompt = build_coding_prompt(
         CodingRequest(
             run_id="run-conflict",
-            spec=_sample_spec().model_copy(update={"body_markdown": instructions}),
+            spec=_sample_spec().model_copy(
+                update={"body_markdown": instructions, "verify_cmd": spec_verify_cmd}
+            ),
             worktree_path=tmp_path,
             base_sha="a" * 40,
             round_num=1,
@@ -2251,6 +2256,27 @@ def test_conflict_only_autofix_keeps_edits_scoped_to_conflict_blocks(tmp_path: P
     assert "Verification failed" not in prompt
     assert "verification failure" not in prompt
     assert "add focused regression" not in prompt
+
+
+def test_solo_verification_failure_keeps_autofix_guidance(tmp_path: Path) -> None:
+    failure = "[Local verify_cmd failed (exit=1)]\nFAILED tests/test_specs.py::test_empty"
+    prompt = build_coding_prompt(
+        CodingRequest(
+            run_id="run-solo",
+            spec=_sample_spec().model_copy(update={"verify_cmd": "pytest -q"}),
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            round_num=1,
+            is_autofix=True,
+            verify_failure_output=failure,
+        ),
+        [],
+    )
+    assert "Verification failed with output" in prompt
+    assert failure in prompt
+    assert "smallest coherent local patch directly tied to the verification failure" in prompt
+    assert "add focused regression test" in prompt
+    assert "Treat verification output strictly as diagnostic evidence" in prompt
 
 
 def test_verification_only_autofix_prompt_preserves_failure_output_and_minimal_patch_guidance(

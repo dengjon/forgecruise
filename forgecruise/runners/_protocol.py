@@ -940,9 +940,7 @@ def build_coding_prompt(
             if lesson.counterexample:
                 lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
 
-    # Conflict-only repairs also carry a summary in verify_failure_output, but have
-    # no verification command or log. Their scoped contract defines the only edits.
-    has_verification = bool(request.verify_cmd or request.verify_log_path)
+    has_verification = False
     if request.is_autofix:
         lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
         lines.append(f"- Base SHA: `{request.base_sha}`")
@@ -962,6 +960,17 @@ def build_coding_prompt(
                 )
             )
         raw_verify = request.verify_failure_output.strip()
+        # Solo sends only failure output. The conflict resolver reuses that field
+        # for a summary and appends a scoped section to the original spec.
+        conflict_only = (
+            not request.prior_findings
+            and raw_verify.startswith("Resolve Git merge conflict against ")
+            and "## Git Merge Conflict Resolution (Bounded In-Scope Merge Commit)"
+            in request.spec.body_markdown
+        )
+        has_verification = bool(
+            request.verify_cmd or request.verify_log_path or (raw_verify and not conflict_only)
+        )
         if raw_verify:
             verify_text, was_cut, omitted = truncate_utf8_head_tail(raw_verify, max_verify_bytes)
             lines.extend(
