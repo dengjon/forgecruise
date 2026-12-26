@@ -2779,7 +2779,7 @@ def test_fix_023_dirty_tree_untrusted_input_and_tampered_spec_take_integrity_gat
         target_branch=branch_name,
         allowed_paths=["app/"],
     )
-    spec_store.mark_ready(spec.id)
+    spec = spec_store.mark_ready(spec.id)
     spec_path = spec_store.resolve_spec_path(spec)
     original_spec_bytes = spec_path.read_bytes()
 
@@ -2793,12 +2793,8 @@ def test_fix_023_dirty_tree_untrusted_input_and_tampered_spec_take_integrity_gat
             elif tamper_case == "untrusted_ignored":
                 (wt / "secret.ignored").write_text("UNTRACKED = 1\n", encoding="utf-8")
             elif tamper_case == "tampered_spec":
-                spec_path.write_text(
-                    original_spec_bytes.decode("utf-8").replace(
-                        "allowed_paths:", "allowed_paths:\n  - docs/"
-                    ),
-                    encoding="utf-8",
-                )
+                spec_store.save_spec(spec.model_copy(update={"allowed_paths": ["docs/", "app/"]}))
+                assert spec_store.get_spec(spec.id).allowed_paths == ["docs/", "app/"]
         return orig_conv_run(*args, **kwargs)
 
     engine.convergence.run = _mutating_conv_run  # type: ignore[method-assign]
