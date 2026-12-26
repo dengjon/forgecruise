@@ -170,7 +170,7 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
     assert ctx_local.config.owner_filter is None
     assert ctx_local.config.orca is None
     assert ctx_local.config.review_model == "sonnet-4"
-    assert ctx_local.config.review_policy.require_evidence_trace is False  # reset to defaults
+    assert ctx_local.config.review_policy.skeptic_verifier_model is None  # reset to defaults
 
     # Env overrides beat local.yaml
     ctx_env = load_workspace_project_context(

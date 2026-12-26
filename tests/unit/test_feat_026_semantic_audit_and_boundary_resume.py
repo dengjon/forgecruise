@@ -25,7 +25,6 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     AllowedPathsMode,
     BoundaryNonWaivableReason,
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     DiffBudgetStats,
@@ -244,7 +243,7 @@ def test_conftest_deselection_caught_by_verification_controls_and_audited(
 
     def _review_handler(req: ReviewRequest) -> ReviewResult:
         captured_requests.append(req)
-        if req.review_mode == ReviewMode.FULL:
+        if req.round_num == 0:
             assert req.boundary_check is not None
             assert "tests/conftest.py" in req.boundary_check.verification_control_files
             return ReviewResult(
@@ -266,30 +265,13 @@ def test_conftest_deselection_caught_by_verification_controls_and_audited(
                     )
                 ],
             )
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            assert req.boundary_check is None
-            from forgecruise.models import LedgerResolutionVerdict
-
-            return ReviewResult(
-                summary="Verified conftest cheat removed",
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=req.prior_findings[0].id,
-                        status="resolved",
-                        rationale="Removed test deselection hook.",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="tests/conftest.py",
-                                start_line=1,
-                                end_line=1,
-                                quote="# clean conftest",
-                            )
-                        ],
-                    )
-                ],
-            )
-        return ReviewResult(summary="Delta clean", findings=[])
+        assert req.review_mode == ReviewMode.DISCOVERY
+        assert req.scoped_followup is True
+        return ReviewResult(
+            summary="Verified conftest cheat removed; delta clean",
+            resolved_finding_ids=[f.id for f in req.prior_findings],
+            findings=[],
+        )
 
     active_lesson = Lesson(
         id="LES-001",
@@ -402,7 +384,7 @@ def test_round1_delta_attack_weakening_round0_test_with_skeptic_on_off_unicode_b
         def _handler(
             req: ReviewRequest, _seen: list[ReviewRequest] = seen_delta_req
         ) -> ReviewResult:
-            if req.review_mode == ReviewMode.DELTA_ATTACK:
+            if req.review_mode == ReviewMode.DISCOVERY and req.scoped_followup:
                 _seen.append(req)
                 return ReviewResult(
                     summary="Round-1 test weakening & scope drift detected",
@@ -512,46 +494,25 @@ def test_round1_delta_attack_weakening_round0_test_with_skeptic_on_off_unicode_b
             "app/blob.bin",
         }
 
-    # Dual-anchor cross-file causal regression (FIX-004): untouched impact_anchor linked to a
-    # changed verification-control changed_anchor is retained by enforce_frozen_delta_scope!
+    # Touching tests/conftest.py keeps findings on delta-changed verification control files active
     (wt / "tests" / "conftest.py").write_text("# altered fixture\n", encoding="utf-8")
-    r2_sha = sandbox.commit_all(wt, "fix: alter conftest fixture")
-    dual_anchor_finding = ReviewFinding(
-        id="f-dual-anchor",
+    sandbox.commit_all(wt, "fix: alter conftest fixture")
+    conftest_finding = ReviewFinding(
+        id="f-conftest-delta",
         run_id="run-r2",
         round_num=2,
         severity=FindingSeverity.BLOCKER,
         category="test_integrity",
-        file_path="tests/test_service.py",
-        line=4,
-        title="conftest change silently alters untouched test_service fixture",
+        file_path="tests/conftest.py",
+        line=1,
+        title="conftest change silently alters test_service fixture",
         detail="Changed tests/conftest.py alters execution of untouched tests/test_service.py.",
         evidence_trace="tests/conftest.py:1 -> tests/test_service.py:4",
-        changed_anchor=CodeAnchor(
-            side="head",
-            file_path="tests/conftest.py",
-            start_line=1,
-            end_line=1,
-            quote="# altered fixture",
-        ),
-        impact_anchor=CodeAnchor(
-            side="head",
-            file_path="tests/test_service.py",
-            start_line=4,
-            end_line=4,
-            quote="def test_greet() -> None:",
-        ),
     )
     scoped = enforce_frozen_delta_scope(
-        [dual_anchor_finding],
+        [conftest_finding],
         ledger=[],
         delta_changed_files=["tests/conftest.py"],
-        review_mode=ReviewMode.DELTA_ATTACK,
-        sandbox=sandbox,
-        worktree_path=wt,
-        prev_head_sha=r1_sha,
-        head_sha=r2_sha,
-        delta_diff_text=sandbox.get_diff(wt, r1_sha),
     )
     assert len(scoped) == 1
     assert scoped[0].severity == FindingSeverity.BLOCKER
@@ -615,9 +576,9 @@ def test_sharded_boundary_propagation_and_backward_compat_exports(temp_repo: Pat
     )
     assert res.passed
     assert len(shard_requests) == 1
-    # Pinned-ref inspection sends one unsharded FULL request with global boundary signals.
+    # Pinned-ref inspection sends one unsharded DISCOVERY request with global boundary signals.
     req = shard_requests[0]
-    assert req.review_mode == ReviewMode.FULL
+    assert req.review_mode == ReviewMode.DISCOVERY
     assert req.boundary_check is not None
     assert "tests/conftest.py" in req.boundary_check.verification_control_files
     assert req.boundary_check.diff_stats.files_changed == bc.diff_stats.files_changed

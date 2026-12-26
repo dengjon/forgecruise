@@ -2000,21 +2000,27 @@ def check_review_autofix_gate(
 ) -> RunRecord | None:
     """Return a paused `RunRecord` if review stagnation/budget/shutdown trips, else `None`."""
     brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
-    if runtime.config.review_policy.enforce_monotonic_convergence:
-        ok, reason = evaluate_convergence_progress(
-            counts,
-            fingerprints,
-            max_stagnant_rounds=runtime.config.review_policy.max_stagnant_rounds,
-            round_prior_ledger_closed=prior_ledger_closed,
+    ok, reason = evaluate_convergence_progress(
+        counts,
+        fingerprints,
+        round_prior_ledger_closed=prior_ledger_closed,
+    )
+    if not ok:
+        return runtime.pause_cb(
+            spec,
+            run,
+            reason,
+            handoff_stage=handoff_stage,
+            error_excerpt=brief or reason,
         )
-        if not ok:
-            return runtime.pause_cb(
-                spec,
-                run,
-                reason,
-                handoff_stage=handoff_stage,
-                error_excerpt=brief or reason,
-            )
+    if reason:
+        runtime.store.append_event(
+            "review.convergence_warning",
+            reason,
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"round": round_num, "blocking_counts": list(counts)},
+        )
     if not allow_autofix or round_num >= max_autofix_rounds:
         titles = ", ".join(f.title for f in blocking[:3])
         reason = (

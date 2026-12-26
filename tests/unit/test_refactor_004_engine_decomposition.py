@@ -506,12 +506,9 @@ def test_second_promotion_excludes_historical_members_and_passes_envelope_spec_t
     assert len(r_p2) == 1
     assert r_p2[0].phase == RunPhase.MERGED
 
-    # Holistic review + one-time FINAL_BLOCKER_AUDIT must both receive envelope_spec with
-    # ONLY FIX-002 paths (no leaked FIX-001 paths!).
-    assert [call.review_mode for call in runner.review_calls] == [
-        fc_models.ReviewMode.FULL,
-        fc_models.ReviewMode.FINAL_BLOCKER_AUDIT,
-    ]
+    # Holistic discovery review must receive envelope_spec with ONLY FIX-002 paths
+    # (no leaked FIX-001 paths!).
+    assert [call.review_mode for call in runner.review_calls] == [fc_models.ReviewMode.DISCOVERY]
     for call in runner.review_calls:
         rev_spec = call.spec
         assert "app/m2.py" in rev_spec.allowed_paths

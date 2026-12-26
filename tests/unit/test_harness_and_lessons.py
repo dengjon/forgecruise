@@ -227,10 +227,9 @@ def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
     assert [item.id for item in runner.coding_calls[1][1]] == [les_active.id]
 
     # Verify review calls and review timeline steps have ZERO lessons
-    assert [req.review_mode for req in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert [(req.review_mode, req.scoped_followup) for req in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
     detail = runtime_store.get_run_detail(runs[0].id)
     assert detail is not None

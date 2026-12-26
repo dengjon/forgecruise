@@ -284,12 +284,16 @@ class FindingSeverity(StrEnum):
 class ReviewMode(StrEnum):
     """Execution mode for an independent review round."""
 
+    DISCOVERY = "discovery"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    # Legacy aliases retained only for backward compatibility with
+    # external runners/tests; ForgeCruise's unified review loop dispatches `DISCOVERY`
+    # and optional `SKEPTIC_VERIFY` only.
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
     LEDGER_AUDIT = "ledger_audit"
     DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
-    SKEPTIC_VERIFY = "skeptic_verify"
     FINAL_BLOCKER_AUDIT = "final_blocker_audit"
 
 
@@ -1272,7 +1276,8 @@ class ReviewRequest(BaseModel):
     include_working_tree: bool = Field(default=False)
     untracked_files: list[str] = Field(default_factory=list)
     target_branch: str | None = Field(default=None)
-    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    review_mode: ReviewMode = Field(default=ReviewMode.DISCOVERY)
+    scoped_followup: bool = Field(default=False)
     stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
     delta_diff_text: str = Field(default="")
@@ -1293,6 +1298,7 @@ class ReviewResult(BaseModel):
 
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
+    resolved_finding_ids: list[str] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
     ledger_resolutions: list[LedgerResolutionVerdict] = Field(default_factory=list)
     completion_status: ReviewCompletionStatus = Field(default=ReviewCompletionStatus.COMPLETE)
@@ -1308,6 +1314,19 @@ class ReviewResult(BaseModel):
     omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
     skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _propagate_parsed_resolved_finding_ids(cls, data: Any) -> Any:
+        """Preserve `resolved_finding_ids` parsed by `findings_from_structured` into the result."""
+        if isinstance(data, dict) and "resolved_finding_ids" not in data:
+            raw_findings = data.get("findings")
+            parsed_ids = getattr(raw_findings, "resolved_finding_ids", None)
+            if parsed_ids is not None:
+                copied = dict(data)
+                copied["resolved_finding_ids"] = list(parsed_ids)
+                return copied
+        return data
 
     @property
     def passed(self) -> bool:
