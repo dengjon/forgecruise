@@ -728,16 +728,6 @@ class RuntimeStore:
                 )
             )
 
-    def mark_final_audit_pending(self, run_id: str) -> RunReviewAuditState:
-        """Mark a run's `FINAL_BLOCKER_AUDIT` as `PENDING` if still `NOT_REQUIRED`."""
-        with self._write_tx():
-            state = self._get_review_audit_state_in_lock(run_id)
-            if state.final_audit_status != FinalAuditStatus.NOT_REQUIRED:
-                return state
-            return self._upsert_review_audit_state_in_tx(
-                state.model_copy(update={"final_audit_status": FinalAuditStatus.PENDING})
-            )
-
     def claim_final_audit(
         self,
         run_id: str,
@@ -746,64 +736,24 @@ class RuntimeStore:
         base_sha: str,
         policy_digest: str,
     ) -> FinalAuditClaimResult:
-        """Atomically claim `final_audit_status = RUNNING` under `BEGIN IMMEDIATE`.
-
-        - Already `COMPLETED` on the same `(head_sha, base_sha, policy_digest)` returns
-          `ALREADY_COMPLETED_CURRENT` without mutating or re-dispatching.
-        - Already `COMPLETED` on a different `(head_sha, base_sha, policy_digest)` preserves the
-          original audited SHA/base/policy and returns `ALREADY_COMPLETED_STALE` (never double-
-          spending or transferring the certificate blindly).
-        - A lingering `RUNNING` claim returns `AMBIGUOUS_RUNNING` (caller must fail closed).
-        - A prior `INCOMPLETE` audit returns `PRIOR_INCOMPLETE` (caller must fail closed).
-        """
-        with self._write_tx():
-            state = self._get_review_audit_state_in_lock(run_id)
-            if state.final_audit_status == FinalAuditStatus.COMPLETED:
-                if state.matches_certificate(
-                    head_sha=head_sha,
-                    base_sha=base_sha,
-                    policy_digest=policy_digest,
-                ):
-                    return FinalAuditClaimResult(
-                        outcome=FinalAuditClaimOutcome.ALREADY_COMPLETED_CURRENT,
-                        revision=state.claim_revision,
-                        state=state,
-                    )
-                return FinalAuditClaimResult(
-                    outcome=FinalAuditClaimOutcome.ALREADY_COMPLETED_STALE,
-                    revision=state.claim_revision,
-                    state=state,
-                )
-            if state.final_audit_status == FinalAuditStatus.RUNNING:
-                return FinalAuditClaimResult(
-                    outcome=FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
-                    revision=state.claim_revision,
-                    state=state,
-                )
-            if state.final_audit_status == FinalAuditStatus.INCOMPLETE:
-                return FinalAuditClaimResult(
-                    outcome=FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
-                    revision=state.claim_revision,
-                    state=state,
-                )
-
-            next_rev = state.claim_revision + 1
-            claimed = self._upsert_review_audit_state_in_tx(
-                state.model_copy(
-                    update={
-                        "final_audit_status": FinalAuditStatus.RUNNING,
-                        "final_audit_head_sha": head_sha,
-                        "final_audit_base_sha": base_sha,
-                        "final_audit_policy_digest": policy_digest,
-                        "claim_revision": next_rev,
-                    }
-                )
-            )
+        """Retired CAS entrypoint: reads historical status without ever writing new claims."""
+        _ = (head_sha, base_sha, policy_digest)
+        state = self.get_review_audit_state(run_id)
+        if state.final_audit_status == FinalAuditStatus.RUNNING:
             return FinalAuditClaimResult(
-                outcome=FinalAuditClaimOutcome.CLAIMED,
-                revision=next_rev,
-                state=claimed,
+                outcome=FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
+                revision=state.claim_revision,
+                state=state,
             )
+        if state.final_audit_status == FinalAuditStatus.INCOMPLETE:
+            return FinalAuditClaimResult(
+                outcome=FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
+                revision=state.claim_revision,
+                state=state,
+            )
+        raise RuntimeError(
+            "FINAL_BLOCKER_AUDIT CAS claims are retired; refusing to write new audit claim."
+        )
 
     def complete_final_audit(
         self,
@@ -815,47 +765,11 @@ class RuntimeStore:
         base_sha: str | None = None,
         policy_digest: str | None = None,
     ) -> RunReviewAuditState | None:
-        """Atomically transition a `RUNNING` final-audit claim to `COMPLETED` or `INCOMPLETE`.
-
-        Enforces `expected_revision` (and optional SHA/policy fencing) so stale workers cannot
-        clobber a newer claim or overwrite an already-finalized audit state.
-        """
-        if status not in {FinalAuditStatus.COMPLETED, FinalAuditStatus.INCOMPLETE}:
-            raise ValueError(
-                f"Terminal final audit status must be completed or incomplete, got {status!r}"
-            )
-        now = utc_now_iso()
-        clauses = [
-            "run_id = ?",
-            "final_audit_status = ?",
-            "claim_revision = ?",
-        ]
-        params: list[Any] = [
-            status.value,
-            now,
-            run_id,
-            FinalAuditStatus.RUNNING.value,
-            int(expected_revision),
-        ]
-        if head_sha is not None:
-            clauses.append("final_audit_head_sha = ?")
-            params.append(head_sha)
-        if base_sha is not None:
-            clauses.append("final_audit_base_sha = ?")
-            params.append(base_sha)
-        if policy_digest is not None:
-            clauses.append("final_audit_policy_digest = ?")
-            params.append(policy_digest)
-
-        with self._write_tx():
-            cursor = self._conn.execute(
-                f"UPDATE run_review_audit_state SET final_audit_status = ?, updated_at = ? "
-                f"WHERE {' AND '.join(clauses)}",
-                params,
-            )
-            if cursor.rowcount == 0:
-                return None
-            return self._get_review_audit_state_in_lock(run_id)
+        """Retired CAS completion entrypoint: never writes new final-audit transitions."""
+        _ = (run_id, status, expected_revision, head_sha, base_sha, policy_digest)
+        raise RuntimeError(
+            "FINAL_BLOCKER_AUDIT CAS completion is retired; refusing to write audit transition."
+        )
 
     def record_verification(self, run_id: str, fingerprint: str) -> None:
         with self._write_tx():

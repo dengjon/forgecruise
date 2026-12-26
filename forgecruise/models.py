@@ -284,12 +284,15 @@ class FindingSeverity(StrEnum):
 class ReviewMode(StrEnum):
     """Execution mode for an independent review round."""
 
+    DISCOVERY = "discovery"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    # Legacy discovery aliases retained only for backward compatibility with
+    # external runners/tests; all discovery passes route through `DISCOVERY`.
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
     LEDGER_AUDIT = "ledger_audit"
     DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
-    SKEPTIC_VERIFY = "skeptic_verify"
     FINAL_BLOCKER_AUDIT = "final_blocker_audit"
 
 
@@ -1242,7 +1245,8 @@ class ReviewRequest(BaseModel):
     include_working_tree: bool = Field(default=False)
     untracked_files: list[str] = Field(default_factory=list)
     target_branch: str | None = Field(default=None)
-    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    review_mode: ReviewMode = Field(default=ReviewMode.DISCOVERY)
+    scoped_followup: bool = Field(default=False)
     stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
     delta_diff_text: str = Field(default="")
@@ -1263,6 +1267,7 @@ class ReviewResult(BaseModel):
 
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
+    resolved_finding_ids: list[str] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
     ledger_resolutions: list[LedgerResolutionVerdict] = Field(default_factory=list)
     completion_status: ReviewCompletionStatus = Field(default=ReviewCompletionStatus.COMPLETE)

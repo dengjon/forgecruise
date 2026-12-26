@@ -49,12 +49,10 @@ from forgecruise.projections import redact_text
 from forgecruise.review import (
     ReadOnlyReviewViolationError,
     annotate_finding_deltas,
+    assert_readonly_worktree_unchanged,
     build_issue_ledger,
-    enforce_evidence_requirement,
-    merge_and_dedupe_shard_findings,
     normalize_finding_fingerprint,
 )
-from forgecruise.store import FinalAuditClaimOutcome
 from forgecruise.workspace import resolve_subprocess_stop_event
 
 _MAX_COVERAGE_EVENT_FILES = 20
@@ -381,19 +379,10 @@ def _resolve_coverage_event_mode(
     scope_policy: ReviewScopePolicy,
     blocking_council: bool = False,
 ) -> str:
+    _ = (result, round_num, prev_head_sha, scope_policy, blocking_council)
     if review_mode is not None:
         return review_mode.value
-    if blocking_council:
-        return ReviewMode.FULL.value
-    if (
-        round_num >= 1
-        and prev_head_sha is not None
-        and scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    ):
-        return ReviewMode.DELTA_ATTACK.value
-    if "[Shard " in result.output_log:
-        return ReviewMode.SHARD.value
-    return ReviewMode.FULL.value
+    return ReviewMode.DISCOVERY.value
 
 
 def _format_tier1_warning_note(result: ReviewResult, *, round_num: int, review_label: str) -> str:
@@ -637,26 +626,21 @@ def run_convergent_review(
     eff_model, eff_effort = runtime.resolve_review_model_effort(spec, stage=stage)
     review_spec = spec.model_copy(update={"review_model": eff_model, "review_effort": eff_effort})
     orchestrator = runtime.get_review_orchestrator(runner)
-    if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
-        eff_plan: CouncilExecutionPlan | None = None
+    eff_plan: CouncilExecutionPlan = (
+        council_plan
+        if council_plan is not None
+        else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
+    )
+    if eff_plan.is_active and eff_plan.effective_mode == "blocking":
+        council_member_targets, council_primary_target = runtime.build_council_bound_targets(
+            eff_plan,
+            primary_runner=orchestrator.runner,
+            spec=spec,
+            stage=stage,
+        )
+    else:
         council_member_targets = None
         council_primary_target = None
-    else:
-        eff_plan = (
-            council_plan
-            if council_plan is not None
-            else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
-        )
-        if eff_plan.is_active and eff_plan.effective_mode == "blocking":
-            council_member_targets, council_primary_target = runtime.build_council_bound_targets(
-                eff_plan,
-                primary_runner=orchestrator.runner,
-                spec=spec,
-                stage=stage,
-            )
-        else:
-            council_member_targets = None
-            council_primary_target = None
 
     def _handle_council_completed(council_res: CouncilExecutionResult) -> None:
         _emit_council_completed_event(
@@ -685,7 +669,7 @@ def run_convergent_review(
     )
     used_council_frozen_delta = bool(
         stage == "converge"
-        and review_mode is None
+        and review_mode in (None, ReviewMode.DISCOVERY)
         and eff_plan is not None
         and eff_plan.is_blocking
         and effective_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
@@ -811,7 +795,7 @@ def run_convergent_review(
     if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
         is_blocking_council = (
             stage == "converge"
-            and review_mode in (None, ReviewMode.FULL)
+            and review_mode in (None, ReviewMode.DISCOVERY, ReviewMode.FULL)
             and eff_plan is not None
             and eff_plan.is_blocking
             and not used_council_frozen_delta
@@ -876,14 +860,9 @@ def compute_final_audit_policy_digest(
     spec: SpecContract,
     stage: str,
 ) -> str:
-    """Return deterministic SHA-256 digest over policy and profile knobs for final audit."""
-    rp = runtime.config.review_policy
+    """Return deterministic SHA-256 digest for historical `run_review_audit_state` comparison."""
     payload = {
         "review_profile": runtime.resolve_review_profile(stage=stage, spec=spec),
-        "promotion_final_audit": rp.promotion_final_audit,
-        "final_audit_on_truncation": rp.final_audit_on_truncation,
-        "final_audit_max_subcalls": rp.final_audit_max_subcalls,
-        "require_evidence_trace": rp.require_evidence_trace,
         "is_promotion": spec.is_promotion,
         "integration_review": spec.integration_review,
     }
@@ -900,24 +879,9 @@ def is_final_audit_eligible(
     council_plan: CouncilExecutionPlan | None = None,
     review_runner: AgentRunner | None = None,
 ) -> bool:
-    """Return True when one-time `FINAL_BLOCKER_AUDIT` is triggered for `(spec, audit_state)`."""
-    if spec.is_promotion and not spec.integration_review:
-        return False
-    eff_plan = (
-        council_plan
-        if council_plan is not None
-        else (
-            runtime.resolve_council_plan(spec, stage=stage, review_runner=review_runner)
-            if stage == "converge"
-            else None
-        )
-    )
-    if stage == "converge" and eff_plan is not None and eff_plan.is_blocking:
-        return False
-    rp = runtime.config.review_policy
-    return (spec.is_promotion and rp.promotion_final_audit) or (
-        audit_state.had_tier1_truncation and rp.final_audit_on_truncation
-    )
+    """Retired: `FINAL_BLOCKER_AUDIT` is no longer scheduled."""
+    _ = (runtime, spec, audit_state, stage, council_plan, review_runner)
+    return False
 
 
 def can_skip_initial_local_checks(
@@ -1240,199 +1204,6 @@ def execute_review_step(
     combined_completion_status = rev_res.completion_status
     combined_incomplete_reason = rev_res.incomplete_reason
 
-    regular_clean = (
-        rev_res.completion_status == ReviewCompletionStatus.COMPLETE
-        and len(build_issue_ledger(rev_res.findings)) == 0
-    )
-    audit_state = runtime.store.get_review_audit_state(run.id)
-    if regular_clean and is_final_audit_eligible(
-        runtime,
-        spec=spec,
-        audit_state=audit_state,
-        stage=stage,
-        council_plan=eff_plan,
-        review_runner=review_runner,
-    ):
-        policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
-        claim = runtime.store.claim_final_audit(
-            run.id,
-            head_sha=head_sha,
-            base_sha=base_sha,
-            policy_digest=policy_digest,
-        )
-        if claim.outcome in {
-            FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
-            FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
-        }:
-            diag = (
-                "Final blocker audit claim is already RUNNING (ambiguous prior interruption); "
-                "refusing to re-dispatch or auto-pass."
-                if claim.outcome == FinalAuditClaimOutcome.AMBIGUOUS_RUNNING
-                else "Prior final blocker audit ended INCOMPLETE; refusing to auto-pass."
-            )
-            persist_annotated_findings(runtime, run.id, round_num, combined_findings, stage=stage)
-            runtime.finish_step(
-                rev_step,
-                StepStatus.FAILED,
-                diag,
-                duration_ms=combined_duration_ms,
-                output_excerpt=_excerpt(combined_output_log or diag),
-                lessons_injected=[],
-            )
-            run = runtime.store.update_run(
-                run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
-            )
-            paused = runtime.pause_cb(
-                spec, run, diag, handoff_stage=handoff_stage, error_excerpt=_excerpt(diag)
-            )
-            return "paused", paused, [], False
-
-        if claim.claimed:
-            runtime.store.append_event(
-                "review.final_audit_started",
-                f"Starting one-time FINAL_BLOCKER_AUDIT for {spec.id} (round {round_num}).",
-                spec_id=spec.id,
-                run_id=run.id,
-                payload={
-                    "round": round_num,
-                    "stage": stage,
-                    "head_sha": head_sha,
-                    "base_sha": base_sha,
-                    "revision": claim.revision,
-                },
-            )
-            try:
-                audit_res = run_convergent_review(
-                    runtime,
-                    run_id=run.id,
-                    spec=eval_spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    round_num=round_num,
-                    diff_text=last_diff,
-                    changed_files=changed_files,
-                    stage=stage,
-                    prev_head_sha=None,
-                    prior_findings=[],
-                    runner=review_runner,
-                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
-                    omitted_tier1_files=claim.state.omitted_tier1_files,
-                    omitted_tier1_intervals=claim.state.omitted_tier1_intervals,
-                    boundary_check=boundary_check,
-                    stop_event=stop_event,
-                )
-            except Exception as exc:
-                runtime.store.complete_final_audit(
-                    run.id,
-                    status=FinalAuditStatus.INCOMPLETE,
-                    expected_revision=claim.revision,
-                    head_sha=head_sha,
-                    base_sha=base_sha,
-                    policy_digest=policy_digest,
-                )
-                diag = f"Final blocker audit failed: {exc}"
-                persist_annotated_findings(
-                    runtime, run.id, round_num, combined_findings, stage=stage
-                )
-                runtime.finish_step(
-                    rev_step,
-                    StepStatus.FAILED,
-                    diag,
-                    duration_ms=combined_duration_ms,
-                    output_excerpt=_excerpt(str(exc)),
-                    lessons_injected=[],
-                )
-                run = runtime.store.update_run(
-                    run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
-                )
-                paused = runtime.pause_cb(
-                    spec, run, diag, handoff_stage=handoff_stage, error_excerpt=str(exc)
-                )
-                return "paused", paused, [], False
-
-            audit_complete = audit_res.completion_status == ReviewCompletionStatus.COMPLETE
-            target_status = (
-                FinalAuditStatus.COMPLETED if audit_complete else FinalAuditStatus.INCOMPLETE
-            )
-            completed_state = runtime.store.complete_final_audit(
-                run.id,
-                status=target_status,
-                expected_revision=claim.revision,
-                head_sha=head_sha,
-                base_sha=base_sha,
-                policy_digest=policy_digest,
-            )
-            combined_duration_ms += audit_res.duration_ms
-            if audit_res.output_log.strip():
-                audit_log = f"[FINAL_BLOCKER_AUDIT] {audit_res.output_log.strip()}"
-                combined_output_log = (
-                    f"{combined_output_log.strip()}\n\n{audit_log}"
-                    if combined_output_log.strip()
-                    else audit_log
-                )
-            if audit_res.tier1_truncated_bytes > 0 and coverage_warnings is not None:
-                audit_warn = _format_tier1_warning_note(
-                    audit_res, round_num=round_num, review_label=f"{review_label} / Final Audit"
-                )
-                coverage_warnings.record(
-                    audit_warn, posted_now=bool(post_review_comments and pr_head_synced)
-                )
-
-            if completed_state is None:
-                combined_completion_status = ReviewCompletionStatus.INCOMPLETE
-                combined_incomplete_reason = (
-                    "Final blocker audit completion rejected due to claim revision mismatch."
-                )
-                combined_summary = combined_incomplete_reason
-            else:
-                if combined_findings and audit_res.findings:
-                    combined_findings = merge_and_dedupe_shard_findings(
-                        [rev_res, audit_res],
-                        run_id=run.id,
-                        round_num=round_num,
-                    ).findings
-                elif audit_res.findings:
-                    combined_findings = list(audit_res.findings)
-
-                if not audit_complete:
-                    combined_completion_status = audit_res.completion_status
-                    combined_incomplete_reason = (
-                        audit_res.incomplete_reason
-                        or audit_res.summary
-                        or f"Final blocker audit returned {audit_res.completion_status.value}."
-                    )
-                    combined_summary = combined_incomplete_reason
-                else:
-                    audit_blockers = build_issue_ledger(combined_findings)
-                    if audit_blockers:
-                        combined_summary = (
-                            f"Final blocker audit reported {len(audit_blockers)} "
-                            f"blocking finding(s): {audit_res.summary}"
-                        )
-                    elif audit_res.tier1_truncated_bytes > 0:
-                        combined_summary = (
-                            f"{rev_res.summary} [Final blocker audit passed with coverage "
-                            f"warning: {audit_res.summary}]"
-                        )
-                    else:
-                        combined_summary = f"{rev_res.summary} [Final blocker audit passed.]"
-
-            runtime.store.append_event(
-                "review.final_audit_completed",
-                combined_summary,
-                spec_id=spec.id,
-                run_id=run.id,
-                payload={
-                    "round": round_num,
-                    "stage": stage,
-                    "status": target_status.value,
-                    "head_sha": head_sha,
-                    "base_sha": base_sha,
-                    "blocking_findings": len(build_issue_ledger(combined_findings)),
-                },
-            )
-
     persisted = persist_annotated_findings(
         runtime, run.id, round_num, combined_findings, stage=stage
     )
@@ -1521,7 +1292,7 @@ def execute_review_step(
     prior_ledger_closed = bool(
         round_num >= 1
         and frozen_ledger
-        and rev_res.ledger_resolutions
+        and (rev_res.resolved_finding_ids or rev_res.ledger_resolutions)
         and not still_open_from_ledger
     )
     return ("passed" if review_passed else "failed"), run, blocking, prior_ledger_closed
@@ -1624,11 +1395,15 @@ def execute_advisory_council(
 
     def _check_advisory_integrity() -> str | None:
         current = runtime.sandbox.snapshot_worktree_state(worktree_path)
-        if current != before_snapshot:
-            return (
-                f"Advisory Council mutated read-only worktree during round {round_num} "
-                f"(snapshot {before_snapshot[:12]} -> {current[:12]})."
+        try:
+            assert_readonly_worktree_unchanged(
+                before_snapshot,
+                current,
+                label="Advisory Council",
+                round_num=round_num,
             )
+        except ReadOnlyReviewViolationError as err:
+            return str(err)
         return None
 
     import forgecruise.review as _review_mod
@@ -1680,15 +1455,17 @@ def execute_advisory_council(
         council_exc = exc
 
     after_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
-    if after_snapshot != before_snapshot or isinstance(council_exc, ReadOnlyReviewViolationError):
-        violation = (
-            council_exc
-            if isinstance(council_exc, ReadOnlyReviewViolationError)
-            else ReadOnlyReviewViolationError(
-                f"Advisory Council mutated read-only worktree during round {round_num} "
-                f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
-            )
+    try:
+        assert_readonly_worktree_unchanged(
+            before_snapshot,
+            after_snapshot,
+            label="Advisory Council",
+            round_num=round_num,
+            cause=council_exc,
         )
+        if isinstance(council_exc, ReadOnlyReviewViolationError):
+            raise council_exc
+    except ReadOnlyReviewViolationError as violation:
         safe_msg = redact_text(str(violation))
         return (
             "paused",
@@ -1716,11 +1493,7 @@ def execute_advisory_council(
         )
 
     assert council_res is not None
-    final_findings = (
-        enforce_evidence_requirement(council_res.findings)
-        if council_res.complete and runtime.config.review_policy.require_evidence_trace
-        else list(council_res.findings)
-    )
+    final_findings = list(council_res.findings)
     final_verdict = compute_engine_council_verdict(
         complete=council_res.complete,
         findings=final_findings,

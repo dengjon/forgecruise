@@ -59,7 +59,7 @@ from forgecruise.models import (
 from forgecruise.review import (
     ReadOnlyReviewViolationError,
     ReviewOrchestrator,
-    apply_ledger_audit_resolutions,
+    reconcile_prior_findings,
 )
 from forgecruise.runners._protocol import RunnerTimeoutError, build_review_prompt
 from forgecruise.specs import FilesystemSpecStore
@@ -981,47 +981,13 @@ def test_round0_council_round1_frozen_delta_with_heterogeneous_judge_and_retaine
 
     def _primary_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         primary_calls.append(req)
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            # Round 1: leave prior ledger item UNRESOLVED so we verify Judge cannot override it;
-            # Round 2: resolve it with pinned head anchor!
-            if req.round_num == 1:
-                return ReviewResult(
-                    summary="still open",
-                    findings=[],
-                    ledger_resolutions=[
-                        LedgerResolutionVerdict(
-                            finding_id=item.id,
-                            status="unresolved",
-                            rationale="Still broken on round 1.",
-                            still_blocking_detail="Still broken.",
-                        )
-                        for item in req.prior_findings
-                    ],
-                )
+        # Round 1: resolve the first prior blocker, leave the second omitted so it is retained
+        # (and Judge cannot override it), and emit 1 speculative new delta finding.
+        if req.round_num == 1:
+            resolved_first = [req.prior_findings[0].id] if len(req.prior_findings) > 1 else []
             return ReviewResult(
-                summary="resolved on round 2",
-                findings=[],
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=item.id,
-                        status="resolved",
-                        rationale="Fixed in round 2.",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="app/change_r2.py",
-                                start_line=1,
-                                end_line=1,
-                                quote="ROUND = 2",
-                            )
-                        ],
-                    )
-                    for item in req.prior_findings
-                ],
-            )
-        if req.review_mode == ReviewMode.DELTA_ATTACK and req.round_num == 1:
-            return ReviewResult(
-                summary="new delta candidate",
+                summary="new delta candidate; one prior still open",
+                resolved_finding_ids=resolved_first,
                 findings=[
                     _mk_finding(
                         "delta-fp",
@@ -1036,7 +1002,12 @@ def test_round0_council_round1_frozen_delta_with_heterogeneous_judge_and_retaine
                     )
                 ],
             )
-        return ReviewResult(summary="delta clean", findings=[])
+        # Round 2: cleanly close all remaining prior IDs without verbatim line-quote anchors!
+        return ReviewResult(
+            summary="resolved on round 2",
+            resolved_finding_ids=[item.id for item in req.prior_findings],
+            findings=[],
+        )
 
     def _agy_seat_and_judge(req: ReviewRequest, _stop: Any) -> ReviewResult:
         agy_calls.append(req)
@@ -1064,21 +1035,32 @@ def test_round0_council_round1_frozen_delta_with_heterogeneous_judge_and_retaine
 
     def _codex_seat(req: ReviewRequest, _stop: Any) -> ReviewResult:
         codex_calls.append(req)
-        if req.round_num == 0 and req.review_mode == ReviewMode.FULL:
+        if req.round_num == 0 and req.review_mode == ReviewMode.DISCOVERY:
             return ReviewResult(
-                summary="r0 blocker",
+                summary="r0 blockers",
                 findings=[
                     _mk_finding(
-                        "c-r0",
+                        "c-r0-a",
                         run_id=req.run_id,
                         round_num=0,
                         severity=FindingSeverity.MAJOR,
                         file_path="app/change_r0.py",
                         line=1,
-                        title="Round 0 real bug",
-                        detail="Real defect.",
-                        evidence_trace="app/change_r0.py:1 -> bug",
-                    )
+                        title="Round 0 bug A",
+                        detail="Real defect A.",
+                        evidence_trace="app/change_r0.py:1 -> bug A",
+                    ),
+                    _mk_finding(
+                        "c-r0-b",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        file_path="app/core.py",
+                        line=1,
+                        title="Round 0 bug B",
+                        detail="Real defect B.",
+                        evidence_trace="app/core.py:1 -> bug B",
+                    ),
                 ],
             )
         return ReviewResult(summary="codex clean", findings=[])
@@ -1110,7 +1092,6 @@ def test_round0_council_round1_frozen_delta_with_heterogeneous_judge_and_retaine
         review_model="gpt-6.3-astra",
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FROZEN_DELTA,
-            enforce_monotonic_convergence=False,
             skeptic_verifier_mode="auto",
             council=CouncilPolicyConfig(
                 mode="blocking",
@@ -1161,22 +1142,21 @@ def test_round0_council_round1_frozen_delta_with_heterogeneous_judge_and_retaine
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
 
-    # Round 0: 2 Council FULL seats (1 agy + 1 codex) + 1 agy Judge call.
-    # Round 1: LEDGER_AUDIT (retained) + DELTA_ATTACK (1 speculative nit) -> refuted by agy!
-    # Retained ledger item was NOT overridden by agy Judge -> proceeded to Round 2!
-    # Round 2: LEDGER_AUDIT (resolved) + DELTA_ATTACK (clean) -> PASSED!
+    # Round 0: 2 Council DISCOVERY seats (1 agy + 1 codex) + 1 agy Judge call.
+    # Round 1: 1 scoped DISCOVERY call (retained prior + 1 speculative nit -> refuted by agy!)
+    # Retained prior item was NOT overridden by agy Judge -> proceeded to Round 2!
+    # Round 2: 1 scoped DISCOVERY call (prior IDs closed cleanly) -> PASSED!
     assert [r.review_mode for r in primary_calls] == [
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+        ReviewMode.DISCOVERY,
+        ReviewMode.DISCOVERY,
     ]
+    assert all(r.scoped_followup for r in primary_calls)
     assert [r.review_mode for r in agy_calls] == [
-        ReviewMode.FULL,
+        ReviewMode.DISCOVERY,
         ReviewMode.SKEPTIC_VERIFY,
         ReviewMode.SKEPTIC_VERIFY,
     ]
-    assert [r.review_mode for r in codex_calls] == [ReviewMode.FULL]
+    assert [r.review_mode for r in codex_calls] == [ReviewMode.DISCOVERY]
 
     # Exactly 1 real Council event (Round 0) + 2 Frozen-Delta events (Rounds 1, 2)
     evs = _run_events(store, run.id)
@@ -1352,7 +1332,8 @@ def test_missing_or_mismatched_history_falls_back_to_full_council_and_empty_ledg
         runner=primary,
     )
     assert len(seat_calls) == 0
-    assert [r.review_mode for r in primary_calls] == [ReviewMode.DELTA_ATTACK]
+    assert [r.review_mode for r in primary_calls] == [ReviewMode.DISCOVERY]
+    assert primary_calls[0].scoped_followup is True
 
     # 4. Explicit ReviewMode.FULL always runs full Council even with verified history!
     seat_calls.clear()
@@ -1391,29 +1372,11 @@ def test_clean_promotion_frozen_delta_and_incomplete_precedence(tmp_path: Path) 
 
     def _primary_fn(req: ReviewRequest, _stop: Any) -> ReviewResult:
         primary_calls.append(req)
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            return ReviewResult(
-                summary="resolved",
-                findings=[],
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=item.id,
-                        status="resolved",
-                        rationale="Fixed in promotion round 1.",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="app/change_r1.py",
-                                start_line=1,
-                                end_line=1,
-                                quote="ROUND = 1",
-                            )
-                        ],
-                    )
-                    for item in req.prior_findings
-                ],
-            )
-        return ReviewResult(summary="delta clean", findings=[])
+        return ReviewResult(
+            summary="resolved",
+            resolved_finding_ids=[item.id for item in req.prior_findings],
+            findings=[],
+        )
 
     def _seat_a_fn(req: ReviewRequest, _stop: Any) -> ReviewResult:
         seat_calls.append(req)
@@ -1450,7 +1413,6 @@ def test_clean_promotion_frozen_delta_and_incomplete_precedence(tmp_path: Path) 
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FROZEN_DELTA,
             skeptic_verifier_mode="off",
-            promotion_final_audit=True,
             council=CouncilPolicyConfig(
                 mode="blocking",
                 seats=2,
@@ -1491,12 +1453,10 @@ def test_clean_promotion_frozen_delta_and_incomplete_precedence(tmp_path: Path) 
     run = engine.execute_promotion(promo)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Round 0: 2 Council FULL seats; Round 1: LEDGER_AUDIT + DELTA_ATTACK; 0 FINAL_BLOCKER_AUDIT!
+    # Round 0: 2 Council DISCOVERY seats; Round 1: 1 scoped DISCOVERY follow-up; 0 final audits!
     assert len(seat_calls) == 2
-    assert [r.review_mode for r in primary_calls] == [
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
-    ]
+    assert [r.review_mode for r in primary_calls] == [ReviewMode.DISCOVERY]
+    assert primary_calls[0].scoped_followup is True
     assert not any(r.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for r in primary_calls)
 
     # INCOMPLETE takes strict precedence over clean or downgraded findings
@@ -1533,10 +1493,11 @@ def test_rubric_and_seat_catalog_threat_model_calibration(tmp_path: Path) -> Non
     sec_focus = by_id["security_invariants"].focus
     test_focus = by_id["tests_regression"].focus
 
+    assert "AGENTS.md" not in sec_focus
     assert "TOCTOU" in sec_focus
     assert "tracked escaping symlink" in sec_focus
     assert "Markdown/prompt injection" in sec_focus
-    assert "git reset --hard" in sec_focus
+    assert "forced history rollbacks" in sec_focus
     assert "rebuttable non-blocking" in sec_focus
     assert "recursive defensive layering" in test_focus
     assert "add a test" in test_focus
@@ -1574,132 +1535,52 @@ def test_rubric_and_seat_catalog_threat_model_calibration(tmp_path: Path) -> Non
 
 
 def test_apply_ledger_audit_resolutions_head_prev_deletion_and_fail_closed(tmp_path: Path) -> None:
-    """Verify head anchor, prev deletion anchor, and fail-closed rejection on protocol errors."""
-    repo = _init_repo(tmp_path)
-    sandbox = GitWorktreeSandbox(
-        repo,
-        protected_paths=[],
-        worktrees_root=repo / ".forgecruise" / "state" / "worktrees",
-        state_dir=repo / ".forgecruise" / "state",
-    )
-    (repo / "app" / "mod.py").write_text("BUGGY = True\nKEEP = 1\n", encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "prev")
-    prev_sha = _git(repo, "rev-parse", "HEAD")
-
-    (repo / "app" / "mod.py").write_text("KEEP = 1\nFIXED = True\n", encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "head")
-    head_sha = _git(repo, "rev-parse", "HEAD")
-    delta_diff, _ = sandbox.get_diff_between(repo, prev_sha, head_sha)
-
+    """Verify explicit ID closure without quote anchors and fail-closed rejection on errors."""
     f_head = _mk_finding("f-head", file_path="app/mod.py", line=2, title="Needs FIXED")
     f_del = _mk_finding("f-del", file_path="app/mod.py", line=1, title="Remove BUGGY")
 
-    # 1. Head anchor + prev deletion anchor both verify and close cleanly
-    retained, _notes, err = apply_ledger_audit_resolutions(
+    # 1. Explicit resolved_finding_ids closes fixed prior IDs cleanly without verbatim line quotes
+    retained, new_items, closed_ids, err = reconcile_prior_findings(
         [f_head, f_del],
-        [
-            LedgerResolutionVerdict(
-                finding_id="f-head",
-                status="resolved",
-                rationale="Added FIXED = True.",
-                anchors=[
-                    CodeAnchor(
-                        side="head",
-                        file_path="app/mod.py",
-                        start_line=2,
-                        end_line=2,
-                        quote="FIXED = True",
-                    )
-                ],
-            ),
-            LedgerResolutionVerdict(
-                finding_id="f-del",
-                status="resolved",
-                rationale="Deleted BUGGY = True.",
-                anchors=[
-                    CodeAnchor(
-                        side="prev",
-                        file_path="app/mod.py",
-                        start_line=1,
-                        end_line=1,
-                        quote="BUGGY = True",
-                    )
-                ],
-            ),
-        ],
-        sandbox=sandbox,
-        worktree_path=repo,
-        head_sha=head_sha,
-        prev_head_sha=prev_sha,
-        delta_diff_text=delta_diff,
+        ReviewResult(summary="all fixed", findings=[], resolved_finding_ids=["f-head", "f-del"]),
         round_num=1,
     )
     assert err is None
     assert retained == []
+    assert new_items == []
+    assert closed_ids == ["f-head", "f-del"]
 
-    # 2. Prev anchor citing an UNCHANGED line fails closed and retains the finding!
-    retained_unch, _notes, err_unch = apply_ledger_audit_resolutions(
-        [f_del],
-        [
-            LedgerResolutionVerdict(
-                finding_id="f-del",
-                status="resolved",
-                rationale="Claimed KEEP was deleted.",
-                anchors=[
-                    CodeAnchor(
-                        side="prev",
-                        file_path="app/mod.py",
-                        start_line=2,
-                        end_line=2,
-                        quote="KEEP = 1",
-                    )
-                ],
-            )
-        ],
-        sandbox=sandbox,
-        worktree_path=repo,
-        head_sha=head_sha,
-        prev_head_sha=prev_sha,
-        delta_diff_text=delta_diff,
+    # 2. Omitted ID fails closed and retains original blocking premise
+    retained_omit, _, closed_omit, err_omit = reconcile_prior_findings(
+        [f_head, f_del],
+        ReviewResult(summary="partial", findings=[], resolved_finding_ids=["f-head"]),
         round_num=1,
     )
-    assert err_unch is None
-    assert len(retained_unch) == 1
-    assert "not deleted or modified" in retained_unch[0].disposition_reason
+    assert err_omit is None
+    assert closed_omit == ["f-head"]
+    assert [f.origin_finding_id for f in retained_omit] == ["f-del"]
+    assert "omitted" in retained_omit[0].disposition_reason.lower()
 
-    # 3. Duplicate ID / unknown ID fail closed with protocol_error preserving ALL open blockers!
-    retained_dup, _notes, err_dup = apply_ledger_audit_resolutions(
+    # 3. Duplicate ID / unknown ID fail closed with protocol_error preserving ALL open blockers
+    retained_dup, _, _, err_dup = reconcile_prior_findings(
         [f_head, f_del],
-        [
-            LedgerResolutionVerdict(finding_id="f-head", status="unresolved", rationale="a"),
-            LedgerResolutionVerdict(finding_id="f-head", status="resolved", rationale="b"),
-        ],
-        sandbox=sandbox,
-        worktree_path=repo,
-        head_sha=head_sha,
-        prev_head_sha=prev_sha,
-        delta_diff_text=delta_diff,
+        ReviewResult(summary="dup", findings=[], resolved_finding_ids=["f-head", "f-head"]),
         round_num=1,
     )
     assert err_dup is not None and "duplicate" in err_dup.lower()
     assert len(retained_dup) == 2
 
-    retained_unk, _notes, err_unk = apply_ledger_audit_resolutions(
+    retained_unk, _, _, err_unk = reconcile_prior_findings(
         [f_head],
-        [LedgerResolutionVerdict(finding_id="unknown-id", status="resolved", rationale="x")],
-        sandbox=sandbox,
-        worktree_path=repo,
-        head_sha=head_sha,
-        prev_head_sha=prev_sha,
-        delta_diff_text=delta_diff,
+        ReviewResult(summary="unk", findings=[], resolved_finding_ids=["unknown-id"]),
         round_num=1,
     )
     assert err_unk is not None and "unknown" in err_unk.lower()
     assert len(retained_unk) == 1
 
     # 4. Council comment formatting includes full_council, refs, and Judge summary cleanly
+    prev_sha = "a" * 40
+    head_sha = "b" * 40
     m_agy = ResolvedCouncilMember("antigravity", "Gemini Neon", None, "configured")
     plan = CouncilExecutionPlan(
         trigger=CouncilTriggerReason.PROTECTED_BRANCH,
@@ -1933,86 +1814,43 @@ def test_incremental_judge_deleted_guard_dual_anchor_boundary_harm_and_missing_c
     judge_requests: list[ReviewRequest] = []
 
     def _primary_codex(req: ReviewRequest, _stop: Any) -> ReviewResult:
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            return ReviewResult(
-                summary="r0 item still unresolved",
-                findings=[],
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=item.id,
-                        status="unresolved",
-                        rationale="app/r0_bug.py still defines BROKEN_R0 = True.",
-                        still_blocking_detail="Still broken.",
-                    )
-                    for item in req.prior_findings
-                ],
-            )
-        if req.review_mode == ReviewMode.DELTA_ATTACK:
-            attack_requests.append(req)
-            return ReviewResult(
-                summary="Found deleted boundary guard and untouched caller crash",
-                findings=[
-                    ReviewFinding(
-                        id="f-del-guard",
-                        run_id=req.run_id,
-                        round_num=1,
-                        severity=FindingSeverity.BLOCKER,
-                        category="boundary",
-                        file_path="app/guard.py",
-                        line=1,
-                        title="Deleted path traversal boundary guard",
-                        detail=(
-                            "Round 1 deleted the '..' traversal guard in app/guard.py, "
-                            "allowing path-boundary escapes."
-                        ),
-                        evidence_trace=(
-                            "prev app/guard.py:2-3 deleted -> check_path('../secret') returns "
-                            "unvalidated traversal path"
-                        ),
-                        changed_anchor=CodeAnchor(
-                            side="prev",
-                            file_path="app/guard.py",
-                            start_line=2,
-                            end_line=3,
-                            quote=(
-                                "    if path.startswith('..'):\n"
-                                "        raise PermissionError('escape')"
-                            ),
-                        ),
+        attack_requests.append(req)
+        return ReviewResult(
+            summary="Found deleted boundary guard; prior finding still open",
+            resolved_finding_ids=[],
+            findings=[
+                ReviewFinding(
+                    id="f-del-guard",
+                    run_id=req.run_id,
+                    round_num=1,
+                    severity=FindingSeverity.BLOCKER,
+                    category="boundary",
+                    file_path="app/guard.py",
+                    line=1,
+                    title="Deleted path traversal boundary guard",
+                    detail=(
+                        "Round 1 deleted the '..' traversal guard in app/guard.py, "
+                        "allowing path-boundary escapes."
                     ),
-                    ReviewFinding(
-                        id="f-caller-crash",
-                        run_id=req.run_id,
-                        round_num=1,
-                        severity=FindingSeverity.MAJOR,
-                        category="correctness",
-                        file_path="app/caller.py",
-                        line=4,
-                        title="Untouched caller crashes with TypeError on None",
-                        detail="Round 1 changed check_path('') to return None, crashing len().",
-                        evidence_trace=(
-                            "app/guard.py:3 returns None -> app/caller.py:4 len(None) -> TypeError"
-                        ),
-                        changed_anchor=CodeAnchor(
-                            side="head",
-                            file_path="app/guard.py",
-                            start_line=2,
-                            end_line=3,
-                            quote="    if not path:\n        return None",
-                        ),
-                        impact_anchor=CodeAnchor(
-                            side="head",
-                            file_path="app/caller.py",
-                            start_line=3,
-                            end_line=4,
-                            quote=(
-                                "def run_caller(raw: str) -> int:\n    return len(check_path(raw))"
-                            ),
-                        ),
+                    evidence_trace=(
+                        "prev app/guard.py:2-3 deleted -> check_path('../secret') returns "
+                        "unvalidated traversal path"
                     ),
-                ],
-            )
-        return ReviewResult(summary="clean", findings=[])
+                ),
+                ReviewFinding(
+                    id="f-caller-untouched",
+                    run_id=req.run_id,
+                    round_num=1,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    file_path="app/caller.py",
+                    line=4,
+                    title="Untouched caller outside delta",
+                    detail="Out-of-scope untouched file finding.",
+                    evidence_trace="app/caller.py:4",
+                ),
+            ],
+        )
 
     def _agy_judge(req: ReviewRequest, _stop: Any) -> ReviewResult:
         if req.review_mode == ReviewMode.SKEPTIC_VERIFY:
@@ -2080,29 +1918,29 @@ def test_incremental_judge_deleted_guard_dual_anchor_boundary_harm_and_missing_c
     )
 
     assert res.passed is False
-    # 1. DELTA_ATTACK received zero prior ledger and explicit causal-attribution rubric
+    # 1. Unified Round-1 follow-up received prior_findings with IDs + causal-attribution rubric
     assert len(attack_requests) == 1
-    assert attack_requests[0].prior_findings == []
+    assert attack_requests[0].review_mode == ReviewMode.DISCOVERY
+    assert attack_requests[0].scoped_followup is True
+    assert [f.id for f in attack_requests[0].prior_findings] == [prior_ledger_item.id]
     attack_prompt = build_review_prompt(attack_requests[0])
-    assert "PRIOR_LEDGER_SECRET_BUG" not in attack_prompt
-    assert "Frozen Issue Ledger" not in attack_prompt
+    assert "Prior Blocking Findings" in attack_prompt
+    assert prior_ledger_item.id in attack_prompt
     assert "Explicit Prev-to-Head Causal Attribution" in attack_prompt
     assert "pre-existing unchanged defects" in attack_prompt
     assert "deleted guards/validations" in attack_prompt
 
-    # 2. Incremental Council Judge saw ONLY the 2 new DELTA_ATTACK findings (never retained ledger!)
+    # 2. Incremental Council Judge saw ONLY the new delta finding (never retained prior or OOS!)
     assert len(judge_requests) == 1
     j_req = judge_requests[0]
     assert j_req.prev_head_sha == sha_r0
     assert {f.title for f in j_req.prior_findings} == {
         "Deleted path traversal boundary guard",
-        "Untouched caller crashes with TypeError on None",
     }
     assert all(f.title != "PRIOR_LEDGER_SECRET_BUG" for f in j_req.prior_findings)
-    # No duplicated delta diff for app/guard.py and untouched caller context is included
+    # No duplicated delta diff for app/guard.py
     assert j_req.diff_text.count("diff --git a/app/guard.py b/app/guard.py") == 1
     assert "# Incremental Delta Diff" in j_req.diff_text
-    assert "# Candidate File Context: app/caller.py" in j_req.diff_text
 
     # Judge prompt leads with sha_r0..sha_r1 ahead of base_sha..sha_r1
     j_prompt = build_review_prompt(j_req)
@@ -2111,16 +1949,13 @@ def test_incremental_judge_deleted_guard_dual_anchor_boundary_harm_and_missing_c
     )
     assert "pre-existing unchanged defect in a touched file" in j_prompt
 
-    # 3. Deleted-guard boundary harm, dual-anchor caller, and retained ledger stay blocking
+    # 3. Deleted-guard boundary harm & retained prior stay blocking; untouched file downgraded OOS
     by_title = {f.title: f for f in res.findings}
     del_guard = by_title["Deleted path traversal boundary guard"]
     assert del_guard.disposition == FindingDisposition.ACTIVE
     assert del_guard.severity == FindingSeverity.BLOCKER
-    assert by_title["Untouched caller crashes with TypeError on None"].disposition == (
-        FindingDisposition.ACTIVE
-    )
-    assert by_title["Untouched caller crashes with TypeError on None"].severity == (
-        FindingSeverity.MAJOR
+    assert by_title["Untouched caller outside delta"].disposition == (
+        FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
     )
     assert by_title["PRIOR_LEDGER_SECRET_BUG"].disposition == FindingDisposition.ACTIVE
     assert by_title["PRIOR_LEDGER_SECRET_BUG"].severity == FindingSeverity.BLOCKER

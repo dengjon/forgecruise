@@ -229,18 +229,33 @@ DEPRECATED_REVIEW_POLICY_SHARDING_KEYS: frozenset[str] = frozenset(
     }
 )
 
+DEPRECATED_REVIEW_POLICY_LEGACY_KEYS: frozenset[str] = frozenset(
+    {
+        "promotion_final_audit",
+        "final_audit_on_truncation",
+        "final_audit_max_subcalls",
+        "enforce_monotonic_convergence",
+        "max_stagnant_rounds",
+        "require_evidence_trace",
+    }
+)
+
+DEPRECATED_REVIEW_POLICY_KEYS: frozenset[str] = (
+    DEPRECATED_REVIEW_POLICY_SHARDING_KEYS | DEPRECATED_REVIEW_POLICY_LEGACY_KEYS
+)
+
 
 def _strip_deprecated_review_policy_keys(
     data: dict[str, Any], *, source: str = "review_policy"
 ) -> dict[str, Any]:
-    """Warn and drop deprecated byte-sharding / Tier-1 coverage keys for backward compatibility."""
-    found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_SHARDING_KEYS)
+    """Warn and drop deprecated review_policy keys for backward compatibility."""
+    found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_KEYS)
     if found:
         joined = ", ".join(found)
         msg = (
             f"Deprecated review_policy key(s) in {source} ignored: {joined}. "
-            "Pinned-ref repository inspection replaced diff-byte sharding and Tier-1 coverage "
-            "gating; remove these keys from your configuration."
+            "Unified discovery review retired diff-byte sharding, FINAL_BLOCKER_AUDIT, "
+            "and legacy convergence/evidence knobs; remove these keys from your configuration."
         )
         warnings.warn(msg, DeprecationWarning, stacklevel=3)
         logging.getLogger(__name__).warning("%s", msg)
@@ -646,22 +661,26 @@ class CouncilPolicyConfig(BaseModel):
 
 
 class ReviewPolicyConfig(BaseModel):
-    """Control-plane policy governing review scoping, evidence, and convergence."""
+    """Control-plane policy governing review scoping, skeptic adjudication, and Council."""
 
     model_config = ConfigDict(extra="forbid")
 
     scope_policy: ReviewScopePolicy = Field(default=ReviewScopePolicy.FROZEN_DELTA)
-    require_evidence_trace: bool = Field(default=False)
-    enforce_monotonic_convergence: bool = Field(default=True)
-    max_stagnant_rounds: int = Field(default=1, ge=1, le=5)
     skeptic_verifier_mode: Literal["auto", "off", "blocking_only", "all"] = Field(default="auto")
     skeptic_verifier_runner: RunnerKind | None = Field(default=None)
     skeptic_verifier_model: str | None = Field(default=None)
     skeptic_verifier_effort: ReasoningEffort | None = Field(default=None)
-    promotion_final_audit: bool = Field(default=True)
-    final_audit_on_truncation: bool = Field(default=True)
-    final_audit_max_subcalls: int = Field(default=4, ge=1, le=12)
     council: CouncilPolicyConfig = Field(default_factory=CouncilPolicyConfig)
+
+    @property
+    def enforce_monotonic_convergence(self) -> bool:
+        """Deprecated compatibility shim retained for solo.py until REFACTOR-013."""
+        return True
+
+    @property
+    def max_stagnant_rounds(self) -> int:
+        """Deprecated compatibility shim retained for solo.py until REFACTOR-013."""
+        return 1
 
     @model_validator(mode="before")
     @classmethod
@@ -1428,7 +1447,7 @@ def _validate_overlay_mapping(
             continue
 
         assert isinstance(val, Mapping)
-        extra_allowed = DEPRECATED_REVIEW_POLICY_SHARDING_KEYS if key == "review_policy" else ()
+        extra_allowed = DEPRECATED_REVIEW_POLICY_KEYS if key == "review_policy" else ()
         sub_unknown = sorted(set(val.keys()) - set(submodel.model_fields) - set(extra_allowed))
         if sub_unknown:
             raise ConfigError(f"Unknown key(s) in {source} ({key}): {', '.join(sub_unknown)}")
