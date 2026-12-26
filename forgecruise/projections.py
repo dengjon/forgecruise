@@ -743,6 +743,7 @@ def redact_spec_view(view: SpecView) -> SpecView:
             "suggested_cli": redact_optional_text(view.suggested_cli),
             "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
+            "fast_verify_cmd": redact_optional_text(view.fast_verify_cmd),
             "title": redact_text(view.title),
             "body_markdown": redact_text(view.body_markdown),
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),

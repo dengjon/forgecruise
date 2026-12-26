@@ -19,13 +19,15 @@ from forgecruise.engine._convergence_ops import (
     ConvergenceOutcome,
     build_post_conflict_convergence_cfg,
     check_immutability_and_paths,
-    check_review_autofix_gate,
-    check_verify_autofix_gate,
     commit_and_check_stagnation,
     execute_autofix_round,
     execute_verify_and_ci,
     finalize_passed_convergence,
     handle_convergence_conflict,
+    handle_review_failure_and_autofix,
+    handle_verify_failure_and_autofix,
+    resume_review_after_fast_verify,
+    run_pre_review_fast_verify,
     sync_pr_pre_review_step,
 )
 from forgecruise.engine._review_ops import (
@@ -94,19 +96,25 @@ class ConvergenceLoop:
         )
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
 
-        def _resolve_spec_sha(cur_base: str, cur_head: str) -> str:
+        def _refresh_spec_sha(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
+            if boundary_spec_resolver is not None:
+                return boundary_spec_resolver(cur_base, cur_head)
             if boundary_spec_sha_resolver is not None:
-                return boundary_spec_sha_resolver(cur_base, cur_head)
-            return boundary_spec_sha or compute_spec_sha(spec)
+                return eval_spec, boundary_spec_sha_resolver(cur_base, cur_head)
+            return eval_spec, boundary_spec_sha or compute_spec_sha(spec)
 
-        effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+        eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
+        if run.boundary_approval and initial_round > 0 and initial_frozen_ledger is not None:
+            prev_head_sha, frozen_ledger = resume_review_after_fast_verify(
+                self.runtime, run, cfg.stage, prev_head_sha, frozen_ledger
+            )
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
-        last_verify_fp, skip_local = initial_last_verify_fp, cfg.skip_initial_local_checks
-        last_diff, first_iter = "", True
+        last_verify_fp, last_fast_verify_fp = initial_last_verify_fp, None
+        skip_local, last_diff, first_iter = cfg.skip_initial_local_checks, "", True
         reentry_state = (
             begin_conflict_reentry_state(None, prev_head_sha)
             if conflict_reentry_full_and_delta
@@ -139,29 +147,6 @@ class ConvergenceLoop:
                 cfg.force_push,
             )
 
-        def _autofix(
-            findings: list[ReviewFinding], failure: str, zero_msg: str, zero_excerpt: str
-        ) -> tuple[RunRecord, bool]:
-            return execute_autofix_round(
-                self.runtime,
-                self.coding_executor,
-                spec=spec,
-                eval_spec=eval_spec,
-                run=run,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                round_num=round_num,
-                active_lessons=active_lessons,
-                prior_findings=findings,
-                verify_failure_output=failure,
-                guard=immutability_guard,
-                cfg=cfg,
-                stop_event=stop_event,
-                boundary_spec_sha=effective_spec_sha,
-                zero_change_msg=zero_msg,
-                zero_change_excerpt=zero_excerpt,
-            )
-
         def _resolve_conflict(conflict_pr: PullRequestInfo | None) -> bool:
             nonlocal run, base_sha, head_sha, current_pr, skip_local
             nonlocal reentry_state, skip_next_commit, first_iter, cfg
@@ -192,10 +177,7 @@ class ConvergenceLoop:
             return True
 
         while True:
-            if boundary_spec_resolver is not None:
-                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
-            else:
-                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
             review_baseline = (
                 reentry_state.delta_baseline_head_sha
                 if reentry_state and reentry_state.pending_delta
@@ -237,10 +219,7 @@ class ConvergenceLoop:
                 )
                 if not ok_hook:
                     return _fail(run)
-                if boundary_spec_resolver is not None:
-                    eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
-                else:
-                    effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+                eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
 
             # 2. Commit BEFORE review & verify (NEVER after verify!) + tree-OID guard
             head_sha, paused_tree, last_committed_tree_oid = commit_and_check_stagnation(
@@ -256,17 +235,43 @@ class ConvergenceLoop:
                 last_committed_tree_oid=last_committed_tree_oid,
                 cfg=cfg,
             )
-            skip_next_commit = False
+            skip_next_commit, first_iter = False, False
             if paused_tree is not None:
                 return _fail(paused_tree)
-            if boundary_spec_resolver is not None:
-                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
-            else:
-                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
             notes = self.coding_executor.get_coding_notes(run.id)
+
+            # 2.5 Opt-in Fast Deterministic Pre-Review Gate (short-circuits before PR_SYNC/REVIEW)
+            prev_round_num = round_num
+            fv_status, run, round_num, last_fast_verify_fp = run_pre_review_fast_verify(
+                self.runtime,
+                self.coding_executor,
+                spec=spec,
+                eval_spec=eval_spec,
+                spec_sha=effective_spec_sha,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                skip_local=skip_local,
+                last_fast_verify_fp=last_fast_verify_fp,
+                active_lessons=active_lessons,
+                immutability_guard=immutability_guard,
+                cfg=cfg,
+                stop_event=stop_event,
+            )
+            if fv_status == "paused":
+                return _fail(run)
+            if fv_status == "autofixed":
+                if current_pr is not None:
+                    cfg = replace(cfg, sync_pr=True, skip_initial_local_checks=False)
+                if cfg.full_review_round == prev_round_num:
+                    cfg = replace(cfg, full_review_round=round_num)
+                continue
 
             # 3. PR sync when enabled pre-review (deferred when sync_pr_after_local_checks=True)
             pr_status, current_pr, run = sync_pr_pre_review_step(
@@ -294,7 +299,6 @@ class ConvergenceLoop:
                 return _fail(run)
             if cfg.sync_pr and not cfg.sync_pr_after_local_checks and cfg.force_push:
                 cfg = replace(cfg, expected_remote_sha=head_sha)
-            first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)
             paused_audit, skip_local = evaluate_pre_round_audit_guard(
@@ -339,29 +343,25 @@ class ConvergenceLoop:
                 round_fps.append({normalize_finding_fingerprint(f) for f in blocking})
                 round_prior_closed.append(rev.prior_closed)
                 if rev.status == "failed":
-                    paused = check_review_autofix_gate(
+                    cont, run, round_num = handle_review_failure_and_autofix(
                         self.runtime,
+                        self.coding_executor,
                         spec=spec,
+                        eval_spec=eval_spec,
+                        spec_sha=effective_spec_sha,
                         run=run,
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
                         round_num=round_num,
                         blocking=blocking,
                         counts=round_counts,
                         fingerprints=round_fps,
                         prior_ledger_closed=round_prior_closed,
-                        allow_autofix=cfg.allow_autofix,
-                        max_autofix_rounds=cfg.max_autofix_rounds,
-                        handoff_stage=cfg.handoff_stage,
+                        active_lessons=active_lessons,
+                        immutability_guard=immutability_guard,
+                        cfg=cfg,
                         stop_event=stop_event,
                     )
-                    if paused is not None:
-                        return _fail(paused)
-                    round_num += 1
-                    brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
-                    zero_msg = (
-                        f"Convergence guard tripped: Auto-Fix round {round_num} made "
-                        "zero worktree changes after review failure."
-                    )
-                    run, cont = _autofix(blocking, "", zero_msg, brief)
                     if not cont:
                         return _fail(run)
                     continue
@@ -414,34 +414,29 @@ class ConvergenceLoop:
                 return outcome if ok else _fail(run)
 
             # Verify / Remote CI failed -> stagnation, budget & Auto-Fix
-            paused_verify, last_verify_fp = check_verify_autofix_gate(
+            ok, run, round_num, last_verify_fp = handle_verify_failure_and_autofix(
                 self.runtime,
+                self.coding_executor,
                 spec=spec,
+                eval_spec=eval_spec,
+                spec_sha=effective_spec_sha,
                 run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
                 round_num=round_num,
                 failure_log=failure_log,
                 last_verify_fp=last_verify_fp,
                 verify_cmd=cfg.verify_cmd,
-                allow_autofix=cfg.allow_autofix,
-                max_autofix_rounds=cfg.max_autofix_rounds,
-                handoff_stage=cfg.handoff_stage,
+                zero_change_label="verification failure",
+                active_lessons=active_lessons,
+                immutability_guard=immutability_guard,
+                cfg=cfg,
                 stop_event=stop_event,
             )
-            if paused_verify is not None:
-                return _fail(paused_verify)
-
-            round_num += 1
-            verify_zero_msg = (
-                f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
-                f"zero worktree changes after verification failure ({cfg.verify_cmd})."
-            )
-            run, ok = _autofix([], failure_log, verify_zero_msg, failure_log)
             if not ok:
                 return _fail(run)
             if current_pr is not None:
-                cfg = ConvergenceConfig(
-                    **{**cfg.__dict__, "sync_pr": True, "skip_initial_local_checks": False}
-                )
+                cfg = replace(cfg, sync_pr=True, skip_initial_local_checks=False)
 
     def run_autofix_round(self, *args: Any, **kwargs: Any) -> tuple[RunRecord, bool]:
         """Delegate one Auto-Fix round with optional stagnation guard."""

@@ -1017,6 +1017,7 @@ class ProjectConfig(BaseModel):
     )
     setup_cmd: str | None = None
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
+    fast_verify_cmd: str | None = None
     prepend_worktree_pythonpath: bool = Field(default=False)
     verify_env_allowlist: list[str] = Field(default_factory=list)
     verify_transient_retries: StrictInt = Field(default=0, ge=0, le=3)
@@ -1149,6 +1150,7 @@ class ProjectConfig(BaseModel):
         "repo_url",
         "repo_path",
         "setup_cmd",
+        "fast_verify_cmd",
         "coding_model",
         "review_model",
         "converge_model",
