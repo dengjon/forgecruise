@@ -1,4 +1,4 @@
-"""Comprehensive unit & adversarial regression tests for FIX-004."""
+"""Comprehensive unit & regression tests for unified Round 1+ discovery & convergence guards."""
 
 from __future__ import annotations
 
@@ -10,13 +10,11 @@ from forgecruise.config import ReviewPolicyConfig, load_config, specs_root_path
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
-    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     ReviewCompletionStatus,
@@ -33,11 +31,10 @@ from forgecruise.models import (
 from forgecruise.review import (
     ReadOnlyReviewViolationError,
     ReviewOrchestrator,
-    apply_ledger_audit_resolutions,
     build_issue_ledger,
     enforce_frozen_delta_scope,
     evaluate_convergence_progress,
-    verify_code_anchor,
+    reconcile_prior_findings,
 )
 from forgecruise.runners._protocol import RunnerExecutionError, build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
@@ -57,13 +54,13 @@ def _git(repo: Path, *args: str) -> str:
 def _spec(allowed_paths: list[str] | None = None) -> SpecContract:
     return SpecContract(
         id="FIX-004",
-        slug="ledger-audit-delta-attack",
-        title="Split Round >= 1 review and convergence guard",
+        slug="unified-followup-discovery",
+        title="Unified Round >= 1 discovery and convergence guard",
         kind=SpecKind.FIX,
         status=SpecStatus.ACTIVE,
         target_branch="main",
         allowed_paths=allowed_paths or ["app/"],
-        body_markdown="## Goal\nVerify anchored closure and catch delta regressions.\n",
+        body_markdown="## Goal\nVerify explicit ID closure and catch incremental regressions.\n",
     )
 
 
@@ -77,8 +74,6 @@ def _blocker(
     detail: str = "Original premise: concurrent merge corrupts branch ref.",
     evidence_trace: str = "app/local.py:2 -> merge() -> ref race",
     origin_finding_id: str | None = None,
-    changed_anchor: CodeAnchor | None = None,
-    impact_anchor: CodeAnchor | None = None,
     severity: FindingSeverity = FindingSeverity.BLOCKER,
 ) -> ReviewFinding:
     return ReviewFinding(
@@ -93,13 +88,11 @@ def _blocker(
         detail=detail,
         evidence_trace=evidence_trace,
         origin_finding_id=origin_finding_id,
-        changed_anchor=changed_anchor,
-        impact_anchor=impact_anchor,
     )
 
 
 # ---------------------------------------------------------------------------
-# 1. Explicit Tri-State Review Completion & Anchored LEDGER_AUDIT Matrix
+# 1. Explicit Tri-State Review Completion & Explicit ID Closure Matrix
 # ---------------------------------------------------------------------------
 
 
@@ -135,271 +128,110 @@ def test_review_result_tri_state_completion_never_passes_when_incomplete_or_fail
     assert [f.id for f in build_issue_ledger([downgraded, refuted, active])] == ["f-act"]
 
 
-def test_ledger_audit_fail_closed_matrix_and_prev_deletion_verification(temp_repo: Path) -> None:
-    cfg = load_config(temp_repo)
-    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
-    wt, _base = sandbox.prepare_worktree("FIX-004", "fc/FIX-004-la", "main")
-    try:
-        (wt / "app" / "calc.py").write_text(
-            "def add(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8"
-        )
-        (wt / "app" / "legacy.py").write_text(
-            "def unsafe_delete() -> None:\n    branch_force_delete()\n", encoding="utf-8"
-        )
-        (wt / "app" / "untouched.py").write_text("KEEP = True\n", encoding="utf-8")
-        prev_sha = sandbox.commit_all(wt, "feat: initial")
+def test_reconcile_prior_findings_explicit_id_closure_and_fail_closed_matrix() -> None:
+    f_calc = _blocker(
+        fid="run-1-r0-f1",
+        file_path="app/calc.py",
+        line=2,
+        title="Wrong subtraction operator",
+        detail="Original premise: returns a - b.",
+    )
+    f_legacy = _blocker(
+        fid="run-1-r0-f2",
+        file_path="app/legacy.py",
+        line=2,
+        title="Unsafe delete call",
+        detail="Original premise: calls branch_force_delete.",
+    )
 
-        (wt / "app" / "calc.py").write_text(
-            "def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
-        )
-        (wt / "app" / "legacy.py").unlink()
-        head_sha = sandbox.commit_all(wt, "fix: repair add and delete legacy.py")
-        delta_diff, _ = sandbox.get_diff_between(wt, prev_sha, head_sha)
+    # (a) Explicit resolved_finding_ids closes fixed prior IDs cleanly without verbatim quotes
+    retained, new_items, closed_ids, err = reconcile_prior_findings(
+        [f_calc, f_legacy],
+        ReviewResult(
+            summary="Both fixed.",
+            findings=[],
+            resolved_finding_ids=["run-1-r0-f1", "run-1-r0-f2"],
+        ),
+        round_num=1,
+    )
+    assert err is None
+    assert retained == []
+    assert new_items == []
+    assert closed_ids == ["run-1-r0-f1", "run-1-r0-f2"]
 
-        f_calc = _blocker(
-            fid="run-1-r0-f1",
-            file_path="app/calc.py",
-            line=2,
-            title="Wrong subtraction operator",
-            detail="Original premise: returns a - b.",
-        )
-        f_legacy = _blocker(
-            fid="run-1-r0-f2",
-            file_path="app/legacy.py",
-            line=2,
-            title="Unsafe delete call",
-            detail="Original premise: calls branch_force_delete.",
-        )
-
-        # (a) Valid head anchor + valid prev deletion anchor -> 0 retained!
-        retained, _notes, err = apply_ledger_audit_resolutions(
-            [f_calc, f_legacy],
-            [
-                LedgerResolutionVerdict(
-                    finding_id="run-1-r0-f1",
-                    status="resolved",
-                    rationale="Replaced subtraction with addition on line 2.",
-                    anchors=[
-                        CodeAnchor(
-                            side="head",
-                            file_path="app/calc.py",
-                            start_line=2,
-                            end_line=2,
-                            quote="return a + b",
-                        )
-                    ],
-                ),
-                LedgerResolutionVerdict(
-                    finding_id="run-1-r0-f2",
-                    status="resolved",
-                    rationale="Removed legacy unsafe_delete module completely.",
-                    anchors=[
-                        CodeAnchor(
-                            side="prev",
-                            file_path="app/legacy.py",
-                            start_line=2,
-                            end_line=2,
-                            quote="branch_force_delete()",
-                        )
-                    ],
-                ),
-            ],
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
-            round_num=1,
-        )
-        assert err is None
-        assert retained == []
-
-        # (b) Omitted ID -> retained blocking without overwriting original premise
-        retained_omit, _, err_omit = apply_ledger_audit_resolutions(
-            [f_calc],
-            [],
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
-            round_num=1,
-        )
-        assert err_omit is None
-        assert len(retained_omit) == 1
-        assert retained_omit[0].severity == FindingSeverity.BLOCKER
-        assert retained_omit[0].detail == f_calc.detail
-        assert retained_omit[0].origin_finding_id == f_calc.id
-
-        # (c) Duplicate/conflicting ID -> protocol error preserving ALL open blockers
-        retained_dup, _, err_dup = apply_ledger_audit_resolutions(
-            [f_calc, f_legacy],
-            [
-                LedgerResolutionVerdict(finding_id="run-1-r0-f1", status="resolved", rationale="x"),
-                LedgerResolutionVerdict(
-                    finding_id="run-1-r0-f1", status="unresolved", rationale="y"
-                ),
-            ],
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
-            round_num=1,
-        )
-        assert err_dup is not None and "duplicate" in err_dup.lower()
-        assert len(retained_dup) == 2
-
-        # (d) Unknown ID -> protocol error preserving ALL open blockers
-        retained_unk, _, err_unk = apply_ledger_audit_resolutions(
-            [f_calc],
-            [LedgerResolutionVerdict(finding_id="run-1-r0-f99", status="resolved", rationale="x")],
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
-            round_num=1,
-        )
-        assert err_unk is not None and "unknown" in err_unk.lower()
-        assert len(retained_unk) == 1
-
-        # (e) Blank rationale, missing anchor, quote mismatch, and un-deleted prev anchor fail
-        bad_verdicts = [
-            LedgerResolutionVerdict(
-                finding_id="run-1-r0-f1",
-                status="resolved",
-                rationale="   ",
-                anchors=[
-                    CodeAnchor(
-                        side="head",
-                        file_path="app/calc.py",
-                        start_line=2,
-                        end_line=2,
-                        quote="return a + b",
-                    )
-                ],
+    # (b) JSON output_log carries resolved_finding_ids cleanly (Codex/Antigravity wire format)
+    retained_json, _, closed_json, err_json = reconcile_prior_findings(
+        [f_calc],
+        ReviewResult(
+            summary="Fixed.",
+            findings=[],
+            output_log=(
+                '{"summary": "Fixed.", "resolved_finding_ids": ["run-1-r0-f1"], "findings": []}'
             ),
-            LedgerResolutionVerdict(
-                finding_id="run-1-r0-f1",
-                status="resolved",
-                rationale="Fixed without anchor",
-                anchors=[],
-            ),
-            LedgerResolutionVerdict(
-                finding_id="run-1-r0-f1",
-                status="resolved",
-                rationale="Claimed wrong quote",
-                anchors=[
-                    CodeAnchor(
-                        side="head",
-                        file_path="app/calc.py",
-                        start_line=2,
-                        end_line=2,
-                        quote="return a * b",
-                    )
-                ],
-            ),
-            LedgerResolutionVerdict(
-                finding_id="run-1-r0-f1",
-                status="resolved",
-                rationale="Line out of bounds",
-                anchors=[
-                    CodeAnchor(
-                        side="head",
-                        file_path="app/calc.py",
-                        start_line=99,
-                        end_line=99,
-                        quote="return a + b",
-                    )
-                ],
-            ),
-            LedgerResolutionVerdict(
-                finding_id="run-1-r0-f1",
-                status="resolved",
-                rationale="Prev anchor on untouched line still in head",
-                anchors=[
-                    CodeAnchor(
-                        side="prev",
-                        file_path="app/untouched.py",
-                        start_line=1,
-                        end_line=1,
-                        quote="KEEP = True",
-                    )
-                ],
-            ),
-        ]
-        for bad in bad_verdicts:
-            ret, _, proto_err = apply_ledger_audit_resolutions(
-                [f_calc],
-                [bad],
-                sandbox=sandbox,
-                worktree_path=wt,
-                head_sha=head_sha,
-                prev_head_sha=prev_sha,
-                delta_diff_text=delta_diff,
-                round_num=1,
-            )
-            assert proto_err is None
-            assert len(ret) == 1
-            assert ret[0].severity == FindingSeverity.BLOCKER
-            assert ret[0].detail == f_calc.detail
+        ),
+        round_num=1,
+    )
+    assert err_json is None
+    assert retained_json == []
+    assert closed_json == ["run-1-r0-f1"]
 
-        # (f) Directory (Git tree) path MUST fail closed via `git cat-file blob`
-        assert sandbox.read_pinned_file_lines(wt, head_sha, "app") is None
-        assert sandbox.read_pinned_file_lines(wt, prev_sha, "app") is None
-        dir_anchor_tree = CodeAnchor(
-            side="head",
-            file_path="app",
-            start_line=1,
-            end_line=1,
-            quote="tree",
-        )
-        dir_anchor_child = CodeAnchor(
-            side="head",
-            file_path="app",
-            start_line=1,
-            end_line=5,
-            quote="calc.py",
-        )
-        ok_tree, _ = verify_code_anchor(
-            dir_anchor_tree,
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-        )
-        ok_child, _ = verify_code_anchor(
-            dir_anchor_child,
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-        )
-        assert ok_tree is False
-        assert ok_child is False
-        ret_dir, _, err_dir = apply_ledger_audit_resolutions(
-            [f_calc],
-            [
-                LedgerResolutionVerdict(
-                    finding_id="run-1-r0-f1",
-                    status="resolved",
-                    rationale="Citing directory tree listing instead of file.",
-                    anchors=[dir_anchor_tree, dir_anchor_child],
+    # (c) Omitted ID -> retained blocking without overwriting original premise
+    retained_omit, _, closed_omit, err_omit = reconcile_prior_findings(
+        [f_calc, f_legacy],
+        ReviewResult(summary="partial", findings=[], resolved_finding_ids=["run-1-r0-f1"]),
+        round_num=1,
+    )
+    assert err_omit is None
+    assert closed_omit == ["run-1-r0-f1"]
+    assert len(retained_omit) == 1
+    assert retained_omit[0].severity == FindingSeverity.BLOCKER
+    assert retained_omit[0].detail == f_legacy.detail
+    assert retained_omit[0].origin_finding_id == f_legacy.id
+
+    # (d) Conflicting closure (listed resolved AND re-emitted blocking) -> retained fail-closed
+    retained_conf, _, closed_conf, err_conf = reconcile_prior_findings(
+        [f_calc],
+        ReviewResult(
+            summary="conflicted",
+            resolved_finding_ids=["run-1-r0-f1"],
+            findings=[
+                _blocker(
+                    fid="r1-f1",
+                    round_num=1,
+                    file_path="app/calc.py",
+                    title="Still broken",
+                    origin_finding_id="run-1-r0-f1",
                 )
             ],
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
-            round_num=1,
-        )
-        assert err_dir is None
-        assert len(ret_dir) == 1
-        assert ret_dir[0].severity == FindingSeverity.BLOCKER
-    finally:
-        sandbox.cleanup_worktree(wt)
+        ),
+        round_num=1,
+    )
+    assert err_conf is None
+    assert closed_conf == []
+    assert len(retained_conf) == 1
+    assert "conflicting closure" in retained_conf[0].disposition_reason.lower()
+
+    # (e) Duplicate ID -> protocol error preserving ALL open blockers
+    retained_dup, _, _, err_dup = reconcile_prior_findings(
+        [f_calc, f_legacy],
+        ReviewResult(
+            summary="dup",
+            findings=[],
+            resolved_finding_ids=["run-1-r0-f1", "run-1-r0-f1"],
+        ),
+        round_num=1,
+    )
+    assert err_dup is not None and "duplicate" in err_dup.lower()
+    assert len(retained_dup) == 2
+
+    # (f) Unknown ID -> protocol error preserving ALL open blockers
+    retained_unk, _, _, err_unk = reconcile_prior_findings(
+        [f_calc],
+        ReviewResult(summary="unk", findings=[], resolved_finding_ids=["run-1-r0-f99"]),
+        round_num=1,
+    )
+    assert err_unk is not None and "unknown" in err_unk.lower()
+    assert len(retained_unk) == 1
 
 
 def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_malformed_json(
@@ -424,27 +256,16 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
             detail="Original lock bug premise.",
         )
 
-        # Skeptic tries to refute all candidates; DELTA_ATTACK emits dup + 1 new false positive
+        # Skeptic tries to refute all candidates; follow-up emits dup + 1 new false positive
         skeptic_seen_ids: list[str] = []
 
         def _handler(req: ReviewRequest) -> ReviewResult:
-            if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            if req.review_mode == ReviewMode.DISCOVERY:
+                assert req.scoped_followup is True
+                assert [f.id for f in req.prior_findings] == [prior.id]
                 return ReviewResult(
-                    summary="Still unresolved.",
-                    ledger_resolutions=[
-                        LedgerResolutionVerdict(
-                            finding_id=prior.id,
-                            status="unresolved",
-                            rationale="Lock still missing.",
-                            still_blocking_detail="Still unlocked",
-                        )
-                    ],
-                )
-            if req.review_mode == ReviewMode.DELTA_ATTACK:
-                # Must receive ZERO prior findings!
-                assert req.prior_findings == []
-                return ReviewResult(
-                    summary="Delta attack found 2 items.",
+                    summary="Follow-up found 2 items; prior omitted.",
+                    resolved_finding_ids=[],
                     findings=[
                         _blocker(
                             fid="raw-1",
@@ -452,7 +273,7 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
                             file_path="app/core.py",
                             line=1,
                             title="Critical lock bug",
-                            detail="Duplicate of retained ledger bug.",
+                            detail="Duplicate of retained prior bug.",
                         ),
                         _blocker(
                             fid="raw-2",
@@ -501,7 +322,7 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
             prev_head_sha=sha_r0,
             prior_findings=[prior],
         )
-        # Skeptic only saw newly discovered DELTA_ATTACK finding, NEVER retained ledger item!
+        # Skeptic only saw newly discovered finding, NEVER retained prior item!
         assert skeptic_seen_ids == ["run-s-full-r1-f1"]
         assert res.passed is False
         active_blockers = build_issue_ledger(res.findings)
@@ -510,11 +331,9 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
         assert active_blockers[0].detail == "Original lock bug premise."
         assert active_blockers[0].origin_finding_id == prior.id
 
-        # Malformed JSON / RunnerExecutionError in LEDGER_AUDIT preserves open blockers fail-closed
-        def _malformed_handler(req: ReviewRequest) -> ReviewResult:
-            if req.review_mode == ReviewMode.LEDGER_AUDIT:
-                raise RunnerExecutionError("Runner did not emit valid ledger audit JSON")
-            return ReviewResult(summary="should not run")
+        # Malformed JSON / RunnerExecutionError in Round 1+ preserves open blockers fail-closed
+        def _malformed_handler(_req: ReviewRequest) -> ReviewResult:
+            raise RunnerExecutionError("Runner did not emit valid JSON verdict")
 
         bad_orch = ReviewOrchestrator(
             sandbox=sandbox,
@@ -535,11 +354,11 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
         )
         assert bad_res.passed is False
         assert bad_res.completion_status == ReviewCompletionStatus.FAILED
-        assert bad_res.incomplete_reason and "LEDGER_AUDIT" in bad_res.incomplete_reason
+        assert bad_res.incomplete_reason and "protocol failure" in bad_res.incomplete_reason
         assert len(build_issue_ledger(bad_res.findings)) == 1
         assert bad_res.findings[0].detail == prior.detail
 
-        # Empty frozen_ledger skips LEDGER_AUDIT cleanly and still runs DELTA_ATTACK
+        # Empty prior_findings still runs 1 unified scoped DISCOVERY pass
         empty_runner = MockRunner()
         empty_orch = ReviewOrchestrator(sandbox=sandbox, runner=empty_runner)
         empty_res = empty_orch.execute_review(
@@ -556,50 +375,45 @@ def test_retained_unresolved_ledger_obligations_survive_skeptic_and_dedupe_and_m
             prior_findings=[],
         )
         assert empty_res.passed is True
-        assert [c.review_mode for c in empty_runner.review_calls] == [ReviewMode.DELTA_ATTACK]
+        assert [c.review_mode for c in empty_runner.review_calls] == [ReviewMode.DISCOVERY]
+        assert empty_runner.review_calls[0].scoped_followup is True
 
-        # Read-only worktree mutation guard triggers on LEDGER_AUDIT and DELTA_ATTACK
-        class _MutatingOnModeRunner(MockRunner):
-            def __init__(self, target_mode: ReviewMode) -> None:
-                super().__init__()
-                self.target_mode = target_mode
-
+        # Read-only worktree mutation guard triggers on Round 1+ discovery
+        class _MutatingRunner(MockRunner):
             def run_review(self, request: ReviewRequest) -> ReviewResult:
-                if request.review_mode == self.target_mode:
-                    (request.worktree_path / "app" / "tamper.py").write_text("X=1\n")
+                (request.worktree_path / "app" / "tamper.py").write_text("X=1\n")
                 return super().run_review(request)
 
-        for mode in (ReviewMode.LEDGER_AUDIT, ReviewMode.DELTA_ATTACK):
-            tamper_file = wt / "app" / "tamper.py"
-            if tamper_file.exists():
-                tamper_file.unlink()
-            rogue_orch = ReviewOrchestrator(sandbox=sandbox, runner=_MutatingOnModeRunner(mode))
-            with pytest.raises(ReadOnlyReviewViolationError, match="mutated read-only worktree"):
-                rogue_orch.execute_review(
-                    run_id=f"run-tamper-{mode.value}",
-                    spec=spec,
-                    worktree_path=wt,
-                    base_sha=base_sha,
-                    head_sha=sha_r1,
-                    round_num=1,
-                    stage="full",
-                    diff_text=diff_r1,
-                    changed_files=["app/core.py"],
-                    prev_head_sha=sha_r0,
-                    prior_findings=[prior],
-                )
-            if tamper_file.exists():
-                tamper_file.unlink()
+        tamper_file = wt / "app" / "tamper.py"
+        if tamper_file.exists():
+            tamper_file.unlink()
+        rogue_orch = ReviewOrchestrator(sandbox=sandbox, runner=_MutatingRunner())
+        with pytest.raises(ReadOnlyReviewViolationError, match="mutated read-only worktree"):
+            rogue_orch.execute_review(
+                run_id="run-tamper-discovery",
+                spec=spec,
+                worktree_path=wt,
+                base_sha=base_sha,
+                head_sha=sha_r1,
+                round_num=1,
+                stage="full",
+                diff_text=diff_r1,
+                changed_files=["app/core.py"],
+                prev_head_sha=sha_r0,
+                prior_findings=[prior],
+            )
+        if tamper_file.exists():
+            tamper_file.unlink()
     finally:
         sandbox.cleanup_worktree(wt)
 
 
 # ---------------------------------------------------------------------------
-# 2. DELTA_ATTACK Dual-Anchor Matrix (modeled on verified f5f000a regressions)
+# 2. Scoped Follow-Up Incremental Scope & Spoofed Origin Rejection
 # ---------------------------------------------------------------------------
 
 
-def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_rejection(
+def test_scoped_followup_incremental_regressions_and_spoofed_origin_rejection(
     temp_repo: Path,
 ) -> None:
     cfg = load_config(temp_repo)
@@ -608,7 +422,6 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
     try:
         (wt / "app" / "hosts").mkdir(parents=True, exist_ok=True)
         (wt / "app" / "engine").mkdir(parents=True, exist_ok=True)
-        # Round-0 state
         (wt / "app" / "hosts" / "local.py").write_text(
             "def delete_source_branch(branch: str, expected_sha: str) -> None:\n"
             "    run_git(['update-ref', '-d', f'refs/heads/{branch}', expected_sha])\n",
@@ -627,9 +440,6 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
         )
         prev_sha = sandbox.commit_all(wt, "feat: round 0 baseline")
 
-        # Round-1 repair commit modeled on f5f000a introducing BOTH verified blocking regressions:
-        # 1) unconditional `git branch -D` race in hosts/local.py
-        # 2) unverified MERGED branch/head acceptance in merge_queue.py (breaks untouched caller)
         (wt / "app" / "hosts" / "local.py").write_text(
             "def delete_source_branch(branch: str, expected_sha: str) -> None:\n"
             "    _ = expected_sha\n"
@@ -642,12 +452,13 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
             "    return True\n",
             encoding="utf-8",
         )
-        head_sha = sandbox.commit_all(wt, "fix: f5f000a-style round-1 repair")
+        head_sha = sandbox.commit_all(wt, "fix: round-1 repair")
         delta_diff, delta_files = sandbox.get_diff_between(wt, prev_sha, head_sha)
         assert delta_files == ["app/engine/merge_queue.py", "app/hosts/local.py"]
 
-        # Verify DELTA_ATTACK prompt carries ZERO ledger text, ZERO lessons, ZERO confirmation bias
-        attack_prompt = build_review_prompt(
+        # Unified Round 1+ prompt carries prior IDs + FIX-016 causal attribution + 0 lessons
+        prior_item = _blocker(fid="run-f5f000a-r0-f1", title="PRIOR_ID_OBLIGATION")
+        followup_prompt = build_review_prompt(
             ReviewRequest(
                 run_id="run-f5f000a",
                 spec=_spec(),
@@ -659,17 +470,17 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
                 diff_text=delta_diff,
                 delta_diff_text=delta_diff,
                 delta_changed_files=delta_files,
-                review_mode=ReviewMode.DELTA_ATTACK,
-                prior_findings=[_blocker(title="PRIOR_SECRET_LEDGER_MARKER")],
+                review_mode=ReviewMode.DISCOVERY,
+                scoped_followup=True,
+                prior_findings=[prior_item],
             )
         )
-        assert "PRIOR_SECRET_LEDGER_MARKER" not in attack_prompt
-        assert "Frozen Issue Ledger" not in attack_prompt
-        assert "Active Engineering Lessons" not in attack_prompt
-        assert "Returning `findings: []` is the expected high-signal verdict" not in attack_prompt
+        assert "Prior Blocking Findings" in followup_prompt
+        assert prior_item.id in followup_prompt
+        assert "resolved_finding_ids" in followup_prompt
+        assert "Explicit Prev-to-Head Causal Attribution" in followup_prompt
+        assert "Active Engineering Lessons" not in followup_prompt
 
-        # Findings emitted by DELTA_ATTACK:
-        # 1. Direct regression in hosts/local.py (in delta_changed_files) -> ACTIVE
         f_local_race = _blocker(
             fid="f-local",
             round_num=1,
@@ -679,7 +490,6 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
             detail="Deletes branch without CAS expected_sha guard.",
             evidence_trace="app/hosts/local.py:3 -> branch -D -> deletes concurrent commits",
         )
-        # 2. Direct regression in engine/merge_queue.py (in delta_changed_files) -> ACTIVE
         f_merge_unverified = _blocker(
             fid="f-mq",
             round_num=1,
@@ -689,34 +499,6 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
             detail="Always returns True without verifying pr_head == expected_head.",
             evidence_trace="app/engine/merge_queue.py:3 -> return True -> accepts mismatched head",
         )
-        # 3. Untouched caller WITH verified dual anchors + evidence_trace -> ACTIVE!
-        f_caller_valid = _blocker(
-            fid="f-caller-ok",
-            round_num=1,
-            file_path="app/engine/caller_reconciler.py",
-            line=4,
-            title="Reconciler accepts mismatched external merge head",
-            detail="accept_external_merge now unconditionally returns True.",
-            evidence_trace=(
-                "app/engine/merge_queue.py:3 returns True -> "
-                "app/engine/caller_reconciler.py:4 reconcile_merged() archives unverified merge"
-            ),
-            changed_anchor=CodeAnchor(
-                side="head",
-                file_path="app/engine/merge_queue.py",
-                start_line=3,
-                end_line=3,
-                quote="return True",
-            ),
-            impact_anchor=CodeAnchor(
-                side="head",
-                file_path="app/engine/caller_reconciler.py",
-                start_line=4,
-                end_line=4,
-                quote="return accept_external_merge(pr_head, expected_head)",
-            ),
-        )
-        # 4. Untouched caller WITHOUT dual anchors + spoofed origin_finding_id -> DOWNGRADED!
         f_caller_spoofed = _blocker(
             fid="f-caller-spoof",
             round_num=1,
@@ -724,33 +506,8 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
             line=3,
             title="Spoofed untouched caller finding",
             detail="Tries to bypass scope via spoofed origin_finding_id.",
-            origin_finding_id="run-1-r0-f1",
+            origin_finding_id="run-1-r0-unknown",
         )
-        # 5. Untouched caller with STALE changed_anchor (line not in delta hunk) -> DOWNGRADED!
-        f_caller_stale = _blocker(
-            fid="f-caller-stale",
-            round_num=1,
-            file_path="app/engine/caller_reconciler.py",
-            line=4,
-            title="Stale anchor finding",
-            detail="changed_anchor cites unmodified line 1.",
-            evidence_trace="stale trace",
-            changed_anchor=CodeAnchor(
-                side="head",
-                file_path="app/engine/merge_queue.py",
-                start_line=1,
-                end_line=1,
-                quote="def accept_external_merge(pr_head: str, expected_head: str) -> bool:",
-            ),
-            impact_anchor=CodeAnchor(
-                side="head",
-                file_path="app/engine/caller_reconciler.py",
-                start_line=4,
-                end_line=4,
-                quote="return accept_external_merge(pr_head, expected_head)",
-            ),
-        )
-        # 6. Blanket fileless finding -> DOWNGRADED!
         f_fileless = _blocker(
             fid="f-fileless",
             round_num=1,
@@ -761,54 +518,24 @@ def test_delta_attack_f5f000a_regressions_dual_anchors_and_spoofed_origin_reject
         )
 
         scoped = enforce_frozen_delta_scope(
-            [
-                f_local_race,
-                f_merge_unverified,
-                f_caller_valid,
-                f_caller_spoofed,
-                f_caller_stale,
-                f_fileless,
-            ],
-            ledger=[_blocker(fid="run-1-r0-f1", file_path=None, line=None)],
+            [f_local_race, f_merge_unverified, f_caller_spoofed, f_fileless],
+            ledger=[],
             delta_changed_files=delta_files,
-            review_mode=ReviewMode.DELTA_ATTACK,
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-            delta_diff_text=delta_diff,
         )
         by_id = {f.id: f for f in scoped}
 
         assert by_id["f-local"].disposition == FindingDisposition.ACTIVE
         assert by_id["f-local"].severity == FindingSeverity.BLOCKER
-
         assert by_id["f-mq"].disposition == FindingDisposition.ACTIVE
         assert by_id["f-mq"].severity == FindingSeverity.BLOCKER
-
-        assert by_id["f-caller-ok"].disposition == FindingDisposition.ACTIVE
-        assert by_id["f-caller-ok"].severity == FindingSeverity.BLOCKER
 
         assert by_id["f-caller-spoof"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
         assert by_id["f-caller-spoof"].severity == FindingSeverity.MINOR
         assert by_id["f-caller-spoof"].origin_finding_id is None
-        assert "spoofed origin_finding_id" in by_id["f-caller-spoof"].disposition_reason
-
-        assert by_id["f-caller-stale"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
-        assert by_id["f-caller-stale"].severity == FindingSeverity.MINOR
+        assert "invalid origin_finding_id" in by_id["f-caller-spoof"].disposition_reason
 
         assert by_id["f-fileless"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
         assert by_id["f-fileless"].severity == FindingSeverity.MINOR
-
-        # Sanity check verify_code_anchor directly on pinned tree
-        ok_a, _ = verify_code_anchor(
-            f_caller_valid.changed_anchor,  # type: ignore[arg-type]
-            sandbox=sandbox,
-            worktree_path=wt,
-            head_sha=head_sha,
-            prev_head_sha=prev_sha,
-        )
-        assert ok_a is True
     finally:
         sandbox.cleanup_worktree(wt)
 
@@ -841,7 +568,7 @@ def _build_engine(
     return engine, spec_store
 
 
-def test_convergence_a_to_b_to_clean_advances_to_round2_and_merges(
+def test_convergence_a_to_b_to_clean_and_ab_to_bc_advance_within_budget(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     _git(temp_repo, "branch", "feat/a-to-b")
@@ -861,53 +588,31 @@ def test_convergence_a_to_b_to_clean_advances_to_round2_and_merges(
                             line=2,
                             title="Bug A in round 0",
                             detail="Fix bug A.",
-                        )
-                    ]
-                },
-                ledger_resolutions_by_round={
-                    1: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-converge-r0-f1",
-                            status="resolved",
-                            rationale="Replaced bug_a with new code.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/hosts_local.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'bug_b'",
-                                )
-                            ],
-                        )
+                        ),
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/hosts_local.py",
+                            line=1,
+                            title="Bug B in round 0",
+                            detail="Fix bug B.",
+                        ),
                     ],
-                    2: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-001-converge-r1-f1",
-                            status="resolved",
-                            rationale="Replaced bug_b with clean implementation.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/hosts_local.py",
-                                    start_line=2,
-                                    end_line=2,
-                                    quote="return 'clean'",
-                                )
-                            ],
-                        )
-                    ],
-                },
-                delta_attack_findings_by_round={
                     1: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/hosts_local.py",
+                            line=1,
+                            title="Bug B in round 0",
+                            detail="Fix bug B.",
+                        ),
                         MockFindingSpec(
                             severity=FindingSeverity.BLOCKER,
                             file_path="app/hosts_local.py",
                             line=2,
-                            title="Bug B introduced by round-1 repair",
-                            detail="Round-1 repair introduced Bug B.",
+                            title="Bug C introduced by round-1 repair",
+                            detail="Round-1 repair introduced Bug C.",
                             evidence_trace="app/hosts_local.py:2 -> merge() -> returns bug_b",
-                        )
+                        ),
                     ],
                     2: [],
                 },
@@ -917,8 +622,8 @@ def test_convergence_a_to_b_to_clean_advances_to_round2_and_merges(
     engine, spec_store = _build_engine(temp_repo, runtime_store, runner, max_autofix_rounds=2)
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
-        slug="a-to-b-clean",
-        title="Close A, catch B in Round 1, fix B in Round 2",
+        slug="ab-to-bc-clean",
+        title="Progress {A,B} -> {B,C} -> clean within max_autofix_rounds",
         target_branch="feat/a-to-b",
         allowed_paths=["app/"],
     )
@@ -929,12 +634,11 @@ def test_convergence_a_to_b_to_clean_advances_to_round2_and_merges(
     assert runs[0].phase == RunPhase.MERGED
     assert runs[0].autofix_round == 2
     assert [c.review_mode for c in runner.review_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+        ReviewMode.DISCOVERY,
+        ReviewMode.DISCOVERY,
+        ReviewMode.DISCOVERY,
     ]
+    assert [c.scoped_followup for c in runner.review_calls] == [False, True, True]
 
 
 def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
@@ -947,7 +651,7 @@ def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
         {
             "FIX-001": MockScenario(
                 initial_files={"app/m.py": "VAL = 1\n"},
-                autofix_files_by_round={1: {}},  # explicit zero worktree changes!
+                autofix_files_by_round={1: {}},
                 findings_by_round={
                     0: [
                         MockFindingSpec(
@@ -1033,7 +737,7 @@ def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
                 initial_files={"app/osc.py": "STATE = 'A'\n"},
                 autofix_files_by_round={
                     1: {"app/osc.py": "STATE = 'B'\n"},
-                    2: {"app/osc.py": "STATE = 'A'\n"},  # exact revert to Round-0 tree OID!
+                    2: {"app/osc.py": "STATE = 'A'\n"},
                 },
                 findings_by_round={
                     0: [
@@ -1044,27 +748,7 @@ def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
                             title="Defect A",
                             detail="Replace A.",
                         )
-                    ]
-                },
-                ledger_resolutions_by_round={
-                    1: [
-                        LedgerResolutionVerdict(
-                            finding_id="run-003-converge-r0-f1",
-                            status="resolved",
-                            rationale="Changed STATE to B.",
-                            anchors=[
-                                CodeAnchor(
-                                    side="head",
-                                    file_path="app/osc.py",
-                                    start_line=1,
-                                    end_line=1,
-                                    quote="STATE = 'B'",
-                                )
-                            ],
-                        )
-                    ]
-                },
-                delta_attack_findings_by_round={
+                    ],
                     1: [
                         MockFindingSpec(
                             severity=FindingSeverity.BLOCKER,
@@ -1073,7 +757,7 @@ def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
                             title="Defect B",
                             detail="State B is also broken.",
                         )
-                    ]
+                    ],
                 },
             )
         }
@@ -1091,7 +775,6 @@ def test_tree_oid_and_zero_change_guards_trip_gate3_before_pr_sync(
     assert r3.phase == RunPhase.NEEDS_HUMAN
     assert r3.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "A -> B -> A tree oscillation" in r3.status_reason
-    # Round 2 review MUST NOT have executed because tree-OID guard tripped before PR sync/review
     assert all(call.round_num < 2 for call in runner_revert.review_calls)
 
 
@@ -1115,9 +798,7 @@ def test_max_autofix_rounds_budget_exhaustion_matrix(
                                 title="Bug A",
                                 detail="Fix A.",
                             )
-                        ]
-                    },
-                    delta_attack_findings_by_round={
+                        ],
                         1: [
                             MockFindingSpec(
                                 severity=FindingSeverity.BLOCKER,
@@ -1126,7 +807,7 @@ def test_max_autofix_rounds_budget_exhaustion_matrix(
                                 title="Bug B",
                                 detail="Fix B.",
                             )
-                        ]
+                        ],
                     },
                 )
             }

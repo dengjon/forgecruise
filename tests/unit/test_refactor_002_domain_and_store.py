@@ -170,7 +170,7 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
     assert ctx_local.config.owner_filter is None
     assert ctx_local.config.orca is None
     assert ctx_local.config.review_model == "sonnet-4"
-    assert ctx_local.config.review_policy.require_evidence_trace is False  # reset to defaults
+    assert ctx_local.config.review_policy.skeptic_verifier_model is None  # reset to defaults
 
     # Env overrides beat local.yaml
     ctx_env = load_workspace_project_context(
@@ -212,23 +212,25 @@ def test_config_rejects_legacy_model_keys_orca_review_fields_and_orca_review_run
 ) -> None:
     save_config(tmp_path, ProjectConfig(project_name="clean"))
 
-    # Legacy *_antigravity_model keys rejected with actionable ConfigError
-    for old_key, expected_hint in (
-        ("antigravity_model", "coding_model"),
-        ("review_antigravity_model", "review_model"),
-        ("converge_antigravity_model", "converge_model"),
+    from pydantic import ValidationError
+
+    # Legacy *_antigravity_model keys rejected with ConfigError
+    for old_key in (
+        "antigravity_model",
+        "review_antigravity_model",
+        "converge_antigravity_model",
     ):
         local_overrides_path(tmp_path).write_text(
             yaml.safe_dump({old_key: "gemini-2.5-pro"}), encoding="utf-8"
         )
-        with pytest.raises(ConfigError, match=expected_hint):
+        with pytest.raises(ConfigError, match=old_key):
             load_config(tmp_path, env={})
 
     local_overrides_path(tmp_path).write_text(
         yaml.safe_dump({"review_policy": {"skeptic_verifier_antigravity_model": "gemini-low"}}),
         encoding="utf-8",
     )
-    with pytest.raises(ConfigError, match="skeptic_verifier_model"):
+    with pytest.raises(ConfigError, match="skeptic_verifier_antigravity_model"):
         load_config(tmp_path, env={})
 
     # Legacy env var rejected
@@ -236,14 +238,14 @@ def test_config_rejects_legacy_model_keys_orca_review_fields_and_orca_review_run
     with pytest.raises(ConfigError, match=ENV_CODING_MODEL):
         load_config(tmp_path, env={"FORGECRUISE_ANTIGRAVITY_MODEL": "gemini-pro"})
 
-    # Deprecated orca.review_* fields rejected
+    # Deprecated orca.review_* fields rejected via extra="forbid"
     for deprecated_orca_key in ("review_agent", "review_model", "review_effort"):
-        with pytest.raises(ConfigError, match=f"orca.{deprecated_orca_key}"):
+        with pytest.raises(ValidationError, match=deprecated_orca_key):
             OrcaConfig.model_validate({deprecated_orca_key: "codex"})
         local_overrides_path(tmp_path).write_text(
             yaml.safe_dump({"orca": {deprecated_orca_key: "codex"}}), encoding="utf-8"
         )
-        with pytest.raises(ConfigError, match=f"orca.{deprecated_orca_key}"):
+        with pytest.raises(ConfigError, match=deprecated_orca_key):
             load_config(tmp_path, env={})
 
     # review_runner: orca rejected in ProjectConfig, local.yaml, and env

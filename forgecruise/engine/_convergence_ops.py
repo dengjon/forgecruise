@@ -19,10 +19,12 @@ from forgecruise.engine._conflict_resolve import (
 )
 from forgecruise.engine._helpers import (
     _excerpt,
+    _format_fast_verify_failure,
     _format_local_verify_failure,
     _format_verify_failure,
     _normalize_verify_failure_fingerprint,
     call_with_optional_stop_event,
+    elapsed_ms_since,
     render_pr_body,
 )
 from forgecruise.engine._review_ops import maybe_execute_advisory_council
@@ -42,6 +44,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     TimelineStep,
     compute_spec_sha,
@@ -53,7 +56,7 @@ from forgecruise.pr_report import (
     PrReportContext,
 )
 from forgecruise.projections import redact_text
-from forgecruise.review import evaluate_convergence_progress
+from forgecruise.review import build_issue_ledger, evaluate_convergence_progress
 from forgecruise.workspace import WorkspaceError, extract_transient_verify_failure
 
 
@@ -67,6 +70,7 @@ class ConvergenceConfig:
     verify_cmd: str
     coding_runner: AgentRunner
     review_runner: AgentRunner
+    fast_verify_cmd: str | None = None
     sync_pr: bool = True
     sync_pr_after_local_checks: bool = False
     check_remote_ci: bool = True
@@ -420,6 +424,48 @@ def refresh_pr_body_after_convergence(
             )
 
 
+def resume_review_after_fast_verify(
+    runtime: EngineRuntime,
+    run: RunRecord,
+    stage: str,
+    prev_head_sha: str | None,
+    ledger: list[ReviewFinding],
+) -> tuple[str | None, list[ReviewFinding]]:
+    """Recover the review baseline when Auto-Fix advanced without a review."""
+    events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    pause = next(
+        (
+            e.payload
+            for e in reversed(events)
+            if e.payload.get("pause_revision") == run.pause_revision
+        ),
+        {},
+    )
+    if pause.get("review_stage") != stage:
+        return prev_head_sha, ledger
+
+    # A stage-aware pause records the actual baseline. An absent SHA means
+    # no review yet, even if the legacy resume path inferred HEAD~1.
+    baseline = pause.get("prev_head_sha")
+    if not isinstance(baseline, str) or not baseline.strip():
+        return None, []
+
+    # A clean review has no findings. Select the completed review first so
+    # we never revive older blockers after a clean round.
+    for step in reversed(runtime.store.list_steps(run.id)):
+        if (
+            step.kind == StepKind.REVIEW
+            and step.status in {StepStatus.PASSED, StepStatus.FAILED}
+            and step.round_num < run.autofix_round
+        ):
+            prefix = f"{run.id}-{stage}-r{step.round_num}-"
+            findings = runtime.store.list_findings(run.id, round_num=step.round_num)
+            return baseline.strip(), build_issue_ledger(
+                [item for item in findings if item.id.startswith(prefix)]
+            )
+    return prev_head_sha, ledger
+
+
 def evaluate_round_path_boundary(
     runtime: EngineRuntime,
     *,
@@ -440,6 +486,7 @@ def evaluate_round_path_boundary(
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck, str]:
     """Run Step-1 PathGuard, committing locally on waivable pauses for exact-SHA approval."""
+    path_t0 = time.monotonic()
     boundary = runtime.sandbox.check_path_boundaries(
         worktree_path,
         base_sha,
@@ -453,7 +500,20 @@ def evaluate_round_path_boundary(
         else boundary.reason
     )
     b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
-    runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
+    runtime.record_step(
+        run.id,
+        round_num,
+        StepKind.PATH_CHECK,
+        b_status,
+        b_summary,
+        duration_ms=elapsed_ms_since(path_t0),
+        outcome_code=(
+            StepOutcomeCode.PASSED.value
+            if boundary.passed
+            else StepOutcomeCode.BOUNDARY_VIOLATION.value
+        ),
+        duration_measured=True,
+    )
     run = runtime.store.update_run(
         run.model_copy(update={"changed_files": boundary.changed_files, "boundary_check": boundary})
     )
@@ -507,7 +567,8 @@ def evaluate_round_path_boundary(
         boundary_check=boundary,
         spec_sha=pause_spec_sha,
         prev_head_sha=prev_head_sha,
-        review_stage=cfg.stage,
+        # A pending full review still has no same-stage coverage on a second pause.
+        review_stage=None if cfg.full_review_round == round_num else cfg.stage,
     )
     return False, paused, boundary, head_sha
 
@@ -582,6 +643,7 @@ def sync_pr_for_round(
     pause_on_conflict: bool = True,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    recheck_t0 = time.monotonic()
     recheck = runtime.sandbox.check_path_boundaries(
         worktree_path,
         base_sha,
@@ -597,6 +659,9 @@ def sync_pr_for_round(
             StepKind.PATH_CHECK,
             StepStatus.FAILED,
             recheck.reason,
+            duration_ms=elapsed_ms_since(recheck_t0),
+            outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+            duration_measured=True,
         )
         return (
             False,
@@ -628,6 +693,7 @@ def sync_pr_for_round(
         body = cfg.pr_body
     else:
         body = render_pr_body(spec, ctx=pre_ctx, config=runtime.config.pr_report)
+    sync_t0 = time.monotonic()
     try:
         publication_host = runtime.git_ops.publish_candidate(
             worktree_path,
@@ -652,6 +718,10 @@ def sync_pr_for_round(
             StepKind.PR_SYNC,
             StepStatus.FAILED,
             f"Failed to synchronize PR: {exc}",
+            duration_ms=elapsed_ms_since(sync_t0),
+            output_excerpt=_excerpt(str(exc)),
+            outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+            duration_measured=True,
         )
         return (
             False,
@@ -689,7 +759,12 @@ def sync_pr_for_round(
         StepKind.PR_SYNC,
         StepStatus.PASSED if step_passed else StepStatus.FAILED,
         f"Synchronized PR #{pr.number} at {head_sha[:8]}",
+        duration_ms=elapsed_ms_since(sync_t0),
         diff_excerpt=_excerpt(diff_text),
+        outcome_code=(
+            StepOutcomeCode.PASSED.value if step_passed else StepOutcomeCode.PR_MERGE_CONFLICT.value
+        ),
+        duration_measured=True,
     )
     run = runtime.store.update_run(
         run.model_copy(
@@ -812,6 +887,8 @@ def execute_verify_and_ci(
     verify_step: TimelineStep | None = None
     verify_cmd = cfg.verify_cmd
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    verify_t0 = time.monotonic()
+    local_exit_code: int | None = None
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
@@ -851,7 +928,9 @@ def execute_verify_and_ci(
             StepStatus.RUNNING,
             f"Executing verify_cmd: {verify_cmd}",
             finished=False,
+            duration_measured=False,
         )
+        verify_t0 = time.monotonic()
         if trial is not None:
             try:
                 cmd_res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
@@ -861,7 +940,7 @@ def execute_verify_and_ci(
                     exit_code=1,
                     stdout="",
                     stderr=redact_text(str(exc)),
-                    duration_ms=0,
+                    duration_ms=elapsed_ms_since(verify_t0),
                 )
         elif cfg.verify_with_trial_merge:
             cmd_res = call_with_optional_stop_event(
@@ -878,7 +957,11 @@ def execute_verify_and_ci(
                 verify_cmd,
                 stop_event=stop_event,
             )
+        local_exit_code = cmd_res.exit_code
 
+    step_duration_ms = (
+        cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
+    )
     transient_failure = extract_transient_verify_failure(cmd_res)
     if transient_failure is not None:
         transient_tag = (
@@ -896,8 +979,11 @@ def execute_verify_and_ci(
                 verify_step,
                 StepStatus.FAILED,
                 step_summary,
-                duration_ms=cmd_res.duration_ms,
+                duration_ms=step_duration_ms,
                 output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
             )
         else:
             runtime.record_step(
@@ -906,8 +992,11 @@ def execute_verify_and_ci(
                 StepKind.VERIFY,
                 StepStatus.FAILED,
                 step_summary,
-                duration_ms=cmd_res.duration_ms,
+                duration_ms=step_duration_ms,
                 output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
             )
         run = runtime.store.update_run(
             run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
@@ -935,8 +1024,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd}); shutdown before push",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             msg = f"Graceful shutdown requested before pushing {spec.id} ({head_sha[:8]})."
             return (
@@ -951,7 +1043,10 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd}); lease lost before push",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             db_run = runtime.store.get_run(run.id)
             if db_run is not None and not db_run.phase.is_transient:
@@ -986,8 +1081,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"Local verification passed ({verify_cmd})",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             run = runtime.store.update_run(
                 run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
@@ -1018,8 +1116,15 @@ def execute_verify_and_ci(
                         if cmd_res.succeeded
                         else f"Local verification failed (exit={cmd_res.exit_code})"
                     ),
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=(
+                        StepOutcomeCode.PASSED.value
+                        if cmd_res.succeeded
+                        else StepOutcomeCode.VERIFY_FAILED.value
+                    ),
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
                 )
             paused = runtime.pause_cb(
                 spec,
@@ -1036,7 +1141,11 @@ def execute_verify_and_ci(
                     verify_step,
                     StepStatus.PASSED,
                     f"PR #{refreshed_pr.number} already merged.",
-                    duration_ms=cmd_res.duration_ms,
+                    duration_ms=step_duration_ms,
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    local_exit_code=local_exit_code,
+                    remote_checks_status=refreshed_pr.checks_status,
+                    duration_measured=True,
                 )
             return "external_merge", run, refreshed_pr, ""
 
@@ -1048,13 +1157,23 @@ def execute_verify_and_ci(
         verify_cmd=verify_cmd,
         check_remote_ci=cfg.check_remote_ci,
     )
+    remote_checks_status = (
+        refreshed_pr.checks_status if (refreshed_pr is not None and cfg.check_remote_ci) else None
+    )
+    verify_outcome = (
+        StepOutcomeCode.PASSED.value if verify_ok else StepOutcomeCode.VERIFY_FAILED.value
+    )
     if verify_step is not None:
         runtime.finish_step(
             verify_step,
             StepStatus.PASSED if verify_ok else StepStatus.FAILED,
             verify_summary,
-            duration_ms=cmd_res.duration_ms,
+            duration_ms=step_duration_ms,
             output_excerpt=_excerpt(failure_log if not verify_ok else cmd_res.combined_output),
+            outcome_code=verify_outcome,
+            local_exit_code=local_exit_code,
+            remote_checks_status=remote_checks_status,
+            duration_measured=True,
         )
     elif not verify_ok:
         runtime.record_step(
@@ -1063,7 +1182,12 @@ def execute_verify_and_ci(
             StepKind.VERIFY,
             StepStatus.FAILED,
             verify_summary,
+            duration_ms=elapsed_ms_since(verify_t0),
             output_excerpt=_excerpt(failure_log),
+            outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            local_exit_code=local_exit_code,
+            remote_checks_status=remote_checks_status,
+            duration_measured=True,
         )
 
     synced_pr = refreshed_pr is not None and (
@@ -1096,6 +1220,337 @@ def execute_verify_and_ci(
         )
         return "conflict", run, refreshed_pr, ""
     return "passed", run, refreshed_pr, ""
+
+
+def execute_fast_verify(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    round_num: int,
+    fast_verify_cmd: str,
+    cfg: Any,
+    spec_sha: str | None = None,
+    stop_event: threading.Event | None = None,
+) -> tuple[str, RunRecord, str]:
+    """Run opt-in pre-review `fast_verify_cmd` inside the worktree without writing `verified_runs`.
+
+    Records a `StepKind.VERIFY` timeline step and updates `verify_ms`, but never substitutes
+    for authoritative post-review `verify_cmd`, `trial_merge`, or Remote CI.
+    """
+    run = runtime.set_run_phase(run, RunPhase.VERIFYING)
+    effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    recheck = runtime.sandbox.check_path_boundaries(
+        worktree_path,
+        base_sha,
+        eval_spec,
+        grant=run.boundary_approval,
+        expected_head_sha=head_sha,
+        spec_sha=effective_spec_sha,
+    )
+    if not recheck.passed:
+        return (
+            "paused",
+            runtime.pause_path(
+                spec,
+                run,
+                recheck.reason,
+                handoff_stage=cfg.handoff_stage,
+                boundary_check=recheck,
+                spec_sha=effective_spec_sha,
+            ),
+            "",
+        )
+
+    safe_cmd = redact_text(fast_verify_cmd)
+    verify_step = runtime.record_step(
+        run.id,
+        round_num,
+        StepKind.VERIFY,
+        StepStatus.RUNNING,
+        f"Executing fast_verify_cmd: {safe_cmd}",
+        finished=False,
+        duration_measured=False,
+    )
+    verify_t0 = time.monotonic()
+    cmd_res = call_with_optional_stop_event(
+        runtime.sandbox.run_verify,
+        worktree_path,
+        fast_verify_cmd,
+        stop_event=stop_event,
+    )
+    step_duration_ms = (
+        cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
+    )
+
+    transient_failure = extract_transient_verify_failure(cmd_res)
+    if transient_failure is not None:
+        transient_tag = (
+            f"transient verification infra failure "
+            f"({transient_failure.reason_code}, "
+            f"attempts={transient_failure.attempts}/{transient_failure.max_attempts})"
+        )
+        local_fail = _format_fast_verify_failure(cmd_res)
+        failure_excerpt = f"[{transient_tag}]\n{local_fail}"
+        step_summary = (
+            f"Fast pre-review verification failed due to {transient_tag} (exit={cmd_res.exit_code})"
+        )
+        runtime.finish_step(
+            verify_step,
+            StepStatus.FAILED,
+            step_summary,
+            duration_ms=step_duration_ms,
+            output_excerpt=_excerpt(failure_excerpt),
+            outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+            local_exit_code=cmd_res.exit_code,
+            duration_measured=True,
+        )
+        run = runtime.store.update_run(
+            run.model_copy(update={"verify_ms": run.verify_ms + step_duration_ms})
+        )
+        pause_reason = (
+            f"Fast pre-review verification paused due to {transient_tag} "
+            f"({safe_cmd}); Auto-Fix skipped."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            pause_reason,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=failure_excerpt,
+        )
+        return "paused", paused, ""
+
+    run = runtime.store.update_run(
+        run.model_copy(update={"verify_ms": run.verify_ms + step_duration_ms})
+    )
+    if cmd_res.succeeded:
+        runtime.finish_step(
+            verify_step,
+            StepStatus.PASSED,
+            f"Fast pre-review verification passed ({safe_cmd})",
+            duration_ms=step_duration_ms,
+            output_excerpt=_excerpt(cmd_res.combined_output),
+            outcome_code=StepOutcomeCode.PASSED.value,
+            local_exit_code=cmd_res.exit_code,
+            duration_measured=True,
+        )
+        return "passed", run, ""
+
+    failure_log = _format_fast_verify_failure(cmd_res)
+    runtime.finish_step(
+        verify_step,
+        StepStatus.FAILED,
+        f"Fast pre-review verification failed (exit={cmd_res.exit_code})",
+        duration_ms=step_duration_ms,
+        output_excerpt=_excerpt(failure_log),
+        outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+        local_exit_code=cmd_res.exit_code,
+        duration_measured=True,
+    )
+    return "failed", run, failure_log
+
+
+def handle_review_failure_and_autofix(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    spec_sha: str,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    round_num: int,
+    blocking: list[ReviewFinding],
+    counts: list[int],
+    fingerprints: list[set[str]],
+    prior_ledger_closed: list[bool],
+    active_lessons: list[Any],
+    immutability_guard: Any,
+    cfg: Any,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, RunRecord, int]:
+    """Run review stagnation/budget gate and bounded Auto-Fix; return `(ok, run, next_round)`."""
+    paused = check_review_autofix_gate(
+        runtime,
+        spec=spec,
+        run=run,
+        round_num=round_num,
+        blocking=blocking,
+        counts=counts,
+        fingerprints=fingerprints,
+        prior_ledger_closed=prior_ledger_closed,
+        allow_autofix=cfg.allow_autofix,
+        max_autofix_rounds=cfg.max_autofix_rounds,
+        handoff_stage=cfg.handoff_stage,
+        stop_event=stop_event,
+    )
+    if paused is not None:
+        return False, paused, round_num
+
+    next_round = round_num + 1
+    brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+    zero_msg = (
+        f"Convergence guard tripped: Auto-Fix round {next_round} made "
+        "zero worktree changes after review failure."
+    )
+    run, cont = execute_autofix_round(
+        runtime,
+        coding_executor,
+        spec=spec,
+        eval_spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        round_num=next_round,
+        active_lessons=active_lessons,
+        prior_findings=blocking,
+        verify_failure_output="",
+        guard=immutability_guard,
+        cfg=cfg,
+        stop_event=stop_event,
+        boundary_spec_sha=spec_sha,
+        zero_change_msg=zero_msg,
+        zero_change_excerpt=brief,
+    )
+    return cont, run, next_round
+
+
+def handle_verify_failure_and_autofix(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    spec_sha: str,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    round_num: int,
+    failure_log: str,
+    last_verify_fp: str | None,
+    verify_cmd: str,
+    zero_change_label: str,
+    active_lessons: list[Any],
+    immutability_guard: Any,
+    cfg: Any,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, RunRecord, int, str | None]:
+    """Run verify stagnation/budget gate and bounded Auto-Fix; return `(ok, run, round, fp)`."""
+    paused_verify, next_fp = check_verify_autofix_gate(
+        runtime,
+        spec=spec,
+        run=run,
+        round_num=round_num,
+        failure_log=failure_log,
+        last_verify_fp=last_verify_fp,
+        verify_cmd=verify_cmd,
+        allow_autofix=cfg.allow_autofix,
+        max_autofix_rounds=cfg.max_autofix_rounds,
+        handoff_stage=cfg.handoff_stage,
+        stop_event=stop_event,
+    )
+    if paused_verify is not None:
+        return False, paused_verify, round_num, next_fp
+
+    next_round = round_num + 1
+    zero_msg = (
+        f"Verify stagnation guard tripped: Auto-Fix round {next_round} made "
+        f"zero worktree changes after {zero_change_label} ({verify_cmd})."
+    )
+    run, ok = execute_autofix_round(
+        runtime,
+        coding_executor,
+        spec=spec,
+        eval_spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        round_num=next_round,
+        active_lessons=active_lessons,
+        prior_findings=[],
+        verify_failure_output=failure_log,
+        guard=immutability_guard,
+        cfg=cfg,
+        stop_event=stop_event,
+        boundary_spec_sha=spec_sha,
+        zero_change_msg=zero_msg,
+        zero_change_excerpt=failure_log,
+    )
+    return ok, run, next_round, next_fp
+
+
+def run_pre_review_fast_verify(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    spec_sha: str,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    round_num: int,
+    skip_local: bool,
+    last_fast_verify_fp: str | None,
+    active_lessons: list[Any],
+    immutability_guard: Any,
+    cfg: Any,
+    stop_event: threading.Event | None = None,
+) -> tuple[str, RunRecord, int, str | None]:
+    """Run opt-in `fast_verify_cmd` before PR sync & Review, routing failures to Auto-Fix."""
+    raw_cmd = cfg.fast_verify_cmd
+    fast_cmd = (
+        (raw_cmd.strip() or None) if raw_cmd is not None else runtime.resolve_fast_verify_cmd(spec)
+    )
+    if not fast_cmd or skip_local:
+        return "passed", run, round_num, last_fast_verify_fp
+
+    fv_status, run, failure_log = execute_fast_verify(
+        runtime,
+        spec=spec,
+        eval_spec=eval_spec,
+        spec_sha=spec_sha,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        round_num=round_num,
+        fast_verify_cmd=fast_cmd,
+        cfg=cfg,
+        stop_event=stop_event,
+    )
+    if fv_status == "paused":
+        return "paused", run, round_num, last_fast_verify_fp
+    if fv_status == "passed":
+        return "passed", run, round_num, None
+
+    ok, run, next_round, next_fp = handle_verify_failure_and_autofix(
+        runtime,
+        coding_executor,
+        spec=spec,
+        eval_spec=eval_spec,
+        spec_sha=spec_sha,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        round_num=round_num,
+        failure_log=failure_log,
+        last_verify_fp=last_fast_verify_fp,
+        verify_cmd=redact_text(fast_cmd),
+        zero_change_label="fast pre-review verification failure",
+        active_lessons=active_lessons,
+        immutability_guard=immutability_guard,
+        cfg=cfg,
+        stop_event=stop_event,
+    )
+    return ("autofixed" if ok else "paused"), run, next_round, next_fp
 
 
 def handle_convergence_conflict(
@@ -1545,21 +2000,27 @@ def check_review_autofix_gate(
 ) -> RunRecord | None:
     """Return a paused `RunRecord` if review stagnation/budget/shutdown trips, else `None`."""
     brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
-    if runtime.config.review_policy.enforce_monotonic_convergence:
-        ok, reason = evaluate_convergence_progress(
-            counts,
-            fingerprints,
-            max_stagnant_rounds=runtime.config.review_policy.max_stagnant_rounds,
-            round_prior_ledger_closed=prior_ledger_closed,
+    ok, reason = evaluate_convergence_progress(
+        counts,
+        fingerprints,
+        round_prior_ledger_closed=prior_ledger_closed,
+    )
+    if not ok:
+        return runtime.pause_cb(
+            spec,
+            run,
+            reason,
+            handoff_stage=handoff_stage,
+            error_excerpt=brief or reason,
         )
-        if not ok:
-            return runtime.pause_cb(
-                spec,
-                run,
-                reason,
-                handoff_stage=handoff_stage,
-                error_excerpt=brief or reason,
-            )
+    if reason:
+        runtime.store.append_event(
+            "review.convergence_warning",
+            reason,
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"round": round_num, "blocking_counts": list(counts)},
+        )
     if not allow_autofix or round_num >= max_autofix_rounds:
         titles = ", ".join(f.title for f in blocking[:3])
         reason = (

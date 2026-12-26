@@ -41,6 +41,7 @@ from forgecruise.engine._helpers import (
     is_pr_ready_to_merge,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
+    resolve_fast_verify_cmd,
     resolve_merge_strategy,
     resolve_review_model_effort,
     resolve_review_profile,
@@ -62,6 +63,7 @@ from forgecruise.handoff import (
 from forgecruise.models import (
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
+    CheckStatus,
     CommandExecutionResult,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
@@ -78,6 +80,7 @@ from forgecruise.models import (
     SpecContract,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     TimelineStep,
     compute_spec_sha,
@@ -259,6 +262,9 @@ class EngineRuntime:
 
     def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
         return resolve_verify_cmd(self.config, spec, stage=stage)
+
+    def resolve_fast_verify_cmd(self, spec: SpecContract) -> str | None:
+        return resolve_fast_verify_cmd(self.config, spec)
 
     def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
         return (
@@ -1277,8 +1283,17 @@ class EngineRuntime:
         diff_excerpt: str = "",
         lessons_injected: list[str] | None = None,
         finished: bool = True,
+        outcome_code: str | None = None,
+        continuation_index: int | None = None,
+        local_exit_code: int | None = None,
+        remote_checks_status: CheckStatus | None = None,
+        duration_measured: bool | None = None,
     ) -> TimelineStep:
         now = utc_now_iso()
+        resolved_outcome = outcome_code
+        if resolved_outcome is None and status == StepStatus.PASSED:
+            resolved_outcome = StepOutcomeCode.PASSED.value
+        resolved_measured = bool(finished) if duration_measured is None else duration_measured
         return self.store.add_step(
             TimelineStep(
                 id=_step_id(),
@@ -1293,6 +1308,11 @@ class EngineRuntime:
                 lessons_injected=list(lessons_injected or []),
                 started_at=now,
                 finished_at=now if finished else None,
+                outcome_code=resolved_outcome,
+                continuation_index=continuation_index,
+                local_exit_code=local_exit_code,
+                remote_checks_status=remote_checks_status,
+                duration_measured=resolved_measured,
             )
         )
 
@@ -1305,7 +1325,18 @@ class EngineRuntime:
         duration_ms: int | None = None,
         output_excerpt: str | None = None,
         lessons_injected: list[str] | None = None,
+        outcome_code: str | None = None,
+        continuation_index: int | None = None,
+        local_exit_code: int | None = None,
+        remote_checks_status: CheckStatus | None = None,
+        duration_measured: bool | None = None,
     ) -> TimelineStep:
+        resolved_outcome = outcome_code
+        if resolved_outcome is None and status == StepStatus.PASSED:
+            resolved_outcome = StepOutcomeCode.PASSED.value
+        resolved_measured = duration_measured
+        if resolved_measured is None and duration_ms is not None:
+            resolved_measured = True
         updates: dict[str, object] = {
             "status": status,
             "summary": summary,
@@ -1315,10 +1346,30 @@ class EngineRuntime:
             ("duration_ms", duration_ms),
             ("output_excerpt", output_excerpt),
             ("lessons_injected", lessons_injected),
+            ("outcome_code", resolved_outcome),
+            ("continuation_index", continuation_index),
+            ("local_exit_code", local_exit_code),
+            ("remote_checks_status", remote_checks_status),
+            ("duration_measured", resolved_measured),
         ):
             if val is not None:
                 updates[key] = val
         return self.store.update_step(step.model_copy(update=updates))
+
+    def reconcile_running_steps(
+        self,
+        run_id: str,
+        *,
+        summary_suffix: str,
+        finished_at: str | None = None,
+    ) -> int:
+        """Mark any lingering `RUNNING` steps for `run_id` as `interrupted_recovery`."""
+        return self.store.fail_running_steps(
+            run_id,
+            summary_suffix=summary_suffix,
+            outcome_code=StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+            finished_at=finished_at,
+        )
 
     def pause_needs_human(
         self,

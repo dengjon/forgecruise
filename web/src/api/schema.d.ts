@@ -252,6 +252,41 @@ export interface components {
             path: string;
         };
         /**
+         * CheckStatus
+         * @description Normalized CI check rollup status on a Pull Request.
+         * @enum {string}
+         */
+        CheckStatus: "pending" | "passed" | "failed";
+        /**
+         * ClusterEvidence
+         * @description Bounded read-only evidence item linked to a `FailureCluster`.
+         */
+        ClusterEvidence: {
+            /** Duration Measured */
+            duration_measured?: boolean;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Excerpt */
+            excerpt?: string;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /** Outcome Code */
+            outcome_code?: string | null;
+            /** Project Id */
+            project_id?: string | null;
+            /** Round Num */
+            round_num?: number | null;
+            /** Run Id */
+            run_id: string;
+            /** Spec Id */
+            spec_id: string;
+            /** Step Id */
+            step_id?: string | null;
+            step_kind?: components["schemas"]["StepKind"] | null;
+            /** Summary */
+            summary?: string;
+        };
+        /**
          * CodeAnchor
          * @description Pinned code reference verified deterministically by the control plane.
          */
@@ -322,6 +357,10 @@ export interface components {
          * @description Cluster of recurring failures or bottlenecks identified by Harness diagnostics.
          */
         FailureCluster: {
+            /** Affected Attempts */
+            affected_attempts?: number;
+            /** Affected Deliveries */
+            affected_deliveries?: number;
             /** Affected Specs */
             affected_specs?: string[];
             /** Category */
@@ -330,6 +369,16 @@ export interface components {
             cluster_key: string;
             /** Count */
             count: number;
+            /** Latest Evidence */
+            latest_evidence?: components["schemas"]["ClusterEvidence"][];
+            /** Measured Count */
+            measured_count?: number;
+            /** Measured Ms */
+            measured_ms?: number;
+            /** Merged Deliveries */
+            merged_deliveries?: number;
+            /** Occurrence Count */
+            occurrence_count?: number;
             /** Project Id */
             project_id?: string | null;
             /** Sample Reason */
@@ -1045,6 +1094,8 @@ export interface components {
             dispatch_mode: components["schemas"]["DispatchMode"];
             /** Executor Host */
             executor_host?: string | null;
+            /** Fast Verify Cmd */
+            fast_verify_cmd?: string | null;
             /**
              * File Path
              * @default
@@ -1303,11 +1354,15 @@ export interface components {
          * @description Ordered execution step within a Run's multi-round timeline.
          */
         TimelineStep: {
+            /** Continuation Index */
+            continuation_index?: number | null;
             /**
              * Diff Excerpt
              * @default
              */
             diff_excerpt: string;
+            /** Duration Measured */
+            duration_measured?: boolean;
             /**
              * Duration Ms
              * @default 0
@@ -1320,11 +1375,16 @@ export interface components {
             kind: components["schemas"]["StepKind"];
             /** Lessons Injected */
             lessons_injected?: string[];
+            /** Local Exit Code */
+            local_exit_code?: number | null;
+            /** Outcome Code */
+            outcome_code?: string | null;
             /**
              * Output Excerpt
              * @default
              */
             output_excerpt: string;
+            remote_checks_status?: components["schemas"]["CheckStatus"] | null;
             /**
              * Round Num
              * @default 0
@@ -1332,6 +1392,8 @@ export interface components {
             round_num: number;
             /** Run Id */
             run_id: string;
+            /** Seq */
+            seq?: number;
             /** Started At */
             started_at?: string;
             status: components["schemas"]["StepStatus"];

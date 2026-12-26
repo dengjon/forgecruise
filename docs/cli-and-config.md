@@ -64,6 +64,7 @@ shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTE
 max_autofix_rounds: 2
 coding_timeout_sec: 1800
 review_timeout_sec: 900
+verify_timeout_sec: 300             # per-attempt verify_cmd timeout in seconds (30..3600; optional e.g. 600 override)
 max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
 host: github                        # local | github | gitlab | bitbucket
@@ -202,6 +203,7 @@ host: local           # local | github
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
 | `coding_timeout_sec` | `1800` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
 | `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
+| `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |
@@ -501,6 +503,8 @@ forgecruise lesson archive <LES-ID> [--path .] [--json]
 ```
 
 `forgecruise harness eval` runs blinded, 0-Lessons reviews in temporary repositories pinned to the suite’s Git refs. Standalone runs default to `mock`. In a workspace, same-backend verifiers inherit `--model` and `--effort` unless explicitly configured. Invalid configuration, ambiguous project selection, and `orca` exit with code `2`. Empty suites, blank `--case` values, and metric regressions against `--baseline` exit with code `1`. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
+
+> **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, and `lessons`. Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
 
 ### Read-Only Web Engineering Console Server
 

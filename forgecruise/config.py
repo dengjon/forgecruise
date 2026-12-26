@@ -13,13 +13,22 @@ import socket
 import subprocess
 import urllib.parse
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
@@ -51,6 +60,7 @@ ENV_HOST_ID = "FORGECRUISE_HOST_ID"
 ENV_HANDOFF_MODE = "FORGECRUISE_HANDOFF_MODE"
 ENV_CODING_TIMEOUT_SEC = "FORGECRUISE_CODING_TIMEOUT_SEC"
 ENV_REVIEW_TIMEOUT_SEC = "FORGECRUISE_REVIEW_TIMEOUT_SEC"
+ENV_VERIFY_TIMEOUT_SEC = "FORGECRUISE_VERIFY_TIMEOUT_SEC"
 ENV_MAX_CODING_CONTINUATIONS = "FORGECRUISE_MAX_CODING_CONTINUATIONS"
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
@@ -126,21 +136,6 @@ _NON_DEDICATED_CACHE_ROOTS: frozenset[str] = frozenset(
         "/var",
     }
 )
-
-_LEGACY_MODEL_KEY_REPLACEMENTS: dict[str, str] = {
-    "antigravity_model": "coding_model",
-    "review_antigravity_model": "review_model",
-    "converge_antigravity_model": "converge_model",
-}
-
-_LEGACY_ORCA_REVIEW_KEYS: frozenset[str] = frozenset(
-    {"review_agent", "review_model", "review_effort"}
-)
-
-_LEGACY_ORCA_CODING_KEYS: dict[str, str] = {
-    "coding_model": "coding_model",
-    "coding_effort": "coding_effort",
-}
 
 
 class ConfigError(RuntimeError):
@@ -234,82 +229,39 @@ DEPRECATED_REVIEW_POLICY_SHARDING_KEYS: frozenset[str] = frozenset(
     }
 )
 
+DEPRECATED_REVIEW_POLICY_LEGACY_KEYS: frozenset[str] = frozenset(
+    {
+        "promotion_final_audit",
+        "final_audit_on_truncation",
+        "final_audit_max_subcalls",
+        "enforce_monotonic_convergence",
+        "max_stagnant_rounds",
+        "require_evidence_trace",
+    }
+)
+
+DEPRECATED_REVIEW_POLICY_KEYS: frozenset[str] = (
+    DEPRECATED_REVIEW_POLICY_SHARDING_KEYS | DEPRECATED_REVIEW_POLICY_LEGACY_KEYS
+)
+
 
 def _strip_deprecated_review_policy_keys(
     data: dict[str, Any], *, source: str = "review_policy"
 ) -> dict[str, Any]:
-    """Warn and drop deprecated byte-sharding / Tier-1 coverage keys for backward compatibility."""
-    found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_SHARDING_KEYS)
+    """Warn and drop deprecated review_policy keys for backward compatibility."""
+    found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_KEYS)
     if found:
         joined = ", ".join(found)
         msg = (
             f"Deprecated review_policy key(s) in {source} ignored: {joined}. "
-            "Pinned-ref repository inspection replaced diff-byte sharding and Tier-1 coverage "
-            "gating; remove these keys from your configuration."
+            "Unified discovery review retired diff-byte sharding, FINAL_BLOCKER_AUDIT, "
+            "and legacy convergence/evidence knobs; remove these keys from your configuration."
         )
         warnings.warn(msg, DeprecationWarning, stacklevel=3)
         logging.getLogger(__name__).warning("%s", msg)
         for key in found:
             data.pop(key, None)
     return data
-
-
-def _reject_legacy_poc_keys(data: Any, *, source: str = "review_policy") -> None:
-    """Raise an actionable `ConfigError` when removed `poc_*` configuration keys are present."""
-    if not isinstance(data, Mapping):
-        return
-    legacy_keys = sorted(str(key) for key in data if str(key).startswith("poc_"))
-    if legacy_keys:
-        joined = ", ".join(legacy_keys)
-        raise ConfigError(
-            f"Unsupported legacy host PoC gate key(s) in {source}: {joined}. "
-            "The unsandboxed host PoC execution gate was removed; delete all `poc_*` "
-            "keys from your configuration."
-        )
-
-
-def _reject_legacy_model_keys(data: Any, *, source: str = "config") -> None:
-    """Raise an actionable `ConfigError` when removed `*_antigravity_model` keys are present."""
-    if not isinstance(data, Mapping):
-        return
-    for old_key, new_key in _LEGACY_MODEL_KEY_REPLACEMENTS.items():
-        if old_key in data:
-            raise ConfigError(
-                f"Unsupported legacy key `{old_key}` in {source}. "
-                f"Use the unified runner-agnostic field `{new_key}` "
-                "(and optional `*_effort`) instead."
-            )
-    if "skeptic_verifier_antigravity_model" in data:
-        raise ConfigError(
-            f"Unsupported legacy key `skeptic_verifier_antigravity_model` in {source}. "
-            "Use `review_policy.skeptic_verifier_model` "
-            "(and optional `review_policy.skeptic_verifier_effort`) instead."
-        )
-
-
-def _reject_legacy_orca_keys(data: Any, *, source: str = "orca") -> None:
-    """Raise an actionable `ConfigError` when removed `orca.review_*` or `orca.coding_*` exist."""
-    if not isinstance(data, Mapping):
-        return
-    bad_review = sorted(_LEGACY_ORCA_REVIEW_KEYS.intersection(str(k) for k in data))
-    if bad_review:
-        joined = ", ".join(f"orca.{k}" for k in bad_review)
-        raise ConfigError(
-            f"Unsupported legacy Orca review key(s) in {source}: {joined}. "
-            "Independent Review always runs headless; configure `review_runner`, "
-            "`review_model`, and `review_effort` instead."
-        )
-    bad_coding = sorted(k for k in _LEGACY_ORCA_CODING_KEYS if k in data)
-    if bad_coding:
-        joined = ", ".join(f"orca.{k}" for k in bad_coding)
-        replacements = ", ".join(f"`{_LEGACY_ORCA_CODING_KEYS[k]}`" for k in bad_coding)
-        raise ConfigError(
-            f"Unsupported duplicate Orca key(s) in {source}: {joined}. "
-            f"Configure top-level {replacements} (or per-Spec frontmatter) instead."
-        )
-
-
-_reject_legacy_orca_review_keys = _reject_legacy_orca_keys
 
 
 def _reject_orca_review_runner(value: Any, *, source: str = "config") -> None:
@@ -530,6 +482,10 @@ def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> N
         if field_name not in data:
             continue
         val = data[field_name]
+        if isinstance(val, Mapping) and any(not isinstance(key, str) for key in val):
+            raise ConfigError(
+                f"Invalid configuration in {source}: `{field_name}` keys must be strings."
+            )
         if val is None or isinstance(val, (Mapping, BaseModel)):
             continue
         raise ConfigError(
@@ -539,26 +495,18 @@ def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> N
 
 
 def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None:
-    """Run legacy-key, nested-type, and review_runner checks on a single config mapping."""
-    _reject_legacy_poc_keys(data, source=source)
-    _reject_legacy_model_keys(data, source=source)
+    """Run nested-type and `review_runner` checks on a single config mapping."""
     _validate_nested_mapping_types(data, source=source)
     if "review_runner" in data:
         _reject_orca_review_runner(data["review_runner"], source=source)
     rp = data.get("review_policy")
-    if isinstance(rp, Mapping):
-        _reject_legacy_poc_keys(rp, source=f"{source} (review_policy)")
-        _reject_legacy_model_keys(rp, source=f"{source} (review_policy)")
-        if "council" in rp:
-            council_val = rp["council"]
-            if council_val is not None and not isinstance(council_val, (Mapping, BaseModel)):
-                raise ConfigError(
-                    f"Invalid configuration in {source} (review_policy): `council` must be "
-                    f"a YAML mapping or null, got {type(council_val).__name__}."
-                )
-    orca = data.get("orca")
-    if isinstance(orca, Mapping):
-        _reject_legacy_orca_review_keys(orca, source=f"{source} (orca)")
+    if isinstance(rp, Mapping) and "council" in rp:
+        council_val = rp["council"]
+        if council_val is not None and not isinstance(council_val, (Mapping, BaseModel)):
+            raise ConfigError(
+                f"Invalid configuration in {source} (review_policy): `council` must be "
+                f"a YAML mapping or null, got {type(council_val).__name__}."
+            )
 
 
 class PrReportConfig(BaseModel):
@@ -713,29 +661,31 @@ class CouncilPolicyConfig(BaseModel):
 
 
 class ReviewPolicyConfig(BaseModel):
-    """Control-plane policy governing review scoping, evidence, and convergence."""
+    """Control-plane policy governing review scoping, skeptic adjudication, and Council."""
 
     model_config = ConfigDict(extra="forbid")
 
     scope_policy: ReviewScopePolicy = Field(default=ReviewScopePolicy.FROZEN_DELTA)
-    require_evidence_trace: bool = Field(default=False)
-    enforce_monotonic_convergence: bool = Field(default=True)
-    max_stagnant_rounds: int = Field(default=1, ge=1, le=5)
     skeptic_verifier_mode: Literal["auto", "off", "blocking_only", "all"] = Field(default="auto")
     skeptic_verifier_runner: RunnerKind | None = Field(default=None)
     skeptic_verifier_model: str | None = Field(default=None)
     skeptic_verifier_effort: ReasoningEffort | None = Field(default=None)
-    promotion_final_audit: bool = Field(default=True)
-    final_audit_on_truncation: bool = Field(default=True)
-    final_audit_max_subcalls: int = Field(default=4, ge=1, le=12)
     council: CouncilPolicyConfig = Field(default_factory=CouncilPolicyConfig)
+
+    @property
+    def enforce_monotonic_convergence(self) -> bool:
+        """Deprecated compatibility shim retained for solo.py until REFACTOR-013."""
+        return True
+
+    @property
+    def max_stagnant_rounds(self) -> int:
+        """Deprecated compatibility shim retained for solo.py until REFACTOR-013."""
+        return 1
 
     @model_validator(mode="before")
     @classmethod
-    def _check_legacy_keys(cls, data: Any) -> Any:
+    def _normalize_review_policy(cls, data: Any) -> Any:
         if isinstance(data, Mapping):
-            _reject_legacy_poc_keys(data, source="review_policy")
-            _reject_legacy_model_keys(data, source="review_policy")
             copied = _strip_deprecated_review_policy_keys(dict(data), source="review_policy")
             if "skeptic_verifier_effort" in copied:
                 copied["skeptic_verifier_effort"] = _normalize_optional_effort(
@@ -769,6 +719,10 @@ class ReviewPolicyConfig(BaseModel):
         return cleaned or None
 
 
+class _OrcaConfigError(ValidationError, ConfigError):
+    """Keep direct Orca validation errors catchable by existing ConfigError handlers."""
+
+
 class OrcaConfig(BaseModel):
     """Optional Orca ADE integration configuration for worktrees and visible coding sessions."""
 
@@ -785,11 +739,18 @@ class OrcaConfig(BaseModel):
     keep_worktree_on_needs_human: bool = Field(default=True)
     auto_register_repo: bool = Field(default=True)
 
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_removed_orca_fields(cls, data: Any) -> Any:
-        _reject_legacy_orca_keys(data, source="orca")
-        return data
+    def __init__(self, /, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            errors = exc.errors()
+            if not all(e["type"] == "extra_forbidden" for e in errors):
+                raise
+            raise _OrcaConfigError.from_exception_data(
+                exc.title,
+                [{"type": e["type"], "loc": e["loc"], "input": e["input"]} for e in errors],
+                hide_input=True,
+            ) from None
 
     @field_validator("coding_agent")
     @classmethod
@@ -1019,100 +980,46 @@ def normalize_git_url(raw: str) -> str:
     return resolved.lower().removesuffix(".git").rstrip("/")
 
 
-_SEMVER_RE = re.compile(
-    r"^\s*v?(?P<core>\d+(?:\.\d+)*)"
-    r"(?:(?P<sep>[-.]?)(?P<pre>[A-Za-z][0-9A-Za-z.-]*)|-(?P<dash_pre>[0-9A-Za-z.-]+))?"
-    r"(?:\+.*)?\s*$"
-)
-
-_PRERELEASE_STAGE_ORDER: dict[str, int] = {
-    "dev": 0,
-    "a": 1,
-    "alpha": 1,
-    "b": 2,
-    "beta": 2,
-    "c": 3,
-    "pre": 3,
-    "preview": 3,
-    "rc": 3,
+_VERSION_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)(?:[-.]?([A-Za-z0-9.-]+))?(?:\+.*)?\s*$")
+_PRE_STAGE_ALIAS: dict[str, str] = {
+    "dev": "0",
+    "a": "1",
+    "alpha": "1",
+    "b": "2",
+    "beta": "2",
+    "c": "3",
+    "pre": "3",
+    "preview": "3",
+    "rc": "3",
 }
 
 
-def _parse_prerelease_tokens(raw_pre: str) -> tuple[int, tuple[tuple[int, int, str], ...]]:
-    """Parse pre-release / post-release tags into a totally ordered comparison key.
-
-    Returns `(release_rank, tokens)` where `release_rank` is:
-    - `0` for pre-releases (`dev`, `alpha`, `beta`, `rc`, `-...`)
-    - `1` for final releases (no pre-release suffix)
-    - `2` for post-releases (`post1`, `.post2`)
-    """
-    parts = [seg for seg in re.split(r"[.-]", raw_pre) if seg]
-    expanded: list[str] = []
-    for part in parts:
-        # Split PEP-440 combined tokens like `rc1`, `a2`, `beta10`, `post1`
-        split_match = re.match(r"^([A-Za-z]+)(\d+)$", part)
-        if split_match:
-            expanded.append(split_match.group(1))
-            expanded.append(split_match.group(2))
-        else:
-            expanded.append(part)
-
-    if expanded and expanded[0].lower() == "post":
-        post_tokens: list[tuple[int, int, str]] = []
-        for tok in expanded[1:]:
-            if tok.isdigit():
-                post_tokens.append((0, int(tok), ""))
-            else:
-                post_tokens.append((1, 0, tok.lower()))
-        return 2, tuple(post_tokens)
-
-    tokens: list[tuple[int, int, str]] = []
-    for tok in expanded:
-        if tok.isdigit():
-            tokens.append((0, int(tok), ""))
-        else:
-            lower = tok.lower()
-            stage_rank = _PRERELEASE_STAGE_ORDER.get(lower, 10)
-            canonical = {
-                "a": "alpha",
-                "b": "beta",
-                "c": "rc",
-                "pre": "rc",
-                "preview": "rc",
-            }.get(lower, lower)
-            tokens.append((1, stage_rank, canonical))
-    return 0, tuple(tokens)
-
-
-def _parse_semver_key(
-    raw: str,
-) -> tuple[tuple[int, int, int, tuple[int, ...]], int, tuple[tuple[int, int, str], ...]]:
-    """Parse a SemVer / PEP-440 version string into a strictly comparable tuple."""
-    match = _SEMVER_RE.match(raw)
+def _version_key(raw: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, int, str], ...]]:
+    """Convert a SemVer / PEP-440 version string into a comparable tuple."""
+    match = _VERSION_RE.match(raw)
     if not match:
-        nums = [int(seg) for seg in re.findall(r"\d+", raw)]
-        major = nums[0] if len(nums) > 0 else 0
-        minor = nums[1] if len(nums) > 1 else 0
-        patch = nums[2] if len(nums) > 2 else 0
-        extra = tuple(nums[3:])
-        return ((major, minor, patch, extra), 1, ())
-
-    core_nums = [int(seg) for seg in match.group("core").split(".")]
-    major = core_nums[0] if len(core_nums) > 0 else 0
-    minor = core_nums[1] if len(core_nums) > 1 else 0
-    patch = core_nums[2] if len(core_nums) > 2 else 0
-    extra = tuple(core_nums[3:])
-    raw_pre = match.group("pre") or match.group("dash_pre")
-    if raw_pre:
-        rank, tokens = _parse_prerelease_tokens(raw_pre)
-    else:
-        rank, tokens = 1, ()
-    return ((major, minor, patch, extra), rank, tokens)
+        nums = tuple(int(x) for x in re.findall(r"\d+", raw))
+        return ((nums + (0, 0, 0))[: max(3, len(nums))], 1, ())
+    core_nums = tuple(int(x) for x in match.group(1).split("."))
+    core = (core_nums + (0, 0, 0))[: max(3, len(core_nums))]
+    pre = match.group(2)
+    if not pre:
+        return (core, 1, ())
+    parts = re.findall(r"\d+|[A-Za-z]+", pre)
+    rank = 2 if parts and parts[0].lower() == "post" else 0
+    tokens = tuple(
+        (0, int(p), "") if p.isdigit() else (1, 0, _PRE_STAGE_ALIAS.get(p.lower(), p.lower()))
+        for p in (parts[1:] if rank == 2 else parts)
+    )
+    return (core, rank, tokens)
 
 
 def is_engine_version_compatible(current: str, minimum: str) -> bool:
     """Return True when `current` engine version is >= `minimum` under SemVer/PEP-440 order."""
-    return _parse_semver_key(current) >= _parse_semver_key(minimum)
+    return _version_key(current) >= _version_key(minimum)
+
+
+_YAML_INT = TypeAdapter(int)
 
 
 class ProjectConfig(BaseModel):
@@ -1130,10 +1037,12 @@ class ProjectConfig(BaseModel):
     )
     setup_cmd: str | None = None
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
+    fast_verify_cmd: str | None = None
     prepend_worktree_pythonpath: bool = Field(default=False)
     verify_env_allowlist: list[str] = Field(default_factory=list)
-    verify_transient_retries: int = Field(default=0, ge=0, le=3)
-    verify_total_budget_sec: int | None = Field(default=None, ge=1, le=7200)
+    verify_timeout_sec: StrictInt = Field(default=300, ge=30, le=3600)
+    verify_transient_retries: StrictInt = Field(default=0, ge=0, le=3)
+    verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=7200)
     verify_proxy_url: str | None = None
     verify_cache_dir: str | None = None
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
@@ -1146,7 +1055,7 @@ class ProjectConfig(BaseModel):
     shutdown_grace_sec: int = Field(default=60, ge=0, le=3600)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     auto_resolve_conflicts: bool = Field(default=True)
-    max_conflict_resolve_rounds: int = Field(default=2, ge=0, le=3)
+    max_conflict_resolve_rounds: StrictInt = Field(default=2, ge=0, le=3)
     coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
@@ -1223,26 +1132,17 @@ class ProjectConfig(BaseModel):
             return None
         return validate_verify_cache_dir(value, key_name="verify_cache_dir", err_cls=ConfigError)
 
-    @field_validator("verify_transient_retries", mode="before")
+    @field_validator(
+        "verify_timeout_sec",
+        "verify_transient_retries",
+        "verify_total_budget_sec",
+        "max_conflict_resolve_rounds",
+        mode="before",
+    )
     @classmethod
-    def _reject_bool_verify_retries(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("verify_transient_retries must be an integer between 0 and 3")
-        return value
-
-    @field_validator("verify_total_budget_sec", mode="before")
-    @classmethod
-    def _reject_bool_verify_budget(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("verify_total_budget_sec must be a positive integer")
-        return value
-
-    @field_validator("max_conflict_resolve_rounds", mode="before")
-    @classmethod
-    def _reject_bool_conflict_resolve_rounds(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("max_conflict_resolve_rounds must be an integer between 0 and 3")
-        return value
+    def _normalize_yaml_integer(cls, value: Any) -> Any:
+        # Preserve Pydantic's numeric strings and integral floats. StrictInt rejects bool.
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
 
     @field_validator("review_runner")
     @classmethod
@@ -1272,6 +1172,7 @@ class ProjectConfig(BaseModel):
         "repo_url",
         "repo_path",
         "setup_cmd",
+        "fast_verify_cmd",
         "coding_model",
         "review_model",
         "converge_model",
@@ -1481,74 +1382,13 @@ class WorkspaceConfig(BaseModel):
                 )
         return super().model_copy(update=wrapper_updates, deep=deep)
 
-    # Typed read-only forwarders for callers accessing shared workspace defaults directly.
-    @property
-    def protected_branches(self) -> list[str]:
-        return self.defaults.protected_branches
-
-    @property
-    def protected_paths(self) -> list[str]:
-        return self.defaults.protected_paths
-
-    @property
-    def max_concurrent_runs(self) -> int:
-        return self.defaults.max_concurrent_runs
-
-    @property
-    def max_autofix_rounds(self) -> int:
-        return self.defaults.max_autofix_rounds
-
-    @property
-    def auto_resolve_conflicts(self) -> bool:
-        return self.defaults.auto_resolve_conflicts
-
-    @property
-    def max_conflict_resolve_rounds(self) -> int:
-        return self.defaults.max_conflict_resolve_rounds
-
-    @property
-    def runner(self) -> RunnerKind:
-        return self.defaults.runner
-
-    @property
-    def host(self) -> HostKind:
-        return self.defaults.host
-
-    @property
-    def github_app(self) -> GitHubAppConfig | None:
-        return self.defaults.github_app
-
     @property
     def worker_role(self) -> WorkerRole:
         return self.defaults.worker_role
 
     @property
-    def handoff_mode(self) -> HandoffMode:
-        return self.defaults.handoff_mode
-
-    @property
-    def handoff_branch(self) -> str:
-        return self.defaults.handoff_branch
-
-    @property
-    def pr_creation_mode(self) -> PrCreationMode:
-        return self.defaults.pr_creation_mode
-
-    @property
-    def default_dispatch_mode(self) -> DispatchMode:
-        return self.defaults.default_dispatch_mode
-
-    @property
     def owner_filter(self) -> str | None:
         return self.defaults.owner_filter
-
-    @property
-    def pr_report(self) -> PrReportConfig:
-        return self.defaults.pr_report
-
-    @property
-    def boundary_policy(self) -> BoundaryPolicyConfig:
-        return self.defaults.boundary_policy
 
     def __getattr__(self, name: str) -> Any:
         if name in _WORKSPACE_DEFAULT_FIELDS:
@@ -1565,6 +1405,16 @@ class WorkspaceConfig(BaseModel):
             if key in _WORKSPACE_DEFAULT_FIELDS:
                 payload[key] = val
         return payload
+
+
+_OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
+    "orca": OrcaConfig,
+    "review_policy": ReviewPolicyConfig,
+    "pr_report": PrReportConfig,
+    "boundary_policy": BoundaryPolicyConfig,
+    "host_auth": HostAuthConfig,
+    "github_app": GitHubAppConfig,
+}
 
 
 def _validate_overlay_mapping(
@@ -1587,37 +1437,29 @@ def _validate_overlay_mapping(
         if val is None:
             cleaned[key] = None
             continue
-
         if isinstance(val, BaseModel):
             val = val.model_dump(mode="python", exclude_unset=True)
 
-        if key == "orca":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(OrcaConfig.model_fields))
-            if sub_unknown:
-                raise ConfigError(f"Unknown key(s) in {source} (orca): {', '.join(sub_unknown)}")
-            non_null = {k: v for k, v in val.items() if v is not None}
-            try:
-                OrcaConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `orca` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
-        elif key == "review_policy":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(
-                set(val.keys())
-                - set(ReviewPolicyConfig.model_fields)
-                - DEPRECATED_REVIEW_POLICY_SHARDING_KEYS
-            )
-            if sub_unknown:
-                raise ConfigError(
-                    f"Unknown key(s) in {source} (review_policy): {', '.join(sub_unknown)}"
-                )
-            stripped_val = _strip_deprecated_review_policy_keys(
-                dict(val), source=f"{source} (review_policy)"
-            )
-            non_null = {k: v for k, v in stripped_val.items() if v is not None}
-            raw_council = non_null.get("council")
+        submodel = _OVERLAY_SUBMODELS.get(key)
+        if submodel is None:
+            cleaned[key] = val
+            probe_top[key] = val
+            continue
+
+        assert isinstance(val, Mapping)
+        extra_allowed = DEPRECATED_REVIEW_POLICY_KEYS if key == "review_policy" else ()
+        sub_unknown = sorted(set(val.keys()) - set(submodel.model_fields) - set(extra_allowed))
+        if sub_unknown:
+            raise ConfigError(f"Unknown key(s) in {source} ({key}): {', '.join(sub_unknown)}")
+
+        stored_val = (
+            _strip_deprecated_review_policy_keys(dict(val), source=f"{source} (review_policy)")
+            if key == "review_policy"
+            else dict(val)
+        )
+        probe = {k: v for k, v in stored_val.items() if v is not None}
+        if key == "review_policy":
+            raw_council = probe.get("council")
             if isinstance(raw_council, BaseModel):
                 raw_council = raw_council.model_dump(mode="python", exclude_unset=True)
             if isinstance(raw_council, Mapping):
@@ -1629,78 +1471,25 @@ def _validate_overlay_mapping(
                         f"Unknown key(s) in {source} (review_policy.council): "
                         f"{', '.join(council_unknown)}"
                     )
-                council_probe = {k: v for k, v in raw_council.items() if v is not None}
+                c_probe = {k: v for k, v in raw_council.items() if v is not None}
                 if (
-                    "seats" not in council_probe
-                    and isinstance(council_probe.get("members"), list)
-                    and len(council_probe["members"]) > 3
+                    "seats" not in c_probe
+                    and isinstance(c_probe.get("members"), list)
+                    and len(c_probe["members"]) > 3
                 ):
-                    council_probe["seats"] = min(5, len(council_probe["members"]))
-                non_null["council"] = council_probe
-            try:
-                ReviewPolicyConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `review_policy` override in {source}: {exc}") from exc
-            cleaned[key] = stripped_val
-        elif key == "pr_report":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(PrReportConfig.model_fields))
-            if sub_unknown:
-                raise ConfigError(
-                    f"Unknown key(s) in {source} (pr_report): {', '.join(sub_unknown)}"
-                )
-            non_null = {k: v for k, v in val.items() if v is not None}
-            try:
-                PrReportConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `pr_report` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
-        elif key == "boundary_policy":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(BoundaryPolicyConfig.model_fields))
-            if sub_unknown:
-                raise ConfigError(
-                    f"Unknown key(s) in {source} (boundary_policy): {', '.join(sub_unknown)}"
-                )
-            non_null = {k: v for k, v in val.items() if v is not None}
-            try:
-                BoundaryPolicyConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `boundary_policy` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
+                    c_probe["seats"] = min(5, len(c_probe["members"]))
+                probe["council"] = c_probe
         elif key == "host_auth":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(HostAuthConfig.model_fields))
-            if sub_unknown:
-                raise ConfigError(
-                    f"Unknown key(s) in {source} (host_auth): {', '.join(sub_unknown)}"
-                )
-            non_null = {k: v for k, v in val.items() if v is not None}
-            if "provider" not in non_null:
-                non_null["provider"] = "github"
-            try:
-                HostAuthConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `host_auth` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
+            probe.setdefault("provider", "github")
         elif key == "github_app":
-            assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(GitHubAppConfig.model_fields))
-            if sub_unknown:
-                raise ConfigError(
-                    f"Unknown key(s) in {source} (github_app): {', '.join(sub_unknown)}"
-                )
-            non_null = {k: v for k, v in val.items() if v is not None}
-            non_null.setdefault("app_id", 1)
-            non_null.setdefault("installation_id", 1)
-            try:
-                GitHubAppConfig.model_validate(non_null)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid `github_app` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
-        else:
-            cleaned[key] = val
-            probe_top[key] = val
+            probe.setdefault("app_id", 1)
+            probe.setdefault("installation_id", 1)
+
+        try:
+            submodel.model_validate(probe)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid `{key}` override in {source}: {exc}") from exc
+        cleaned[key] = stored_val
 
     if probe_top:
         try:
@@ -1709,6 +1498,31 @@ def _validate_overlay_mapping(
             raise ConfigError(f"Invalid override value in {source}: {exc}") from exc
 
     return cleaned
+
+
+def _coerce_optional_github_app(val: Any) -> GitHubAppConfig | None:
+    if isinstance(val, GitHubAppConfig):
+        return val
+    if not isinstance(val, Mapping):
+        return None
+    try:
+        return GitHubAppConfig.model_validate(val)
+    except ValidationError:
+        return None
+
+
+_LOCAL_OVERRIDE_COERCERS: dict[str, Callable[[Any], Any]] = {
+    "max_concurrent_runs": int,
+    "host": HostKind,
+    "runner": RunnerKind,
+    "handoff_mode": HandoffMode,
+    "handoff_branch": lambda v: str(v).strip() or None,
+    "worker_role": WorkerRole,
+    "pr_creation_mode": PrCreationMode,
+    "default_dispatch_mode": DispatchMode,
+    "owner_filter": lambda v: str(v).strip() or None,
+    "github_app": _coerce_optional_github_app,
+}
 
 
 class LocalOverridesConfig(BaseModel):
@@ -1774,71 +1588,23 @@ class LocalOverridesConfig(BaseModel):
         """Return raw override mapping for `project_id` (case-insensitive), or None."""
         return self.projects.get(project_id.strip().lower())
 
-    # Typed read-only accessors for CLI, API, and WorkspaceDaemon callers.
-    @property
-    def max_concurrent_runs(self) -> int | None:
-        val = self.overrides.get("max_concurrent_runs")
-        return int(val) if val is not None else None
-
-    @property
-    def host(self) -> HostKind | None:
-        val = self.overrides.get("host")
-        return HostKind(val) if val is not None else None
-
-    @property
-    def runner(self) -> RunnerKind | None:
-        val = self.overrides.get("runner")
-        return RunnerKind(val) if val is not None else None
-
-    @property
-    def handoff_mode(self) -> HandoffMode | None:
-        val = self.overrides.get("handoff_mode")
-        return HandoffMode(val) if val is not None else None
-
-    @property
-    def handoff_branch(self) -> str | None:
-        val = self.overrides.get("handoff_branch")
-        if val is None:
-            return None
-        cleaned = str(val).strip()
-        return cleaned or None
-
     @property
     def worker_role(self) -> WorkerRole | None:
         val = self.overrides.get("worker_role")
         return WorkerRole(val) if val is not None else None
 
     @property
-    def pr_creation_mode(self) -> PrCreationMode | None:
-        val = self.overrides.get("pr_creation_mode")
-        return PrCreationMode(val) if val is not None else None
-
-    @property
-    def default_dispatch_mode(self) -> DispatchMode | None:
-        val = self.overrides.get("default_dispatch_mode")
-        return DispatchMode(val) if val is not None else None
-
-    @property
     def owner_filter(self) -> str | None:
         val = self.overrides.get("owner_filter")
-        if val is None:
-            return None
-        cleaned = str(val).strip()
-        return cleaned or None
+        return str(val).strip() or None if val is not None else None
 
-    @property
-    def github_app(self) -> GitHubAppConfig | None:
-        val = self.overrides.get("github_app")
-        if val is None:
-            return None
-        if isinstance(val, GitHubAppConfig):
-            return val
-        if not isinstance(val, Mapping):
-            return None
-        try:
-            return GitHubAppConfig.model_validate(val)
-        except ValidationError:
-            return None
+    def __getattr__(self, name: str) -> Any:
+        if name in _LOCAL_OVERRIDE_COERCERS:
+            val = self.overrides.get(name)
+            return None if val is None else _LOCAL_OVERRIDE_COERCERS[name](val)
+        if name in _LOCAL_OVERRIDE_ALLOWED_FIELDS:
+            return self.overrides.get(name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def resolve_github_app(self, base: GitHubAppConfig | None = None) -> GitHubAppConfig | None:
         """Overlay `local.yaml` `github_app` onto `base`, supporting partial & null layers."""
@@ -2089,6 +1855,7 @@ def apply_env_overrides(
     for env_key, field_name, min_val, max_val in (
         (ENV_CODING_TIMEOUT_SEC, "coding_timeout_sec", 30, 7200),
         (ENV_REVIEW_TIMEOUT_SEC, "review_timeout_sec", 30, 7200),
+        (ENV_VERIFY_TIMEOUT_SEC, "verify_timeout_sec", 30, 3600),
         (ENV_MAX_CODING_CONTINUATIONS, "max_coding_continuations", 0, 5),
     ):
         raw_int = source.get(env_key, "").strip()

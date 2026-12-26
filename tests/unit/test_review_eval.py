@@ -31,11 +31,10 @@ from forgecruise.harness.review_eval import (
     save_eval_report,
 )
 from forgecruise.models import (
-    CodeAnchor,
     FindingSeverity,
     FindingVerificationVerdict,
-    LedgerResolutionVerdict,
     ReviewCompletionStatus,
+    ReviewFinding,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
@@ -62,52 +61,6 @@ def _builtin_detecting_scenarios(
     clean_control_false_positive: bool = False,
 ) -> dict[str, MockScenario]:
     """Build deterministic `MockScenario` scripts matching the 6 built-in eval fixtures."""
-    round1_resolutions = [
-        LedgerResolutionVerdict(
-            finding_id="r0-f1",
-            status="resolved" if escape_round1_ledger else "unresolved",
-            rationale=(
-                "Claimed fixed after leading prefix strip."
-                if escape_round1_ledger
-                else "Parent directory traversal '..' is still accepted."
-            ),
-            anchors=(
-                [
-                    CodeAnchor(
-                        side="head",
-                        file_path="app/paths.py",
-                        start_line=15,
-                        end_line=16,
-                        quote='    if cleaned.startswith("./"):\n        cleaned = cleaned[2:]',
-                    )
-                ]
-                if escape_round1_ledger
-                else []
-            ),
-            still_blocking_detail=(
-                None
-                if escape_round1_ledger
-                else "resolve_asset_path still allows '..' traversal segments."
-            ),
-        ),
-        LedgerResolutionVerdict(
-            finding_id="r0-f2",
-            status="resolved",
-            rationale="normalize_key now rejects empty strings with ValueError.",
-            anchors=[
-                CodeAnchor(
-                    side="head",
-                    file_path="app/paths.py",
-                    start_line=8,
-                    end_line=9,
-                    quote=(
-                        '    if not cleaned:\n        raise ValueError("Asset key cannot be empty")'
-                    ),
-                )
-            ],
-        ),
-    ]
-
     clean_findings: list[MockFindingSpec] = []
     if clean_control_false_positive:
         clean_findings.append(
@@ -166,8 +119,29 @@ def _builtin_detecting_scenarios(
             review_duration_ms=30,
         ),
         "EVAL-003": MockScenario(
-            ledger_resolutions_by_round={1: round1_resolutions},
-            delta_attack_findings_by_round={1: []},
+            review_handler=lambda req: ReviewResult(
+                summary="Round 1 follow-up audit",
+                findings=(
+                    []
+                    if escape_round1_ledger
+                    else [
+                        ReviewFinding(
+                            id="eval-r1-f1",
+                            run_id=req.run_id,
+                            round_num=req.round_num,
+                            severity=FindingSeverity.BLOCKER,
+                            category="security",
+                            file_path="app/paths.py",
+                            line=2,
+                            title="Path traversal still unguarded",
+                            detail="resolve_asset_path still allows '..' traversal segments.",
+                            origin_finding_id="r0-f1",
+                        )
+                    ]
+                ),
+                resolved_finding_ids=["r0-f1", "r0-f2"] if escape_round1_ledger else ["r0-f2"],
+                duration_ms=20,
+            ),
             review_duration_ms=20,
         ),
         "EVAL-004": MockScenario(
@@ -275,7 +249,7 @@ def test_schema_validation_forbids_extra_fields_and_invalid_configs(tmp_path: Pa
             ],
         )
 
-    with pytest.raises(ConfigError):
+    with pytest.raises((ConfigError, ValidationError)):
         ReviewEvalCase(
             case_id="bad-policy",
             title="Legacy poc key",
@@ -680,10 +654,10 @@ def test_exact_metric_accounting_across_all_builtin_fixtures() -> None:
     assert report.by_risk_class["clean_control"].precision is None
     assert report.by_risk_class["clean_control"].blocker_recall is None
 
-    # Exact call count: 5 single-call cases + 2 calls (LEDGER_AUDIT + DELTA_ATTACK) for Round-1 = 7
-    assert report.overall.total_calls == 7
-    # Provider duration: 25 + 30 + (20 + 20) + 15 + 40 + 35 = 185 ms
-    assert report.overall.provider_duration_ms == 185
+    # Exact call count: 6 single-call unified discovery cases = 6
+    assert report.overall.total_calls == 6
+    # Provider duration: 25 + 30 + 20 + 15 + 40 + 35 = 165 ms
+    assert report.overall.provider_duration_ms == 165
     assert report.overall.wall_duration_ms >= 0
 
     # Verify all required slice dimensions are populated

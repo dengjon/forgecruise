@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import re
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -28,11 +29,13 @@ from forgecruise.models import (
     ReasoningEffort,
     RunRecord,
     SpecContract,
+    StepOutcomeCode,
     compute_spec_sha,
 )
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.pr_report import PrReportContext, render_structured_pr_body
 from forgecruise.projections import redact_text
+from forgecruise.runners._protocol import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
@@ -51,6 +54,57 @@ class PathBoundaryViolationError(WorkspaceError):
 
 def _step_id() -> str:
     return f"step-{uuid4().hex[:10]}"
+
+
+_INTERRUPTED_EXC_RE = re.compile(
+    r"\b(?:cancel(?:led|ed|lation)?|interrupt(?:ed|ion)?|stop_event)\b",
+    re.IGNORECASE,
+)
+
+
+def elapsed_ms_since(started_mono: float) -> int:
+    """Return non-negative integer milliseconds elapsed since `started_mono`."""
+    return max(0, int((time.monotonic() - started_mono) * 1000))
+
+
+def is_interrupted_exception(
+    exc: BaseException,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    """Return True when `exc` or `stop_event` reflects cancellation or interruption."""
+    if stop_event is not None and stop_event.is_set():
+        return True
+    if isinstance(exc, (KeyboardInterrupt, InterruptedError)):
+        return True
+    if getattr(exc, "preserve_worktree", False):
+        return True
+    if isinstance(exc, (RunnerExecutionError, RuntimeError)):
+        return bool(_INTERRUPTED_EXC_RE.search(str(exc)))
+    return False
+
+
+def classify_coding_failure_outcome(
+    exc: BaseException,
+    stop_event: threading.Event | None = None,
+) -> StepOutcomeCode:
+    """Classify an exceptional Coding / Auto-Fix runner exit into a canonical outcome code."""
+    if isinstance(exc, RunnerTimeoutError):
+        return StepOutcomeCode.CODING_TIMEOUT
+    if is_interrupted_exception(exc, stop_event):
+        return StepOutcomeCode.CODING_INTERRUPTED
+    return StepOutcomeCode.RUNNER_ERROR
+
+
+def classify_review_failure_outcome(
+    exc: BaseException,
+    stop_event: threading.Event | None = None,
+) -> StepOutcomeCode:
+    """Classify an exceptional Independent Review exit into a canonical outcome code."""
+    if isinstance(exc, RunnerTimeoutError):
+        return StepOutcomeCode.REVIEW_TIMEOUT
+    if is_interrupted_exception(exc, stop_event):
+        return StepOutcomeCode.REVIEW_INTERRUPTED
+    return StepOutcomeCode.REVIEW_RUNNER_ERROR
 
 
 def _excerpt(text: str, *, limit: int = 2400) -> str:
@@ -123,6 +177,13 @@ def _format_verify_failure(
 def _format_local_verify_failure(cmd_res: CommandExecutionResult) -> str:
     """Assemble local verify_cmd failure diagnostics before a PR exists."""
     header = f"[Local verify_cmd failed (exit={cmd_res.exit_code})]"
+    body = cmd_res.combined_output.strip()
+    return f"{header}\n{body}" if body else header
+
+
+def _format_fast_verify_failure(cmd_res: CommandExecutionResult) -> str:
+    """Assemble pre-review fast_verify_cmd failure diagnostics."""
+    header = f"[Pre-review fast_verify_cmd failed (exit={cmd_res.exit_code})]"
     body = cmd_res.combined_output.strip()
     return f"{header}\n{body}" if body else header
 
@@ -673,6 +734,13 @@ def resolve_verify_cmd(config: ProjectConfig, spec: SpecContract, *, stage: str)
     if stage == "converge":
         return config.converge_verify_cmd or config.default_verify_cmd
     return config.dispatch_verify_cmd or config.default_verify_cmd
+
+
+def resolve_fast_verify_cmd(config: ProjectConfig, spec: SpecContract) -> str | None:
+    """Resolve optional pre-review fast_verify_cmd (`SpecContract` overrides `ProjectConfig`)."""
+    if spec.fast_verify_cmd:
+        return spec.fast_verify_cmd
+    return config.fast_verify_cmd
 
 
 def safe_get_pull_request(

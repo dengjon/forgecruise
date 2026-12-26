@@ -11,7 +11,6 @@ from forgecruise.models import (
     CodingRequest,
     FindingDisposition,
     FindingSeverity,
-    LedgerResolutionVerdict,
     Lesson,
     LessonStatus,
     ReviewFinding,
@@ -83,7 +82,7 @@ def _sample_spec() -> SpecContract:
 def test_normalize_finding_fingerprint_and_build_issue_ledger() -> None:
     f1 = _make_finding(
         fid="run-001-r0-f1",
-        file_path="./App\\Service.py",
+        file_path="./app\\service.py",
         category="Correctness",
         title="Missing null-guard in parser!",
     )
@@ -95,6 +94,11 @@ def test_normalize_finding_fingerprint_and_build_issue_ledger() -> None:
         title="Parser in guard null missing",
     )
     assert normalize_finding_fingerprint(f1) == normalize_finding_fingerprint(f2)
+
+    # Case-sensitive paths MUST NOT collide (Foo.py vs foo.py)
+    f_upper = _make_finding(fid="run-001-r0-fu", file_path="app/Foo.py", title="Same title")
+    f_lower = _make_finding(fid="run-001-r0-fl", file_path="app/foo.py", title="Same title")
+    assert normalize_finding_fingerprint(f_upper) != normalize_finding_fingerprint(f_lower)
 
     minor = _make_finding(
         fid="run-001-r0-f2",
@@ -145,7 +149,7 @@ def test_enforce_frozen_delta_scope_keeps_ledger_and_delta_but_downgrades_untouc
             title="Still divides by zero",
             origin_finding_id="run-001-r0-f1",
         ),
-        # 2. Matched by normalized fingerprint -> stays blocking and gets origin_finding_id attached
+        # 2. Unattributed finding on untouched file without origin_finding_id -> downgraded OOS
         _make_finding(
             fid="run-001-r1-f2",
             round_num=1,
@@ -199,9 +203,9 @@ def test_enforce_frozen_delta_scope_keeps_ledger_and_delta_but_downgrades_untouc
     assert by_id["run-001-r1-f1"].severity == FindingSeverity.BLOCKER
     assert by_id["run-001-r1-f1"].disposition == FindingDisposition.ACTIVE
 
-    assert by_id["run-001-r1-f2"].severity == FindingSeverity.MAJOR
-    assert by_id["run-001-r1-f2"].origin_finding_id == "run-001-r0-f2"
-    assert by_id["run-001-r1-f2"].disposition == FindingDisposition.ACTIVE
+    assert by_id["run-001-r1-f2"].severity == FindingSeverity.MINOR
+    assert by_id["run-001-r1-f2"].original_severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f2"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
 
     assert by_id["run-001-r1-f3"].severity == FindingSeverity.MAJOR
     assert by_id["run-001-r1-f3"].disposition == FindingDisposition.ACTIVE
@@ -219,7 +223,7 @@ def test_enforce_frozen_delta_scope_keeps_ledger_and_delta_but_downgrades_untouc
     assert by_id["run-001-r1-f6"].original_severity is None
     assert by_id["run-001-r1-f6"].disposition == FindingDisposition.ACTIVE
 
-    # Fileless finding stays blocking when frozen ledger already has an unresolved fileless blocker
+    # Fileless finding stays blocking when explicitly attributed to a fileless prior ledger ID
     fileless_ledger = [
         _make_finding(
             fid="run-001-r0-fileless",
@@ -239,6 +243,7 @@ def test_enforce_frozen_delta_scope_keeps_ledger_and_delta_but_downgrades_untouc
                 file_path=None,
                 line=None,
                 title="Still missing migration step",
+                origin_finding_id="run-001-r0-fileless",
             )
         ],
         ledger=fileless_ledger,
@@ -323,50 +328,26 @@ def test_evaluate_convergence_progress_stagnation_and_oscillation() -> None:
     assert ok_repeat is False
     assert "identical blocking finding set" in reason_repeat
 
-    # Non-decreasing count with distinct findings respects max_stagnant_rounds
-    ok_stag1, reason_stag1 = evaluate_convergence_progress(
-        [2, 2], [{"a", "b"}, {"a", "c"}], max_stagnant_rounds=1
-    )
-    assert ok_stag1 is False
-    assert "failed to decrease" in reason_stag1
+    # Legitimate {A, B} -> {B, C} progress is warning-only (never trips false stagnation pause!)
+    ok_ab_bc, warn_ab_bc = evaluate_convergence_progress([2, 2], [{"a", "b"}, {"b", "c"}])
+    assert ok_ab_bc is True
+    assert "Warning:" in warn_ab_bc
 
-    assert evaluate_convergence_progress(
-        [2, 2], [{"a", "b"}, {"a", "c"}], max_stagnant_rounds=2
-    ) == (True, "")
-
-    ok_stag2, reason_stag2 = evaluate_convergence_progress(
-        [2, 2, 2], [{"a", "b"}, {"a", "c"}, {"a", "d"}], max_stagnant_rounds=2
-    )
-    assert ok_stag2 is False
-    assert "2 consecutive" in reason_stag2
-
-    # Increasing unresolved count trips (prior blocker "a" still open)
-    ok_inc, reason_inc = evaluate_convergence_progress(
-        [1, 2], [{"a"}, {"a", "b"}], max_stagnant_rounds=1
-    )
-    assert ok_inc is False
-    assert "1 -> 2" in reason_inc
+    ok_inc, warn_inc = evaluate_convergence_progress([1, 2], [{"a"}, {"a", "b"}])
+    assert ok_inc is True
+    assert "1 -> 2" in warn_inc
 
     # Genuine closure + newly grounded delta defect ([A] -> [B]) advances within budget
-    assert evaluate_convergence_progress(
-        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, True]
-    ) == (True, "")
-    assert evaluate_convergence_progress(
-        [1, 2],
-        [{"a"}, {"b", "c"}],
-        max_stagnant_rounds=1,
-        round_prior_ledger_closed=[False, True],
-    ) == (True, "")
-    # Without verified prior closure, [A] -> [B] trips stagnation guard
-    ok_unclosed, _ = evaluate_convergence_progress(
-        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, False]
+    ok_ab, warn_ab = evaluate_convergence_progress(
+        [1, 1], [{"a"}, {"b"}], round_prior_ledger_closed=[False, True]
     )
-    assert ok_unclosed is False
+    assert ok_ab is True
+    assert "Warning:" in warn_ab
+
     # [A] -> [B] -> [A] finding oscillation trips immediately
     ok_aba, reason_aba = evaluate_convergence_progress(
         [1, 1, 1],
         [{"a"}, {"b"}, {"a"}],
-        max_stagnant_rounds=1,
         round_prior_ledger_closed=[False, True, True],
     )
     assert ok_aba is False
@@ -374,7 +355,7 @@ def test_evaluate_convergence_progress_stagnation_and_oscillation() -> None:
 
     # Ping-pong oscillation: finding absent in round r-1 reappears in round r even when count drops
     ok_osc, reason_osc = evaluate_convergence_progress(
-        [3, 2, 1], [{"a", "b", "c"}, {"b", "c"}, {"a"}], max_stagnant_rounds=2
+        [3, 2, 1], [{"a", "b", "c"}, {"b", "c"}, {"a"}]
     )
     assert ok_osc is False
     assert "ping-pong oscillation" in reason_osc
@@ -477,7 +458,7 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
         )
 
-        # Round 0 -> FULL mode
+        # Round 0 -> unified DISCOVERY (full scope)
         res_r0 = orchestrator.execute_review(
             run_id="run-001",
             spec=spec,
@@ -489,7 +470,8 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             changed_files=["app/fix_target.py", "app/untouched.py"],
         )
         assert res_r0.passed is False
-        assert runner.review_calls[0].review_mode == ReviewMode.FULL
+        assert runner.review_calls[0].review_mode == ReviewMode.DISCOVERY
+        assert runner.review_calls[0].scoped_followup is False
         assert runner.review_calls[0].prior_findings == []
 
         # Auto-Fix modifies only app/fix_target.py
@@ -497,7 +479,7 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
         sha_r1 = sandbox.commit_all(wt_path, "fix: update VAL")
         full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
 
-        # Round 1 -> split LEDGER_AUDIT + DELTA_ATTACK downgrades untouched-file major -> passes!
+        # Round 1 -> single unified scoped DISCOVERY downgrades untouched-file major -> passes!
         res_r1 = orchestrator.execute_review(
             run_id="run-001",
             spec=spec,
@@ -511,19 +493,18 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             prior_findings=build_issue_ledger(res_r0.findings),
         )
         assert res_r1.passed is True
-        assert runner.review_calls[1].review_mode == ReviewMode.LEDGER_AUDIT
+        assert len(runner.review_calls) == 2
+        assert runner.review_calls[1].review_mode == ReviewMode.DISCOVERY
+        assert runner.review_calls[1].scoped_followup is True
         assert runner.review_calls[1].prev_head_sha == sha_r0
         assert runner.review_calls[1].delta_changed_files == ["app/fix_target.py"]
         assert "-VAL = 1" in runner.review_calls[1].delta_diff_text
         assert len(runner.review_calls[1].prior_findings) == 1
-        assert runner.review_calls[2].review_mode == ReviewMode.DELTA_ATTACK
-        assert runner.review_calls[2].prior_findings == []
-        assert runner.review_calls[2].delta_changed_files == ["app/fix_target.py"]
         assert res_r1.findings[0].severity == FindingSeverity.MINOR
         assert res_r1.findings[0].original_severity == FindingSeverity.MAJOR
         assert res_r1.findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
 
-        # With scope_policy=FULL, Round 1 stays FULL and does NOT downgrade untouched-file finding
+        # With scope_policy=FULL, Round 1 stays full-scope and does NOT downgrade untouched-file
         res_r1_full = orchestrator.execute_review(
             run_id="run-001",
             spec=spec,
@@ -538,24 +519,8 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FULL),
         )
         assert res_r1_full.passed is False
-        assert runner.review_calls[3].review_mode == ReviewMode.FULL
-
-        # Explicit legacy review_mode=DELTA_VERIFY preserves single-step legacy mode
-        res_r1_legacy = orchestrator.execute_review(
-            run_id="run-001",
-            spec=spec,
-            worktree_path=wt_path,
-            base_sha=base_sha,
-            head_sha=sha_r1,
-            round_num=1,
-            diff_text=full_diff_r1,
-            changed_files=["app/fix_target.py", "app/untouched.py"],
-            prev_head_sha=sha_r0,
-            prior_findings=build_issue_ledger(res_r0.findings),
-            review_mode=ReviewMode.DELTA_VERIFY,
-        )
-        assert res_r1_legacy.passed is True
-        assert runner.review_calls[4].review_mode == ReviewMode.DELTA_VERIFY
+        assert runner.review_calls[2].review_mode == ReviewMode.DISCOVERY
+        assert runner.review_calls[2].scoped_followup is False
 
         # Read-only snapshot guard trips if a rogue reviewer writes into the worktree
         class MutatingReviewRunner(MockRunner):
@@ -694,7 +659,8 @@ def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
         assert res_ok.truncated_files == []
         assert len(runner_ok.review_calls) == 1
         delta_req = runner_ok.review_calls[0]
-        assert delta_req.review_mode == ReviewMode.DELTA_ATTACK
+        assert delta_req.review_mode == ReviewMode.DISCOVERY
+        assert delta_req.scoped_followup is True
         assert delta_req.prev_head_sha == sha_r0
         assert delta_req.head_sha == sha_r1
         assert delta_req.prior_findings == []
@@ -760,7 +726,7 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
         full_diff_r0 = sandbox.get_diff(wt_path, base_sha)
 
         def _handler(req: ReviewRequest) -> ReviewResult:
-            if req.review_mode == ReviewMode.FULL:
+            if req.round_num == 0:
                 return ReviewResult(
                     summary="Initial blocker found.",
                     findings=[
@@ -779,22 +745,26 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
                         )
                     ],
                 )
-            if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            if req.round_num == 1:
                 return ReviewResult(
-                    summary="Ledger item still open.",
-                    findings=[],
-                    ledger_resolutions=[
-                        LedgerResolutionVerdict(
-                            finding_id=item.id,
-                            status="unresolved",
-                            rationale="Partial fix still breaks on whitespace-only input.",
-                            anchors=[],
-                            still_blocking_detail=counterexample,
+                    summary="Prior item still open.",
+                    resolved_finding_ids=[],
+                    findings=[
+                        item.model_copy(
+                            update={
+                                "round_num": 1,
+                                "origin_finding_id": item.id,
+                                "disposition_reason": counterexample,
+                            }
                         )
                         for item in req.prior_findings
                     ],
                 )
-            return ReviewResult(summary="Delta attack clean.", findings=[])
+            return ReviewResult(
+                summary="Resolved on round 2.",
+                resolved_finding_ids=[item.id for item in req.prior_findings],
+                findings=[],
+            )
 
         runner = MockRunner({spec.id: MockScenario(review_handler=_handler)})
         orchestrator = ReviewOrchestrator(
@@ -879,13 +849,14 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
             prev_head_sha=sha_r1,
             prior_findings=ledger_r1,
         )
-        round2_ledger_reqs = [
+        round2_reqs = [
             req
             for req in runner.review_calls
-            if req.round_num == 2 and req.review_mode == ReviewMode.LEDGER_AUDIT
+            if req.round_num == 2 and req.review_mode == ReviewMode.DISCOVERY
         ]
-        assert len(round2_ledger_reqs) == 1
-        audit_prompt_r2 = build_review_prompt(round2_ledger_reqs[0])
+        assert len(round2_reqs) == 1
+        assert round2_reqs[0].scoped_followup is True
+        audit_prompt_r2 = build_review_prompt(round2_reqs[0])
         assert counterexample in audit_prompt_r2
         assert "Latest disposition reason:" in audit_prompt_r2
         assert "LES-901" not in audit_prompt_r2
@@ -893,16 +864,6 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
         assert "Auto-Fix Closing Instructions" not in audit_prompt_r2
         assert "smallest coherent local patch" not in audit_prompt_r2
         assert "forgecruise-pr-notes" not in audit_prompt_r2
-
-        round2_attack_reqs = [
-            req
-            for req in runner.review_calls
-            if req.round_num == 2 and req.review_mode == ReviewMode.DELTA_ATTACK
-        ]
-        assert len(round2_attack_reqs) == 1
-        attack_prompt_r2 = build_review_prompt(round2_attack_reqs[0])
-        assert counterexample not in attack_prompt_r2
-        assert "LES-901" not in attack_prompt_r2
     finally:
         sandbox.cleanup_worktree(wt_path)
 
@@ -988,9 +949,10 @@ def test_delta_attack_and_incremental_skeptic_causal_attribution_calibration(
 
         def _primary_handler(req: ReviewRequest) -> ReviewResult:
             primary_calls.append(req)
-            if req.review_mode == ReviewMode.DELTA_ATTACK:
+            if req.review_mode == ReviewMode.DISCOVERY and req.scoped_followup:
                 return ReviewResult(
                     summary="Potential delta regression",
+                    resolved_finding_ids=[],
                     findings=[
                         _make_finding(
                             fid="r1-cand",
@@ -1045,7 +1007,8 @@ def test_delta_attack_and_incremental_skeptic_causal_attribution_calibration(
             prior_findings=[],
         )
         assert res.passed is False
-        assert [req.review_mode for req in primary_calls] == [ReviewMode.DELTA_ATTACK]
+        assert [req.review_mode for req in primary_calls] == [ReviewMode.DISCOVERY]
+        assert primary_calls[0].scoped_followup is True
         assert len(skeptic_calls) == 1
 
         # DELTA_ATTACK enforces prev->head causal attribution and excludes untouched defects

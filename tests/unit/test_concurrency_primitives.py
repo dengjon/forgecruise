@@ -549,7 +549,7 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
                 seen_modes.append(request.review_mode)
             try:
                 time.sleep(0.03)
-                if request.review_mode == ReviewMode.FULL:
+                if request.review_mode == ReviewMode.DISCOVERY:
                     finding = ReviewFinding(
                         id=f"{request.run_id}-r{request.round_num}-f1",
                         run_id=request.run_id,
@@ -612,7 +612,7 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
         changed_files=changed_files,
     )
     assert peak_calls == 1
-    assert seen_modes == [ReviewMode.FULL, ReviewMode.SKEPTIC_VERIFY]
+    assert seen_modes == [ReviewMode.DISCOVERY, ReviewMode.SKEPTIC_VERIFY]
     assert res.passed is True  # Skeptic verifier refuted -> downgraded
 
 

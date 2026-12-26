@@ -19,13 +19,16 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 
 ---
 
-## 二、失败聚类与只读改进建议（Read-Only Advisor）
+## 二、失败聚类、结构化事件证据与只读改进建议（Read-Only Advisor）
 
-`forgecruise harness diagnose` 会对历史运行和审查发现进行确定性聚类：
+`forgecruise harness diagnose`（与 `GET /api/harness` 共享同一份只读 `HarnessSnapshot` 契约）会对本地历史运行、结构化 `TimelineStep` 执行结果（`outcome_code`、`duration_measured` 与真实耗时 `duration_ms`）以及阻塞审查发现进行确定性聚类：
 
 - **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录或硬性边界的契约，提示工程师收紧需求描述、使用内容寻址 `forgecruise run approve-boundary` 无损放行或显式配置 `authorized_protected_paths`；
 - **熔断未收敛簇（`gate:circuit_breaker:<stage>`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
-- **高频阻塞审查簇（`review:<category>`）**：涵盖 `security`、`correctness` 以及语义边界治理产出的 **`test_integrity`**（`test_integrity_mode: audit` 检出的弱化/删除测试断言）与 **`scope_drift`**（`allowed_paths_mode: advisory` 检出的无关范围漂移）两类诊断簇；当同一类别阻塞问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`。在只读 Web 控制台 `Harness` 视图中，顶部同时展示 `OverviewResponse` 聚合策略徽章（`allowed_paths_mode`：`hard`/`advisory`/`mixed`；`test_integrity_mode`：`audit`/`hard`/`off`/`mixed`），并为 `test_integrity`/`scope_drift` 诊断簇提供安全引用的可复制 CLI 排查命令；
+- **高频阻塞审查簇（`review:<category>`）**：涵盖 `security`、`correctness` 以及语义边界治理产出的 **`test_integrity`**（`test_integrity_mode: audit` 检出的弱化/删除测试断言）与 **`scope_drift`**（`allowed_paths_mode: advisory` 检出的无关范围漂移）两类诊断簇；当同一类别阻塞问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`；
+- **交付恢复可见性（区分“后续合入”与“底层缺陷根治”）**：每个 `FailureCluster` 同时记录 `affected_deliveries` 与 `merged_deliveries`（以及 `occurrence_count`、`affected_attempts`）。后续合入比例仅反映**受影响交付经重试或 Auto-Fix 后最终合入的恢复情况**，**绝不代表同类底层缺陷已经根治**；当 `affected_deliveries` 缺失或为 `0` 时，不展示任何恢复百分比；
+- **诚实的实测步骤耗时（`measured_ms` / `measured_count`）**：仅累计带有 `duration_measured: true` 的实测步骤耗时；当 `measured_count == 0`（如历史未计时记录）时明确显示 `Unmeasured`（未测量），绝不伪造误导性的 `0s`；
+- **脱敏证据预览与失败尝试一键下钻**：`latest_evidence` 携带有限长度、已完成脱敏的 `ClusterEvidence`（`run_id`、`spec_id`、`project_id`、`step_kind`、`outcome_code`、`round_num`、`summary`、`excerpt`、`duration_ms`、`duration_measured`、`occurred_at`）。在只读 Web 控制台 `Harness` 视图中，顶部展示 `OverviewResponse` 聚合策略徽章（`allowed_paths_mode`：`hard`/`advisory`/`mixed`；`test_integrity_mode`：`audit`/`hard`/`off`/`mixed`）；每个失败聚类卡片除为 `test_integrity`/`scope_drift` 提供安全引用的可复制 CLI 排查命令外，还直接展示交付恢复统计、实测耗时样本数、纯文本脱敏摘要预览（禁用原始 HTML）以及保留 `project_id` 作用域的 `Inspect <run_id>` 下钻按钮，点击后经纯 `GET` 接口直接跳转至 `Runs` 视图定位失败尝试，不新增第四个控制台视图；
 
 > **安全边界：为什么 Harness 绝不自动改配置或自己发代码 PR？**
 > 自动修改运行策略或自发提交修复 PR 极易引发反馈震荡与权限逃逸。ForgeCruise 坚持让 Harness 扮演**高信噪比只读顾问**——每条 `Suggestion` 都附带确凿证据与可一键复制的 CLI 命令，最终是否采纳始终由工程师拍板。

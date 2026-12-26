@@ -60,11 +60,11 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
-    StepStatus,
     compute_spec_sha,
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.projections import redact_text
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
 if TYPE_CHECKING:
@@ -1243,6 +1243,91 @@ def run_approve_pr(
     return run
 
 
+def _guard_retry_pr_state(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    latest: RunRecord,
+) -> None:
+    """Fail closed before destructive retry if recorded PR evidence is merged or unverifiable."""
+    if latest.pr_number is not None:
+        pr = runtime.safe_get_pull_request(
+            branch_name=latest.branch_name,
+            pr_number=latest.pr_number,
+            spec_id=spec.id,
+            run_id=latest.id,
+        )
+        if pr is None:
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): recorded PR "
+                    f"#{latest.pr_number} could not be verified on the configured host "
+                    "(PR not found or host lookup failed). Verify host access and inspect "
+                    "PR/archive identity or allow normal external-merge reconciliation "
+                    "before retrying."
+                )
+            )
+        if pr.number != latest.pr_number:
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): recorded PR "
+                    f"#{latest.pr_number} mismatch — host returned PR #{pr.number}. "
+                    "Inspect PR identity and archive status manually before retrying."
+                )
+            )
+        if not (pr.branch_name or "").strip():
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): PR #{latest.pr_number} "
+                    f"returned an empty source branch (expected {latest.branch_name!r}). "
+                    "Inspect PR identity and archive status manually before retrying."
+                )
+            )
+        if branch_err := validate_pr_branch_identity(spec, latest.branch_name, pr):
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): PR #{latest.pr_number} "
+                    f"identity mismatch ({branch_err}). "
+                    "Inspect PR identity and archive status manually before retrying."
+                )
+            )
+        if pr.target_branch != latest.target_branch:
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): PR #{latest.pr_number} "
+                    f"target branch {pr.target_branch!r} disagrees with recorded run "
+                    f"target_branch {latest.target_branch!r}. "
+                    "Inspect PR identity and archive status manually before retrying."
+                )
+            )
+        if pr.state == PullRequestState.MERGED:
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): PR #{latest.pr_number} "
+                    f"is already merged into {pr.target_branch!r}. "
+                    "Allow normal external-merge reconciliation instead of retrying."
+                )
+            )
+        if pr.state not in {PullRequestState.OPEN, PullRequestState.CLOSED}:
+            raise ValueError(
+                redact_text(
+                    f"Cannot retry Spec {spec.id} (run {latest.id}): PR #{latest.pr_number} "
+                    f"is in unexpected state {pr.state!r}. "
+                    "Inspect PR identity and archive status manually before retrying."
+                )
+            )
+        return
+
+    raw_pr_url = (latest.pr_url or "").strip()
+    if raw_pr_url:
+        raise ValueError(
+            redact_text(
+                f"Cannot retry Spec {spec.id} (run {latest.id}): run records PR URL "
+                f"{raw_pr_url!r} without a recorded PR number, so live PR state cannot be "
+                "verified safely. Inspect PR identity and archive status manually before retrying."
+            )
+        )
+
+
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1253,15 +1338,30 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot retry Spec {spec.id}: latest run {latest.id} is already merged.")
+    if latest is not None and latest.phase.is_transient:
+        raise ValueError(
+            redact_text(
+                f"Cannot retry Spec {spec.id}: latest run {latest.id} is currently active "
+                f"(phase={latest.phase.value}). Wait for it to finish or abort it first."
+            )
+        )
+    if latest is not None:
+        _guard_retry_pr_state(runtime, spec, latest)
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
+        retry_ts = utc_now_iso()
+        runtime.reconcile_running_steps(
+            latest.id,
+            summary_suffix=" (superseded by retry)",
+            finished_at=retry_ts,
+        )
         runtime.store.update_run(
             latest.model_copy(
                 update={
                     "phase": RunPhase.ABORTED,
                     "status_reason": "Superseded by human retry.",
-                    "finished_at": utc_now_iso(),
+                    "finished_at": retry_ts,
                 }
             )
         )
@@ -1303,12 +1403,18 @@ def run_abort_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     if latest is not None and latest.phase not in {RunPhase.MERGED, RunPhase.ABORTED}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
+        abort_ts = utc_now_iso()
+        runtime.reconcile_running_steps(
+            latest.id,
+            summary_suffix=" (aborted by engineer)",
+            finished_at=abort_ts,
+        )
         runtime.store.update_run(
             latest.model_copy(
                 update={
                     "phase": RunPhase.ABORTED,
                     "status_reason": "Aborted by engineer.",
-                    "finished_at": utc_now_iso(),
+                    "finished_at": abort_ts,
                 }
             )
         )
@@ -1333,9 +1439,11 @@ def reconcile_worker_exception(
     err_msg = f"Worker failed unexpectedly on {spec.id} ({run.id}): {exc}"
     now = utc_now_iso()
     with contextlib.suppress(Exception):
-        for step in runtime.store.list_steps(run.id):
-            if step.status == StepStatus.RUNNING:
-                runtime.finish_step(step, StepStatus.FAILED, f"{step.summary} (aborted: {exc})")
+        runtime.reconcile_running_steps(
+            run.id,
+            summary_suffix=f" (aborted: {exc})",
+            finished_at=now,
+        )
     latest = runtime.store.get_run(run.id) or run
     if not latest.phase.is_transient:
         return latest

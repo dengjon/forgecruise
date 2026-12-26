@@ -62,11 +62,6 @@ _SEMAPHORE_POLL_SEC: float = 0.05
 _MAX_PR_BODY_IN_PROMPT_CHARS = 16_000
 
 _PROMOTE_TITLE_RE = re.compile(r"^(PROMOTE-(?:[A-Z0-9]{2,8}-)?\d{3,}):")
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
-_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
-_SUMMARY_PROMOTION_RE = re.compile(r"\*\*Promotion:\*\*\s*`([^`\n]+)`\s*->\s*`([^`\n]+)`")
-_SUMMARY_SPEC_RE = re.compile(r"\*\*Spec:\*\*\s*`([^`\n]+)`")
 
 
 class CouncilVerdict(StrEnum):
@@ -89,7 +84,6 @@ class PromotionMatchSource(StrEnum):
     """Provenance level for identifying a Pull Request as a Promotion PR."""
 
     TRUSTED_SPEC = "trusted_spec"
-    METADATA = "metadata"
     EXPLICIT_CLI = "explicit_cli"
 
 
@@ -113,21 +107,20 @@ SEAT_CATALOG: tuple[SeatCharter, ...] = (
     ),
     SeatCharter(
         seat_id="security_invariants",
-        label="Security & AGENTS.md Invariants",
+        label="Security & Architecture Boundaries",
         focus=(
-            "Audit the 6 AGENTS.md core invariants (`-c core.hooksPath=/dev/null` on all git "
-            "subprocesses, symlink/path boundaries, sanitized subprocess env scrubbing, "
-            "read-only FastAPI/SSE endpoints, epistemic reviewer isolation with zero lessons, "
-            "and clean tool-repo hygiene) plus command/path/markdown injection and secret safety. "
+            "Audit security boundaries, repository architecture invariants, path/symlink "
+            "containment, subprocess and command/injection safety, privilege/auth isolation, "
+            "and secret handling. "
             "Require a concrete reachable trigger and real consequence (wrong functional output, "
             "runtime crash, data corruption/loss, unauthorized disclosure, or approval/boundary "
             "bypass) for blocking severity. Treat local-host TOCTOU filesystem race conditions "
             "assuming concurrent local write access (a tracked escaping symlink needs no hostile "
             "local writer and remains blocking), speculative Markdown/prompt injection via "
             "malformed filenames without proven disclosure or execution consequence, and "
-            "hypothetical forced history rollbacks (`git reset --hard`) of protected target "
-            "branches without a concrete breach of an active contract as rebuttable non-blocking "
-            "(`minor`) presumptions unless a concrete trigger and consequence are proven."
+            "hypothetical forced history rollbacks of protected target branches without a "
+            "concrete breach of an active contract as rebuttable non-blocking (`minor`) "
+            "presumptions unless a concrete trigger and consequence are proven."
         ),
     ),
     SeatCharter(
@@ -148,8 +141,8 @@ SEAT_CATALOG: tuple[SeatCharter, ...] = (
         seat_id="api_compatibility",
         label="API, CLI & Schema Compatibility",
         focus=(
-            "Audit CLI flags/exit codes, FastAPI routes, OpenAPI/TypeScript schema sync, "
-            "SQLite WAL schema, `fc/state` handoff envelopes, and config schema compatibility."
+            "Audit public API routes, CLI flags/exit codes, wire/serialization schemas, "
+            "persistent storage migrations, and configuration backward compatibility."
         ),
     ),
     SeatCharter(
@@ -290,21 +283,32 @@ def compute_council_provenance(
     plan: CouncilExecutionPlan,
     seat_results: Sequence[CouncilSeatResult],
 ) -> tuple[int, bool]:
-    """Return `(reassigned_seats_count, degraded_homogeneity)` from plan & seat outcomes."""
+    """Return `(reassigned_seats_count, degraded_homogeneity)` across runner/model identities."""
     reassigned_count = sum(1 for seat in seat_results if seat.reassigned_from is not None)
-    assigned_kinds = (
-        {member.runner_kind for _charter, member in plan.seat_assignments()}
+    assigned_identities = (
+        {
+            (member.runner_kind.strip().lower(), (member.model or "").strip().lower() or None)
+            for _charter, member in plan.seat_assignments()
+        }
         if plan.is_active
-        else {seat.runner_name for seat in seat_results}
+        else {
+            (seat.runner_name.strip().lower(), (seat.requested_model or "").strip().lower() or None)
+            for seat in seat_results
+        }
     )
-    succeeded_kinds = {
-        eff_runner
+    succeeded_identities = {
+        (
+            eff_runner.strip().lower(),
+            (seat_effective_model_effort(seat)[0] or "").strip().lower() or None,
+        )
         for seat in seat_results
         if seat.status == "ok"
         and seat.review_result is not None
         and (eff_runner := seat_effective_runner_name(seat)) is not None
     }
-    degraded_homogeneity = len(assigned_kinds) > 1 and len(succeeded_kinds) < len(assigned_kinds)
+    degraded_homogeneity = len(assigned_identities) > 1 and len(succeeded_identities) < len(
+        assigned_identities
+    )
     return reassigned_count, degraded_homogeneity
 
 
@@ -336,6 +340,11 @@ class CouncilExecutionResult:
     def degraded_homogeneity(self) -> bool:
         _count, degraded = compute_council_provenance(self.plan, self.seat_results)
         return degraded
+
+    @property
+    def has_independent_quorum(self) -> bool:
+        """Return False if Council is incomplete or collapsed onto a single runner identity."""
+        return self.complete and not self.degraded_homogeneity
 
     @property
     def executed_reviewer_identities(self) -> tuple[tuple[str, str | None], ...]:
@@ -653,57 +662,6 @@ def resolve_council_execution_plan(
     )
 
 
-def _extract_summary_eli5_lines(body: str) -> list[str]:
-    """Return non-fenced, non-blockquote lines inside `## Summary (ELI5)` section(s)."""
-    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    captured: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
-    in_summary = False
-    summary_level = 0
-
-    for line in normalized.split("\n"):
-        if fence_char is not None:
-            close_re = re.compile(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
-            if close_re.match(line):
-                fence_char = None
-                fence_len = 0
-            continue
-
-        fence_match = _FENCE_OPEN_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            info = fence_match.group(2)
-            # Backtick info strings cannot contain backticks in CommonMark.
-            if marker[0] == "`" and "`" in info:
-                pass
-            else:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
-
-        heading_match = _HEADING_RE.match(line)
-        if heading_match:
-            level = len(heading_match.group(1))
-            heading_text = heading_match.group(2).strip().lower()
-            if heading_text == "summary (eli5)":
-                in_summary = True
-                summary_level = level
-                continue
-            if in_summary and level <= summary_level:
-                in_summary = False
-                summary_level = 0
-            continue
-
-        if not in_summary:
-            continue
-        if _BLOCKQUOTE_RE.match(line):
-            continue
-        captured.append(line)
-
-    return captured
-
-
 def detect_promotion_pr(
     *,
     title: str,
@@ -714,7 +672,8 @@ def detect_promotion_pr(
     spec_store: FilesystemSpecStore | None = None,
     explicit_promotion: bool = False,
 ) -> PromotionMatchResult:
-    """Detect whether a PR is a Promotion PR with strict provenance separation."""
+    """Detect whether a PR is a Promotion PR strictly from control-plane Spec truth or CLI flag."""
+    _ = body
     title_match = _PROMOTE_TITLE_RE.match(title.strip())
     title_promote_id = title_match.group(1).upper() if title_match else None
 
@@ -819,29 +778,7 @@ def detect_promotion_pr(
                     ),
                 )
 
-    # Priority 2 — Self-Reported PR Metadata (`METADATA`, same-repo only, no trusted match/conflict)
-    if not is_cross_repository and title_promote_id is not None:
-        summary_lines = _extract_summary_eli5_lines(body)
-        promo_markers: list[tuple[str, str]] = []
-        spec_markers: list[str] = []
-        for line in summary_lines:
-            for src, dst in _SUMMARY_PROMOTION_RE.findall(line):
-                promo_markers.append((src.strip(), dst.strip()))
-            for raw_spec_id in _SUMMARY_SPEC_RE.findall(line):
-                spec_markers.append(raw_spec_id.strip().upper())
-
-        if len(promo_markers) == 1 and promo_markers[0] == (head_ref_name, base_ref_name):
-            spec_id_consistent = not spec_markers or (
-                len(spec_markers) == 1 and spec_markers[0] == title_promote_id
-            )
-            if spec_id_consistent:
-                return PromotionMatchResult(
-                    is_promotion=True,
-                    source=PromotionMatchSource.METADATA,
-                    matched_spec_id=title_promote_id,
-                )
-
-    # Priority 3 — Explicit CLI Flag (`EXPLICIT_CLI`)
+    # Priority 2 — Explicit CLI Flag (`EXPLICIT_CLI`)
     if explicit_promotion:
         return PromotionMatchResult(
             is_promotion=True,
@@ -1268,62 +1205,40 @@ class _UnavailableEntry:
 
 
 class _RoundUnavailabilityRegistry:
-    """Thread-safe per-round unavailability registry with scoped key granularity.
-
-    Never held during I/O, semaphore acquisition, or backoff delays.
-    """
+    """Thread-safe per-round unavailability cache (never held across I/O or backoff)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str], _UnavailableEntry] = {}
 
     @staticmethod
-    def _normalized_model(model: str | None) -> str:
-        return (model or "").strip().lower()
-
-    @staticmethod
-    def _exec_key(target: BoundCouncilTarget) -> str:
-        return (target.executable or target.member.runner_kind).strip()
-
-    @staticmethod
-    def _account_scope(target: BoundCouncilTarget) -> str:
-        return target.member.runner_kind.strip().lower()
-
-    def _keys_for_lookup(self, target: BoundCouncilTarget) -> tuple[tuple[str, str, str], ...]:
+    def _keys(target: BoundCouncilTarget) -> tuple[tuple[str, str, str], ...]:
         kind = target.member.runner_kind.strip().lower()
-        norm_model = self._normalized_model(target.member.model)
-        exec_key = self._exec_key(target)
-        scope = self._account_scope(target)
+        model = (target.member.model or "").strip().lower()
+        exec_key = (target.executable or kind).strip()
         return (
             ("binary", kind, exec_key),
-            ("account", kind, scope),
-            ("model", kind, norm_model),
-            ("transient", kind, norm_model),
+            ("account", kind, kind),
+            ("model", kind, model),
+            ("transient", kind, model),
         )
 
-    def _key_for_publish(
-        self, target: BoundCouncilTarget, *, reason_code: str
-    ) -> tuple[str, str, str]:
-        kind = target.member.runner_kind.strip().lower()
-        if reason_code in {"binary_missing", "runner_unavailable"}:
-            return ("binary", kind, self._exec_key(target))
-        if reason_code in {"auth_failed", "quota_exceeded"}:
-            return ("account", kind, self._account_scope(target))
-        if reason_code == "transient_exhausted":
-            return ("transient", kind, self._normalized_model(target.member.model))
-        return ("model", kind, self._normalized_model(target.member.model))
-
     def lookup(self, target: BoundCouncilTarget) -> _UnavailableEntry | None:
-        keys = self._keys_for_lookup(target)
         with self._lock:
-            for key in keys:
-                entry = self._entries.get(key)
-                if entry is not None:
+            for key in self._keys(target):
+                if (entry := self._entries.get(key)) is not None:
                     return entry
         return None
 
     def publish(self, target: BoundCouncilTarget, *, reason_code: str, detail: str) -> None:
-        key = self._key_for_publish(target, reason_code=reason_code)
+        kind = target.member.runner_kind.strip().lower()
+        if reason_code in {"binary_missing", "runner_unavailable"}:
+            key = ("binary", kind, (target.executable or kind).strip())
+        elif reason_code in {"auth_failed", "quota_exceeded"}:
+            key = ("account", kind, kind)
+        else:
+            scope = "transient" if reason_code == "transient_exhausted" else "model"
+            key = (scope, kind, (target.member.model or "").strip().lower())
         entry = _UnavailableEntry(reason_code=reason_code, detail=redact_text(detail))
         with self._lock:
             self._entries.setdefault(key, entry)
@@ -1439,7 +1354,11 @@ def execute_council_seats(
     untracked_files: Sequence[str] = (),
 ) -> CouncilExecutionResult:
     """Execute blind Council seats with single-owner retry, peer failover & integrity guard."""
-    from forgecruise.review import ReadOnlyReviewViolationError, merge_and_dedupe_shard_findings
+    from forgecruise.review import (
+        ReadOnlyReviewViolationError,
+        assert_readonly_worktree_unchanged,
+        merge_and_dedupe_shard_findings,
+    )
 
     immediate_stop = resolve_subprocess_stop_event(stop_event)
     if immediate_stop is not None and immediate_stop.is_set():
@@ -1524,9 +1443,17 @@ def execute_council_seats(
             _record_violation(exc)
             raise
         if detail:
-            err = ReadOnlyReviewViolationError(detail)
-            _record_violation(err)
-            raise err
+            try:
+                assert_readonly_worktree_unchanged(
+                    "clean",
+                    "mutated",
+                    label="Council reviewer",
+                    round_num=round_num,
+                    detail=detail,
+                )
+            except ReadOnlyReviewViolationError as err:
+                _record_violation(err)
+                raise
 
     def _raise_if_aborted_or_cancelled() -> None:
         existing = _get_violation()
@@ -1582,76 +1509,69 @@ def execute_council_seats(
 
     def _select_single_peer_target(failed_kind: str) -> BoundCouncilTarget | None:
         """Select at most one eligible peer target of distinct headless kind B != A."""
-        peer_kind = _peer_kind_for(failed_kind)
-        if peer_kind is None:
+        norm_failed = failed_kind.strip().lower()
+        peer_kind = _peer_kind_for(norm_failed)
+        if peer_kind is None or peer_kind == norm_failed:
             return None
 
-        def _is_candidate_eligible(cand: BoundCouncilTarget) -> bool:
-            try:
-                _validate_bound_target(
+        def _first_eligible(candidates: Sequence[BoundCouncilTarget]) -> BoundCouncilTarget | None:
+            for cand in candidates:
+                if cand.member.runner_kind.strip().lower() == norm_failed:
+                    continue
+                try:
+                    _validate_bound_target(
+                        cand,
+                        for_failover=True,
+                        allow_unlabeled_test_double=allow_unlabeled_test_double_peer,
+                    )
+                except (RunnerUnavailableError, ValueError):
+                    continue
+                if registry.lookup(cand) is not None:
+                    continue
+                ready, reason_code, detail = _preflight_peer_target_ready(
                     cand,
-                    for_failover=True,
-                    allow_unlabeled_test_double=allow_unlabeled_test_double_peer,
+                    which_fn=which_fn,
+                    probe_fn=probe_fn,
                 )
-            except (RunnerUnavailableError, ValueError):
-                return False
-            if registry.lookup(cand) is not None:
-                return False
-            ready, reason_code, detail = _preflight_peer_target_ready(
-                cand,
-                which_fn=which_fn,
-                probe_fn=probe_fn,
-            )
-            if not ready:
-                registry.publish(cand, reason_code=reason_code, detail=detail)
-                return False
-            return True
+                if not ready:
+                    registry.publish(cand, reason_code=reason_code, detail=detail)
+                    continue
+                return cand
+            return None
 
-        # Tier 1: Configured/CLI members in plan.members (declaration order).
-        # If ANY configured/CLI entry exists for kind B, NEVER fall through to primary or auto B.
+        # Tier 1: Configured/CLI members in declaration order (never fall through to primary/auto).
         configured_b = [
-            target
-            for target in bound_members
-            if target.source in {"configured", "cli"}
-            and target.member.runner_kind.strip().lower() == peer_kind
+            t
+            for t in bound_members
+            if t.source in {"configured", "cli"}
+            and t.member.runner_kind.strip().lower() == peer_kind
         ]
         if configured_b:
-            for cand in configured_b:
-                if _is_candidate_eligible(cand):
-                    return cand
-            return None
+            return _first_eligible(configured_b)
 
         # Tier 2: Effective stage primary review runner (in-plan or out-of-plan) if kind B.
-        primary_candidates = [
-            target
-            for target in bound_members
-            if target.source == "primary" and target.member.runner_kind.strip().lower() == peer_kind
+        primary_b = [
+            t
+            for t in bound_members
+            if t.source == "primary" and t.member.runner_kind.strip().lower() == peer_kind
         ]
         if (
-            not primary_candidates
+            not primary_b
             and normalized_primary_target is not None
             and normalized_primary_target.member.runner_kind.strip().lower() == peer_kind
         ):
-            primary_candidates = [normalized_primary_target]
+            primary_b = [normalized_primary_target]
+        if primary_b:
+            return _first_eligible(primary_b)
 
-        if primary_candidates:
-            for cand in primary_candidates:
-                if _is_candidate_eligible(cand):
-                    return cand
-            return None
-
-        # Existing in-plan auto_peer entry for kind B (when already discovered during planning).
+        # Existing in-plan auto_peer entry for kind B.
         in_plan_auto_b = [
-            target
-            for target in bound_members
-            if target.source == "auto_peer"
-            and target.member.runner_kind.strip().lower() == peer_kind
+            t
+            for t in bound_members
+            if t.source == "auto_peer" and t.member.runner_kind.strip().lower() == peer_kind
         ]
         if in_plan_auto_b:
-            for cand in in_plan_auto_b:
-                if _is_candidate_eligible(cand):
-                    return cand
-            return None
+            return _first_eligible(in_plan_auto_b)
 
         # Tier 3: Implicit discovery ONLY when kind B is unconfigured AND auto_detect_peer_runner.
         if not plan.auto_detect_peer_runner:
@@ -1661,21 +1581,17 @@ def execute_council_seats(
             cached_hit = peer_kind in auto_peer_cache
             cached_peer = auto_peer_cache.get(peer_kind)
         if not cached_hit:
-            built_peer = (
+            built = (
                 auto_peer_factory(peer_kind)
                 if auto_peer_factory is not None
                 else _build_default_auto_peer(peer_kind)
             )
-            normalized_peer = (
-                _normalize_bound_target(built_peer) if built_peer is not None else None
-            )
+            normalized_peer = _normalize_bound_target(built) if built is not None else None
             with auto_peer_lock:
                 auto_peer_cache.setdefault(peer_kind, normalized_peer)
                 cached_peer = auto_peer_cache[peer_kind]
 
-        if cached_peer is not None and _is_candidate_eligible(cached_peer):
-            return cached_peer
-        return None
+        return _first_eligible((cached_peer,)) if cached_peer is not None else None
 
     def _execute_bound_target(
         target: BoundCouncilTarget,
@@ -1773,7 +1689,8 @@ def execute_council_seats(
                     target_branch=target_branch or seat_spec.target_branch,
                     include_working_tree=include_working_tree,
                     untracked_files=list(untracked_files),
-                    review_mode=ReviewMode.FULL,
+                    review_mode=ReviewMode.DISCOVERY,
+                    scoped_followup=False,
                     timeout_sec=timeout_sec,
                     model=target.member.model,
                     effort=target.member.effort,
@@ -2094,7 +2011,10 @@ def execute_council_seats(
     if reassigned_count > 0:
         reassigned_suffix = f", {reassigned_count} reassigned"
         if degraded_homogeneity:
-            reassigned_suffix += ", degraded homogeneity"
+            reassigned_suffix += (
+                ", degraded homogeneity "
+                "(single-identity fallback; not independent multi-seat quorum)"
+            )
 
     if complete:
         trigger_tag = plan.trigger.value if plan.trigger else "unknown"
@@ -2341,7 +2261,9 @@ def format_engine_council_comment(
     lines.append(f"- **Seats:** {succeeded_n}/{result.plan.seats} succeeded")
     if reassigned_n > 0:
         homogeneity_note = (
-            " (degraded homogeneity)" if degraded_homogeneity else " (homogeneity unchanged)"
+            " (degraded homogeneity — single-identity fallback, not independent multi-seat quorum)"
+            if degraded_homogeneity
+            else " (homogeneity unchanged)"
         )
         lines.append(f"- **Peer Reassignments:** {reassigned_n} seat(s){homogeneity_note}")
     lines.extend(

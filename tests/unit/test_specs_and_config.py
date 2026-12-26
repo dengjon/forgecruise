@@ -28,12 +28,14 @@ from forgecruise.config import (
     ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
+    ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
     HostAuthConfig,
     HostKind,
+    LocalOverridesConfig,
     PrCreationMode,
     ProjectConfig,
     PrReportConfig,
@@ -1137,22 +1139,17 @@ def test_create_promotion_spec_auto_discovery_and_rollback(temp_repo: Path) -> N
 def test_review_policy_config_layers_and_review_request_isolation(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # Default policy values & validation bounds
+    # Default policy values & backward-compatible deprecated knob handling
     default_policy = ReviewPolicyConfig()
     assert default_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert default_policy.require_evidence_trace is False
+    assert default_policy.skeptic_verifier_mode == "auto"
     assert default_policy.enforce_monotonic_convergence is True
     assert default_policy.max_stagnant_rounds == 1
-
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=6)
 
     # ReviewRequest strictly forbids lessons and session_ref (epistemic isolation)
     assert "lessons" not in ReviewRequest.model_fields
     assert "session_ref" not in ReviewRequest.model_fields
-    assert ReviewMode.DELTA_VERIFY.value == "delta_verify"
+    assert ReviewMode.DISCOVERY.value == "discovery"
     assert ReviewMode.SKEPTIC_VERIFY.value == "skeptic_verify"
 
     # Multi-layer inheritance: workspace.yaml -> project config.yaml -> local.yaml
@@ -1160,9 +1157,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FULL,
-            require_evidence_trace=True,
-            enforce_monotonic_convergence=True,
-            max_stagnant_rounds=3,
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_model="gemini-pro",
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1181,15 +1177,15 @@ def test_review_policy_config_layers_and_review_request_isolation(
 
     ctx_no_local = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert ctx_no_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_no_local.config.review_policy.require_evidence_trace is True
-    assert ctx_no_local.config.review_policy.max_stagnant_rounds == 3
+    assert ctx_no_local.config.review_policy.skeptic_verifier_mode == "blocking_only"
+    assert ctx_no_local.config.review_policy.skeptic_verifier_model == "gemini-pro"
 
     local_overrides_path(ws_root).write_text(
         yaml.safe_dump(
             {
-                "review_policy": {"enforce_monotonic_convergence": False},
+                "review_policy": {"skeptic_verifier_mode": "off"},
                 "projects": {
-                    "demo": {"review_policy": {"max_stagnant_rounds": 4}},
+                    "demo": {"review_policy": {"skeptic_verifier_model": "gpt-5"}},
                 },
             }
         ),
@@ -1197,9 +1193,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
     )
     ctx_with_local = load_workspace_project_context(ws_root, "demo", apply_overrides=True)
     assert ctx_with_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_with_local.config.review_policy.require_evidence_trace is True
-    assert ctx_with_local.config.review_policy.enforce_monotonic_convergence is False
-    assert ctx_with_local.config.review_policy.max_stagnant_rounds == 4
+    assert ctx_with_local.config.review_policy.skeptic_verifier_mode == "off"
+    assert ctx_with_local.config.review_policy.skeptic_verifier_model == "gpt-5"
 
 
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
@@ -1270,9 +1265,11 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         with warnings.catch_warnings(record=True) as yaml_warnings:
             warnings.simplefilter("always")
             loaded_cfg = load_config(temp_repo, apply_overrides=True)
-        assert loaded_cfg.review_policy.max_stagnant_rounds == 2
         assert loaded_cfg.review_policy.skeptic_verifier_mode == "off"
-        assert any(issubclass(w.category, DeprecationWarning) for w in yaml_warnings)
+        assert any(
+            issubclass(w.category, DeprecationWarning) and "max_stagnant_rounds" in str(w.message)
+            for w in yaml_warnings
+        )
     finally:
         local_path.unlink(missing_ok=True)
 
@@ -1321,13 +1318,12 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
-    # Multi-project layered merge preserves skeptic/audit fields and tolerates deprecated keys
+    # Multi-project layered merge preserves skeptic fields and tolerates deprecated keys
     ws_root = tmp_path / "ws-skeptic"
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="blocking_only",
             skeptic_verifier_runner=RunnerKind.CODEX,
-            final_audit_max_subcalls=6,
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1338,7 +1334,11 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {"max_stagnant_rounds": 3, "max_parallel_shards": 4},
+                "review_policy": {
+                    "final_audit_max_subcalls": 6,
+                    "max_stagnant_rounds": 3,
+                    "max_parallel_shards": 4,
+                },
             }
         ),
         encoding="utf-8",
@@ -1348,8 +1348,6 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
     assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
-    assert merged_ctx.config.review_policy.final_audit_max_subcalls == 6
-    assert merged_ctx.config.review_policy.max_stagnant_rounds == 3
     assert any(issubclass(w.category, DeprecationWarning) for w in ws_warnings)
 
 
@@ -1740,13 +1738,15 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert stripped.coding_agent == "codex"
     assert stripped.cli_bin is None
 
-    # Removed duplicate OrcaConfig.{coding_model, coding_effort} raise clear ConfigError
+    # Removed duplicate OrcaConfig.{coding_model, coding_effort} rejected via extra="forbid"
+    from pydantic import ValidationError
+
     for legacy_orca in (
         {"coding_model": "gpt-5"},
         {"coding_effort": "high"},
         {"coding_model": "gpt-5", "coding_effort": "high"},
     ):
-        with pytest.raises(ConfigError, match="coding_model|coding_effort"):
+        with pytest.raises(ValidationError, match="coding_model|coding_effort"):
             OrcaConfig(**legacy_orca)  # type: ignore[arg-type]
 
     for bad_orca in (
@@ -1865,7 +1865,9 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
 def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key with actionable ConfigError
+    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key via extra="forbid"
+    from pydantic import ValidationError
+
     for bad_key, bad_val in (
         ("poc_gate_mode", "blocking_only"),
         ("poc_path_globs", ["forgecruise/**"]),
@@ -1875,7 +1877,7 @@ def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db
         ("poc_max_findings_per_round", 5),
         ("poc_test_cmd_template", "pytest -q {test_path}"),
     ):
-        with pytest.raises(ConfigError, match="host PoC"):
+        with pytest.raises(ValidationError, match=bad_key):
             ReviewPolicyConfig.model_validate({bad_key: bad_val})
 
     # 2. Single-repo config.yaml with poc_* raises ConfigError
@@ -2725,3 +2727,181 @@ def test_council_unavailable_seat_policy_config_validation_and_no_fallback_model
     null_council = ReviewPolicyConfig.model_validate({"council": None})
     assert null_council.council.unavailable_seat_policy == "peer_runner"
     assert null_council.council.members == []
+
+
+def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compat(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Validate verify_timeout_sec bounds, YAML int coercion, legacy compat, and precedence."""
+    from pydantic import ValidationError
+
+    # 1. Backward-compatible defaults (300s) and LocalOverridesConfig does not shadow defaults
+    assert ProjectConfig().verify_timeout_sec == 300
+    assert WorkspaceConfig().verify_timeout_sec == 300
+    assert "verify_timeout_sec" not in LocalOverridesConfig.model_fields
+    assert LocalOverridesConfig().verify_timeout_sec is None
+
+    # 2. Boundary values (29/30/3600/3601) and coexistence with smaller verify_total_budget_sec
+    assert ProjectConfig(verify_timeout_sec=30).verify_timeout_sec == 30
+    assert ProjectConfig(verify_timeout_sec=3600).verify_timeout_sec == 3600
+    cfg_smaller_budget = ProjectConfig(verify_timeout_sec=600, verify_total_budget_sec=240)
+    assert cfg_smaller_budget.verify_timeout_sec == 600
+    assert cfg_smaller_budget.verify_total_budget_sec == 240
+
+    for bad_val in (29, 3601, True, False, None, 600.5, "600.5", "abc", float("inf")):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_timeout_sec=bad_val)  # type: ignore[arg-type]
+
+    # 3. Integral string and integral float YAML normalization
+    assert ProjectConfig.model_validate({"verify_timeout_sec": "600"}).verify_timeout_sec == 600
+    assert ProjectConfig.model_validate({"verify_timeout_sec": " 450 "}).verify_timeout_sec == 450
+    assert ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec == 600
+    assert type(ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec) is (
+        int
+    )
+
+    # 4. Unknown-key rejection on ProjectConfig, WorkspaceConfig, and LocalOverridesConfig
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ValidationError):
+        WorkspaceConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ConfigError, match="verify_timeout_seconds"):
+        LocalOverridesConfig.model_validate({"verify_timeout_seconds": 600})
+
+    # 5. Single-repo legacy config without key -> 300, local override, env override, disabled
+    single_repo = tmp_path / "single-verify-timeout"
+    single_cfg_path = single_repo / ".forgecruise" / "config.yaml"
+    single_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "legacy-single", "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 300
+
+    # Explicit config value is NOT shadowed when local.yaml omits verify_timeout_sec
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "single", "verify_timeout_sec": "480"}),
+        encoding="utf-8",
+    )
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"owner_filter": "dennis"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 480
+
+    # Local override wins over config.yaml; env wins over local.yaml; apply_overrides=False skips
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600.0}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 600
+    assert load_config(single_repo, env={ENV_VERIFY_TIMEOUT_SEC: "900"}).verify_timeout_sec == 900
+    assert (
+        load_config(
+            single_repo,
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "900"},
+        ).verify_timeout_sec
+        == 480
+    )
+
+    # Null in local.yaml fails closed
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": None}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_timeout_sec"):
+        load_config(single_repo, env={})
+
+    # 6. Multi-project precedence:
+    #    workspace defaults -> project -> global local -> case-insensitive project local -> env
+    ws_root = tmp_path / "ws-verify-timeout"
+    ws_cfg_path = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    # Legacy workspace + project omitting verify_timeout_sec -> default 300
+    ws_cfg_path.write_text(yaml.safe_dump({"projects_dir": "projects"}), encoding="utf-8")
+    proj_dir = ws_root / "projects" / "web"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "web", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 300
+
+    # Layer 1: workspace defaults block
+    ws_cfg_path.write_text(
+        yaml.safe_dump({"projects_dir": "projects", "defaults": {"verify_timeout_sec": 420}}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 420
+
+    # Layer 2: project config overrides workspace defaults
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_timeout_sec": 540,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Unrelated local.yaml does not shadow project value
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"owner_filter": "alice"}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 540
+
+    # Layer 3a: global local override
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 600
+
+    # Layer 3b: case-insensitive project local override beats global local
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_timeout_sec": 600,
+                "projects": {
+                    "WEB": {
+                        "verify_timeout_sec": "720",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 720
+
+    # Layer 4: FORGECRUISE_VERIFY_TIMEOUT_SEC beats project local
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 1200
+    )
+
+    # Overrides disabled returns project-level value (540)
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 540
+    )
+
+    # Invalid / out-of-range env values raise ConfigError naming ENV_VERIFY_TIMEOUT_SEC
+    for bad_env_val in ("29", "3601", "not-an-int", "600.5", "true"):
+        with pytest.raises(ConfigError, match=ENV_VERIFY_TIMEOUT_SEC):
+            load_workspace_project_context(
+                ws_root,
+                "web",
+                env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
+            )

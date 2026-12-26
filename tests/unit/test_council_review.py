@@ -45,14 +45,12 @@ from forgecruise.engine.convergence import ConvergenceConfig
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
-    CodeAnchor,
     CodingRequest,
     CodingResult,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
     HandoffStage,
-    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     PullRequestInfo,
@@ -675,29 +673,6 @@ def test_two_pass_run_full_stage_after_dispatch_autofix_still_runs_full_council(
 
     def _dispatch_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         dispatch_seen.append(req)
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            return ReviewResult(
-                summary="ledger resolved",
-                findings=[],
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=item.id,
-                        status="resolved",
-                        rationale="Fixed in dispatch round 1.",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="app/change_r1.py",
-                                start_line=1,
-                                end_line=1,
-                                quote="ROUND = 1",
-                            )
-                        ],
-                    )
-                    for item in req.prior_findings
-                ],
-                duration_ms=10,
-            )
         if req.round_num == 0:
             return ReviewResult(
                 summary="disp round 0 found issue",
@@ -717,7 +692,12 @@ def test_two_pass_run_full_stage_after_dispatch_autofix_still_runs_full_council(
                 ],
                 duration_ms=10,
             )
-        return ReviewResult(summary="disp clean", findings=[], duration_ms=10)
+        return ReviewResult(
+            summary="disp clean",
+            findings=[],
+            resolved_finding_ids=[item.id for item in req.prior_findings],
+            duration_ms=10,
+        )
 
     def _converge_findings(req: ReviewRequest) -> list[ReviewFinding]:
         converge_seen.append(req)
@@ -748,15 +728,16 @@ def test_two_pass_run_full_stage_after_dispatch_autofix_still_runs_full_council(
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Dispatch ran round 0 FULL + round 1 LEDGER_AUDIT/DELTA_ATTACK;
-    # converge starts at round_num=1 with prev_head_sha=None and still runs FULL Council.
-    assert [req.review_mode for req in dispatch_seen] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    # Dispatch ran round 0 baseline DISCOVERY + round 1 scoped follow-up DISCOVERY;
+    # converge starts at round_num=1 with prev_head_sha=None and still runs full Council.
+    assert [(req.review_mode, req.scoped_followup) for req in dispatch_seen] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
     assert len(converge_seen) == 3
-    assert all(req.round_num == 1 and req.review_mode == ReviewMode.FULL for req in converge_seen)
+    assert all(
+        req.round_num == 1 and req.review_mode == ReviewMode.DISCOVERY for req in converge_seen
+    )
     council_evs = [
         ev for ev in _run_events(store, run.id) if ev.event_type == "review.council_completed"
     ]
@@ -798,7 +779,7 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     assert resolve_spec_council_trigger(cfg, promo_non_prot) == CouncilTriggerReason.PROMOTION
     run1 = engine.execute_promotion(promo_non_prot)
     assert run1.phase == RunPhase.MERGED
-    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
+    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.DISCOVERY]) == 3
     assert (
         len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 0
     )
@@ -825,7 +806,7 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     run2 = engine.execute_promotion(promo_prot)
     assert run2.phase == RunPhase.NEEDS_HUMAN
     assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
+    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.DISCOVERY]) == 3
     assert (
         len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 0
     )
@@ -833,7 +814,7 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     assert len(evs2) == 1
     assert evs2[0].payload["trigger"] == CouncilTriggerReason.PROTECTED_PROMOTION.value
 
-    # 2b. Companion: Promotion with council.mode="off" or "advisory" still runs FINAL_BLOCKER_AUDIT
+    # 2b. Companion: Promotion with council.mode="off" or "advisory" runs DISCOVERY (0 FINAL_AUDIT)
     for idx, non_block_mode in enumerate(("off", "advisory"), start=1):
         bname_nb = f"feat/wave_nb_{idx}"
         _git(repo, "checkout", "-b", bname_nb, "main")
@@ -866,8 +847,9 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
         assert r_nb.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert (
             len([c for c in rec_nb.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT])
-            == 1
+            == 0
         )
+        assert len([c for c in rec_nb.review_calls if c.review_mode == ReviewMode.DISCOVERY]) >= 1
 
     # 3. integration_review=False skips BOTH blocking & advisory Council
     for idx, mode in enumerate(("blocking", "advisory"), start=3):
@@ -1135,7 +1117,7 @@ def test_valid_resume_skips_council_and_ci_failure_recovery_runs_full_council(
     assert recovered.phase == RunPhase.NEEDS_HUMAN
     assert recovered.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert len(rec.review_calls) == 3
-    assert all(req.review_mode == ReviewMode.FULL for req in rec.review_calls)
+    assert all(req.review_mode == ReviewMode.DISCOVERY for req in rec.review_calls)
 
 
 def test_drift_autofix_uses_delta_verify_and_external_merge_skips_advisory(tmp_path: Path) -> None:
@@ -1198,7 +1180,7 @@ def test_drift_autofix_uses_delta_verify_and_external_merge_skips_advisory(tmp_p
     # Drift re-entry on protected branch with Blocking Council runs 3 full Council seats
     # and zero ordinary DELTA_ATTACK / LEDGER_AUDIT calls.
     assert len(rec.review_calls) == 3
-    assert all(call.review_mode == ReviewMode.FULL for call in rec.review_calls)
+    assert all(call.review_mode == ReviewMode.DISCOVERY for call in rec.review_calls)
     assert not any(
         call.review_mode in {ReviewMode.DELTA_ATTACK, ReviewMode.LEDGER_AUDIT}
         for call in rec.review_calls
@@ -1259,30 +1241,12 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
 
     def _primary_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         primary_calls.append(req)
-        if req.review_mode == ReviewMode.LEDGER_AUDIT:
-            return ReviewResult(
-                summary="ledger resolved",
-                findings=[],
-                ledger_resolutions=[
-                    LedgerResolutionVerdict(
-                        finding_id=item.id,
-                        status="resolved",
-                        rationale="Fixed in round 1.",
-                        anchors=[
-                            CodeAnchor(
-                                side="head",
-                                file_path="app/change_r1.py",
-                                start_line=1,
-                                end_line=1,
-                                quote="ROUND = 1",
-                            )
-                        ],
-                    )
-                    for item in req.prior_findings
-                ],
-                duration_ms=10,
-            )
-        return ReviewResult(summary="delta clean", findings=[], duration_ms=10)
+        return ReviewResult(
+            summary="delta clean",
+            findings=[],
+            resolved_finding_ids=[item.id for item in req.prior_findings],
+            duration_ms=10,
+        )
 
     def _seat_a_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         seat_calls.append(("seat_a", req))
@@ -1372,13 +1336,12 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # FEAT-060: Under active Blocking Council + FROZEN_DELTA, Round 0 runs full baseline
-    # Council (2 seats) and Round 1 runs authorized split LEDGER_AUDIT + DELTA_ATTACK!
+    # FEAT-060 + REFACTOR-010: Under active Blocking Council + FROZEN_DELTA, Round 0 runs full
+    # baseline Council (2 seats) and Round 1 runs unified scoped follow-up DISCOVERY!
     assert len(seat_calls) == 2
-    assert all(req.review_mode == ReviewMode.FULL for _name, req in seat_calls)
-    assert [req.review_mode for req in primary_calls] == [
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert all(req.review_mode == ReviewMode.DISCOVERY for _name, req in seat_calls)
+    assert [(req.review_mode, req.scoped_followup) for req in primary_calls] == [
+        (ReviewMode.DISCOVERY, True),
     ]
     council_evs = [
         ev for ev in _run_events(st_unified, run.id) if ev.event_type == "review.council_completed"
@@ -1445,10 +1408,9 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
     spec_off = _ready_spec(ss_off, spec_id="FEAT-132", slug="council-off", target_branch="main")
     run_off = eng_off.execute_spec(spec_off)
     assert run_off.phase == RunPhase.NEEDS_HUMAN
-    assert [req.review_mode for req in primary_calls] == [
-        ReviewMode.FULL,
-        ReviewMode.LEDGER_AUDIT,
-        ReviewMode.DELTA_ATTACK,
+    assert [(req.review_mode, req.scoped_followup) for req in primary_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
     ]
     assert all(req.model == "primary-model" for req in primary_calls)
     assert all(req.effort == ReasoningEffort.LOW for req in primary_calls)
@@ -3348,9 +3310,9 @@ def test_unified_promotion_multi_round_council_autofix_both_targets(tmp_path: Pa
         assert run.phase == expected_phase
         assert run.needs_human_gate == expected_gate
 
-        # 2 rounds x 2 seats = 4 FULL Council calls; 0 ordinary delta or FINAL_BLOCKER_AUDIT calls
+        # 2 rounds x 2 seats = 4 DISCOVERY Council calls; 0 legacy delta/final-audit calls
         assert len(rec.review_calls) == 4
-        assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+        assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec.review_calls)
         assert not any(
             c.review_mode
             in {
@@ -3472,7 +3434,7 @@ def test_unified_protected_branch_three_round_delta_lifecycle(tmp_path: Path) ->
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert len(primary_calls) == 0
     assert len(seat_calls) == 6
-    assert all(req.review_mode == ReviewMode.FULL for req in seat_calls)
+    assert all(req.review_mode == ReviewMode.DISCOVERY for req in seat_calls)
 
     council_evs = [
         ev for ev in _run_events(store, run.id) if ev.event_type == "review.council_completed"
@@ -3779,14 +3741,14 @@ def test_unified_council_convergence_guards_and_ping_pong_oscillation(tmp_path: 
     assert "identical blocking finding set" in (r_ident.status_reason or "")
     assert len(rec_ident.review_calls) == 4  # 2 rounds x 2 seats
 
-    # 2. Non-decreasing [A] -> [B] trips at max_stagnant_rounds=1 (prior_ledger_closed=False!)
+    # 2. Non-decreasing [A] -> [B] -> [] continues within max_autofix_rounds (no false pause!)
     r_stag1, rec_stag1, _ = _run_script(
         {0: ["A"], 1: ["B"], 2: []}, spec_id="FEAT-521", max_stagnant_rounds=1
     )
-    assert r_stag1.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
-    assert len(rec_stag1.review_calls) == 4
+    assert r_stag1.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec_stag1.review_calls) == 6
 
-    # 3. Non-decreasing [A] -> [B] -> [] advances and passes when max_stagnant_rounds=2
+    # 3. Non-decreasing [A] -> [B] -> [] advances and passes cleanly within budget
     r_stag2, rec_stag2, _ = _run_script(
         {0: ["A"], 1: ["B"], 2: []}, spec_id="FEAT-522", max_stagnant_rounds=2
     )
@@ -3816,7 +3778,7 @@ def test_unified_council_convergence_guards_and_ping_pong_oscillation(tmp_path: 
     )
     assert r_exh.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert len(rec_exh.review_calls) == 4
-    assert all(c.review_mode == ReviewMode.FULL for c in rec_exh.review_calls)
+    assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec_exh.review_calls)
 
 
 def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
@@ -4263,9 +4225,9 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         assert out.reentry_state is None
         assert out.prev_head_sha == new_head
         assert out.prior_closed is False
-        # Exactly 1 Blocking Council pass (2 seats, all FULL, 0 delta / 0 FINAL_BLOCKER_AUDIT)
+        # Exactly 1 Blocking Council pass (2 seats, all DISCOVERY, 0 delta / 0 FINAL_BLOCKER_AUDIT)
         assert len(rec.review_calls) == 2
-        assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+        assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec.review_calls)
         assert len(posted_comments) == 1
         if ledger:
             r0_persisted = st.list_findings(run.id, round_num=0)
@@ -4413,9 +4375,9 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         conflict_reentry_full_and_delta=True,
     )
     assert loop_out.passed
-    # Round 0 conflict re-entry (2 seats) -> AutoFix -> Round 1 Council (2 seats) = 4 FULL calls
+    # Round 0 conflict re-entry (2 seats) -> AutoFix -> Round 1 Council (2 seats) = 4 DISCOVERY
     assert len(rec_loop.review_calls) == 4
-    assert all(c.review_mode == ReviewMode.FULL for c in rec_loop.review_calls)
+    assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec_loop.review_calls)
 
 
 def test_authenticated_resume_validation_audit_states_and_newest_source_run(
@@ -4452,7 +4414,7 @@ def test_authenticated_resume_validation_audit_states_and_newest_source_run(
     r_unver = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
     assert r_unver.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert len(rec.review_calls) == 2
-    assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+    assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec.review_calls)
 
     # 2. Pre-upgrade / non-matching fingerprint on newest source run -> refuses skip!
     stale_fp_run = store.create_run(
@@ -4518,27 +4480,20 @@ def test_authenticated_resume_validation_audit_states_and_newest_source_run(
             )
         )
         store.record_verification(newer_bad.id, expected_fp)
-        if bad_status == FinalAuditStatus.RUNNING:
-            store.claim_final_audit(
-                newer_bad.id, head_sha=head_sha, base_sha=base_sha, policy_digest="p0"
+        with store._write_tx():
+            store._conn.execute(
+                "INSERT OR REPLACE INTO run_review_audit_state "
+                "(run_id, final_audit_status, final_audit_head_sha, final_audit_base_sha, "
+                "final_audit_policy_digest, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    newer_bad.id,
+                    bad_status.value,
+                    head_sha,
+                    base_sha,
+                    "p0",
+                    "2026-12-25T00:00:00Z",
+                ),
             )
-        elif bad_status == FinalAuditStatus.INCOMPLETE:
-            claim = store.claim_final_audit(
-                newer_bad.id, head_sha=head_sha, base_sha=base_sha, policy_digest="p0"
-            )
-            store.complete_final_audit(
-                newer_bad.id,
-                status=FinalAuditStatus.INCOMPLETE,
-                expected_revision=claim.revision,
-            )
-        else:
-            # Persist explicit PENDING status in SQLite
-            with store._write_tx():
-                store._conn.execute(
-                    "INSERT OR REPLACE INTO run_review_audit_state "
-                    "(run_id, final_audit_status, updated_at) VALUES (?, ?, ?)",
-                    (newer_bad.id, FinalAuditStatus.PENDING.value, "2026-12-25T00:00:00Z"),
-                )
 
         rec.review_calls.clear()
         r_bad = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
@@ -4560,12 +4515,20 @@ def test_authenticated_resume_validation_audit_states_and_newest_source_run(
             head_sha=head_sha,
         )
     )
-    c_no = store.claim_final_audit(
-        stale_no_ev.id, head_sha="0" * 40, base_sha="1" * 40, policy_digest="old"
-    )
-    store.complete_final_audit(
-        stale_no_ev.id, status=FinalAuditStatus.COMPLETED, expected_revision=c_no.revision
-    )
+    with store._write_tx():
+        store._conn.execute(
+            "INSERT OR REPLACE INTO run_review_audit_state "
+            "(run_id, final_audit_status, final_audit_head_sha, final_audit_base_sha, "
+            "final_audit_policy_digest, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                stale_no_ev.id,
+                FinalAuditStatus.COMPLETED.value,
+                "0" * 40,
+                "1" * 40,
+                "old",
+                "2026-12-25T00:00:00Z",
+            ),
+        )
     rec.review_calls.clear()
     r_stale_no = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
     assert len(rec.review_calls) == 2
@@ -4586,12 +4549,20 @@ def test_authenticated_resume_validation_audit_states_and_newest_source_run(
             head_sha=head_sha,
         )
     )
-    c_yes = store.claim_final_audit(
-        stale_with_ev.id, head_sha="0" * 40, base_sha="1" * 40, policy_digest="old"
-    )
-    store.complete_final_audit(
-        stale_with_ev.id, status=FinalAuditStatus.COMPLETED, expected_revision=c_yes.revision
-    )
+    with store._write_tx():
+        store._conn.execute(
+            "INSERT OR REPLACE INTO run_review_audit_state "
+            "(run_id, final_audit_status, final_audit_head_sha, final_audit_base_sha, "
+            "final_audit_policy_digest, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                stale_with_ev.id,
+                FinalAuditStatus.COMPLETED.value,
+                "0" * 40,
+                "1" * 40,
+                "old",
+                "2026-12-25T00:00:00Z",
+            ),
+        )
     store.record_verification(stale_with_ev.id, expected_fp)
     rec.review_calls.clear()
     r_stale_yes = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
@@ -4668,7 +4639,7 @@ def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
             stop_event: threading.Event | None = None,
         ) -> ReviewResult:
             res = super().run_review(request, stop_event=stop_event)
-            if request.stage == "dispatch" and request.review_mode == ReviewMode.FULL:
+            if request.stage == "dispatch" and request.review_mode == ReviewMode.DISCOVERY:
                 return res.model_copy(
                     update={
                         "tier1_coverage_ratio": 0.5,
@@ -4689,7 +4660,6 @@ def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="off",
-            final_audit_on_truncation=True,
             council=CouncilPolicyConfig(mode="blocking", seats=2),
         ),
     )
@@ -4701,14 +4671,8 @@ def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Dispatch ran FINAL_BLOCKER_AUDIT on truncation (non-Council), but Converge Blocking Council
-    # NEVER dispatched FINAL_BLOCKER_AUDIT!
-    converge_calls = [c for c in rec.review_calls if c.stage == "converge" or "seat-" in c.run_id]
-    assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in converge_calls)
-    assert any(
-        c.stage == "dispatch" and c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
-        for c in rec.review_calls
-    )
+    # Neither dispatch nor converge Blocking Council dispatches retired FINAL_BLOCKER_AUDIT
+    assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in rec.review_calls)
     assert store.get_review_audit_state(run.id).had_tier1_truncation is True
 
     # Stage-isolated delta persistence: dispatch and converge sharing round_num=0 and round_num=1

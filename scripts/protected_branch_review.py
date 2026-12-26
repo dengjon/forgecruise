@@ -88,6 +88,7 @@ from forgecruise.pr_report import PrBodyValidationResult, validate_pr_body  # no
 from forgecruise.projections import redact_text  # noqa: E402
 from forgecruise.review import (  # noqa: E402
     ReadOnlyReviewViolationError,
+    assert_readonly_worktree_unchanged,
     enforce_evidence_requirement,
     merge_and_dedupe_shard_findings,
 )
@@ -1226,7 +1227,9 @@ def render_report(data: CouncilReportData) -> str:
     )
     if reassigned_n > 0:
         homogeneity_note = (
-            " (degraded homogeneity)" if degraded_homogeneity else " (homogeneity unchanged)"
+            " (degraded homogeneity — single-identity fallback, not independent multi-seat quorum)"
+            if degraded_homogeneity
+            else " (homogeneity unchanged)"
         )
         lines.append(f"- **Peer Reassignments:** {reassigned_n} seat(s){homogeneity_note}")
     lines.extend(
@@ -1728,30 +1731,43 @@ def run_protected_branch_review(
             run_fn=run_fn,
         ).stdout
 
-        def _check_worktree_integrity() -> str | None:
+        def _check_worktree_integrity(*, check_git: bool = True) -> str | None:
             status_now = run_git(
                 ["status", "--porcelain"],
                 cwd=worktree_path,
                 git_bin=git_bin,
                 run_fn=run_fn,
+                check=check_git,
             ).stdout
             head_now = run_git(
                 ["rev-parse", "HEAD"],
                 cwd=worktree_path,
                 git_bin=git_bin,
                 run_fn=run_fn,
+                check=check_git,
             ).stdout.strip()
             ro_reasons: list[str] = []
             if status_now != status_before:
                 ro_reasons.append(
                     f"Worktree mutated during review: {status_now.strip() or '(status changed)'}"
                 )
-            if head_now != pr.head_ref_oid:
+            if head_now and head_now != pr.head_ref_oid:
                 ro_reasons.append(
                     f"Worktree HEAD switched during review: expected `{pr.head_ref_oid}`, "
                     f"got `{head_now}`"
                 )
-            return "; ".join(ro_reasons) if ro_reasons else None
+            before_key = f"{pr.head_ref_oid}\n{status_before}"
+            after_key = f"{head_now or pr.head_ref_oid}\n{status_now}"
+            try:
+                assert_readonly_worktree_unchanged(
+                    before_key,
+                    after_key,
+                    label="Protected branch Council review",
+                    detail="; ".join(ro_reasons) if ro_reasons else None,
+                )
+            except ReadOnlyReviewViolationError as err:
+                return str(err)
+            return None
 
         try:
             seat_results = execute_council_seats(
@@ -1784,33 +1800,7 @@ def run_protected_branch_review(
         post_exc_violation: str | None = None
         if worktree_created and status_before is not None and not integrity_checked_post:
             try:
-                status_after_exc = run_git(
-                    ["status", "--porcelain"],
-                    cwd=worktree_path,
-                    git_bin=git_bin,
-                    run_fn=run_fn,
-                    check=False,
-                ).stdout
-                head_after_exc = run_git(
-                    ["rev-parse", "HEAD"],
-                    cwd=worktree_path,
-                    git_bin=git_bin,
-                    run_fn=run_fn,
-                    check=False,
-                ).stdout.strip()
-                reasons_exc: list[str] = []
-                if status_after_exc != status_before:
-                    reasons_exc.append(
-                        "Worktree mutated during review: "
-                        f"{status_after_exc.strip() or '(status changed)'}"
-                    )
-                if head_after_exc and head_after_exc != pr.head_ref_oid:
-                    reasons_exc.append(
-                        f"Worktree HEAD switched during review: expected `{pr.head_ref_oid}`, "
-                        f"got `{head_after_exc}`"
-                    )
-                if reasons_exc:
-                    post_exc_violation = "; ".join(reasons_exc)
+                post_exc_violation = _check_worktree_integrity(check_git=False)
             except Exception:
                 post_exc_violation = None
         if worktree_created or worktree_path.exists():

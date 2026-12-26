@@ -284,12 +284,16 @@ class FindingSeverity(StrEnum):
 class ReviewMode(StrEnum):
     """Execution mode for an independent review round."""
 
+    DISCOVERY = "discovery"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    # Legacy aliases retained only for backward compatibility with
+    # external runners/tests; ForgeCruise's unified review loop dispatches `DISCOVERY`
+    # and optional `SKEPTIC_VERIFY` only.
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
     LEDGER_AUDIT = "ledger_audit"
     DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
-    SKEPTIC_VERIFY = "skeptic_verify"
     FINAL_BLOCKER_AUDIT = "final_blocker_audit"
 
 
@@ -382,6 +386,30 @@ class StepStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+class StepOutcomeCode(StrEnum):
+    """Canonical machine-readable step outcome codes layered on top of `StepKind`."""
+
+    PASSED = "passed"
+    CODING_TIMEOUT = "coding_timeout"
+    CODING_INTERRUPTED = "coding_interrupted"
+    RUNNER_ERROR = "runner_error"
+    BOUNDARY_VIOLATION = "boundary_violation"
+    PR_SYNC_ERROR = "pr_sync_error"
+    PR_MERGE_CONFLICT = "pr_merge_conflict"
+    REVIEW_BLOCKED = "review_blocked"
+    REVIEW_INCOMPLETE = "review_incomplete"
+    REVIEW_TIMEOUT = "review_timeout"
+    REVIEW_RUNNER_ERROR = "review_runner_error"
+    REVIEW_INTERRUPTED = "review_interrupted"
+    VERIFY_FAILED = "verify_failed"
+    VERIFY_TRANSIENT_INFRA = "verify_transient_infra"
+    MERGE_CANCELLED = "merge_cancelled"
+    MERGE_ERROR = "merge_error"
+    INTERRUPTED_RECOVERY = "interrupted_recovery"
+    CONFLICT_RESOLVE_ABORTED = "conflict_resolve_aborted"
+    CONFLICT_RESOLVE_FAILED = "conflict_resolve_failed"
+
+
 class PullRequestState(StrEnum):
     """Normalized Pull Request state across Local and GitHub hosts."""
 
@@ -436,6 +464,7 @@ class SpecFrontmatter(BaseModel):
     allowed_paths: list[str] = Field(default_factory=list)
     authorized_protected_paths: list[str] = Field(default_factory=list)
     verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
     owner: str | None = Field(default=None)
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
@@ -542,7 +571,7 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner", "coding_model", "review_model")
+    @field_validator("verify_cmd", "fast_verify_cmd", "owner", "coding_model", "review_model")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -615,6 +644,7 @@ class SpecContract(SpecFrontmatter):
             allowed_paths=list(self.allowed_paths),
             authorized_protected_paths=list(self.authorized_protected_paths),
             verify_cmd=self.verify_cmd,
+            fast_verify_cmd=self.fast_verify_cmd,
             owner=self.owner,
             reviewers=list(self.reviewers),
             dispatch_mode=self.dispatch_mode,
@@ -635,7 +665,13 @@ def compute_spec_sha(spec: SpecContract) -> str:
             mode="json",
             exclude={
                 key
-                for key in ("coding_model", "coding_effort", "review_model", "review_effort")
+                for key in (
+                    "fast_verify_cmd",
+                    "coding_model",
+                    "coding_effort",
+                    "review_model",
+                    "review_effort",
+                )
                 if getattr(spec, key) is None
             },
         ),
@@ -958,6 +994,7 @@ class TimelineStep(BaseModel):
 
     id: str
     run_id: str
+    seq: int = Field(default_factory=lambda: 0, ge=0)
     round_num: int = Field(default=0, ge=0)
     kind: StepKind
     status: StepStatus
@@ -968,6 +1005,11 @@ class TimelineStep(BaseModel):
     lessons_injected: list[str] = Field(default_factory=list)
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+    outcome_code: str | None = None
+    continuation_index: int | None = Field(default=None, ge=0)
+    local_exit_code: int | None = None
+    remote_checks_status: CheckStatus | None = None
+    duration_measured: bool = Field(default_factory=lambda: True)
 
 
 class RunRecord(BaseModel):
@@ -1100,6 +1142,7 @@ class CodingRequest(BaseModel):
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
     verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
     verify_log_path: Path | None = Field(default=None)
     session_ref: str | None = None
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
@@ -1233,7 +1276,8 @@ class ReviewRequest(BaseModel):
     include_working_tree: bool = Field(default=False)
     untracked_files: list[str] = Field(default_factory=list)
     target_branch: str | None = Field(default=None)
-    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    review_mode: ReviewMode = Field(default=ReviewMode.DISCOVERY)
+    scoped_followup: bool = Field(default=False)
     stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
     delta_diff_text: str = Field(default="")
@@ -1254,6 +1298,7 @@ class ReviewResult(BaseModel):
 
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
+    resolved_finding_ids: list[str] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
     ledger_resolutions: list[LedgerResolutionVerdict] = Field(default_factory=list)
     completion_status: ReviewCompletionStatus = Field(default=ReviewCompletionStatus.COMPLETE)
@@ -1269,6 +1314,19 @@ class ReviewResult(BaseModel):
     omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
     skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _propagate_parsed_resolved_finding_ids(cls, data: Any) -> Any:
+        """Preserve `resolved_finding_ids` parsed by `findings_from_structured` into the result."""
+        if isinstance(data, dict) and "resolved_finding_ids" not in data:
+            raw_findings = data.get("findings")
+            parsed_ids = getattr(raw_findings, "resolved_finding_ids", None)
+            if parsed_ids is not None:
+                copied = dict(data)
+                copied["resolved_finding_ids"] = list(parsed_ids)
+                return copied
+        return data
 
     @property
     def passed(self) -> bool:
@@ -1320,6 +1378,25 @@ class TelemetryReport(BaseModel):
     verify_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
 
 
+class ClusterEvidence(BaseModel):
+    """Bounded read-only evidence item linked to a `FailureCluster`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str | None = None
+    spec_id: str
+    run_id: str
+    step_id: str | None = None
+    step_kind: StepKind | None = None
+    outcome_code: str | None = None
+    round_num: int | None = None
+    summary: str = Field(default_factory=lambda: "")
+    excerpt: str = Field(default_factory=lambda: "")
+    duration_ms: int | None = Field(default=None, ge=0)
+    duration_measured: bool = Field(default_factory=lambda: False)
+    occurred_at: str | None = None
+
+
 class FailureCluster(BaseModel):
     """Cluster of recurring failures or bottlenecks identified by Harness diagnostics."""
 
@@ -1332,6 +1409,13 @@ class FailureCluster(BaseModel):
     affected_specs: list[str] = Field(default_factory=list)
     sample_title: str = ""
     sample_reason: str
+    occurrence_count: int = Field(default_factory=lambda: 0, ge=0)
+    affected_attempts: int = Field(default_factory=lambda: 0, ge=0)
+    affected_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    merged_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    measured_ms: int = Field(default_factory=lambda: 0, ge=0)
+    measured_count: int = Field(default_factory=lambda: 0, ge=0)
+    latest_evidence: list[ClusterEvidence] = Field(default_factory=list)
 
 
 class Suggestion(BaseModel):

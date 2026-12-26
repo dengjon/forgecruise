@@ -21,6 +21,7 @@ from forgecruise.models import (
     SpecContract,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
     utc_now_iso,
@@ -60,11 +61,10 @@ class RunReconciler:
         recovered: list[RunRecord] = []
 
         for run in interrupted:
-            for step in self.runtime.store.list_steps(run.id):
-                if step.status == StepStatus.RUNNING:
-                    self.runtime.finish_step(
-                        step, StepStatus.FAILED, f"{step.summary} (worker interrupted)"
-                    )
+            self.runtime.reconcile_running_steps(
+                run.id,
+                summary_suffix=" (worker interrupted)",
+            )
             existing_spec: SpecContract | None = None
             with contextlib.suppress(Exception):
                 existing_spec = self.runtime.spec_store.get_spec(run.spec_id)
@@ -176,6 +176,9 @@ class RunReconciler:
             StepKind.RECOVERY,
             StepStatus.PASSED,
             "Reconciled interrupted run: PR was already merged.",
+            outcome_code=StepOutcomeCode.PASSED.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         self.runtime.finalize_archived_spec(run.spec_id, spec=existing_spec, run=updated)
         self.runtime.store.append_event(
@@ -212,6 +215,9 @@ class RunReconciler:
             StepKind.RECOVERY,
             StepStatus.PASSED,
             "Reset interrupted pre-PR run back to ready queue.",
+            outcome_code=StepOutcomeCode.PASSED.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         if existing_spec is not None and existing_spec.status in {
             SpecStatus.ACTIVE,
@@ -313,7 +319,14 @@ class RunReconciler:
                         )
 
         self.runtime.record_step(
-            run.id, run.autofix_round, StepKind.RECOVERY, StepStatus.PASSED, reason
+            run.id,
+            run.autofix_round,
+            StepKind.RECOVERY,
+            StepStatus.PASSED,
+            reason,
+            outcome_code=StepOutcomeCode.PASSED.value,
+            duration_ms=0,
+            duration_measured=False,
         )
         self.runtime.store.append_event(
             "run.recovered",

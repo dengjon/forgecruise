@@ -6,7 +6,7 @@ import re
 import shlex
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from forgecruise.engine._helpers import classify_runner_identity_relation
 from forgecruise.harness.telemetry import (
@@ -15,6 +15,8 @@ from forgecruise.harness.telemetry import (
     filter_findings_for_runs,
 )
 from forgecruise.models import (
+    CheckStatus,
+    ClusterEvidence,
     EffectiveRunnerIdentity,
     FailureCluster,
     FindingDisposition,
@@ -23,18 +25,23 @@ from forgecruise.models import (
     LessonStatus,
     NeedsHumanGate,
     ReviewFinding,
+    RunPhase,
     RunRecord,
     RuntimeEvent,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     Suggestion,
     SuggestionSeverity,
     TelemetryReport,
     TimelineStep,
 )
-from forgecruise.projections import _sanitize_cli_project_flag, redact_text
+from forgecruise.projections import _sanitize_cli_project_flag, parse_iso_utc, redact_text
 
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+
+MAX_CLUSTER_EVIDENCE = 5
+MAX_EVIDENCE_EXCERPT_CHARS = 400
 
 _STEP_KIND_CLUSTER_MAP: dict[StepKind, tuple[str, str]] = {
     StepKind.VERIFY: ("gate:circuit_breaker:verify", "verification"),
@@ -46,6 +53,91 @@ _STEP_KIND_CLUSTER_MAP: dict[StepKind, tuple[str, str]] = {
     StepKind.PR_SYNC: ("gate:circuit_breaker:pr_sync", "pr_sync"),
     StepKind.RECOVERY: ("gate:circuit_breaker:recovery", "recovery"),
 }
+
+_STEP_KIND_CATEGORY_MAP: dict[StepKind, str] = {
+    kind: cat for kind, (_gate_key, cat) in _STEP_KIND_CLUSTER_MAP.items()
+}
+
+_SKIP_STEP_INSPECTION_CODES: frozenset[str] = frozenset(
+    {
+        StepOutcomeCode.BOUNDARY_VIOLATION.value,
+        StepOutcomeCode.REVIEW_BLOCKED.value,
+    }
+)
+
+
+def _bound_redacted_excerpt(raw: str, max_chars: int = MAX_EVIDENCE_EXCERPT_CHARS) -> str:
+    """Redact secrets before bounding an evidence excerpt to `max_chars` characters."""
+    if not raw or max_chars <= 0:
+        return ""
+    cleaned = redact_text(raw).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return f"{cleaned[: max_chars - 3].rstrip()}..."
+
+
+def _format_step_summary(step: TimelineStep) -> str:
+    """Build a concise step failure summary carrying dual local+remote facets when both fail."""
+    base = " ".join(step.summary.split()) or f"{step.kind.value} failed"
+    if step.kind == StepKind.VERIFY:
+        has_local_fail = step.local_exit_code is not None and step.local_exit_code != 0
+        has_remote_fail = step.remote_checks_status == CheckStatus.FAILED
+        if has_local_fail and has_remote_fail:
+            return f"{base} (local_exit_code={step.local_exit_code}, remote_checks=failed)"
+    return base
+
+
+def _evidence_sort_key(
+    *,
+    occurred_at: str | None,
+    project_id: str | None,
+    run_id: str,
+    seq: int,
+    item_id: str,
+) -> tuple[int, float, str, str, int, str]:
+    """Deterministic newest-first sort key: timestamp, then `(run_uid, seq, item_id)`."""
+    dt = parse_iso_utc(occurred_at)
+    has_ts = 1 if dt is not None else 0
+    ts_val = dt.timestamp() if dt is not None else 0.0
+    return (has_ts, ts_val, (project_id or "").strip(), run_id, seq, item_id)
+
+
+def _merged_evidence_sort_key(
+    ev: ClusterEvidence,
+) -> tuple[int, float, str, str, int, str, str]:
+    """Deterministic newest-first sort key for merging `ClusterEvidence` across projects."""
+    dt = parse_iso_utc(ev.occurred_at)
+    has_ts = 1 if dt is not None else 0
+    ts_val = dt.timestamp() if dt is not None else 0.0
+    return (
+        has_ts,
+        ts_val,
+        (ev.project_id or "").strip(),
+        ev.run_id,
+        ev.round_num if ev.round_num is not None else -1,
+        ev.step_id or "",
+        ev.summary,
+    )
+
+
+@dataclass
+class _ClusterBucket:
+    cluster_key: str
+    category: str
+    occurrence_count: int = 0
+    attempts: set[tuple[str, str]] = field(default_factory=set)
+    deliveries: set[tuple[str, str]] = field(default_factory=set)
+    specs: set[str] = field(default_factory=set)
+    projects: set[str] = field(default_factory=set)
+    measured_ms: int = 0
+    measured_count: int = 0
+    sample_title: str = ""
+    sample_reason: str = ""
+    evidence_candidates: list[tuple[tuple[int, float, str, str, int, str], ClusterEvidence]] = (
+        field(default_factory=list)
+    )
 
 
 def _summarize_gate_title(reason: str, fallback: str, *, max_len: int = 120) -> str:
@@ -106,6 +198,10 @@ def _index_failed_steps_by_run(
             if norm_key in run_keys:
                 indexed[norm_key].append(step)
 
+    for run_steps in indexed.values():
+        if len(run_steps) > 1 and any(step.seq > 0 for step in run_steps):
+            run_steps.sort(key=lambda step: (step.seq, step.started_at, step.id))
+
     return indexed
 
 
@@ -116,8 +212,10 @@ def cluster_failures(
     steps: Sequence[TimelineStep] | None = None,
     steps_by_run: Mapping[tuple[str, str] | str, Sequence[TimelineStep]] | None = None,
     project_id: str | None = None,
+    merged_spec_ids: set[str] | None = None,
+    max_evidence: int = MAX_CLUSTER_EVIDENCE,
 ) -> list[FailureCluster]:
-    """Group recurring structured human-gate pauses and deduplicated blocking findings."""
+    """Group non-mixing human-gate pauses, blocking findings, and failed timeline steps."""
     run_by_key = {_run_key(run.project_id, run.id): run for run in runs}
     failed_steps_by_run = _index_failed_steps_by_run(
         runs,
@@ -125,32 +223,87 @@ def cluster_failures(
         steps_by_run=steps_by_run,
     )
 
-    counts: dict[str, int] = defaultdict(int)
-    categories: dict[str, str] = {}
-    specs_by_key: dict[str, set[str]] = defaultdict(set)
-    projects_by_key: dict[str, set[str]] = defaultdict(set)
-    samples: dict[str, str] = {}
-    sample_titles: dict[str, str] = {}
+    merged_deliveries_from_runs: set[tuple[str, str]] = set()
+    for run in runs:
+        if run.phase == RunPhase.MERGED:
+            eff_proj = (run.project_id or project_id or "").strip()
+            merged_deliveries_from_runs.add((eff_proj, run.spec_id.strip().upper()))
+    merged_spec_ids_upper = (
+        {spec_id.strip().upper() for spec_id in merged_spec_ids if spec_id.strip()}
+        if merged_spec_ids
+        else set()
+    )
 
+    buckets: dict[str, _ClusterBucket] = {}
+
+    def _bucket(key: str, category: str) -> _ClusterBucket:
+        existing = buckets.get(key)
+        if existing is None:
+            existing = _ClusterBucket(cluster_key=key, category=category)
+            buckets[key] = existing
+        return existing
+
+    # 1. Human-gate pauses (`gate:*`) — counted strictly per gated run.
     for run in runs:
         rkey = _run_key(run.project_id, run.id)
         eff_proj = (run.project_id or project_id or "").strip()
+        spec_upper = run.spec_id.strip().upper()
+        failed_steps = failed_steps_by_run.get(rkey, [])
+        occurred_at = run.finished_at or run.updated_at or run.started_at
 
         if run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
             key = "gate:path_boundary_violation"
-            counts[key] += 1
-            categories[key] = "boundary"
-            specs_by_key[key].add(run.spec_id)
+            bucket = _bucket(key, "boundary")
+            bucket.occurrence_count += 1
+            bucket.attempts.add((eff_proj, run.id))
+            bucket.deliveries.add((eff_proj, spec_upper))
+            bucket.specs.add(run.spec_id)
             if eff_proj:
-                projects_by_key[key].add(eff_proj)
+                bucket.projects.add(eff_proj)
             reason = run.status_reason or "Unauthorized path modification"
-            samples.setdefault(key, reason)
-            sample_titles.setdefault(
-                key,
-                _summarize_gate_title(reason, "Unauthorized path modification"),
+            title = _summarize_gate_title(reason, "Unauthorized path modification")
+            if not bucket.sample_reason:
+                bucket.sample_reason = reason
+                bucket.sample_title = title
+            path_steps = [s for s in failed_steps if s.kind == StepKind.PATH_CHECK]
+            path_step = path_steps[-1] if path_steps else None
+            ev_seq = path_step.seq if path_step is not None else -1
+            ev = ClusterEvidence(
+                project_id=eff_proj or None,
+                spec_id=run.spec_id,
+                run_id=run.id,
+                step_id=path_step.id if path_step is not None else None,
+                step_kind=StepKind.PATH_CHECK if path_step is not None else None,
+                outcome_code=path_step.outcome_code if path_step is not None else None,
+                round_num=path_step.round_num if path_step is not None else run.autofix_round,
+                summary=title,
+                excerpt=_bound_redacted_excerpt(
+                    path_step.output_excerpt
+                    if (path_step is not None and path_step.output_excerpt)
+                    else reason
+                ),
+                duration_ms=None,
+                duration_measured=False,
+                occurred_at=(
+                    (path_step.finished_at or path_step.started_at or occurred_at)
+                    if path_step is not None
+                    else occurred_at
+                ),
+            )
+            bucket.evidence_candidates.append(
+                (
+                    _evidence_sort_key(
+                        occurred_at=ev.occurred_at,
+                        project_id=eff_proj,
+                        run_id=run.id,
+                        seq=ev_seq,
+                        item_id=path_step.id if path_step is not None else run.id,
+                    ),
+                    ev,
+                )
             )
         elif run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
-            failed_steps = failed_steps_by_run.get(rkey, [])
+            last_failed: TimelineStep | None = None
             if failed_steps:
                 last_failed = failed_steps[-1]
                 key, cat = _STEP_KIND_CLUSTER_MAP.get(
@@ -160,19 +313,55 @@ def cluster_failures(
             else:
                 key, cat = ("gate:circuit_breaker:unknown", "unknown")
 
-            counts[key] += 1
-            categories[key] = cat
-            specs_by_key[key].add(run.spec_id)
+            bucket = _bucket(key, cat)
+            bucket.occurrence_count += 1
+            bucket.attempts.add((eff_proj, run.id))
+            bucket.deliveries.add((eff_proj, spec_upper))
+            bucket.specs.add(run.spec_id)
             if eff_proj:
-                projects_by_key[key].add(eff_proj)
+                bucket.projects.add(eff_proj)
             reason = run.status_reason or "Autofix rounds exhausted"
-            samples.setdefault(key, reason)
-            sample_titles.setdefault(
-                key,
-                _summarize_gate_title(reason, "Autofix rounds exhausted"),
+            title = _summarize_gate_title(reason, "Autofix rounds exhausted")
+            if not bucket.sample_reason:
+                bucket.sample_reason = reason
+                bucket.sample_title = title
+            ev_seq = last_failed.seq if last_failed is not None else -1
+            ev = ClusterEvidence(
+                project_id=eff_proj or None,
+                spec_id=run.spec_id,
+                run_id=run.id,
+                step_id=last_failed.id if last_failed is not None else None,
+                step_kind=last_failed.kind if last_failed is not None else None,
+                outcome_code=last_failed.outcome_code if last_failed is not None else None,
+                round_num=last_failed.round_num if last_failed is not None else run.autofix_round,
+                summary=title,
+                excerpt=_bound_redacted_excerpt(
+                    last_failed.output_excerpt
+                    if (last_failed is not None and last_failed.output_excerpt)
+                    else reason
+                ),
+                duration_ms=None,
+                duration_measured=False,
+                occurred_at=(
+                    (last_failed.finished_at or last_failed.started_at or occurred_at)
+                    if last_failed is not None
+                    else occurred_at
+                ),
+            )
+            bucket.evidence_candidates.append(
+                (
+                    _evidence_sort_key(
+                        occurred_at=ev.occurred_at,
+                        project_id=eff_proj,
+                        run_id=run.id,
+                        seq=ev_seq,
+                        item_id=last_failed.id if last_failed is not None else run.id,
+                    ),
+                    ev,
+                )
             )
 
-    # Deduplicate multi-round blocking findings per `(project_id, run_id, origin_finding_id)`.
+    # 2. Deduplicated blocking findings (`review:<category>`) — strictly separate from gates/steps.
     seen_finding_origins: set[tuple[str, str, str]] = set()
     for rkey, finding in filter_findings_for_runs(runs, findings):
         if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
@@ -184,35 +373,231 @@ def cluster_failures(
         seen_finding_origins.add(dedupe_key)
 
         key = f"review:{finding.category}"
-        counts[key] += 1
-        categories[key] = finding.category
+        bucket = _bucket(key, finding.category)
+        bucket.occurrence_count += 1
         parent_run = run_by_key.get(rkey)
+        eff_proj = (
+            (parent_run.project_id or project_id or "").strip()
+            if parent_run is not None
+            else (project_id or "").strip()
+        )
+        bucket.attempts.add((eff_proj, finding.run_id))
         if parent_run is not None:
-            specs_by_key[key].add(parent_run.spec_id)
-            eff_proj = (parent_run.project_id or project_id or "").strip()
-            if eff_proj:
-                projects_by_key[key].add(eff_proj)
-        elif project_id and project_id.strip():
-            projects_by_key[key].add(project_id.strip())
-        samples.setdefault(key, f"{finding.title}: {finding.detail}".strip(": "))
-        sample_titles.setdefault(key, " ".join(finding.title.split()) or finding.category)
+            bucket.specs.add(parent_run.spec_id)
+            bucket.deliveries.add((eff_proj, parent_run.spec_id.strip().upper()))
+        if eff_proj:
+            bucket.projects.add(eff_proj)
+        finding_title = " ".join(finding.title.split()) or finding.category
+        finding_reason = f"{finding.title}: {finding.detail}".strip(": ")
+        if not bucket.sample_reason:
+            bucket.sample_reason = finding_reason
+            bucket.sample_title = finding_title
 
+        ev_occurred = (
+            (parent_run.finished_at or parent_run.updated_at or parent_run.started_at)
+            if parent_run is not None
+            else None
+        )
+        ev = ClusterEvidence(
+            project_id=eff_proj or None,
+            spec_id=parent_run.spec_id if parent_run is not None else "",
+            run_id=finding.run_id,
+            step_id=None,
+            step_kind=StepKind.REVIEW,
+            outcome_code=None,
+            round_num=finding.round_num,
+            summary=finding_title,
+            excerpt=_bound_redacted_excerpt(finding.detail or finding.title),
+            duration_ms=None,
+            duration_measured=False,
+            occurred_at=ev_occurred,
+        )
+        bucket.evidence_candidates.append(
+            (
+                _evidence_sort_key(
+                    occurred_at=ev_occurred,
+                    project_id=eff_proj,
+                    run_id=finding.run_id,
+                    seq=finding.round_num,
+                    item_id=finding.id,
+                ),
+                ev,
+            )
+        )
+
+    # 3. Failed timeline steps (`step:<kind>:<outcome_code|unknown>`) — zero regex inference,
+    #    coexisting separately from gate and finding clusters (never mixing counts).
+    seen_step_ids: set[tuple[str, str, str]] = set()
+    for rkey, failed_steps in failed_steps_by_run.items():
+        parent_run = run_by_key.get(rkey)
+        if parent_run is None:
+            continue
+        eff_proj = (parent_run.project_id or project_id or "").strip()
+        spec_upper = parent_run.spec_id.strip().upper()
+        for step in failed_steps:
+            step_dedupe = (eff_proj, parent_run.id, step.id)
+            if step_dedupe in seen_step_ids:
+                continue
+            seen_step_ids.add(step_dedupe)
+
+            raw_code = (step.outcome_code or "").strip().lower()
+            outcome_key = raw_code or "unknown"
+            key = f"step:{step.kind.value}:{outcome_key}"
+            cat = _STEP_KIND_CATEGORY_MAP.get(step.kind, step.kind.value)
+            bucket = _bucket(key, cat)
+            bucket.occurrence_count += 1
+            bucket.attempts.add((eff_proj, parent_run.id))
+            bucket.deliveries.add((eff_proj, spec_upper))
+            bucket.specs.add(parent_run.spec_id)
+            if eff_proj:
+                bucket.projects.add(eff_proj)
+            if step.duration_measured:
+                bucket.measured_ms += max(0, int(step.duration_ms))
+                bucket.measured_count += 1
+
+            step_summary = _format_step_summary(step)
+            ev_occurred = (
+                step.finished_at
+                or step.started_at
+                or parent_run.finished_at
+                or parent_run.updated_at
+                or parent_run.started_at
+            )
+            ev = ClusterEvidence(
+                project_id=eff_proj or None,
+                spec_id=parent_run.spec_id,
+                run_id=parent_run.id,
+                step_id=step.id,
+                step_kind=step.kind,
+                outcome_code=step.outcome_code,
+                round_num=step.round_num,
+                summary=step_summary,
+                excerpt=_bound_redacted_excerpt(step.output_excerpt),
+                duration_ms=max(0, int(step.duration_ms)) if step.duration_measured else None,
+                duration_measured=bool(step.duration_measured),
+                occurred_at=ev_occurred,
+            )
+            bucket.evidence_candidates.append(
+                (
+                    _evidence_sort_key(
+                        occurred_at=ev_occurred,
+                        project_id=eff_proj,
+                        run_id=parent_run.id,
+                        seq=step.seq,
+                        item_id=step.id,
+                    ),
+                    ev,
+                )
+            )
+
+    ev_limit = max(1, int(max_evidence))
     clusters: list[FailureCluster] = []
-    for key, count in counts.items():
-        cluster_projects = projects_by_key.get(key, set())
-        cluster_proj_id = next(iter(cluster_projects)) if len(cluster_projects) == 1 else None
+    for key, bucket in buckets.items():
+        sorted_evidence = sorted(
+            bucket.evidence_candidates,
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        latest_evidence = [ev for _, ev in sorted_evidence[:ev_limit]]
+
+        if key.startswith("step:") and latest_evidence:
+            sample_reason = latest_evidence[0].summary
+            sample_title = _summarize_gate_title(
+                sample_reason,
+                f"{bucket.category} step failed",
+            )
+        else:
+            sample_reason = bucket.sample_reason
+            sample_title = bucket.sample_title
+
+        merged_count = sum(
+            1
+            for (proj, spec_up) in bucket.deliveries
+            if (proj, spec_up) in merged_deliveries_from_runs or spec_up in merged_spec_ids_upper
+        )
+        cluster_proj_id = next(iter(bucket.projects)) if len(bucket.projects) == 1 else None
         clusters.append(
             FailureCluster(
                 cluster_key=key,
                 project_id=cluster_proj_id,
-                category=categories[key],
-                count=count,
-                affected_specs=sorted(specs_by_key[key]),
-                sample_title=sample_titles[key],
-                sample_reason=samples[key],
+                category=bucket.category,
+                count=bucket.occurrence_count,
+                affected_specs=sorted(bucket.specs),
+                sample_title=sample_title,
+                sample_reason=sample_reason,
+                occurrence_count=bucket.occurrence_count,
+                affected_attempts=len(bucket.attempts),
+                affected_deliveries=len(bucket.deliveries),
+                merged_deliveries=merged_count,
+                measured_ms=bucket.measured_ms,
+                measured_count=bucket.measured_count,
+                latest_evidence=latest_evidence,
             )
         )
     return sorted(clusters, key=lambda item: (-item.count, item.cluster_key))
+
+
+def merge_failure_clusters(
+    clusters: Sequence[FailureCluster],
+    *,
+    max_evidence: int = MAX_CLUSTER_EVIDENCE,
+) -> list[FailureCluster]:
+    """Merge per-project `FailureCluster` records across disjoint projects preserving all fields."""
+    if not clusters:
+        return []
+    grouped: dict[str, list[FailureCluster]] = defaultdict(list)
+    for cluster in clusters:
+        grouped[cluster.cluster_key].append(cluster)
+
+    ev_limit = max(1, int(max_evidence))
+    merged: list[FailureCluster] = []
+    for key, items in grouped.items():
+        first = items[0]
+        projects = {item.project_id for item in items if item.project_id}
+        affected_specs = sorted({spec for item in items for spec in item.affected_specs})
+        combined_evidence = [ev for item in items for ev in item.latest_evidence]
+        combined_evidence.sort(key=_merged_evidence_sort_key, reverse=True)
+        latest_evidence = combined_evidence[:ev_limit]
+
+        total_count = sum(item.count for item in items)
+        total_occurrences = sum(
+            item.occurrence_count if item.occurrence_count > 0 else item.count for item in items
+        )
+        total_attempts = sum(item.affected_attempts for item in items)
+        total_deliveries = sum(item.affected_deliveries for item in items)
+        total_merged = sum(item.merged_deliveries for item in items)
+        total_measured_ms = sum(item.measured_ms for item in items)
+        total_measured_count = sum(item.measured_count for item in items)
+
+        if key.startswith("step:") and latest_evidence:
+            sample_reason = latest_evidence[0].summary
+            sample_title = _summarize_gate_title(
+                sample_reason,
+                first.sample_title or f"{first.category} step failed",
+            )
+        else:
+            sample_title = first.sample_title
+            sample_reason = first.sample_reason
+
+        merged.append(
+            FailureCluster(
+                cluster_key=key,
+                project_id=next(iter(projects)) if len(projects) == 1 else None,
+                category=first.category,
+                count=total_count,
+                affected_specs=affected_specs,
+                sample_title=sample_title,
+                sample_reason=sample_reason,
+                occurrence_count=total_occurrences,
+                affected_attempts=total_attempts,
+                affected_deliveries=total_deliveries,
+                merged_deliveries=total_merged,
+                measured_ms=total_measured_ms,
+                measured_count=total_measured_count,
+                latest_evidence=latest_evidence,
+            )
+        )
+    return sorted(merged, key=lambda item: (-item.count, item.cluster_key))
 
 
 @dataclass(frozen=True)
@@ -537,6 +922,153 @@ def generate_suggestions(
                 cli_command=f"forgecruise lesson distill{safe_flag}",
                 resolved=all_resolved,
             )
+        elif cluster.cluster_key.startswith("step:"):
+            parts = cluster.cluster_key.split(":", 2)
+            step_kind_str = parts[1] if len(parts) >= 2 else "step"
+            outcome_key = parts[2] if len(parts) == 3 else "unknown"
+            occ = cluster.occurrence_count or cluster.count
+            latest_ev = cluster.latest_evidence[0] if cluster.latest_evidence else None
+            ev_parts = [
+                f"{occ} occurrence(s) across {cluster.affected_attempts} attempt(s) "
+                f"and {cluster.affected_deliveries} delivery(ies)"
+            ]
+            if cluster.merged_deliveries > 0:
+                ev_parts.append(f"({cluster.merged_deliveries} later merged)")
+            if cluster.measured_count > 0:
+                ev_parts.append(
+                    f"[{cluster.measured_ms}ms across {cluster.measured_count} measured]"
+                )
+            if cluster.affected_specs:
+                ev_parts.append(f"on {', '.join(cluster.affected_specs[:5])}")
+            if latest_ev is not None:
+                ev_parts.append(f"(latest failing attempt: {latest_ev.run_id})")
+            step_evidence = " ".join(ev_parts)
+            if cluster.sample_reason:
+                step_evidence = f"{step_evidence}: {cluster.sample_reason}"
+
+            spec_show_cmd = (
+                f"forgecruise spec show {shlex.quote(target_spec)}{safe_flag}"
+                if target_spec is not None
+                else f"forgecruise run status{safe_flag}"
+            )
+            if outcome_key == StepOutcomeCode.PR_SYNC_ERROR.value:
+                _add(
+                    category="pr_sync",
+                    severity=(
+                        SuggestionSeverity.LOW
+                        if all_resolved
+                        else (SuggestionSeverity.HIGH if occ >= 2 else SuggestionSeverity.MEDIUM)
+                    ),
+                    title="Verify Git remote connectivity, credentials, and PR host health",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Run `forgecruise doctor` to verify Git push credentials, remote "
+                        "reachability, and PR host permissions; inspect the failing attempt's "
+                        "PR sync error before retrying."
+                    ),
+                    cli_command=f"forgecruise doctor{safe_flag}",
+                    resolved=all_resolved,
+                )
+            elif outcome_key == StepOutcomeCode.REVIEW_RUNNER_ERROR.value:
+                _add(
+                    category="review_runner",
+                    severity=(
+                        SuggestionSeverity.LOW
+                        if all_resolved
+                        else (SuggestionSeverity.HIGH if occ >= 2 else SuggestionSeverity.MEDIUM)
+                    ),
+                    title="Diagnose Independent Review runner execution errors",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Verify the configured review_runner binary, auth/quota, and structured "
+                        "output health via `forgecruise doctor`; inspect the failing review "
+                        "step output (Reviewer isolation remains strictly unchanged)."
+                    ),
+                    cli_command=f"forgecruise doctor{safe_flag}",
+                    resolved=all_resolved,
+                )
+            elif outcome_key == StepOutcomeCode.CODING_TIMEOUT.value:
+                _add(
+                    category="coding_timeout",
+                    severity=(
+                        SuggestionSeverity.LOW
+                        if all_resolved
+                        else (SuggestionSeverity.HIGH if occ >= 2 else SuggestionSeverity.MEDIUM)
+                    ),
+                    title="Scope down timed-out Specs or adjust coding_timeout_sec",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect the timed-out attempt's timeline and diff; split oversized "
+                        "Specs with `depends_on` or increase `coding_timeout_sec` / "
+                        "`max_coding_continuations` for legitimately long tasks."
+                    ),
+                    cli_command=spec_show_cmd,
+                    resolved=all_resolved,
+                )
+            elif outcome_key == StepOutcomeCode.CODING_INTERRUPTED.value:
+                _add(
+                    category="coding_interrupted",
+                    severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
+                    title="Audit interrupted coding attempts and worker drain/abort signals",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Check daemon drain/abort events and host stability for the interrupted "
+                        "coding attempt; inspect the failing run status before retrying."
+                    ),
+                    cli_command=f"forgecruise run status{safe_flag}",
+                    resolved=all_resolved,
+                )
+            elif outcome_key == StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value:
+                _add(
+                    category="verification",
+                    severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
+                    title="Check verification infrastructure before retrying",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect the transient error and retry count in the failing step. "
+                        "Check network, proxy and dependency registry availability before retrying."
+                    ),
+                    cli_command=spec_show_cmd,
+                    resolved=all_resolved,
+                )
+            elif outcome_key == StepOutcomeCode.VERIFY_FAILED.value:
+                _add(
+                    category="verification",
+                    severity=(
+                        SuggestionSeverity.LOW
+                        if all_resolved
+                        else (SuggestionSeverity.HIGH if occ >= 2 else SuggestionSeverity.MEDIUM)
+                    ),
+                    title="Investigate failing verification commands and remote CI checks",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect the failing `fast_verify_cmd` or `verify_cmd` exit status and "
+                        "any remote CI results. Reproduce locally and stabilize flaky tests "
+                        "or tighten Spec acceptance criteria."
+                    ),
+                    cli_command=spec_show_cmd,
+                    resolved=all_resolved,
+                )
+            elif outcome_key not in _SKIP_STEP_INSPECTION_CODES:
+                # Unknown or unmapped step failures: emit a plain inspection link only
+                # (never infer root-cause guidance via regex heuristics).
+                label = (
+                    f"unclassified '{step_kind_str}'"
+                    if outcome_key == "unknown"
+                    else f"'{step_kind_str}' ({outcome_key})"
+                )
+                _add(
+                    category="step_inspection",
+                    severity=SuggestionSeverity.LOW,
+                    title=f"Inspect {label} step failure(s)",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect the failing attempt timeline directly in the Runs view or via "
+                        "CLI; no automated root-cause guidance is inferred for this failure mode."
+                    ),
+                    cli_command=f"forgecruise run status{safe_flag}",
+                    resolved=all_resolved,
+                )
 
     distilled_sources = {lesson.source_run_id for lesson in lessons if lesson.source_run_id}
     undistilled_autofix = [
@@ -608,6 +1140,7 @@ def build_harness_snapshot(
     review_identity: EffectiveRunnerIdentity | None = None,
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
+    merged_spec_ids: set[str] | None = None,
     project_id: str | None = None,
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
@@ -618,6 +1151,7 @@ def build_harness_snapshot(
         steps=steps,
         steps_by_run=steps_by_run,
         project_id=project_id,
+        merged_spec_ids=merged_spec_ids,
     )
     suggestions = generate_suggestions(
         telemetry=telemetry,

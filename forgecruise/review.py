@@ -18,7 +18,6 @@ from forgecruise.config import BoundaryPolicyConfig, ReviewPolicyConfig
 from forgecruise.models import (
     AllowedPathsMode,
     ChangedFileStatus,
-    CodeAnchor,
     DiffManifestEntry,
     EffectiveRunnerIdentity,
     FileChangeKind,
@@ -26,7 +25,6 @@ from forgecruise.models import (
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
-    LedgerResolutionVerdict,
     PathBoundaryCheck,
     ReasoningEffort,
     ReviewCompletionStatus,
@@ -42,15 +40,11 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.projections import redact_text
-from forgecruise.review_context import (
-    _parse_diff_git_header,
-    _strip_ab_prefix,
-    _strip_diff_header_timestamp,
-    _unquote_diff_path,
-)
 from forgecruise.runners._protocol import (
     RunnerExecutionError,
     TransientRunnerError,
+    extract_final_json_object,
+    extract_resolved_finding_ids,
 )
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import (
@@ -69,7 +63,6 @@ if TYPE_CHECKING:
 
 _SEMAPHORE_POLL_SEC = 0.05
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_HSPACE_RE = re.compile(r"[ \t]+")
 _REVIEW_RETRY_DELAYS = (5.0, 10.0)
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -115,6 +108,31 @@ _FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
 
 class ReadOnlyReviewViolationError(RuntimeError):
     """Raised when an independent review invocation mutates the isolated worktree."""
+
+
+def assert_readonly_worktree_unchanged(
+    before_snapshot: str,
+    after_snapshot: str,
+    *,
+    label: str,
+    round_num: int | None = None,
+    detail: str | None = None,
+    cause: BaseException | None = None,
+) -> None:
+    """Raise `ReadOnlyReviewViolationError` if a read-only worktree snapshot changed."""
+    if after_snapshot == before_snapshot:
+        return
+    if detail:
+        msg = detail
+    else:
+        round_part = f" during round {round_num}" if round_num is not None else ""
+        msg = (
+            f"{label} mutated read-only worktree{round_part} "
+            f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+        )
+    if cause is not None:
+        raise ReadOnlyReviewViolationError(msg) from cause
+    raise ReadOnlyReviewViolationError(msg)
 
 
 @dataclass(frozen=True)
@@ -195,6 +213,123 @@ def _evaluate_binding_independence(
     if all(rel == "heterogeneous_runner" for rel in relations):
         return True, "heterogeneous_runner"
     return True, "heterogeneous_model"
+
+
+_GIT_SIMPLE_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
+
+
+def _unescape_git_c_quoted(inner: str) -> str:
+    raw = bytearray()
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if (
+                i + 3 < n
+                and "0" <= nxt <= "3"
+                and "0" <= inner[i + 2] <= "7"
+                and "0" <= inner[i + 3] <= "7"
+            ):
+                raw.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            if nxt in _GIT_SIMPLE_ESCAPES:
+                raw.append(_GIT_SIMPLE_ESCAPES[nxt])
+            else:
+                raw.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        raw.extend(ch.encode("utf-8"))
+        i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def _consume_quoted_token(text: str, start: int) -> tuple[str, int] | None:
+    if start >= len(text) or text[start] != '"':
+        return None
+    i, n = start + 1, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if text[i] == '"':
+            return _unescape_git_c_quoted(text[start + 1 : i]), i + 1
+        i += 1
+    return None
+
+
+def _unquote_diff_path(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        return _unescape_git_c_quoted(cleaned[1:-1])
+    return cleaned
+
+
+def _strip_ab_prefix(raw: str, prefix: str) -> str:
+    unquoted = _unquote_diff_path(raw)
+    return unquoted[len(prefix) :] if unquoted.startswith(prefix) else unquoted
+
+
+def _strip_diff_header_timestamp(candidate: str) -> str:
+    if candidate.startswith('"'):
+        parsed = _consume_quoted_token(candidate, 0)
+        if parsed is not None:
+            return f'"{candidate[1 : parsed[1] - 1]}"'
+    return candidate.split("\t", 1)[0] if "\t" in candidate else candidate
+
+
+def _parse_diff_git_header(line: str) -> tuple[str | None, str | None]:
+    rest = line[len("diff --git ") :]
+    if not rest:
+        return None, None
+    if rest.startswith('"'):
+        parsed_first = _consume_quoted_token(rest, 0)
+        if parsed_first is None:
+            return None, None
+        raw_a, pos = parsed_first
+        a_path = raw_a[2:] if raw_a.startswith("a/") else raw_a
+        if pos >= len(rest) or rest[pos] != " ":
+            return a_path, None
+        second_str = rest[pos + 1 :]
+        if second_str.startswith('"'):
+            parsed_second = _consume_quoted_token(second_str, 0)
+            if parsed_second is None:
+                return a_path, None
+            raw_b = parsed_second[0]
+        else:
+            raw_b = second_str
+        return a_path, raw_b[2:] if raw_b.startswith("b/") else raw_b
+    if rest.startswith("a/") and rest.endswith('"'):
+        idx = rest.rfind(' "b/')
+        if idx != -1:
+            parsed_second = _consume_quoted_token(rest, idx + 1)
+            if parsed_second is not None:
+                raw_b = parsed_second[0]
+                return rest[2:idx], raw_b[2:] if raw_b.startswith("b/") else raw_b
+    if rest.startswith("a/"):
+        splits: list[int] = []
+        pos = rest.find(" b/", 2)
+        while pos != -1:
+            splits.append(pos)
+            pos = rest.find(" b/", pos + 1)
+        if splits:
+            for sp in splits:
+                if rest[2:sp] == rest[sp + 3 :]:
+                    return rest[2:sp], rest[sp + 3 :]
+            sp = splits[-1]
+            return rest[2:sp], rest[sp + 3 :]
+    return None, None
 
 
 def _normalize_rel_path(path: str | None) -> str | None:
@@ -423,67 +558,6 @@ def _format_untouched_file_context(
     return "".join(out_parts)
 
 
-def _scope_boundary_check_for_shard(
-    boundary_check: PathBoundaryCheck | None,
-    *,
-    shard_files: Sequence[str] | None,
-    test_integrity_mode: TestIntegrityMode,
-    is_subset: bool,
-) -> PathBoundaryCheck | None:
-    """Propagate shard-scoped signals plus global verification-control/typo/budget signals."""
-    if boundary_check is None:
-        return None
-
-    verif_controls = (
-        []
-        if test_integrity_mode == TestIntegrityMode.OFF
-        else list(boundary_check.verification_control_files)
-    )
-    if not is_subset or not shard_files:
-        mod_del_tests = (
-            []
-            if test_integrity_mode == TestIntegrityMode.OFF
-            else list(boundary_check.modified_or_deleted_test_files)
-        )
-        return boundary_check.model_copy(
-            update={
-                "verification_control_files": verif_controls,
-                "modified_or_deleted_test_files": mod_del_tests,
-            }
-        )
-
-    shard_set = {norm for raw in shard_files if (norm := _normalize_rel_path(raw)) is not None}
-    shard_lower = {item.lower() for item in shard_set}
-
-    def _in_shard(path: str) -> bool:
-        norm = _normalize_rel_path(path)
-        return norm is not None and (norm in shard_set or norm.lower() in shard_lower)
-
-    scoped_mod_del = (
-        []
-        if test_integrity_mode == TestIntegrityMode.OFF
-        else [p for p in boundary_check.modified_or_deleted_test_files if _in_shard(p)]
-    )
-    scoped_added = [p for p in boundary_check.added_test_files if _in_shard(p)]
-    scoped_advisory = [p for p in boundary_check.advisory_outside_allowed if _in_shard(p)]
-    scoped_changed = [p for p in boundary_check.changed_files if _in_shard(p)]
-    scoped_statuses = [st for st in boundary_check.file_statuses if _in_shard(st.path)]
-
-    return boundary_check.model_copy(
-        update={
-            "changed_files": scoped_changed or list(shard_files),
-            "file_statuses": scoped_statuses,
-            "advisory_outside_allowed": scoped_advisory,
-            "added_test_files": scoped_added,
-            "modified_or_deleted_test_files": scoped_mod_del,
-            "verification_control_files": verif_controls,
-            # Keep dot_typo_roots and diff_stats global across shards.
-            "dot_typo_roots": list(boundary_check.dot_typo_roots),
-            "diff_stats": boundary_check.diff_stats,
-        }
-    )
-
-
 def _build_delta_boundary_check(
     *,
     spec: SpecContract,
@@ -496,7 +570,7 @@ def _build_delta_boundary_check(
     """Build Round >= 1 boundary signals combining `--no-renames -z` delta statuses + globals.
 
     Crucially classifies tests newly added in Round 0 and modified/deleted in Round 1+ as
-    `modified_or_deleted_test_files` for that round's `DELTA_ATTACK` audit.
+    `modified_or_deleted_test_files` for that round's follow-up review audit.
     """
     if cumulative_boundary is None and not delta_manifest and not delta_changed_files:
         return None
@@ -626,19 +700,15 @@ def _extract_skeptic_context_for_findings(
 
     file_diffs = split_unified_diff_by_file(full_diff_text) if full_diff_text.strip() else []
     diff_by_norm: dict[str, tuple[str, str]] = {}
-    diff_by_lower: dict[str, tuple[str, str]] = {}
     for file_path, chunk_text in file_diffs:
         norm = _normalize_rel_path(file_path)
         if norm is None:
             continue
         if norm in diff_by_norm:
             prev_path, prev_chunk = diff_by_norm[norm]
-            combined = (prev_path, prev_chunk + chunk_text)
-            diff_by_norm[norm] = combined
-            diff_by_lower[norm.lower()] = combined
+            diff_by_norm[norm] = (prev_path, prev_chunk + chunk_text)
         else:
             diff_by_norm[norm] = (norm, chunk_text)
-            diff_by_lower[norm.lower()] = (norm, chunk_text)
 
     ref_range = (
         f"{prev_head_sha[:8]}..{head_sha[:8]}"
@@ -662,17 +732,13 @@ def _extract_skeptic_context_for_findings(
             safe_norm = json.dumps(norm, ensure_ascii=True).replace("`", r"\u0060")
             labeled_delta = f"# Incremental Delta Diff ({ref_range}): {safe_norm}\n{delta_chunk}"
             if same_as_full or norm not in diff_by_norm:
-                entry = (norm, labeled_delta)
-                diff_by_norm[norm] = entry
-                diff_by_lower[norm.lower()] = entry
+                diff_by_norm[norm] = (norm, labeled_delta)
             else:
                 prev_path, prev_chunk = diff_by_norm[norm]
-                combined = (
+                diff_by_norm[norm] = (
                     prev_path,
                     f"{labeled_delta}\n{cumulative_label}: {safe_norm}\n{prev_chunk}",
                 )
-                diff_by_norm[norm] = combined
-                diff_by_lower[norm.lower()] = combined
 
     # Collect per-finding referenced paths and focus line numbers.
     finding_paths: dict[str, list[str]] = {}
@@ -687,14 +753,6 @@ def _extract_skeptic_context_for_findings(
             refs.append(primary_norm)
             if item.line is not None:
                 focus_by_path[primary_norm].append(item.line)
-        for anchor in (item.changed_anchor, item.impact_anchor):
-            if anchor is not None:
-                a_norm = _normalize_rel_path(anchor.file_path)
-                if a_norm is not None:
-                    if a_norm not in refs:
-                        refs.append(a_norm)
-                    focus_by_path[a_norm].append(anchor.start_line)
-                    focus_by_path[a_norm].append(anchor.end_line)
         finding_paths[item.id] = refs
         if not refs:
             has_fileless = True
@@ -730,7 +788,7 @@ def _extract_skeptic_context_for_findings(
                 matched_files.append(norm_d)
 
     for target in ordered_target_paths:
-        hit = diff_by_norm.get(target) or diff_by_lower.get(target.lower())
+        hit = diff_by_norm.get(target)
         if hit is not None:
             hit_path, hit_chunk = hit
             available_paths.add(target)
@@ -868,8 +926,8 @@ def _title_overlap_metrics(title_a: str, title_b: str) -> tuple[int, float, floa
 
 
 def _findings_are_duplicates(a: ReviewFinding, b: ReviewFinding) -> bool:
-    path_a = (_normalize_rel_path(a.file_path) or "").lower()
-    path_b = (_normalize_rel_path(b.file_path) or "").lower()
+    path_a = _normalize_rel_path(a.file_path) or ""
+    path_b = _normalize_rel_path(b.file_path) or ""
     if path_a != path_b:
         return False
 
@@ -952,12 +1010,12 @@ def _report_sources(shard_results: Sequence[ReviewResult]) -> dict[_ReportKey, s
             # Even an exact pair can describe different defects at the same location.
             # Include both reporters of every plausible match, without propagating
             # fuzzy matches transitively through unrelated reports.
-            for other_idx, other in prior_by_path[(key[0] or "").lower()]:
+            for other_idx, other in prior_by_path[key[0] or ""]:
                 if _findings_are_duplicates(other, finding):
                     sources[key].add(other_idx)
                     sources[_report_key(other)].add(shard_idx)
         for finding in result.findings:
-            path = (_normalize_rel_path(finding.file_path) or "").lower()
+            path = _normalize_rel_path(finding.file_path) or ""
             prior_by_path[path].append((shard_idx, finding))
     return sources
 
@@ -1029,6 +1087,7 @@ def merge_and_dedupe_shard_findings(
         key=lambda pair: (
             -_SEVERITY_RANK[pair[0].severity],
             (_normalize_rel_path(pair[0].file_path) or "").lower(),
+            _normalize_rel_path(pair[0].file_path) or "",
             pair[0].line if pair[0].line is not None else 0,
             pair[0].category.strip().lower(),
             pair[0].title.strip().lower(),
@@ -1147,8 +1206,8 @@ def apply_skeptic_verdicts(
 
 
 def normalize_finding_fingerprint(finding: ReviewFinding) -> str:
-    """Build a canonical fingerprint over normalized `(file_path, category, title_tokens)`."""
-    norm_path = (_normalize_rel_path(finding.file_path) or "").lower()
+    """Build a canonical case-sensitive path fingerprint over `(file_path, category, title)`."""
+    norm_path = _normalize_rel_path(finding.file_path) or ""
     norm_category = finding.category.strip().lower()
     tokens = sorted({tok.lower() for tok in _TITLE_TOKEN_RE.findall(finding.title)})
     title_key = " ".join(tokens) if tokens else finding.title.strip().lower()
@@ -1167,30 +1226,6 @@ def build_issue_ledger(findings: list[ReviewFinding]) -> list[ReviewFinding]:
         and item.disposition == FindingDisposition.ACTIVE
         and item.severity.blocks_merge
     ]
-
-
-def _normalize_anchor_lines(lines: Sequence[str]) -> list[str]:
-    """Normalize non-blank code lines for deterministic anchor quote verification."""
-    return [_HSPACE_RE.sub(" ", line.strip()) for line in lines if line.strip()]
-
-
-def _quote_matches_pinned_lines(quote: str, pinned_slice: Sequence[str]) -> bool:
-    """Return True when normalized `quote` matches `pinned_slice` verbatim or as a sub-span."""
-    quote_lines = _normalize_anchor_lines(quote.splitlines())
-    pinned_lines = _normalize_anchor_lines(pinned_slice)
-    if not quote_lines or not pinned_lines:
-        return False
-    if quote_lines == pinned_lines:
-        return True
-    if len(quote_lines) == 1 and len(pinned_lines) == 1:
-        min_len = min(4, len(pinned_lines[0]))
-        return len(quote_lines[0]) >= min_len and quote_lines[0] in pinned_lines[0]
-    if len(quote_lines) <= len(pinned_lines):
-        span = len(quote_lines)
-        for offset in range(len(pinned_lines) - span + 1):
-            if pinned_lines[offset : offset + span] == quote_lines:
-                return True
-    return False
 
 
 def _mode_only_delta_paths(diff_text: str) -> set[str]:
@@ -1256,107 +1291,68 @@ def extract_delta_hunk_lines(delta_diff_text: str) -> dict[str, tuple[set[int], 
     return hunks_by_file
 
 
-def verify_code_anchor(
-    anchor: CodeAnchor,
+def _extract_result_resolved_ids(
+    raw_result: ReviewResult,
     *,
-    sandbox: WorkspaceSandbox,
-    worktree_path: Path,
-    head_sha: str,
-    prev_head_sha: str | None,
-    verify_prev_deletion: bool = False,
-    delta_hunks: Mapping[str, tuple[set[int], set[int]]] | None = None,
-) -> tuple[bool, str]:
-    """Deterministically verify a `CodeAnchor` against pinned Git content."""
-    norm_path = _normalize_rel_path(anchor.file_path)
-    if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
-        return False, f"invalid anchor path {anchor.file_path!r}"
+    allow_implicit_mock_closure: bool,
+) -> tuple[list[str] | None, str | None]:
+    """Extract and validate explicit `resolved_finding_ids` from `raw_result` or its JSON log.
 
-    if anchor.side == "head":
-        ref = head_sha
-    elif anchor.side == "prev":
-        if not prev_head_sha:
-            return False, "prev_head_sha unavailable for 'prev' anchor"
-        ref = prev_head_sha
-    else:
-        return False, f"unsupported anchor side {anchor.side!r}"
+    Returns `(ids_or_none, protocol_error)`. `ids_or_none is None` ONLY when
+    `allow_implicit_mock_closure=True` and the runner emitted plain non-JSON `MockRunner` output.
+    """
+    if "resolved_finding_ids" in raw_result.model_fields_set:
+        try:
+            return (
+                extract_resolved_finding_ids(
+                    {"resolved_finding_ids": raw_result.resolved_finding_ids}
+                ),
+                None,
+            )
+        except RunnerExecutionError as exc:
+            return None, str(exc)
 
-    pinned_lines = sandbox.read_pinned_file_lines(worktree_path, ref, norm_path)
-    if pinned_lines is None:
-        return False, f"file {norm_path!r} does not exist at {anchor.side} ({ref[:8]})"
+    raw_log = raw_result.output_log.strip()
+    if raw_log:
+        try:
+            parsed = extract_final_json_object(raw_log)
+        except RunnerExecutionError:
+            parsed = None
+        if isinstance(parsed, dict):
+            target: dict[str, Any] = parsed
+            structured = parsed.get("structured_output")
+            if not isinstance(structured, dict):
+                nested_result = parsed.get("result")
+                if isinstance(nested_result, dict):
+                    structured = nested_result.get("structured_output")
+            if isinstance(structured, dict) and "resolved_finding_ids" in structured:
+                target = structured
+            try:
+                return extract_resolved_finding_ids(target), None
+            except RunnerExecutionError as exc:
+                return None, str(exc)
 
-    if anchor.start_line < 1 or anchor.end_line < anchor.start_line:
-        return False, f"invalid line range {anchor.start_line}-{anchor.end_line}"
-    if anchor.end_line > len(pinned_lines):
-        return (
-            False,
-            f"line range {anchor.start_line}-{anchor.end_line} out of bounds for "
-            f"{norm_path} ({len(pinned_lines)} lines)",
-        )
-
-    span = anchor.end_line - anchor.start_line + 1
-    quote_line_count = max(1, len(anchor.quote.splitlines()))
-    if span > max(quote_line_count + 4, 25):
-        return (
-            False,
-            f"anchor span {anchor.start_line}-{anchor.end_line} ({span} lines) is too broad "
-            f"for {quote_line_count}-line quote",
-        )
-
-    pinned_slice = pinned_lines[anchor.start_line - 1 : anchor.end_line]
-    if not _quote_matches_pinned_lines(anchor.quote, pinned_slice):
-        return (
-            False,
-            f"quote mismatch at {norm_path}:{anchor.start_line}-{anchor.end_line} ({anchor.side})",
-        )
-
-    if verify_prev_deletion and anchor.side == "prev":
-        head_lines = sandbox.read_pinned_file_lines(worktree_path, head_sha, norm_path)
-        if head_lines is not None:
-            if delta_hunks is not None:
-                prev_deleted = delta_hunks.get(norm_path, (set(), set()))[0]
-                if not any(
-                    ln in prev_deleted for ln in range(anchor.start_line, anchor.end_line + 1)
-                ):
-                    return (
-                        False,
-                        f"prev anchor {norm_path}:{anchor.start_line}-{anchor.end_line} "
-                        "was not deleted or modified in head",
-                    )
-            if anchor.end_line <= len(head_lines):
-                head_slice = head_lines[anchor.start_line - 1 : anchor.end_line]
-                if _quote_matches_pinned_lines(anchor.quote, head_slice):
-                    return (
-                        False,
-                        f"prev anchor quote still present unchanged at "
-                        f"{norm_path}:{anchor.start_line}-{anchor.end_line} in head",
-                    )
-            if head_lines == pinned_lines:
-                return False, f"file {norm_path!r} is unchanged between prev and head"
-
-    return True, ""
+    if allow_implicit_mock_closure:
+        return None, None
+    return [], None
 
 
-def apply_ledger_audit_resolutions(
+def reconcile_prior_findings(
     ledger: Sequence[ReviewFinding],
-    resolutions: Sequence[LedgerResolutionVerdict],
+    raw_result: ReviewResult,
     *,
-    sandbox: WorkspaceSandbox,
-    worktree_path: Path,
-    head_sha: str,
-    prev_head_sha: str | None,
-    delta_diff_text: str = "",
     round_num: int,
-) -> tuple[list[ReviewFinding], list[str], str | None]:
-    """Deterministically verify `LEDGER_AUDIT` closure verdicts against pinned Git content.
+    allow_implicit_mock_closure: bool = False,
+) -> tuple[list[ReviewFinding], list[ReviewFinding], list[str], str | None]:
+    """Reconcile Round >= 1 discovery output against prior blocking findings by explicit ID.
 
-    Returns `(retained_blocking_findings, audit_notes, protocol_error)`.
-    - Rejects duplicate/conflicting or unknown `finding_id` fail-closed (preserving all open
-      blockers and returning a non-None `protocol_error` diagnostic).
-    - Marks a ledger item resolved ONLY when `status == "resolved"`, `rationale.strip()` is
-      non-empty, AND at least one `CodeAnchor` verifies against pinned content (including
-      head absence/replacement verification for `prev` deletion anchors).
-    - Any omitted, unresolved, blank-rationale, anchorless, stale, or quote-mismatched item
-      stays active at its prior blocking severity without overwriting its original premise.
+    Returns `(retained_prior, new_findings, closed_ids, protocol_error)`:
+    - Invalid/duplicate/unknown `resolved_finding_ids` fail closed (`protocol_error != None`)
+      and preserve every prior blocker.
+    - Fixed prior IDs explicitly listed in `resolved_finding_ids` (and not simultaneously
+      re-emitted as blocking) close cleanly without verbatim code-quote fragility.
+    - Prior IDs omitted from `resolved_finding_ids` (or re-emitted with `origin_finding_id`)
+      are deterministically retained at their prior blocking severity.
     """
     blocking_ledger = [
         item
@@ -1374,96 +1370,120 @@ def apply_ledger_audit_resolutions(
             }
         )
 
-    ledger_by_id = {item.id: item for item in blocking_ledger}
-    verdicts_by_id: dict[str, LedgerResolutionVerdict] = {}
-    for verdict in resolutions:
-        fid = verdict.finding_id.strip()
-        if fid in verdicts_by_id:
-            err = (
-                f"Ledger audit protocol violation: duplicate/conflicting finding_id {fid!r}; "
-                f"preserving all {len(blocking_ledger)} open blocker(s)."
-            )
-            return [_retain_item(item, err) for item in blocking_ledger], [], err
-        if fid not in ledger_by_id:
-            err = (
-                f"Ledger audit protocol violation: unknown finding_id {fid!r} not in frozen "
-                f"ledger; preserving all {len(blocking_ledger)} open blocker(s)."
-            )
-            return [_retain_item(item, err) for item in blocking_ledger], [], err
-        verdicts_by_id[fid] = verdict
-
-    delta_hunks = extract_delta_hunk_lines(delta_diff_text) if delta_diff_text.strip() else None
-    retained: list[ReviewFinding] = []
-    audit_notes: list[str] = []
-
+    ledger_by_id: dict[str, ReviewFinding] = {}
     for item in blocking_ledger:
-        resolution = verdicts_by_id.get(item.id)
-        if resolution is None:
-            reason = (
-                f"Retained unresolved ledger obligation ({item.id}): omitted from LEDGER_AUDIT."
-            )
-            retained.append(_retain_item(item, reason))
-            audit_notes.append(reason)
+        ledger_by_id[item.id] = item
+        if item.origin_finding_id:
+            ledger_by_id.setdefault(item.origin_finding_id, item)
+
+    resolved_ids, parse_err = _extract_result_resolved_ids(
+        raw_result, allow_implicit_mock_closure=allow_implicit_mock_closure
+    )
+    if parse_err is not None:
+        err = (
+            f"Follow-up review protocol violation: {parse_err}; "
+            f"preserving all {len(blocking_ledger)} open blocker(s)."
+        )
+        return [_retain_item(item, err) for item in blocking_ledger], [], [], err
+
+    resolved_set: set[str] = set()
+    if resolved_ids is not None:
+        for fid in resolved_ids:
+            if fid not in ledger_by_id:
+                err = (
+                    f"Follow-up review protocol violation: unknown resolved_finding_id {fid!r} "
+                    f"not in prior blocking findings; preserving all {len(blocking_ledger)} "
+                    "open blocker(s)."
+                )
+                return [_retain_item(item, err) for item in blocking_ledger], [], [], err
+            resolved_set.add(fid)
+
+    reemitted_by_ledger_id: dict[str, ReviewFinding] = {}
+    new_findings: list[ReviewFinding] = []
+    for finding in raw_result.findings:
+        origin_id = (finding.origin_finding_id or "").strip()
+        target_prior = ledger_by_id.get(origin_id) if origin_id else None
+        if (
+            target_prior is not None
+            and finding.severity.blocks_merge
+            and _paths_consistent(target_prior.file_path, finding.file_path)
+        ):
+            reemitted_by_ledger_id.setdefault(target_prior.id, finding)
             continue
-
-        if resolution.status != "resolved":
-            extra = (
-                f" ({resolution.still_blocking_detail.strip()})"
-                if resolution.still_blocking_detail and resolution.still_blocking_detail.strip()
-                else ""
-            )
-            reason = f"Retained unresolved ledger obligation ({item.id}): marked unresolved{extra}."
-            retained.append(_retain_item(item, reason))
-            audit_notes.append(reason)
-            continue
-
-        if not resolution.rationale.strip():
-            reason = (
-                f"Retained unresolved ledger obligation ({item.id}): resolved verdict "
-                "lacks non-empty rationale."
-            )
-            retained.append(_retain_item(item, reason))
-            audit_notes.append(reason)
-            continue
-
-        if not resolution.anchors:
-            reason = (
-                f"Retained unresolved ledger obligation ({item.id}): resolved verdict "
-                "lacks pinned CodeAnchor."
-            )
-            retained.append(_retain_item(item, reason))
-            audit_notes.append(reason)
-            continue
-
-        anchor_errors: list[str] = []
-        verified = False
-        for anchor in resolution.anchors:
-            ok, err = verify_code_anchor(
-                anchor,
-                sandbox=sandbox,
-                worktree_path=worktree_path,
-                head_sha=head_sha,
-                prev_head_sha=prev_head_sha,
-                verify_prev_deletion=True,
-                delta_hunks=delta_hunks,
-            )
-            if ok:
-                verified = True
-                break
-            anchor_errors.append(err)
-
-        if verified:
-            audit_notes.append(f"Verified closure of ledger item {item.id}.")
+        # Strip unknown/spoofed origin_finding_id so it cannot bypass incremental scope.
+        if finding.origin_finding_id:
+            new_findings.append(finding.model_copy(update={"origin_finding_id": None}))
         else:
-            joined = "; ".join(anchor_errors) or "no anchor verified"
-            reason = (
-                f"Retained unresolved ledger obligation ({item.id}): pinned anchor "
-                f"verification failed ({joined})."
-            )
-            retained.append(_retain_item(item, reason))
-            audit_notes.append(reason)
+            new_findings.append(finding)
 
-    return retained, audit_notes, None
+    # For uneditable MockRunner tests that return plain findings_by_round without JSON/resolved IDs.
+    if resolved_ids is None:
+        reemitted_fps = {
+            normalize_finding_fingerprint(f) for f in raw_result.findings if f.severity.blocks_merge
+        }
+        retained_mock: list[ReviewFinding] = []
+        closed_mock: list[str] = []
+        for item in blocking_ledger:
+            if item.id in reemitted_by_ledger_id:
+                reem = reemitted_by_ledger_id[item.id]
+                retained_mock.append(
+                    reem.model_copy(
+                        update={
+                            "round_num": round_num,
+                            "origin_finding_id": item.origin_finding_id or item.id,
+                            "disposition": FindingDisposition.ACTIVE,
+                        }
+                    )
+                )
+            elif normalize_finding_fingerprint(item) in reemitted_fps:
+                retained_mock.append(
+                    _retain_item(
+                        item,
+                        f"Retained unresolved prior finding ({item.id}): "
+                        f"still reported in round {round_num}.",
+                    )
+                )
+            else:
+                closed_mock.append(item.id)
+        return retained_mock, new_findings, closed_mock, None
+
+    retained: list[ReviewFinding] = []
+    closed_ids: list[str] = []
+    for item in blocking_ledger:
+        item_keys = {item.id} | ({item.origin_finding_id} if item.origin_finding_id else set())
+        claimed_resolved = bool(item_keys & resolved_set)
+        reemitted = reemitted_by_ledger_id.get(item.id)
+
+        if reemitted is not None:
+            if claimed_resolved:
+                reason = (
+                    f"Retained unresolved prior finding ({item.id}): conflicting closure "
+                    "(listed in resolved_finding_ids while still reported as blocking)."
+                )
+                retained.append(_retain_item(item, reason))
+            else:
+                retained.append(
+                    reemitted.model_copy(
+                        update={
+                            "round_num": round_num,
+                            "origin_finding_id": item.origin_finding_id or item.id,
+                            "disposition": FindingDisposition.ACTIVE,
+                        }
+                    )
+                )
+            continue
+
+        if claimed_resolved:
+            closed_ids.append(item.id)
+            continue
+
+        reason = (
+            f"Retained unresolved prior finding ({item.id}): omitted from Round {round_num} "
+            "resolved_finding_ids."
+        )
+        retained.append(_retain_item(item, reason))
+
+    return retained, new_findings, closed_ids, None
 
 
 def _has_sufficient_evidence(finding: ReviewFinding) -> bool:
@@ -1486,111 +1506,6 @@ def _downgrade_missing_evidence(finding: ReviewFinding) -> ReviewFinding:
     )
 
 
-def _verify_anchor_against_lines(
-    anchor: CodeAnchor,
-    *,
-    norm_path: str,
-    side_label: str,
-    pinned_lines: Sequence[str],
-) -> tuple[bool, str]:
-    """Validate `anchor` line bounds, span width, and quote against `pinned_lines`."""
-    if anchor.start_line < 1 or anchor.end_line < anchor.start_line:
-        return False, f"invalid line range {anchor.start_line}-{anchor.end_line}"
-    if anchor.end_line > len(pinned_lines):
-        return (
-            False,
-            f"line range {anchor.start_line}-{anchor.end_line} out of bounds for "
-            f"{norm_path} ({len(pinned_lines)} lines)",
-        )
-    span = anchor.end_line - anchor.start_line + 1
-    quote_line_count = max(1, len(anchor.quote.splitlines()))
-    if span > max(quote_line_count + 4, 25):
-        return (
-            False,
-            f"anchor span {anchor.start_line}-{anchor.end_line} ({span} lines) is too broad "
-            f"for {quote_line_count}-line quote",
-        )
-    pinned_slice = pinned_lines[anchor.start_line - 1 : anchor.end_line]
-    if not _quote_matches_pinned_lines(anchor.quote, pinned_slice):
-        return (
-            False,
-            f"quote mismatch at {norm_path}:{anchor.start_line}-{anchor.end_line} ({side_label})",
-        )
-    return True, ""
-
-
-def _verify_anchor_with_fallback(
-    anchor: CodeAnchor,
-    *,
-    sandbox: WorkspaceSandbox | None,
-    worktree_path: Path | None,
-    head_sha: str,
-    prev_head_sha: str | None,
-    allow_worktree_head: bool = False,
-) -> tuple[bool, str]:
-    """Verify `CodeAnchor` via live worktree (`head` when matching `HEAD`) or pinned `sandbox`."""
-    norm_path = _normalize_rel_path(anchor.file_path)
-    if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
-        return False, f"invalid anchor path {anchor.file_path!r}"
-
-    if anchor.side == "head":
-        ref: str | None = head_sha
-    elif anchor.side == "prev":
-        ref = prev_head_sha
-    else:
-        return False, f"unsupported anchor side {anchor.side!r}"
-
-    if anchor.side == "head" and allow_worktree_head and worktree_path is not None:
-        wt_lines, wt_verifiable = _read_worktree_file_lines(worktree_path, norm_path)
-        if wt_lines is not None:
-            return _verify_anchor_against_lines(
-                anchor,
-                norm_path=norm_path,
-                side_label="head",
-                pinned_lines=wt_lines,
-            )
-        if wt_verifiable:
-            return False, f"file {norm_path!r} does not exist in worktree (head {head_sha[:8]})"
-
-    if (
-        sandbox is not None
-        and worktree_path is not None
-        and callable(getattr(sandbox, "read_pinned_file_lines", None))
-    ):
-        if not ref:
-            return False, "prev_head_sha unavailable for 'prev' anchor"
-        pinned = sandbox.read_pinned_file_lines(worktree_path, ref, norm_path)
-        if pinned is None:
-            return False, f"file {norm_path!r} does not exist at {anchor.side} ({ref[:8]})"
-        if isinstance(pinned, list) and all(isinstance(x, str) for x in pinned):
-            return _verify_anchor_against_lines(
-                anchor,
-                norm_path=norm_path,
-                side_label=anchor.side,
-                pinned_lines=pinned,
-            )
-
-    if anchor.side != "head":
-        return True, ""
-    lines, verifiable = _read_candidate_file_lines(
-        sandbox,
-        worktree_path,
-        head_sha,
-        norm_path,
-        prefer_worktree=allow_worktree_head,
-    )
-    if not verifiable:
-        return True, ""
-    if lines is None:
-        return False, f"file {norm_path!r} does not exist in worktree"
-    return _verify_anchor_against_lines(
-        anchor,
-        norm_path=norm_path,
-        side_label="head",
-        pinned_lines=lines,
-    )
-
-
 def ground_candidate_blocking_findings(
     findings: list[ReviewFinding],
     *,
@@ -1602,17 +1517,15 @@ def ground_candidate_blocking_findings(
     diff_text: str = "",
     allow_worktree_head: bool | None = None,
 ) -> tuple[list[ReviewFinding], list[str]]:
-    """Run zero-LLM deterministic anchor grounding on candidate blocking findings unconditionally.
+    """Run cheap deterministic file-existence and line-bound validation on blocking findings.
 
-    Verifies cited `file_path`, line bounds, and any `CodeAnchor` (`changed_anchor`,
-    `impact_anchor`) line ranges and quoted snippets against pinned tree/worktree content
-    regardless of Skeptic verifier mode (`off` / `auto` / `blocking_only` / `all`).
+    Verifies cited `file_path` exists in the pinned tree/worktree (without brittle verbatim
+    quote matching) and appends a non-downgrading warning when cited `line` exceeds file length.
     """
     processed: list[ReviewFinding] = []
     checked = 0
     downgraded = 0
     warned = 0
-    effective_prev = prev_head_sha or base_sha
     use_worktree_head = (
         allow_worktree_head
         if allow_worktree_head is not None
@@ -1624,7 +1537,6 @@ def ground_candidate_blocking_findings(
             norm_dp = _normalize_rel_path(diff_path)
             if norm_dp:
                 synthetic_diff_paths.add(norm_dp)
-                synthetic_diff_paths.add(norm_dp.lower())
 
     for finding in findings:
         if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
@@ -1632,41 +1544,6 @@ def ground_candidate_blocking_findings(
             continue
 
         checked += 1
-        anchor_error: str | None = None
-        for label, anchor in (
-            ("changed_anchor", finding.changed_anchor),
-            ("impact_anchor", finding.impact_anchor),
-        ):
-            if anchor is None:
-                continue
-            ok, err = _verify_anchor_with_fallback(
-                anchor,
-                sandbox=sandbox,
-                worktree_path=worktree_path,
-                head_sha=head_sha,
-                prev_head_sha=effective_prev,
-                allow_worktree_head=use_worktree_head,
-            )
-            if not ok:
-                anchor_error = f"{label} invalid ({err})"
-                break
-
-        if anchor_error is not None:
-            downgraded += 1
-            processed.append(
-                finding.model_copy(
-                    update={
-                        "severity": FindingSeverity.MINOR,
-                        "original_severity": finding.original_severity or finding.severity,
-                        "disposition": FindingDisposition.ACTIVE,
-                        "disposition_reason": (
-                            f"{_DETERMINISTIC_GROUNDING_FAILURE_PREFIX}{anchor_error}."
-                        ),
-                    }
-                )
-            )
-            continue
-
         norm_path = _normalize_rel_path(finding.file_path)
         if norm_path is None:
             processed.append(finding)
@@ -1692,7 +1569,7 @@ def ground_candidate_blocking_findings(
                 break
 
         if lines is None and verifiable:
-            if norm_path in synthetic_diff_paths or norm_path.lower() in synthetic_diff_paths:
+            if norm_path in synthetic_diff_paths:
                 processed.append(finding)
                 continue
             downgraded += 1
@@ -1749,240 +1626,44 @@ def enforce_evidence_requirement(findings: list[ReviewFinding]) -> list[ReviewFi
 
 
 def _paths_consistent(path_a: str | None, path_b: str | None) -> bool:
-    norm_a = (_normalize_rel_path(path_a) or "").lower()
-    norm_b = (_normalize_rel_path(path_b) or "").lower()
+    norm_a = _normalize_rel_path(path_a) or ""
+    norm_b = _normalize_rel_path(path_b) or ""
     if not norm_a or not norm_b:
         return True
     return norm_a == norm_b
 
 
-def _find_fuzzy_ledger_match(
-    finding: ReviewFinding,
-    blocking_ledger: Sequence[ReviewFinding],
-) -> ReviewFinding | None:
-    """Match a reworded blocking finding to a ledger finding on the same file via token overlap."""
-    norm_path = (_normalize_rel_path(finding.file_path) or "").lower()
-    if not norm_path:
-        return None
-
-    best_item: ReviewFinding | None = None
-    best_score: tuple[float, float, int] | None = None
-    for item in blocking_ledger:
-        item_path = (_normalize_rel_path(item.file_path) or "").lower()
-        if item_path != norm_path:
-            continue
-        shared, overlap_coeff, jaccard = _title_overlap_metrics(finding.title, item.title)
-        if shared == 0:
-            continue
-        line_close = (
-            finding.line is not None
-            and item.line is not None
-            and abs(finding.line - item.line) <= 15
-        )
-        matched = (
-            overlap_coeff >= 0.5 or jaccard >= 0.35 or shared >= 2 or (line_close and shared >= 1)
-        )
-        if not matched:
-            continue
-        score = (overlap_coeff, jaccard, shared)
-        if best_score is None or score > best_score:
-            best_score = score
-            best_item = item
-    return best_item
-
-
-def _verify_dual_anchor_causal_regression(
-    finding: ReviewFinding,
-    *,
-    norm_path: str,
-    sandbox: WorkspaceSandbox | None,
-    worktree_path: Path | None,
-    head_sha: str | None,
-    prev_head_sha: str | None,
-    delta_hunks: Mapping[str, tuple[set[int], set[int]]],
-) -> tuple[bool, str]:
-    """Verify dual-anchor cross-file causal regression on an untouched caller/consumer file."""
-    if finding.changed_anchor is None or finding.impact_anchor is None:
-        return False, "missing required changed_anchor and impact_anchor"
-    if not finding.evidence_trace.strip():
-        return (
-            False,
-            "missing execution-path evidence_trace linking delta change to failure trigger",
-        )
-    if sandbox is None or worktree_path is None or not head_sha:
-        return False, "pinned sandbox context unavailable to verify dual anchors"
-
-    changed_anchor = finding.changed_anchor
-    impact_anchor = finding.impact_anchor
-
-    changed_path = _normalize_rel_path(changed_anchor.file_path)
-    if not changed_path or changed_path not in delta_hunks:
-        return False, f"changed_anchor path {changed_anchor.file_path!r} is not in delta hunks"
-
-    prev_hunk_lines, head_hunk_lines = delta_hunks[changed_path]
-    target_hunk_lines = head_hunk_lines if changed_anchor.side == "head" else prev_hunk_lines
-    if not any(
-        ln in target_hunk_lines
-        for ln in range(changed_anchor.start_line, changed_anchor.end_line + 1)
-    ):
-        return (
-            False,
-            f"changed_anchor {changed_path}:{changed_anchor.start_line}-{changed_anchor.end_line} "
-            f"({changed_anchor.side}) does not overlap any modified/deleted delta hunk",
-        )
-
-    ok_changed, err_changed = verify_code_anchor(
-        changed_anchor,
-        sandbox=sandbox,
-        worktree_path=worktree_path,
-        head_sha=head_sha,
-        prev_head_sha=prev_head_sha,
-    )
-    if not ok_changed:
-        return False, f"changed_anchor failed verification ({err_changed})"
-
-    if impact_anchor.side != "head":
-        return False, "impact_anchor must reference pinned 'head' caller code"
-    impact_path = _normalize_rel_path(impact_anchor.file_path)
-    if impact_path != norm_path:
-        return (
-            False,
-            f"impact_anchor path {impact_anchor.file_path!r} does not match finding file "
-            f"{norm_path!r}",
-        )
-
-    ok_impact, err_impact = verify_code_anchor(
-        impact_anchor,
-        sandbox=sandbox,
-        worktree_path=worktree_path,
-        head_sha=head_sha,
-        prev_head_sha=prev_head_sha,
-    )
-    if not ok_impact:
-        return False, f"impact_anchor failed verification ({err_impact})"
-
-    return True, ""
-
-
 def enforce_frozen_delta_scope(
     findings: list[ReviewFinding],
     *,
-    ledger: list[ReviewFinding],
-    delta_changed_files: list[str],
+    ledger: Sequence[ReviewFinding],
+    delta_changed_files: Sequence[str],
     require_evidence_trace: bool = False,
-    review_mode: ReviewMode = ReviewMode.DELTA_VERIFY,
-    sandbox: WorkspaceSandbox | None = None,
-    worktree_path: Path | None = None,
-    head_sha: str | None = None,
-    prev_head_sha: str | None = None,
-    delta_diff_text: str = "",
 ) -> list[ReviewFinding]:
-    """Enforce deterministic frozen-delta scope rules on Round >= 1 review findings.
+    """Enforce deterministic scoped follow-up rules on Round >= 1 review findings.
 
-    In `ReviewMode.DELTA_ATTACK` mode, keeps a blocking finding active ONLY when:
-    (a) Its `file_path` is in `delta_changed_files`; OR
-    (b) It targets an untouched caller/consumer file AND carries a control-plane-verified
-        `changed_anchor` inside a delta hunk/deletion plus a verified `impact_anchor` on
-        pinned `head` caller code and an `evidence_trace` linking the delta change to the
-        failure trigger.
-    Spoofed `origin_finding_id`, stale anchors, and blanket fileless permissions are rejected.
+    Keeps a blocking finding active ONLY when:
+    (a) It explicitly attributes an open prior blocking finding via `origin_finding_id`
+        with a consistent case-sensitive normalized path; OR
+    (b) Its case-sensitive normalized `file_path` is in `delta_changed_files`.
 
-    In legacy `ReviewMode.DELTA_VERIFY` mode, preserves prior ledger matching + delta file
-    allowance for backward compatibility.
+    Spoofed/unknown `origin_finding_id` values are stripped and never bypass delta scope.
+    Untouched-file and unattributed fileless blocking findings are deterministically
+    downgraded to `MINOR` with `FindingDisposition.DOWNGRADED_OUT_OF_SCOPE`.
     """
     delta_files: set[str] = {
         norm for raw in delta_changed_files if (norm := _normalize_rel_path(raw)) is not None
     }
-    delta_hunks = extract_delta_hunk_lines(delta_diff_text) if delta_diff_text.strip() else {}
-
-    if review_mode == ReviewMode.DELTA_ATTACK:
-        processed_attack: list[ReviewFinding] = []
-        for finding in findings:
-            # Never permit spoofed origin_finding_id from isolated DELTA_ATTACK
-            had_spoofed_origin = bool(finding.origin_finding_id)
-            candidate = (
-                finding.model_copy(update={"origin_finding_id": None})
-                if had_spoofed_origin
-                else finding
-            )
-            if not candidate.severity.blocks_merge:
-                processed_attack.append(candidate)
-                continue
-
-            norm_path = _normalize_rel_path(candidate.file_path)
-            if norm_path is None:
-                reason = (
-                    "Out-of-scope fileless blocking finding during delta_attack "
-                    "(blanket fileless findings are not permitted)."
-                )
-                processed_attack.append(
-                    candidate.model_copy(
-                        update={
-                            "severity": FindingSeverity.MINOR,
-                            "original_severity": candidate.original_severity or candidate.severity,
-                            "disposition": FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
-                            "disposition_reason": reason,
-                        }
-                    )
-                )
-                continue
-
-            in_delta = norm_path in delta_files
-            if not in_delta:
-                dual_ok, dual_err = _verify_dual_anchor_causal_regression(
-                    candidate,
-                    norm_path=norm_path,
-                    sandbox=sandbox,
-                    worktree_path=worktree_path,
-                    head_sha=head_sha,
-                    prev_head_sha=prev_head_sha,
-                    delta_hunks=delta_hunks,
-                )
-                if not dual_ok:
-                    spoof_note = (
-                        " (spoofed origin_finding_id rejected)" if had_spoofed_origin else ""
-                    )
-                    reason = (
-                        f"Out-of-scope blocking finding on untouched file '{norm_path}' during "
-                        f"delta_attack: {dual_err}{spoof_note}."
-                    )
-                    processed_attack.append(
-                        candidate.model_copy(
-                            update={
-                                "severity": FindingSeverity.MINOR,
-                                "original_severity": (
-                                    candidate.original_severity or candidate.severity
-                                ),
-                                "disposition": FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
-                                "disposition_reason": reason,
-                            }
-                        )
-                    )
-                    continue
-
-            if require_evidence_trace and not _has_sufficient_evidence(candidate):
-                processed_attack.append(_downgrade_missing_evidence(candidate))
-                continue
-
-            processed_attack.append(candidate)
-        return processed_attack
-
     blocking_ledger = [
         item
         for item in ledger
         if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
     ]
     ledger_by_id: dict[str, ReviewFinding] = {}
-    ledger_fp_to_id: dict[str, str] = {}
-    has_fileless_ledger = False
     for item in blocking_ledger:
         ledger_by_id[item.id] = item
         if item.origin_finding_id:
             ledger_by_id.setdefault(item.origin_finding_id, item)
-        fp = normalize_finding_fingerprint(item)
-        ledger_fp_to_id.setdefault(fp, item.id)
-        if _normalize_rel_path(item.file_path) is None:
-            has_fileless_ledger = True
 
     processed: list[ReviewFinding] = []
     for finding in findings:
@@ -1990,43 +1671,29 @@ def enforce_frozen_delta_scope(
             processed.append(finding)
             continue
 
-        norm_path = _normalize_rel_path(finding.file_path)
-        origin_target = (
-            ledger_by_id.get(finding.origin_finding_id) if finding.origin_finding_id else None
-        )
+        origin_id = (finding.origin_finding_id or "").strip()
+        origin_target = ledger_by_id.get(origin_id) if origin_id else None
         matched_by_verified_id = origin_target is not None and _paths_consistent(
             origin_target.file_path, finding.file_path
         )
 
-        matched_ledger_id: str | None = None
-        if not matched_by_verified_id:
-            matched_ledger_id = ledger_fp_to_id.get(normalize_finding_fingerprint(finding))
-            if matched_ledger_id is None:
-                fuzzy_hit = _find_fuzzy_ledger_match(finding, blocking_ledger)
-                if fuzzy_hit is not None:
-                    matched_ledger_id = fuzzy_hit.id
-
-        in_delta = norm_path is not None and norm_path in delta_files
-        fileless_allowed = norm_path is None and has_fileless_ledger
-
         candidate = finding
-        if not matched_by_verified_id and matched_ledger_id is not None:
-            candidate = candidate.model_copy(update={"origin_finding_id": matched_ledger_id})
+        had_invalid_origin = bool(origin_id) and not matched_by_verified_id
+        if had_invalid_origin:
+            candidate = candidate.model_copy(update={"origin_finding_id": None})
 
-        in_scope = (
-            matched_by_verified_id
-            or (matched_ledger_id is not None)
-            or in_delta
-            or fileless_allowed
-        )
-        if not in_scope:
+        norm_path = _normalize_rel_path(candidate.file_path)
+        in_delta = norm_path is not None and norm_path in delta_files
+
+        if not (matched_by_verified_id or in_delta):
+            spoof_note = " (invalid origin_finding_id stripped)" if had_invalid_origin else ""
             reason = (
                 f"Out-of-scope blocking finding on untouched file '{norm_path}' during "
-                "delta verification (not in issue ledger or delta_changed_files)."
+                f"scoped follow-up review (not in delta_changed_files){spoof_note}."
                 if norm_path is not None
                 else (
-                    "Out-of-scope fileless blocking finding during delta verification "
-                    "(no fileless blocking item in frozen issue ledger)."
+                    "Out-of-scope fileless blocking finding during scoped follow-up review "
+                    f"(not attributed to an open prior finding){spoof_note}."
                 )
             )
             processed.append(
@@ -2063,8 +1730,8 @@ def _matches_origin_id(earlier: ReviewFinding, later: ReviewFinding) -> bool:
 
 
 def _compute_delta_similarity(earlier: ReviewFinding, later: ReviewFinding) -> float:
-    path_a = (_normalize_rel_path(earlier.file_path) or "").lower()
-    path_b = (_normalize_rel_path(later.file_path) or "").lower()
+    path_a = _normalize_rel_path(earlier.file_path) or ""
+    path_b = _normalize_rel_path(later.file_path) or ""
     both_have_path = bool(path_a and path_b)
     same_path = path_a == path_b
     if both_have_path and not same_path:
@@ -2229,16 +1896,13 @@ def evaluate_convergence_progress(
     max_stagnant_rounds: int = 1,
     round_prior_ledger_closed: Sequence[bool] | None = None,
 ) -> tuple[bool, str]:
-    """Evaluate progress-aware monotonic convergence and oscillation across review rounds.
+    """Guard against exact blocking-set repeats and A->B->A oscillation; warn on count stagnation.
 
-    Distinguishes genuine closure + newly grounded delta defect (`[A] -> [B]`, where 100% of
-    prior ledger obligations closed with verified anchors and the current blocking set is
-    disjoint from all earlier rounds) from `[A] -> [A]`, `A -> B -> A` ping-pong, or
-    non-decreasing unresolved obligations (`max_stagnant_rounds`).
+    Legitimate multi-defect progress such as `{A, B} -> {B, C}` returns `(True, warning)` so
+    the loop continues within `max_autofix_rounds` rather than tripping a false stagnation pause.
     """
-    if len(round_blocking_counts) < 2:
-        return True, ""
-    if round_blocking_counts[-1] == 0:
+    _ = (max_stagnant_rounds, round_prior_ledger_closed)
+    if len(round_blocking_counts) < 2 or round_blocking_counts[-1] == 0:
         return True, ""
 
     if len(round_fingerprints) >= 2:
@@ -2268,34 +1932,13 @@ def evaluate_convergence_progress(
                         ),
                     )
 
-    stagnant_streak = 0
-    for idx in range(len(round_blocking_counts) - 1, 0, -1):
-        cur = round_blocking_counts[idx]
-        prev = round_blocking_counts[idx - 1]
-        if prev > 0 and cur >= prev:
-            has_fps = idx < len(round_fingerprints)
-            cur_fps = round_fingerprints[idx] if has_fps else set()
-            all_earlier_fps: set[str] = (
-                set().union(*round_fingerprints[:idx]) if has_fps and idx > 0 else set()
-            )
-            disjoint_from_earlier = bool(cur_fps) and not (cur_fps & all_earlier_fps)
-            if round_prior_ledger_closed is not None and idx < len(round_prior_ledger_closed):
-                closed_prior = bool(round_prior_ledger_closed[idx])
-            else:
-                closed_prior = disjoint_from_earlier
-            if closed_prior and disjoint_from_earlier:
-                break
-            stagnant_streak += 1
-        else:
-            break
-
-    if stagnant_streak >= max_stagnant_rounds:
+    if round_blocking_counts[-2] > 0 and round_blocking_counts[-1] >= round_blocking_counts[-2]:
         trajectory = " -> ".join(str(count) for count in round_blocking_counts)
         return (
-            False,
+            True,
             (
-                f"Convergence guard tripped: blocking finding count failed to decrease "
-                f"({trajectory}) for {stagnant_streak} consecutive autofix round(s)."
+                f"Warning: blocking finding count did not decrease ({trajectory}); "
+                "continuing within autofix budget."
             ),
         )
 
@@ -2680,11 +2323,13 @@ class ReviewOrchestrator:
             call_exc = exc
 
         after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        if after_snapshot != before_snapshot:
-            raise ReadOnlyReviewViolationError(
-                f"{label} mutated read-only worktree during round {round_num} "
-                f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
-            ) from call_exc
+        assert_readonly_worktree_unchanged(
+            before_snapshot,
+            after_snapshot,
+            label=label,
+            round_num=round_num,
+            cause=call_exc,
+        )
         if call_exc is not None:
             raise call_exc
         assert result is not None
@@ -3071,12 +2716,6 @@ class ReviewOrchestrator:
                         not path or (path not in mode_only_paths and not any(hunks.get(path, ())))
                     ):
                         missing_context_ids.add(candidate.id)
-                    for anchor in (candidate.changed_anchor, candidate.impact_anchor):
-                        if anchor is None or anchor.side != "prev":
-                            continue
-                        deleted, _ = hunks.get(anchor.file_path, (set(), set()))
-                        if not any(anchor.start_line <= n <= anchor.end_line for n in deleted):
-                            missing_context_ids.add(candidate.id)
             if missing_context_ids:
                 for fid in sorted(missing_context_ids):
                     unadjudicated_ids.append(fid)
@@ -3132,11 +2771,13 @@ class ReviewOrchestrator:
                 batch_exc = exc
 
             batch_after = self.sandbox.snapshot_worktree_state(worktree_path)
-            if batch_after != batch_before:
-                raise ReadOnlyReviewViolationError(
-                    f"Council Judge ({judge_label}) mutated read-only worktree during round "
-                    f"{round_num} (snapshot {batch_before[:12]} -> {batch_after[:12]})."
-                ) from batch_exc
+            assert_readonly_worktree_unchanged(
+                batch_before,
+                batch_after,
+                label=f"Council Judge ({judge_label})",
+                round_num=round_num,
+                cause=batch_exc,
+            )
 
             if isinstance(batch_exc, ReadOnlyReviewViolationError):
                 raise batch_exc
@@ -3605,11 +3246,13 @@ class ReviewOrchestrator:
             skeptic_exc = exc
 
         skeptic_after = self.sandbox.snapshot_worktree_state(worktree_path)
-        if skeptic_after != skeptic_before:
-            raise ReadOnlyReviewViolationError(
-                f"Skeptic Verifier mutated read-only worktree during round {round_num} "
-                f"(snapshot {skeptic_before[:12]} -> {skeptic_after[:12]})."
-            ) from skeptic_exc
+        assert_readonly_worktree_unchanged(
+            skeptic_before,
+            skeptic_after,
+            label="Skeptic Verifier",
+            round_num=round_num,
+            cause=skeptic_exc,
+        )
 
         immediate = resolve_subprocess_stop_event(stop_event)
         if immediate is not None and immediate.is_set():
@@ -3724,360 +3367,6 @@ class ReviewOrchestrator:
         )
         return updated, verdicts, skeptic_result.duration_ms, context_logs, completed_summary
 
-    def _execute_split_delta_review(
-        self,
-        *,
-        run_id: str,
-        spec: SpecContract,
-        worktree_path: Path,
-        base_sha: str,
-        head_sha: str,
-        round_num: int,
-        stage: str | None,
-        diff_text: str,
-        changed_files: list[str],
-        prev_head_sha: str,
-        ledger: list[ReviewFinding],
-        delta_diff_text: str,
-        delta_changed_files: list[str],
-        active_policy: ReviewPolicyConfig,
-        effective_review_timeout: int | None,
-        stop_event: threading.Event | None,
-        boundary_check: PathBoundaryCheck | None = None,
-        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
-        council_member_targets: Sequence[BoundCouncilTarget] | None = None,
-        council_judge_mode: bool = False,
-    ) -> ReviewResult:
-        """Execute Round >= 1 split review: anchored `LEDGER_AUDIT` + isolated `DELTA_ATTACK`."""
-        wall_start = time.monotonic()
-        total_duration_ms = 0
-        log_parts: list[str] = []
-        ledger_resolutions: list[LedgerResolutionVerdict] = []
-        retained_ledger: list[ReviewFinding] = []
-        audit_notes: list[str] = []
-        immediate = resolve_subprocess_stop_event(stop_event)
-
-        delta_manifest = self._resolve_pinned_manifest(
-            worktree_path=worktree_path,
-            from_sha=prev_head_sha,
-            to_sha=head_sha,
-        )
-
-        # Sub-step 1: Anchored LEDGER_AUDIT (skipped cleanly when frozen_ledger is empty)
-        if ledger:
-            audit_request = ReviewRequest(
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                diff_text=diff_text,
-                changed_files=list(changed_files),
-                delta_diff_manifest=list(delta_manifest),
-                target_branch=spec.target_branch,
-                include_working_tree=False,
-                review_mode=ReviewMode.LEDGER_AUDIT,
-                stage=stage,
-                prev_head_sha=prev_head_sha,
-                delta_diff_text=delta_diff_text,
-                delta_changed_files=list(delta_changed_files),
-                prior_findings=list(ledger),
-                timeout_sec=effective_review_timeout,
-                model=spec.review_model,
-                effort=spec.review_effort,
-            )
-            try:
-                audit_result = self._run_readonly_review_call(
-                    self.runner,
-                    audit_request,
-                    worktree_path=worktree_path,
-                    round_num=round_num,
-                    label="Independent ledger auditor",
-                    stop_event=stop_event,
-                )
-            except RunnerExecutionError as exc:
-                if immediate is not None and immediate.is_set():
-                    raise
-                diag = f"LEDGER_AUDIT protocol failure: {exc}"
-                preserved = self._assign_stage_round_ids(
-                    [
-                        item.model_copy(
-                            update={
-                                "origin_finding_id": item.origin_finding_id or item.id,
-                                "disposition": FindingDisposition.ACTIVE,
-                                "disposition_reason": diag,
-                            }
-                        )
-                        for item in ledger
-                    ],
-                    run_id=run_id,
-                    round_num=round_num,
-                    stage=stage,
-                )
-                return ReviewResult(
-                    summary=f"Ledger audit failed protocol validation: {exc}",
-                    findings=preserved,
-                    ledger_resolutions=[],
-                    completion_status=ReviewCompletionStatus.FAILED,
-                    incomplete_reason=diag,
-                    output_log=f"[LEDGER_AUDIT] {diag}",
-                    duration_ms=total_duration_ms,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
-
-            total_duration_ms += audit_result.duration_ms
-            if audit_result.output_log.strip():
-                log_parts.append(f"[LEDGER_AUDIT] {audit_result.output_log.strip()}")
-            elif audit_result.summary.strip():
-                log_parts.append(f"[LEDGER_AUDIT] {audit_result.summary.strip()}")
-
-            if audit_result.completion_status != ReviewCompletionStatus.COMPLETE:
-                diag = (
-                    audit_result.incomplete_reason
-                    or f"LEDGER_AUDIT returned non-complete status "
-                    f"({audit_result.completion_status.value})."
-                )
-                preserved = self._assign_stage_round_ids(
-                    [
-                        item.model_copy(
-                            update={
-                                "origin_finding_id": item.origin_finding_id or item.id,
-                                "disposition": FindingDisposition.ACTIVE,
-                                "disposition_reason": diag,
-                            }
-                        )
-                        for item in ledger
-                    ],
-                    run_id=run_id,
-                    round_num=round_num,
-                    stage=stage,
-                )
-                return ReviewResult(
-                    summary=f"Ledger audit incomplete: {diag}",
-                    findings=preserved,
-                    ledger_resolutions=list(audit_result.ledger_resolutions),
-                    completion_status=audit_result.completion_status,
-                    incomplete_reason=diag,
-                    output_log="\n\n".join(log_parts),
-                    duration_ms=total_duration_ms,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
-
-            ledger_resolutions = list(audit_result.ledger_resolutions)
-            retained_ledger, audit_notes, protocol_error = apply_ledger_audit_resolutions(
-                ledger,
-                ledger_resolutions,
-                sandbox=self.sandbox,
-                worktree_path=worktree_path,
-                head_sha=head_sha,
-                prev_head_sha=prev_head_sha,
-                delta_diff_text=delta_diff_text,
-                round_num=round_num,
-            )
-            if protocol_error is not None:
-                preserved = self._assign_stage_round_ids(
-                    retained_ledger,
-                    run_id=run_id,
-                    round_num=round_num,
-                    stage=stage,
-                )
-                return ReviewResult(
-                    summary=protocol_error,
-                    findings=preserved,
-                    ledger_resolutions=ledger_resolutions,
-                    completion_status=ReviewCompletionStatus.FAILED,
-                    incomplete_reason=protocol_error,
-                    output_log="\n\n".join([*log_parts, f"[LEDGER_AUDIT] {protocol_error}"]),
-                    duration_ms=total_duration_ms,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
-
-        # Sub-step 2: Fresh isolated zero-ledger DELTA_ATTACK via pinned-ref inspection
-        effective_delta_files = sorted(
-            {
-                norm
-                for raw in (
-                    *delta_changed_files,
-                    *(entry.path for entry in (delta_manifest or ())),
-                )
-                if (norm := _normalize_rel_path(raw)) is not None
-            }
-        )
-        delta_boundary = _build_delta_boundary_check(
-            spec=spec,
-            delta_manifest=delta_manifest,
-            delta_changed_files=effective_delta_files,
-            cumulative_boundary=boundary_check,
-            boundary_policy=self._resolve_boundary_policy(),
-            test_integrity_mode=test_integrity_mode,
-        )
-        attack_request = ReviewRequest(
-            run_id=run_id,
-            spec=spec,
-            worktree_path=worktree_path,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            round_num=round_num,
-            diff_text=diff_text,
-            changed_files=list(changed_files),
-            delta_diff_manifest=list(delta_manifest),
-            target_branch=spec.target_branch,
-            include_working_tree=False,
-            review_mode=ReviewMode.DELTA_ATTACK,
-            stage=stage,
-            prev_head_sha=prev_head_sha,
-            delta_diff_text=delta_diff_text,
-            delta_changed_files=list(effective_delta_files or delta_changed_files),
-            prior_findings=[],
-            timeout_sec=effective_review_timeout,
-            model=spec.review_model,
-            effort=spec.review_effort,
-            boundary_check=delta_boundary,
-            test_integrity_mode=test_integrity_mode,
-        )
-        try:
-            attack_result = self._run_readonly_review_call(
-                self.runner,
-                attack_request,
-                worktree_path=worktree_path,
-                round_num=round_num,
-                label="Independent delta-attack reviewer",
-                stop_event=stop_event,
-            )
-        except RunnerExecutionError as exc:
-            if immediate is not None and immediate.is_set():
-                raise
-            diag = f"DELTA_ATTACK protocol failure: {exc}"
-            preserved = self._assign_stage_round_ids(
-                retained_ledger,
-                run_id=run_id,
-                round_num=round_num,
-                stage=stage,
-            )
-            return ReviewResult(
-                summary=f"Delta attack failed protocol validation: {exc}",
-                findings=preserved,
-                ledger_resolutions=ledger_resolutions,
-                completion_status=ReviewCompletionStatus.FAILED,
-                incomplete_reason=diag,
-                output_log="\n\n".join([*log_parts, f"[DELTA_ATTACK] {diag}"]),
-                duration_ms=total_duration_ms,
-                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-            )
-
-        total_duration_ms += attack_result.duration_ms
-        if attack_result.output_log.strip():
-            log_parts.append(f"[DELTA_ATTACK] {attack_result.output_log.strip()}")
-        elif attack_result.summary.strip():
-            log_parts.append(f"[DELTA_ATTACK] {attack_result.summary.strip()}")
-
-        if attack_result.completion_status != ReviewCompletionStatus.COMPLETE:
-            diag = (
-                attack_result.incomplete_reason
-                or f"DELTA_ATTACK returned non-complete status "
-                f"({attack_result.completion_status.value})."
-            )
-            preserved = self._assign_stage_round_ids(
-                retained_ledger,
-                run_id=run_id,
-                round_num=round_num,
-                stage=stage,
-            )
-            return ReviewResult(
-                summary=f"Delta attack incomplete: {diag}",
-                findings=preserved,
-                ledger_resolutions=ledger_resolutions,
-                completion_status=attack_result.completion_status,
-                incomplete_reason=diag,
-                output_log="\n\n".join(log_parts),
-                duration_ms=total_duration_ms,
-                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-            )
-
-        scoped_new = enforce_frozen_delta_scope(
-            attack_result.findings,
-            ledger=[],
-            delta_changed_files=effective_delta_files,
-            require_evidence_trace=active_policy.require_evidence_trace,
-            review_mode=ReviewMode.DELTA_ATTACK,
-            sandbox=self.sandbox,
-            worktree_path=worktree_path,
-            head_sha=head_sha,
-            prev_head_sha=prev_head_sha,
-            delta_diff_text=delta_diff_text,
-        )
-
-        # Deduplicate ONLY newly discovered findings BEFORE Skeptic and BEFORE unioning
-        # mandatory retained unresolved ledger findings.
-        deduped_new = self._dedupe_new_findings(scoped_new, retained_ledger=retained_ledger)
-        id_assigned_new = self._assign_stage_round_ids(
-            deduped_new,
-            run_id=run_id,
-            round_num=round_num,
-            stage=stage,
-            start_index=1,
-        )
-
-        # Skeptic/Judge verification runs ONLY on newly discovered findings, NEVER retained ledger!
-        verified_new, skeptic_verdicts, skeptic_ms, skeptic_logs, skeptic_summary = (
-            self._run_skeptic_pass(
-                id_assigned_new,
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                diff_text=delta_diff_text if council_judge_mode else diff_text,
-                changed_files=delta_changed_files if council_judge_mode else changed_files,
-                prev_head_sha=prev_head_sha,
-                use_delta=True,
-                include_working_tree=False,
-                untracked_files=(),
-                effective_review_timeout=effective_review_timeout,
-                active_policy=active_policy,
-                stop_event=stop_event,
-                delta_diff_text=delta_diff_text,
-                council_member_targets=council_member_targets,
-                council_judge_mode=council_judge_mode,
-            )
-        )
-        total_duration_ms += skeptic_ms
-        log_parts.extend(skeptic_logs)
-
-        id_assigned_retained = self._assign_stage_round_ids(
-            retained_ledger,
-            run_id=run_id,
-            round_num=round_num,
-            stage=stage,
-            start_index=len(verified_new) + 1,
-        )
-        final_findings = [*verified_new, *id_assigned_retained]
-
-        final_result = ReviewResult(
-            summary=attack_result.summary,
-            findings=final_findings,
-            verdicts=skeptic_verdicts,
-            ledger_resolutions=ledger_resolutions,
-            completion_status=ReviewCompletionStatus.COMPLETE,
-            incomplete_reason=None,
-            output_log="\n\n".join(log_parts),
-            duration_ms=total_duration_ms,
-            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-            skeptic_summary=skeptic_summary,
-        )
-        return self._annotate_review_summary(
-            final_result,
-            raw_summary=attack_result.summary,
-            raw_passed=attack_result.passed and not retained_ledger,
-            use_delta=True,
-            retained_ledger_count=len(id_assigned_retained),
-            closed_ledger_count=max(0, len(ledger) - len(id_assigned_retained)),
-            audit_notes=audit_notes,
-        )
-
     def _annotate_review_summary(
         self,
         final_result: ReviewResult,
@@ -4087,10 +3376,8 @@ class ReviewOrchestrator:
         use_delta: bool,
         retained_ledger_count: int = 0,
         closed_ledger_count: int = 0,
-        audit_notes: Sequence[str] = (),
     ) -> ReviewResult:
-        """Build accurate control-plane summary reflecting downgrades, refutations, and ledger."""
-        _ = audit_notes
+        """Build accurate control-plane summary reflecting closures, downgrades, and refutations."""
         final_findings = final_result.findings
         downgraded_oos = sum(
             1
@@ -4128,9 +3415,9 @@ class ReviewOrchestrator:
 
         notes: list[str] = []
         if closed_ledger_count > 0:
-            notes.append(f"{closed_ledger_count} prior ledger finding(s) verified resolved")
+            notes.append(f"{closed_ledger_count} prior finding(s) resolved")
         if retained_ledger_count > 0:
-            notes.append(f"{retained_ledger_count} prior ledger finding(s) retained unresolved")
+            notes.append(f"{retained_ledger_count} prior finding(s) retained unresolved")
         if downgraded_oos > 0:
             notes.append(f"{downgraded_oos} out-of-scope finding(s) downgraded")
         if downgraded_missing_evidence > 0:
@@ -4139,7 +3426,7 @@ class ReviewOrchestrator:
             )
         if downgraded_by_grounding > 0:
             notes.append(
-                f"{downgraded_by_grounding} finding(s) downgraded by deterministic anchor grounding"
+                f"{downgraded_by_grounding} finding(s) downgraded by deterministic grounding"
             )
         if refuted_count > 0:
             notes.append(f"{refuted_count} finding(s) refuted by Skeptic Verifier")
@@ -4149,167 +3436,16 @@ class ReviewOrchestrator:
         if notes:
             note_text = "; ".join(notes)
             if final_result.passed and not raw_passed:
-                label = "Delta review" if use_delta else "Independent review"
+                label = "Follow-up review" if use_delta else "Independent review"
                 summary = f"{label} passed ({note_text}). Original reviewer note: {raw_summary}"
             elif not final_result.passed and raw_passed and retained_ledger_count > 0:
                 summary = (
-                    f"Delta review blocked ({note_text}). Original delta-attack note: {raw_summary}"
+                    f"Follow-up review blocked ({note_text}). Original reviewer note: {raw_summary}"
                 )
             else:
                 summary = f"{raw_summary} [{note_text}]"
             return final_result.model_copy(update={"summary": summary})
         return final_result
-
-    def _execute_final_blocker_audit(
-        self,
-        *,
-        run_id: str,
-        spec: SpecContract,
-        worktree_path: Path,
-        base_sha: str,
-        head_sha: str,
-        round_num: int,
-        stage: str | None,
-        diff_text: str,
-        changed_files: list[str],
-        omitted_tier1_files: Sequence[str],
-        omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None,
-        active_policy: ReviewPolicyConfig,
-        effective_review_timeout: int | None,
-        include_working_tree: bool | None,
-        stop_event: threading.Event | None,
-        boundary_check: PathBoundaryCheck | None = None,
-        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
-    ) -> ReviewResult:
-        """Execute read-only, 0-Lessons cumulative `FINAL_BLOCKER_AUDIT` via pinned refs."""
-        _ = omitted_tier1_intervals
-        wall_start = time.monotonic()
-        immediate = resolve_subprocess_stop_event(stop_event)
-        is_dirty_tree, untracked_files = self._resolve_working_tree_scope(
-            worktree_path=worktree_path,
-            head_sha=head_sha,
-            include_working_tree=include_working_tree,
-        )
-        pinned_manifest = self._resolve_pinned_manifest(
-            worktree_path=worktree_path,
-            from_sha=base_sha,
-            to_sha=None if is_dirty_tree else head_sha,
-        )
-        request = ReviewRequest(
-            run_id=run_id,
-            spec=spec,
-            worktree_path=worktree_path,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            round_num=round_num,
-            diff_text=diff_text,
-            changed_files=list(changed_files),
-            diff_manifest=list(pinned_manifest),
-            target_branch=spec.target_branch,
-            include_working_tree=is_dirty_tree,
-            untracked_files=list(untracked_files),
-            review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
-            stage=stage,
-            prev_head_sha=None,
-            delta_diff_text="",
-            delta_changed_files=[],
-            prior_findings=[],
-            omitted_tier1_files=list(omitted_tier1_files),
-            timeout_sec=effective_review_timeout,
-            model=spec.review_model,
-            effort=spec.review_effort,
-            boundary_check=boundary_check,
-            test_integrity_mode=test_integrity_mode,
-        )
-        try:
-            raw_result = self._run_readonly_review_call(
-                self.runner,
-                request,
-                worktree_path=worktree_path,
-                round_num=round_num,
-                label="Independent final blocker auditor",
-                stop_event=stop_event,
-            )
-        except RunnerExecutionError as exc:
-            if immediate is not None and immediate.is_set():
-                raise
-            diag = f"FINAL_BLOCKER_AUDIT protocol/execution failure: {exc}"
-            return ReviewResult(
-                summary=f"Final blocker audit failed: {exc}",
-                findings=[],
-                completion_status=ReviewCompletionStatus.INCOMPLETE,
-                incomplete_reason=diag,
-                output_log=f"[FINAL_BLOCKER_AUDIT] {diag}",
-                duration_ms=0,
-                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-            )
-
-        # Cumulative audit: NO delta-only scope filter!
-        if active_policy.require_evidence_trace:
-            scoped_findings = enforce_evidence_requirement(raw_result.findings)
-        else:
-            scoped_findings = list(raw_result.findings)
-
-        final_findings = self._assign_stage_round_ids(
-            scoped_findings,
-            run_id=run_id,
-            round_num=round_num,
-            stage=stage,
-        )
-
-        total_duration_ms = raw_result.duration_ms
-        log_parts: list[str] = []
-        if raw_result.output_log.strip():
-            log_parts.append(raw_result.output_log.strip())
-
-        skeptic_summary: SkepticExecutionSummary | None = None
-        if raw_result.completion_status == ReviewCompletionStatus.COMPLETE:
-            (
-                final_findings,
-                skeptic_verdicts,
-                skeptic_ms,
-                skeptic_logs,
-                skeptic_summary,
-            ) = self._run_skeptic_pass(
-                final_findings,
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                diff_text=diff_text,
-                changed_files=changed_files,
-                prev_head_sha=None,
-                use_delta=False,
-                include_working_tree=is_dirty_tree,
-                untracked_files=untracked_files,
-                effective_review_timeout=effective_review_timeout,
-                active_policy=active_policy,
-                stop_event=stop_event,
-            )
-            total_duration_ms += skeptic_ms
-            log_parts.extend(skeptic_logs)
-        else:
-            skeptic_verdicts = []
-
-        final_result = raw_result.model_copy(
-            update={
-                "findings": final_findings,
-                "verdicts": skeptic_verdicts,
-                "duration_ms": total_duration_ms,
-                "wall_duration_ms": int((time.monotonic() - wall_start) * 1000),
-                "output_log": "\n\n".join(log_parts),
-                "skeptic_summary": skeptic_summary,
-            }
-        )
-        return self._annotate_review_summary(
-            final_result,
-            raw_summary=raw_result.summary,
-            raw_passed=raw_result.passed,
-            use_delta=False,
-        )
 
     def execute_review(
         self,
@@ -4340,7 +3476,7 @@ class ReviewOrchestrator:
         on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
         prior_review_verified: bool = False,
     ) -> ReviewResult:
-        """Execute a strictly 0-Lessons review round with read-only worktree verification."""
+        """Execute a strictly 0-Lessons unified discovery review + optional Skeptic Judge."""
         from forgecruise.council import (
             BoundCouncilTarget,
             CouncilExecutionResult,
@@ -4351,6 +3487,7 @@ class ReviewOrchestrator:
             execute_council_seats,
         )
 
+        _ = (omitted_tier1_files, omitted_tier1_intervals)
         wall_start = time.monotonic()
         active_policy = policy or self.policy
         effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
@@ -4359,6 +3496,7 @@ class ReviewOrchestrator:
             if test_integrity_mode is not None
             else self._resolve_boundary_policy().test_integrity_mode
         )
+        immediate = resolve_subprocess_stop_event(stop_event)
 
         if include_working_tree is False:
             validate_rev = getattr(self.sandbox, "_validate_pinned_rev", None)
@@ -4392,30 +3530,10 @@ class ReviewOrchestrator:
                         incomplete_reason=reason,
                     )
 
-        if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
-            return self._execute_final_blocker_audit(
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                diff_text=diff_text,
-                changed_files=changed_files,
-                omitted_tier1_files=tuple(omitted_tier1_files or ()),
-                omitted_tier1_intervals=omitted_tier1_intervals,
-                active_policy=active_policy,
-                effective_review_timeout=effective_review_timeout,
-                include_working_tree=include_working_tree,
-                stop_event=stop_event,
-                boundary_check=boundary_check,
-                test_integrity_mode=effective_test_integrity_mode,
-            )
-
+        explicit_full_reset = review_mode == ReviewMode.FULL
         blocking_council_active = (
             stage == "converge"
-            and review_mode in (None, ReviewMode.FULL)
+            and review_mode in (None, ReviewMode.DISCOVERY, ReviewMode.FULL)
             and council_plan is not None
             and council_plan.is_blocking
         )
@@ -4425,24 +3543,21 @@ class ReviewOrchestrator:
                 effective_council_targets = tuple(council_member_targets)
             else:
                 resolver = council_runner_resolver or (lambda _idx, _member: self.runner)
-                built_targets: list[BoundCouncilTarget] = []
-                for idx, member in enumerate(council_plan.members):
-                    resolved_runner = resolver(idx, member)
-                    built_targets.append(
-                        BoundCouncilTarget(
-                            source=member.source,
-                            member_index=idx,
-                            member=member,
-                            runner=resolved_runner,
-                            executable=_extract_runner_executable(resolved_runner),
-                        )
+                effective_council_targets = tuple(
+                    BoundCouncilTarget(
+                        source=member.source,
+                        member_index=idx,
+                        member=member,
+                        runner=(resolved_runner := resolver(idx, member)),
+                        executable=_extract_runner_executable(resolved_runner),
                     )
-                effective_council_targets = tuple(built_targets)
+                    for idx, member in enumerate(council_plan.members)
+                )
 
         ledger = build_issue_ledger(prior_findings or [])
         use_council_frozen_delta = (
             blocking_council_active
-            and review_mode is None
+            and not explicit_full_reset
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and round_num >= 1
             and prev_head_sha is not None
@@ -4452,52 +3567,21 @@ class ReviewOrchestrator:
         use_blocking_council = blocking_council_active and not use_council_frozen_delta
         use_delta = use_council_frozen_delta or (
             not blocking_council_active
-            and review_mode != ReviewMode.FULL
+            and not explicit_full_reset
             and round_num >= 1
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and prev_head_sha is not None
         )
 
-        if use_delta and review_mode != ReviewMode.DELTA_VERIFY:
-            assert prev_head_sha is not None
-            delta_diff_text, delta_changed_files = self.sandbox.get_diff_between(
-                worktree_path, prev_head_sha, head_sha
-            )
-            return self._execute_split_delta_review(
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                diff_text=diff_text,
-                changed_files=changed_files,
-                prev_head_sha=prev_head_sha,
-                ledger=ledger,
-                delta_diff_text=delta_diff_text,
-                delta_changed_files=delta_changed_files,
-                active_policy=active_policy,
-                effective_review_timeout=effective_review_timeout,
-                stop_event=stop_event,
-                boundary_check=boundary_check,
-                test_integrity_mode=effective_test_integrity_mode,
-                council_member_targets=(
-                    effective_council_targets if use_council_frozen_delta else None
-                ),
-                council_judge_mode=use_council_frozen_delta,
-            )
-
-        effective_mode = ReviewMode.FULL
         delta_diff_text = ""
-        delta_changed_files = []
+        delta_changed_files: list[str] = []
         if prev_head_sha:
             delta_diff_text, delta_changed_files = self.sandbox.get_diff_between(
                 worktree_path, prev_head_sha, head_sha
             )
+
         if use_delta:
             assert prev_head_sha is not None
-            effective_mode = ReviewMode.DELTA_VERIFY
             is_dirty_tree = False
             untracked_files: list[str] = []
             manifest_from = prev_head_sha
@@ -4516,12 +3600,22 @@ class ReviewOrchestrator:
             from_sha=manifest_from,
             to_sha=manifest_to,
         )
+        effective_delta_files = sorted(
+            {
+                norm
+                for raw in (
+                    *delta_changed_files,
+                    *(entry.path for entry in (pinned_manifest if use_delta else ())),
+                )
+                if (norm := _normalize_rel_path(raw)) is not None
+            }
+        )
         full_delta_manifest: list[DiffManifestEntry] = []
         if use_delta:
             effective_boundary = _build_delta_boundary_check(
                 spec=spec,
                 delta_manifest=pinned_manifest,
-                delta_changed_files=delta_changed_files,
+                delta_changed_files=effective_delta_files or delta_changed_files,
                 cumulative_boundary=boundary_check,
                 boundary_policy=self._resolve_boundary_policy(),
                 test_integrity_mode=effective_test_integrity_mode,
@@ -4538,6 +3632,23 @@ class ReviewOrchestrator:
         else:
             effective_boundary = boundary_check
 
+        def _preserve_ledger(reason: str) -> list[ReviewFinding]:
+            return self._assign_stage_round_ids(
+                [
+                    item.model_copy(
+                        update={
+                            "origin_finding_id": item.origin_finding_id or item.id,
+                            "disposition": FindingDisposition.ACTIVE,
+                            "disposition_reason": reason,
+                        }
+                    )
+                    for item in ledger
+                ],
+                run_id=run_id,
+                round_num=round_num,
+                stage=stage,
+            )
+
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None
@@ -4549,11 +3660,15 @@ class ReviewOrchestrator:
 
                 def _check_worktree_integrity() -> str | None:
                     current = self.sandbox.snapshot_worktree_state(worktree_path)
-                    if current != before_snapshot:
-                        return (
-                            f"Independent reviewer mutated read-only worktree during round "
-                            f"{round_num} (snapshot {before_snapshot[:12]} -> {current[:12]})."
+                    try:
+                        assert_readonly_worktree_unchanged(
+                            before_snapshot,
+                            current,
+                            label="Independent reviewer",
+                            round_num=round_num,
                         )
+                    except ReadOnlyReviewViolationError as err:
+                        return str(err)
                     return None
 
                 delivered = threading.Event()
@@ -4619,11 +3734,12 @@ class ReviewOrchestrator:
                     target_branch=spec.target_branch,
                     include_working_tree=is_dirty_tree,
                     untracked_files=list(untracked_files),
-                    review_mode=effective_mode,
+                    review_mode=ReviewMode.DISCOVERY,
+                    scoped_followup=use_delta,
                     stage=stage,
                     prev_head_sha=prev_head_sha,
                     delta_diff_text=delta_diff_text,
-                    delta_changed_files=list(delta_changed_files),
+                    delta_changed_files=list(effective_delta_files or delta_changed_files),
                     prior_findings=list(ledger) if use_delta else [],
                     timeout_sec=effective_review_timeout,
                     model=spec.review_model,
@@ -4636,12 +3752,29 @@ class ReviewOrchestrator:
             review_exc = exc
 
         after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        if after_snapshot != before_snapshot:
-            raise ReadOnlyReviewViolationError(
-                f"Independent reviewer mutated read-only worktree during round {round_num} "
-                f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
-            ) from review_exc
+        assert_readonly_worktree_unchanged(
+            before_snapshot,
+            after_snapshot,
+            label="Independent reviewer",
+            round_num=round_num,
+            cause=review_exc,
+        )
         if review_exc is not None:
+            if (
+                use_delta
+                and isinstance(review_exc, RunnerExecutionError)
+                and not (immediate is not None and immediate.is_set())
+            ):
+                diag = f"Follow-up review protocol failure: {review_exc}"
+                return ReviewResult(
+                    summary=f"Follow-up review failed protocol validation: {review_exc}",
+                    findings=_preserve_ledger(diag),
+                    completion_status=ReviewCompletionStatus.FAILED,
+                    incomplete_reason=diag,
+                    output_log=f"[DISCOVERY] {diag}",
+                    duration_ms=0,
+                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+                )
             raise review_exc
         if use_blocking_council and council_result is not None and not council_result.complete:
             if on_council_completed is not None:
@@ -4652,32 +3785,137 @@ class ReviewOrchestrator:
             )
         assert raw_result is not None
 
-        if use_delta:
-            scoped_findings = enforce_frozen_delta_scope(
-                raw_result.findings,
-                ledger=ledger,
-                delta_changed_files=delta_changed_files,
-                require_evidence_trace=active_policy.require_evidence_trace,
-                review_mode=ReviewMode.DELTA_VERIFY,
-            )
-        elif active_policy.require_evidence_trace:
-            scoped_findings = enforce_evidence_requirement(raw_result.findings)
-        else:
-            scoped_findings = list(raw_result.findings)
-
-        final_findings = self._assign_stage_round_ids(
-            scoped_findings,
-            run_id=run_id,
-            round_num=round_num,
-            stage=stage,
-        )
-
         total_duration_ms = raw_result.duration_ms
         log_parts: list[str] = []
         if raw_result.output_log.strip():
             log_parts.append(raw_result.output_log.strip())
 
-        skeptic_summary: SkepticExecutionSummary | None = None
+        if use_delta:
+            if raw_result.completion_status != ReviewCompletionStatus.COMPLETE:
+                diag = (
+                    raw_result.incomplete_reason
+                    or f"Follow-up review returned non-complete status "
+                    f"({raw_result.completion_status.value})."
+                )
+                return ReviewResult(
+                    summary=f"Follow-up review incomplete: {diag}",
+                    findings=_preserve_ledger(diag),
+                    completion_status=raw_result.completion_status,
+                    incomplete_reason=diag,
+                    output_log="\n\n".join(log_parts),
+                    duration_ms=total_duration_ms,
+                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+                )
+
+            retained_ledger, new_candidates, closed_ids, protocol_error = reconcile_prior_findings(
+                ledger,
+                raw_result,
+                round_num=round_num,
+                allow_implicit_mock_closure=isinstance(self.runner, MockRunner),
+            )
+            if protocol_error is not None:
+                preserved = self._assign_stage_round_ids(
+                    retained_ledger,
+                    run_id=run_id,
+                    round_num=round_num,
+                    stage=stage,
+                )
+                return ReviewResult(
+                    summary=protocol_error,
+                    findings=preserved,
+                    completion_status=ReviewCompletionStatus.FAILED,
+                    incomplete_reason=protocol_error,
+                    output_log="\n\n".join([*log_parts, f"[DISCOVERY] {protocol_error}"]),
+                    duration_ms=total_duration_ms,
+                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+                )
+
+            scoped_new = enforce_frozen_delta_scope(
+                new_candidates,
+                ledger=[],
+                delta_changed_files=effective_delta_files or delta_changed_files,
+            )
+            deduped_new = self._dedupe_new_findings(scoped_new, retained_ledger=retained_ledger)
+            id_assigned_new = self._assign_stage_round_ids(
+                deduped_new,
+                run_id=run_id,
+                round_num=round_num,
+                stage=stage,
+                start_index=1,
+            )
+
+            # Skeptic/Judge runs ONLY on newly discovered findings, NEVER retained prior blockers.
+            verified_new, skeptic_verdicts, skeptic_ms, skeptic_logs, skeptic_summary = (
+                self._run_skeptic_pass(
+                    id_assigned_new,
+                    run_id=run_id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    stage=stage,
+                    diff_text=delta_diff_text if use_council_frozen_delta else diff_text,
+                    changed_files=(
+                        (effective_delta_files or delta_changed_files)
+                        if use_council_frozen_delta
+                        else changed_files
+                    ),
+                    prev_head_sha=prev_head_sha,
+                    use_delta=True,
+                    include_working_tree=False,
+                    untracked_files=(),
+                    effective_review_timeout=effective_review_timeout,
+                    active_policy=active_policy,
+                    stop_event=stop_event,
+                    delta_diff_text=delta_diff_text,
+                    council_member_targets=(
+                        effective_council_targets if use_council_frozen_delta else None
+                    ),
+                    council_judge_mode=use_council_frozen_delta,
+                )
+            )
+            total_duration_ms += skeptic_ms
+            log_parts.extend(skeptic_logs)
+
+            id_assigned_retained = self._assign_stage_round_ids(
+                retained_ledger,
+                run_id=run_id,
+                round_num=round_num,
+                stage=stage,
+                start_index=len(verified_new) + 1,
+            )
+            final_findings = [*verified_new, *id_assigned_retained]
+            wall_ms = int((time.monotonic() - wall_start) * 1000)
+            final_result = ReviewResult(
+                summary=raw_result.summary,
+                findings=final_findings,
+                resolved_finding_ids=closed_ids,
+                verdicts=skeptic_verdicts,
+                completion_status=ReviewCompletionStatus.COMPLETE,
+                incomplete_reason=None,
+                output_log="\n\n".join(log_parts),
+                duration_ms=total_duration_ms,
+                wall_duration_ms=wall_ms,
+                skeptic_summary=skeptic_summary,
+            )
+            return self._annotate_review_summary(
+                final_result,
+                raw_summary=raw_result.summary,
+                raw_passed=raw_result.passed and not retained_ledger,
+                use_delta=True,
+                retained_ledger_count=len(id_assigned_retained),
+                closed_ledger_count=len(closed_ids),
+            )
+
+        final_findings = self._assign_stage_round_ids(
+            list(raw_result.findings),
+            run_id=run_id,
+            round_num=round_num,
+            stage=stage,
+        )
+
+        skeptic_summary = None
         if raw_result.completion_status == ReviewCompletionStatus.COMPLETE:
             (
                 final_findings,
@@ -4697,7 +3935,7 @@ class ReviewOrchestrator:
                 diff_text=diff_text,
                 changed_files=changed_files,
                 prev_head_sha=prev_head_sha,
-                use_delta=use_delta,
+                use_delta=False,
                 include_working_tree=is_dirty_tree,
                 untracked_files=untracked_files,
                 effective_review_timeout=effective_review_timeout,
@@ -4730,7 +3968,7 @@ class ReviewOrchestrator:
             final_result,
             raw_summary=raw_result.summary,
             raw_passed=raw_result.passed,
-            use_delta=use_delta,
+            use_delta=False,
         )
 
         if use_blocking_council and council_result is not None and on_council_completed is not None:

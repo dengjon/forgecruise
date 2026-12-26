@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Clock,
   FolderGit2,
   Lightbulb,
   Play,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type {
+  ClusterEvidence,
   FailureCluster,
   HarnessSnapshot,
   Lesson,
@@ -23,7 +25,12 @@ import {
 } from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatDurationMs, quoteShellArg } from "../utils/format";
+import {
+  formatDurationMs,
+  formatMeasuredDurationMs,
+  formatRelativeTime,
+  quoteShellArg,
+} from "../utils/format";
 
 interface HarnessViewProps {
   harness: HarnessSnapshot | null;
@@ -41,6 +48,33 @@ type SuggestionScope = "unresolved" | "all";
 
 function formatPct(rate: number | undefined): string {
   return `${Math.round((rate ?? 0) * 100)}%`;
+}
+
+function toNonNegativeInt(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+function computeDeliveryRecovery(
+  cluster: Pick<FailureCluster, "affected_deliveries" | "merged_deliveries">,
+): { affected: number; merged: number; pct: number } | null {
+  const affected = toNonNegativeInt(cluster.affected_deliveries);
+  if (affected <= 0) return null;
+  const merged = Math.min(toNonNegativeInt(cluster.merged_deliveries), affected);
+  return {
+    affected,
+    merged,
+    pct: Math.round((merged / affected) * 100),
+  };
+}
+
+function truncateExcerpt(raw: string | undefined, maxLen: number): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, maxLen - 3).trimEnd()}...`;
 }
 
 function summarizeClusterTitle(
@@ -538,8 +572,8 @@ export function HarnessView({
                   Recurring Failure Clusters
                 </div>
                 <div className="text-[11px] text-[var(--fc-text-muted)]">
-                  Aggregated boundary violations, circuit breakers, and blocking
-                  categories
+                  Local structured incidents, delivery recovery (later merge is
+                  distinct from defect resolution), and measured step effort
                 </div>
               </div>
             </div>
@@ -555,9 +589,8 @@ export function HarnessView({
               </div>
             ) : (
               clusters.map((cluster) => {
-                const isExpanded = Boolean(
-                  expandedClusters[cluster.cluster_key],
-                );
+                const clusterStateKey = `${cluster.project_id ?? ""}:${cluster.cluster_key}`;
+                const isExpanded = Boolean(expandedClusters[clusterStateKey]);
                 const summaryTitle = summarizeClusterTitle(cluster);
                 const hasReasonDetail = Boolean(cluster.sample_reason?.trim());
                 const normalizedCat = cluster.category.trim().toLowerCase();
@@ -581,16 +614,41 @@ export function HarnessView({
                         : ""
                     }`;
 
+                const recovery = computeDeliveryRecovery(cluster);
+                const measuredCount = toNonNegativeInt(cluster.measured_count);
+                const measuredMs =
+                  typeof cluster.measured_ms === "number" &&
+                  Number.isFinite(cluster.measured_ms) &&
+                  cluster.measured_ms >= 0
+                    ? cluster.measured_ms
+                    : 0;
+                const effortLabel = formatMeasuredDurationMs(
+                  measuredMs,
+                  measuredCount,
+                );
+                const affectedAttempts = toNonNegativeInt(
+                  cluster.affected_attempts,
+                );
+                const occurrenceCount = toNonNegativeInt(
+                  cluster.occurrence_count,
+                );
+                const evidenceItems: ClusterEvidence[] = (
+                  cluster.latest_evidence ?? []
+                ).filter((item) => Boolean(item && item.run_id?.trim()));
+                const visibleEvidence = isExpanded
+                  ? evidenceItems
+                  : evidenceItems.slice(0, 1);
+
                 return (
                   <div
-                    key={cluster.cluster_key}
+                    key={clusterStateKey}
                     data-failure-cluster={cluster.cluster_key}
                     className="fc-card space-y-2 p-3"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => toggleCluster(cluster.cluster_key)}
+                        onClick={() => toggleCluster(clusterStateKey)}
                         aria-expanded={isExpanded}
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
                       >
@@ -615,9 +673,190 @@ export function HarnessView({
                       </span>
                     </div>
 
+                    {/* Incident Recovery & Measured Step Effort Strip */}
+                    <div
+                      data-cluster-metrics={cluster.cluster_key}
+                      className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                    >
+                      {recovery ? (
+                        <span
+                          data-cluster-recovery={cluster.cluster_key}
+                          className={`fc-pill fc-mono ${
+                            recovery.merged >= recovery.affected
+                              ? "fc-pill-emerald"
+                              : recovery.merged > 0
+                                ? "fc-pill-blue"
+                                : "fc-pill-neutral"
+                          }`}
+                          title="Deliveries affected by this cluster that later merged. Delivery recovery is tracked separately from underlying defect resolution."
+                        >
+                          Later merged: {recovery.merged}/{recovery.affected}{" "}
+                          {recovery.affected === 1 ? "delivery" : "deliveries"}{" "}
+                          ({recovery.pct}%)
+                        </span>
+                      ) : null}
+
+                      <span
+                        data-cluster-effort={cluster.cluster_key}
+                        className="fc-pill fc-pill-neutral fc-mono"
+                        title={
+                          measuredCount > 0
+                            ? `Accumulated elapsed duration across ${measuredCount} measured step(s)`
+                            : "No steps in this cluster recorded a measured elapsed duration"
+                        }
+                      >
+                        <Clock className="h-3 w-3 shrink-0 opacity-70" />
+                        {measuredCount > 0
+                          ? `Effort: ${effortLabel} (${measuredCount} measured ${
+                              measuredCount === 1 ? "step" : "steps"
+                            })`
+                          : "Effort: Unmeasured"}
+                      </span>
+
+                      {affectedAttempts > 0 ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono">
+                          {affectedAttempts}{" "}
+                          {affectedAttempts === 1 ? "attempt" : "attempts"}
+                        </span>
+                      ) : null}
+
+                      {occurrenceCount > 0 &&
+                      occurrenceCount !== cluster.count ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono">
+                          {occurrenceCount} occurrences
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {recovery ? (
+                      <div
+                        data-cluster-recovery-note={cluster.cluster_key}
+                        className="text-[11px] text-[var(--fc-text-muted)]"
+                      >
+                        Later delivery merge tracks recovery only — not whether
+                        the underlying defect is resolved.
+                      </div>
+                    ) : null}
+
                     {isExpanded && hasReasonDetail && (
                       <div className="fc-panel-muted p-2.5 text-xs leading-relaxed text-[var(--fc-text-secondary)]">
                         {cluster.sample_reason}
+                      </div>
+                    )}
+
+                    {/* Bounded Redacted Failing-Attempt Evidence & Scoped Drill-Down */}
+                    {visibleEvidence.length > 0 && (
+                      <div
+                        data-cluster-evidence-list={cluster.cluster_key}
+                        className="space-y-2 pt-0.5"
+                      >
+                        {visibleEvidence.map((ev, evIdx) => {
+                          const evProjectId =
+                            ev.project_id ??
+                            cluster.project_id ??
+                            activeProject ??
+                            null;
+                          const evDurationLabel = formatMeasuredDurationMs(
+                            ev.duration_ms,
+                            Boolean(ev.duration_measured),
+                          );
+                          const evRelTime = formatRelativeTime(ev.occurred_at);
+                          const evExcerpt = truncateExcerpt(
+                            ev.excerpt,
+                            isExpanded ? 800 : 280,
+                          );
+
+                          return (
+                            <div
+                              key={`${evProjectId ?? "default"}:${ev.run_id}:${ev.step_id ?? evIdx}`}
+                              data-cluster-evidence={ev.run_id}
+                              className="fc-panel-muted space-y-1.5 p-2.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  {ev.project_id && !activeProject ? (
+                                    <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                                      <FolderGit2 className="h-2.5 w-2.5 opacity-70" />
+                                      {ev.project_id}
+                                    </span>
+                                  ) : null}
+                                  <span className="fc-mono font-medium text-[var(--fc-text)]">
+                                    {ev.spec_id}
+                                  </span>
+                                  {ev.step_kind ? (
+                                    <span className="fc-pill fc-pill-neutral fc-mono !text-[10.5px]">
+                                      {ev.step_kind}
+                                    </span>
+                                  ) : null}
+                                  {ev.outcome_code ? (
+                                    <span className="fc-pill fc-pill-rose fc-mono !text-[10.5px]">
+                                      {ev.outcome_code}
+                                    </span>
+                                  ) : null}
+                                  {typeof ev.round_num === "number" ? (
+                                    <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                      round {ev.round_num}
+                                    </span>
+                                  ) : null}
+                                  <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                    {evDurationLabel}
+                                  </span>
+                                  {evRelTime ? (
+                                    <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                      · {evRelTime}
+                                    </span>
+                                  ) : null}
+                                </div>
+
+                                {onOpenRun ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenRun(ev.run_id, evProjectId)
+                                    }
+                                    aria-label={`Inspect failing attempt ${ev.run_id}`}
+                                    className="fc-btn fc-mono shrink-0 !px-2 !py-0.5 !text-[11px]"
+                                  >
+                                    <Play className="h-2.5 w-2.5 text-[var(--fc-accent)]" />
+                                    <span>Inspect {ev.run_id}</span>
+                                  </button>
+                                ) : (
+                                  <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
+                                    {ev.run_id}
+                                  </span>
+                                )}
+                              </div>
+
+                              {ev.summary?.trim() ? (
+                                <div className="text-[11px] text-[var(--fc-text-secondary)]">
+                                  {ev.summary.trim()}
+                                </div>
+                              ) : null}
+
+                              {evExcerpt ? (
+                                <pre
+                                  data-evidence-excerpt={ev.run_id}
+                                  className="fc-mono m-0 max-h-24 overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--fc-text-secondary)]"
+                                >
+                                  {evExcerpt}
+                                </pre>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+
+                        {!isExpanded && evidenceItems.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleCluster(clusterStateKey)}
+                            className="cursor-pointer border-0 bg-transparent p-0 text-[11px] font-medium text-[var(--fc-accent)] hover:underline"
+                          >
+                            Show {evidenceItems.length - 1} more failing{" "}
+                            {evidenceItems.length - 1 === 1
+                              ? "attempt"
+                              : "attempts"}
+                          </button>
+                        ) : null}
                       </div>
                     )}
 
