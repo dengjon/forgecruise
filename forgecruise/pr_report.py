@@ -28,7 +28,6 @@ DEFAULT_MAX_CHANGED_FILES = 30
 
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
-_CODE_OR_COMMENT_RE = re.compile(r"(`+)[^\n]*?\1|<!--[\s\S]*?(?:-->|$)")
 _PLACEHOLDER_RE = re.compile(
     r"^(?:(?:n/?a|none)\s*[—–:\-,]+\s*)*"
     r"(?:|n/?a|none|no|nothing|tbd|todo|tba|wip|-+|\.{3}|placeholder|fill in|<[^>]+>)$",
@@ -130,6 +129,35 @@ class PrReportContext:
     is_final: bool = False
 
 
+def _without_comments(lines: list[str]) -> str:
+    """Match whole backtick runs on one line, leaving comments inside code visible."""
+    hidden = False
+    output = []
+    for line in lines:
+        if not hidden and "<!--" not in line:
+            output.append(line + "\n")
+            continue
+        tokens = list(re.finditer(r"`+|<!--|-->", line))
+        last = {len(m[0]): m.start() for m in tokens if m[0][0] == "`"}
+        start = width = 0
+        for m in tokens:
+            token = m[0]
+            if hidden:
+                if token == "-->":
+                    hidden, start = False, m.end()
+            elif token[0] == "`":
+                if width == len(token):
+                    width = 0
+                elif not width and last[len(token)] > m.start():
+                    width = len(token)
+            elif not width and token == "<!--":
+                output.append(line[start : m.start()] + "\x00")
+                hidden = True
+        if not hidden:
+            output.append(line[start:] + "\n")
+    return "".join(output)
+
+
 def _split_sections(text: str, *, for_spec: bool = False) -> dict[str, str]:
     lines: list[str] = []
     fence: tuple[str, int] | None = None
@@ -144,9 +172,7 @@ def _split_sections(text: str, *, for_spec: bool = False) -> dict[str, str]:
             lines.append(line if for_spec else "")
         else:
             lines.append("" if not for_spec and line.startswith(("    ", "\t")) else line)
-    doc = "\n".join(lines)
-    if not for_spec:
-        doc = _CODE_OR_COMMENT_RE.sub(lambda m: m.group(0) if m.group(1) else "\x00", doc)
+    doc = "\n".join(lines) if for_spec else _without_comments(lines)
     secs: dict[str, list[str]] = {}
     cur, aliases = None, {"scope": "Scope & Non-Goals", "problem & why": "Problem"}
     for line in doc.split("\n"):
@@ -241,7 +267,9 @@ def _scrub(text: str, secrets: Sequence[str] = ()) -> str:
     )
 
 
-def _clean(text: str, secrets: Sequence[str] = (), cap: int = 800, single: bool = False) -> str:
+def _clean(
+    text: str, secrets: Sequence[str] = (), cap: int | None = 800, single: bool = False
+) -> str:
     s = _HTML_RE.sub("", _scrub(text, secrets)).replace("<!--", "").replace("-->", "")
     lines = [
         ln
@@ -250,7 +278,11 @@ def _clean(text: str, secrets: Sequence[str] = (), cap: int = 800, single: bool 
         and not ln.startswith(("```", "~~~"))
     ]
     joined = (" ".join(lines) if single else "\n".join(lines)).strip()
-    return joined[: max(0, cap - 3)].rstrip() + "..." if len(joined) > cap else joined
+    return (
+        joined[: max(0, cap - 3)].rstrip() + "..."
+        if cap is not None and len(joined) > cap
+        else joined
+    )
 
 
 def _clean_list(val: Any, secrets: Sequence[str] = (), limit: int = 10) -> list[str]:
@@ -299,213 +331,177 @@ def parse_spec_sections(body_markdown: str) -> dict[str, str]:
     return _split_sections(body_markdown, for_spec=True) if body_markdown.strip() else {}
 
 
-def _trunc(text: str, max_bytes: int) -> str:
-    raw = text.encode()
-    if max_bytes <= 0 or len(raw) <= max_bytes:
-        return "" if max_bytes <= 0 else text
-    suffix = "\n... [truncated]"
-    sb = len(suffix.encode())
-    if max_bytes <= sb:
-        return raw[:max_bytes].decode("utf-8", errors="ignore")
-    body = raw[: max_bytes - sb].decode("utf-8", errors="ignore").rstrip()
-    return f"{body.rsplit('`', 1)[0].rstrip() if body.count('`') % 2 else body}{suffix}"
-
-
-def _specs_table(
-    members: Sequence[SpecContract],
-    rows: Sequence[PromotionMemberRow],
-    promote_from: str | None,
-    max_rows: int | None = None,
-) -> str:
-    items = list(rows) or [PromotionMemberRow(m.id, m.title, m.owner) for m in members]
-    if not items:
-        return f"_Promoting commits from `{promote_from or 'integration-branch'}`._"
-    shown = items if max_rows is None else items[: max(1, max_rows)]
-    hdr = f"### Included Specs ({len(items)})\n\n| Spec | Title | Owner | Sub-PR | Merge SHA |"
-    lines = [hdr, "| --- | --- | --- | --- | --- |"]
-    for r in shown:
-        t, o = r.title.replace("|", "\\|"), (r.owner or "-").replace("|", "\\|")
-        pr = f"#{r.pr_number}" if r.pr_number is not None else "-"
-        sha = f"`{r.merge_sha[:8]}`" if r.merge_sha else "-"
-        lines.append(f"| `{r.spec_id}` | {t} | {o} | {pr} | {sha} |")
-    if len(shown) < len(items):
-        lines.append(f"\n_... and {len(items) - len(shown)} more Spec(s) omitted._")
-    return "\n".join(lines)
-
-
-def _strip_comments(text: str) -> str:
-    return re.sub(r"<!--[\s\S]*?-->", "", text).replace("<!--", "").replace("-->", "").strip()
-
-
 def _render_report(
     spec: SpecContract,
-    *,
     ctx: PrReportContext | None,
     config: PrReportConfig | None,
-    is_promo: bool,
-    members: Sequence[SpecContract] = (),
-    rows: Sequence[PromotionMemberRow] = (),
+    rows: Sequence[PromotionMemberRow] | None = None,
 ) -> str:
+    """Reserve required answers first. Add only complete, already redacted Markdown blocks."""
     c = ctx or PrReportContext()
-    max_files = max(1, int(getattr(config, "max_changed_files_listed", DEFAULT_MAX_CHANGED_FILES)))
-    max_bytes = int(getattr(config, "max_body_bytes", DEFAULT_MAX_BODY_BYTES))
-    notes = c.coding_notes if bool(getattr(config, "enable_coding_notes", True)) else None
-    spec_secs = parse_spec_sections(getattr(spec, "body_markdown", "") or "")
-    changed = list(
-        dict.fromkeys(
-            re.sub(r"^(?:\./)+", "", r.strip().replace("\\", "/"))
-            for r in c.changed_files
-            if r.strip()
-        )
-    )
-    kind, target = getattr(spec.kind, "value", str(spec.kind)), str(spec.target_branch)
-    branch = c.branch_name or (spec.promote_from if is_promo else f"fc/{spec.id}-{spec.slug}")
-    meta = f"**Spec:** `{spec.id}` (`{kind}`) · **Target:** `{target}` · **Branch:** `{branch}`"
-    if c.head_sha:
-        meta += f" · **Head:** `{c.head_sha[:8]}`"
+    budget = config.max_body_bytes if config else DEFAULT_MAX_BODY_BYTES
+    minimal = config is not None and config.format == "minimal"
+    problem, perf, risk = DEFAULT_REQUIRED_SECTIONS
+    summary, changes, visual = "Summary (ELI5)", "What Changed", "Visual Proof"
+    verify, review = "Verification & Testing", "Review & Checklist"
+    order = (summary, problem, changes, visual, verify, perf, risk, review)
+    sections: dict[str, list[str]] = {name: [] for name in order}
 
-    eli5 = _clean(notes.eli5, cap=600, single=True) if notes and notes.eli5 else ""
-    if not eli5 or _check_section("Summary", "summary", eli5):
-        g = _clean(spec_secs.get("Goal", ""), cap=300, single=True)
-        eli5 = (
-            f"Promotes {len(rows) or len(members) or 'changes'} into `{target}`."
-            if is_promo
-            else (g or f"Implements **{spec.id}**: {spec.title}.")
-        )
+    def add(name: str, text: str) -> bool:
+        nonlocal budget
+        text = re.sub(r"<!--.*?-->", "", _scrub(text), flags=re.S)
+        text = text.replace("<!--", "").replace("-->", "").strip()
+        if not text:
+            return False
+        prefix = "" if minimal or sections[name] else f"## {name}\n\n"
+        block = f"{prefix}{text}\n"
+        cost = len(block.encode()) + int(not sections[name])
+        if cost > budget:
+            return False
+        sections[name].append(block)
+        budget -= cost
+        return True
 
-    p_srcs = (
-        notes.problem_and_why if notes else "",
-        spec_secs.get("Problem", ""),
-        spec_secs.get("Why", ""),
-        spec_secs.get("Goal", ""),
-    )
-    probs = [s for x in p_srcs if (s := _clean(x, cap=900)) and not _check_section("P", "p", s)]
-    prob_body = (
-        "\n\n".join(dict.fromkeys(probs[:2]))
-        or f"Delivers `{spec.id}` ({spec.title}) for `{target}`."
-    )
-    highlights = _clean_list(notes.what_changed) if notes and notes.what_changed else []
-    inc_diff = bool(getattr(config, "include_diff_summary", True))
-
-    def _changed_md(flim: int, mlim: int | None = None, hi: bool = True) -> str:
-        parts = [_specs_table(members, rows, spec.promote_from, mlim)] if is_promo else []
-        if hi and highlights:
-            parts.append("\n".join(f"- {h}" for h in highlights[:8]))
-        if inc_diff and changed:
-            ls = [f"Changed **{len(changed)}** file(s).\n", *(f"- `{p}`" for p in changed[:flim])]
-            if flim < len(changed):
-                ls.append(f"- _... {len(changed) - flim} more omitted._")
-            parts.append("\n".join(ls))
-        return "\n\n".join(parts) or f"- Implements `{spec.id}`: {spec.title}."
-
-    ui = [p for p in changed if p.startswith(("web/", "ui/")) or p.endswith((".tsx", ".css"))][:5]
-    visual = f"UI modified ({', '.join(f'`{p}`' for p in ui)})." if ui else "N/A — no UI files."
-
-    vcmd = c.verify_cmd or getattr(spec, "verify_cmd", None)
-    vl = f"`{' '.join(_scrub(vcmd).splitlines())}`" if vcmd else "`verify_cmd`"
-    ms = f" (`{c.verify_mode}`)" if c.verify_mode else ""
-    v_map = {
-        "passed": f"Passed — {vl}{ms}",
-        "dispatch_passed": f"Dispatch local passed — {vl}{ms}; Converge verification **Pending**",
-        "failed": f"Failed — {vl}{ms}",
-    }
-    rsum = _clean(c.remote_ci_summary, single=True)
-    ci = "Pending" if c.remote_ci_status == "not_applicable" else c.remote_ci_status.title()
-    ci = f"{ci} ({rsum})" if rsum and c.remote_ci_status != "not_applicable" else ci
-    pb = (
-        "Passed"
-        if c.path_boundary_passed is True
-        else ("Pending" if c.path_boundary_passed is None else "Failed")
-    )
-    verify_body = f"- **Local verification:** {v_map.get(c.verify_status, f'Pending — {vl}{ms}')}\n- **Remote CI:** {ci}\n- **Path boundary:** {pb}"
-    if notes and (unv := _clean_list(notes.unverified)[:5]):
-        verify_body += "\n\n**Unverified:**\n" + "\n".join(f"- {u}" for u in unv)
-
-    perf = "Performance impact has not been measured."
-    for src in (notes.performance if notes else "", spec_secs.get("Performance", "")):
-        if (p := _clean(src, cap=600)) and not _check_section("Performance", "performance", p):
-            perf = p
-            break
-
-    strat = c.merge_strategy or (spec.merge_strategy.value if spec.merge_strategy else None)
-    if strat == "merge" or (is_promo and not strat):
-        rb = f"Run `git revert -m 1 <merge_sha>` on `{target}`."
+    promo = rows is not None
+    target = spec.target_branch
+    if minimal:
+        if promo:
+            intro = (
+                f"Consolidated Promotion Pull Request for **{spec.id}**: "
+                f"`{spec.promote_from}` -> `{target}`."
+            )
+        else:
+            intro = (
+                f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
+                f"Target branch: `{target}`"
+            )
+        if not add(summary, intro):
+            add(summary, "Autonomous Pull Request")
     else:
-        rb = (
-            f"Revert rebased commits on `{target}`."
-            if strat == "rebase"
-            else f"Run `git revert <merge_sha>` on `{target}`."
+        notes = (
+            c.coding_notes if not config or config.enable_coding_notes else None
+        ) or CodingPrNotes()
+        source = parse_spec_sections(spec.body_markdown)
+        files = list(dict.fromkeys(p.removeprefix("./") for p in c.changed_files if p))
+        strategy = c.merge_strategy or spec.merge_strategy or ("merge" if promo else "squash")
+        revert = "git revert -m 1 <merge_sha>" if strategy == "merge" else "git revert <merge_sha>"
+        rollback = "Revert rebased commits" if strategy == "rebase" else f"Run `{revert}`"
+        add(risk, f"- **Rollback:** {rollback} on the target branch.")
+
+        def answer(name: str, *options: str, fallback: str) -> None:
+            for value in options:
+                clean = _clean(value, cap=None)
+                if clean and not _check_section(name, name.lower(), clean) and add(name, clean):
+                    return
+            add(name, fallback)
+
+        # Hold enough room for the Problem heading and its short fallback.
+        fallback = "Implements the changes requested by the linked Spec."
+        reserve = len(f"## {problem}\n\n{fallback}\n\n".encode())
+        budget -= reserve
+        answer(
+            perf,
+            notes.performance,
+            source.get(perf, ""),
+            fallback="Performance impact has not been measured.",
         )
-    if is_promo and spec.promote_from:
-        rb += f" Branch `{spec.promote_from}` retained (`delete_source_branch=False`)."
-    risk_body = (
-        f"- **Blast radius:** Targets `{target}` ({len(changed)} file(s)).\n- **Rollback:** {rb}"
-    )
-    if (
-        notes
-        and notes.risk_notes
-        and (rn := _clean(notes.risk_notes, cap=800, single=True))
-        and not _is_placeholder(rn)
+        budget += reserve
+        answer(
+            problem,
+            notes.problem_and_why,
+            source.get("Problem", ""),
+            source.get("Why", ""),
+            source.get("Goal", ""),
+            f"Delivers `{spec.id}` ({spec.title}) for `{target}`.",
+            fallback=fallback,
+        )
+        if promo:
+            add(risk, f"- Branch `{spec.promote_from}` retained (`delete_source_branch=False`).")
+
+        status = {"passed": "Passed", "failed": "Failed", "skipped": "Skipped"}
+        local = status.get(c.verify_status, "Pending")
+        if c.verify_status == "dispatch_passed":
+            local = "Dispatch local passed, Converge verification **Pending**"
+        mode = f" (`{c.verify_mode}`)" if c.verify_mode else ""
+        ci = "Pending" if c.remote_ci_status == "not_applicable" else c.remote_ci_status.title()
+        boundary = {True: "Passed", False: "Failed", None: "Pending"}[c.path_boundary_passed]
+        add(
+            verify,
+            f"- **Local verification:** {local}{mode}\n"
+            f"- **Remote CI:** {ci}\n- **Path boundary:** {boundary}",
+        )
+        rounds = max(1, c.review_rounds)
+        result = {
+            "passed": f"Passed ({rounds} round(s), {c.autofix_rounds} auto-fix round(s))",
+            "dispatch_passed": f"Dispatch passed ({rounds} round(s)), Converge **Pending**",
+            "failed": f"Failed ({rounds} round(s), {c.review_blocking_count} blocking)",
+            "skipped": "Skipped",
+        }.get(c.review_status, "Pending")
+        add(review, f"- **{c.review_label}:** {result} (`0 Lessons injected`)")
+        branch = c.branch_name or (spec.promote_from if promo else f"fc/{spec.id}-{spec.slug}")
+        meta = f"**Spec:** `{spec.id}` (`{spec.kind.value}`) · **Target:** `{target}`"
+        meta += f" · **Branch:** `{branch}`"
+        if c.head_sha:
+            meta += f" · **Head:** `{c.head_sha[:8]}`"
+        add(summary, meta)
+        add(risk, f"- **Blast radius:** Targets `{target}` ({len(files)} file(s)).")
+
+    if rows and add(
+        changes,
+        f"### Included Specs ({len(rows)})\n\n"
+        "| Spec | Title | Owner | Sub-PR | Merge SHA |\n| --- | --- | --- | --- | --- |",
     ):
-        risk_body += f"\n- **Notes:** {rn}"
+        for i, row in enumerate(rows):
+            title = _clean(row.title, single=True).replace("|", "\\|")
+            owner = _clean(row.owner or "-", single=True).replace("|", "\\|")
+            pr = f"#{row.pr_number}" if row.pr_number is not None else "-"
+            sha = f"`{row.merge_sha[:8]}`" if row.merge_sha else "-"
+            if not add(changes, f"| `{row.spec_id}` | {title} | {owner} | {pr} | {sha} |"):
+                add(changes, f"\n_... and {len(rows) - i} more Spec(s) omitted._")
+                break
+    elif promo:
+        add(changes, f"_Promoting commits from `{spec.promote_from}`._")
 
-    rr = max(1, c.review_rounds)
-    r_map = {
-        "passed": f"Passed ({rr} round(s), {c.autofix_rounds} auto-fix round(s))",
-        "dispatch_passed": f"Dispatch passed ({rr} round(s)); Converge **Pending**",
-        "skipped": "Skipped",
-        "failed": f"Failed ({rr} round(s), {c.review_blocking_count} blocking)",
-    }
-    b, nb, rf = c.review_blocking_count, c.review_non_blocking_count, c.review_refuted_count
-    rk = "x" if c.review_status == "passed" else " "
-    review_body = (
-        f"- **{c.review_label}:** {r_map.get(c.review_status, 'Pending')} (`0 Lessons injected`)\n"
-        f"- **Findings summary:** {b} blocking, {nb} non-blocking, {rf} refuted\n"
-        f"- [{rk}] {c.review_label} completed\n"
-        "- [x] Zero legacy HTML metadata comments (`fc/state` is single source of truth)"
-    )
-
-    def _join(secs: list[tuple[str, str]]) -> str:
-        return (
-            _scrub("\n\n".join(f"## {t}\n\n{_strip_comments(x)}" for t, x in secs).strip()) + "\n"
+    if not minimal:
+        answer(
+            summary, notes.eli5, source.get("Goal", ""), fallback=_clean(spec.title, single=True)
         )
-
-    secs = [
-        ("Summary (ELI5)", f"{eli5}\n\n{meta}"),
-        ("Problem & Why", prob_body),
-        ("What Changed", _changed_md(max_files)),
-        ("Visual Proof", visual),
-        ("Verification & Testing", verify_body),
-        ("Performance", perf),
-        ("Risk & Rollback", risk_body),
-        ("Review & Checklist", review_body),
-    ]
-    if len((out := _join(secs)).encode()) <= max_bytes:
-        return out
-    for flim, mlim, hi in ((10, 20, True), (3, 10, not is_promo), (0, 5, False)):
-        secs[2] = ("What Changed", _changed_md(flim, mlim, hi))
-        if len((out := _join(secs)).encode()) <= max_bytes:
-            return out
-    overhead = sum(len(f"## {t}\n\n\n\n".encode()) for t, _ in secs) + 32
-    avail, sizes = max(512, max_bytes - overhead), [len(x.encode()) for _, x in secs]
-    total = max(1, sum(sizes))
-    secs = [
-        (t, _trunc(x, max(96, avail * sz // total))) for (t, x), sz in zip(secs, sizes, strict=True)
-    ]
-    if len((out := _join(secs)).encode()) <= max_bytes:
-        return out
-    return _join([(t, _trunc(x, max(64, (max_bytes - overhead) // len(secs)))) for t, x in secs])
+        if cmd := c.verify_cmd or spec.verify_cmd:
+            add(verify, f"- **Command:** `{' '.join(_scrub(cmd).splitlines())}`")
+        if c.remote_ci_summary and c.remote_ci_status != "not_applicable":
+            add(verify, f"- **CI summary:** {_clean(c.remote_ci_summary, single=True)}")
+        for item in _clean_list(notes.unverified):
+            add(verify, f"- **Unverified:** {item}")
+        if notes.risk_notes and not _is_placeholder(notes.risk_notes):
+            add(risk, f"- **Notes:** {_clean(notes.risk_notes, single=True)}")
+        add(
+            review,
+            f"- **Findings summary:** {c.review_blocking_count} blocking, "
+            f"{c.review_non_blocking_count} non-blocking, {c.review_refuted_count} refuted\n"
+            f"- [{'x' if c.review_status == 'passed' else ' '}] {c.review_label} completed\n"
+            "- [x] Zero legacy HTML metadata comments (`fc/state` is single source of truth)",
+        )
+        ui = [p for p in files if p.startswith(("web/", "ui/")) or p.endswith((".tsx", ".css"))]
+        add(visual, "UI files changed." if ui else "N/A — no UI files.")
+        for item in _clean_list(notes.what_changed):
+            add(changes, f"- {item}")
+        if files and (not config or config.include_diff_summary):
+            limit = config.max_changed_files_listed if config else DEFAULT_MAX_CHANGED_FILES
+            add(changes, f"Changed **{len(files)}** file(s).")
+            for i, path in enumerate(files):
+                path = " ".join(_scrub(path).splitlines())
+                if i >= limit or not add(changes, f"- `{path}`"):
+                    add(changes, f"- _... {len(files) - i} more omitted._")
+                    break
+        if not sections[changes]:
+            add(changes, f"- Implements `{spec.id}`: {_clean(spec.title, single=True)}.")
+    return "\n".join("".join(blocks) for blocks in sections.values() if blocks)
 
 
 def render_structured_pr_body(
     spec: SpecContract, *, ctx: PrReportContext | None = None, config: PrReportConfig | None = None
 ) -> str:
-    """Render an autonomous single-Spec PR body (structured by default, minimal opt-out)."""
-    if getattr(config, "format", "structured") == "minimal":
-        k = getattr(spec.kind, "value", str(spec.kind))
-        msg = f"Autonomous Pull Request for **{spec.id}** (`{k}`).\n\n"
-        return _scrub(f"{msg}Target branch: `{spec.target_branch}`\n")
-    return _render_report(spec, ctx=ctx, config=config, is_promo=False)
+    return _render_report(spec, ctx, config)
 
 
 def render_promotion_pr_body_structured(
@@ -516,14 +512,8 @@ def render_promotion_pr_body_structured(
     ctx: PrReportContext | None = None,
     config: PrReportConfig | None = None,
 ) -> str:
-    """Render a consolidated Promotion PR body with `Included Specs` table embedded."""
-    if getattr(config, "format", "structured") == "minimal":
-        table = _specs_table(merged_members, member_rows, spec.promote_from)
-        hdr = f"Consolidated Promotion Pull Request for **{spec.id}**: `{spec.promote_from}`"
-        return _scrub(f"{hdr} -> `{spec.target_branch}`.\n\n{table}")
-    return _render_report(
-        spec, ctx=ctx, config=config, is_promo=True, members=merged_members, rows=member_rows
-    )
+    rows = member_rows or [PromotionMemberRow(m.id, m.title, m.owner) for m in merged_members]
+    return _render_report(spec, ctx, config, rows)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

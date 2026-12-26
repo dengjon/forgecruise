@@ -24,6 +24,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictInt,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -694,6 +695,10 @@ class ReviewPolicyConfig(BaseModel):
         return cleaned or None
 
 
+class _OrcaConfigError(ValidationError, ConfigError):
+    """Keep direct Orca validation errors catchable by existing ConfigError handlers."""
+
+
 class OrcaConfig(BaseModel):
     """Optional Orca ADE integration configuration for worktrees and visible coding sessions."""
 
@@ -709,6 +714,19 @@ class OrcaConfig(BaseModel):
     poll_interval_sec: float = Field(default=2.0, ge=0.2, le=30.0)
     keep_worktree_on_needs_human: bool = Field(default=True)
     auto_register_repo: bool = Field(default=True)
+
+    def __init__(self, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            errors = exc.errors()
+            if not all(e["type"] == "extra_forbidden" for e in errors):
+                raise
+            raise _OrcaConfigError.from_exception_data(
+                exc.title,
+                [{"type": e["type"], "loc": e["loc"], "input": e["input"]} for e in errors],
+                hide_input=True,
+            ) from None
 
     @field_validator("coding_agent")
     @classmethod
@@ -977,6 +995,9 @@ def is_engine_version_compatible(current: str, minimum: str) -> bool:
     return _version_key(current) >= _version_key(minimum)
 
 
+_YAML_INT = TypeAdapter(int)
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -1084,6 +1105,17 @@ class ProjectConfig(BaseModel):
         if value is None:
             return None
         return validate_verify_cache_dir(value, key_name="verify_cache_dir", err_cls=ConfigError)
+
+    @field_validator(
+        "verify_transient_retries",
+        "verify_total_budget_sec",
+        "max_conflict_resolve_rounds",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_yaml_integer(cls, value: Any) -> Any:
+        # Preserve Pydantic's numeric strings and integral floats. StrictInt rejects bool.
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
 
     @field_validator("review_runner")
     @classmethod

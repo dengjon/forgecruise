@@ -2940,11 +2940,18 @@ class GitWorktreeSandbox:
                 ["ls-files", "--others", "--exclude-standard", "-z"], cwd=wt, check=True
             ).stdout
         )
+        ignored = self._ignored_boundary_inputs(wt)
+        untracked.extend(ignored)
         if untracked:
+            violations = self._contract_violations(spec, untracked)
+            if ignored:
+                violations.append(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
+            if self._validate_symlink_boundaries(wt, untracked, spec)[2]:
+                violations.append(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
             untracked_boundary = evaluate_path_boundaries(
                 changed_files=untracked,
                 boundary_policy=self.boundary_policy,
-                nonwaivable_reasons=self._contract_violations(spec, untracked),
+                nonwaivable_reasons=violations,
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
@@ -3329,6 +3336,61 @@ class GitWorktreeSandbox:
         )
         return _parse_raw_diff_z(raw_proc.stdout)
 
+    _PYTHON_CACHES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+    _BUILD_DIRS = _PYTHON_CACHES | {"node_modules", "dist", "build", ".venv"}
+
+    def _ignored_boundary_inputs(self, worktree_path: Path) -> list[str]:
+        """Include self-hidden ignore files and inputs without walking caches or parsing rules."""
+        raw = self._run_git(
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], cwd=worktree_path
+        ).stdout
+
+        def protected(path: str) -> bool:
+            return any(
+                match_repo_path_rule(path, rule, case_insensitive=True)
+                for rule in self.protected_paths
+            )
+
+        inputs: set[str] = set()
+        cache_ignores: set[str] = set()
+        root = worktree_path.resolve()
+        for path in self._split_nul_paths(raw):
+            parts = path.split("/")
+            build = next((i for i, p in enumerate(parts[:-1]) if p in self._BUILD_DIRS), None)
+            file = root / path
+            # Running pytest in place writes bytecode even below protected tests/.
+            if (
+                file.parent.name == "__pycache__"
+                and file.suffix in {".pyc", ".pyo"}
+                and stat.S_ISREG(file.lstat().st_mode)
+            ):
+                continue
+            if (build is None and path != ".coverage") or protected(path):
+                inputs.add(path)
+                continue
+            if file.is_symlink():
+                # Only links internal to the same generated tree (e.g. .bin/vite) are artifacts.
+                try:
+                    target = file.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    inputs.add(path)
+                    continue
+                if (
+                    build is None
+                    or not target.is_relative_to(root.joinpath(*parts[: build + 1]))
+                    or protected(target.relative_to(root).as_posix())
+                ):
+                    inputs.add(path)
+            elif file.name == ".gitignore" and file.parent.name in self._PYTHON_CACHES:
+                cache_ignores.add(path)
+            elif file.name == ".gitignore" or (
+                "node_modules" not in parts and file.suffix in {".py", ".pyi", ".pth", ".sh"}
+            ):
+                inputs.add(path)
+        # Include a cache's own ignore file when it conceals a boundary input.
+        parents = {p.rpartition("/")[0] + "/.gitignore" for p in inputs}
+        return sorted(inputs | (cache_ignores & parents))
+
     def _collect_ignored_porcelain_paths(self, worktree_path: Path) -> list[str]:
         """Collect raw ignored paths via `git status --ignored=matching --untracked-files=all`."""
         proc = self._run_git(
@@ -3688,6 +3750,7 @@ class GitWorktreeSandbox:
             ).stdout
         )
 
+        ignored = self._ignored_boundary_inputs(worktree_path)
         raw_changed = sorted(
             {
                 item
@@ -3696,6 +3759,7 @@ class GitWorktreeSandbox:
                     *(rec.raw_path for rec in working_records),
                     *(rec.raw_path for rec in cached_records),
                     *raw_untracked,
+                    *ignored,
                 )
                 if item and item != "."
             }
@@ -3709,6 +3773,7 @@ class GitWorktreeSandbox:
         if expected_head_sha is not None and (
             self.get_head_sha(worktree_path) != expected_head_sha
             or raw_untracked
+            or ignored
             or self._collect_raw_diff_records(worktree_path, ["HEAD"])
             or self._collect_raw_diff_records(worktree_path, ["--cached", "HEAD"])
         ):
@@ -3717,6 +3782,11 @@ class GitWorktreeSandbox:
                 "Candidate HEAD, index and worktree do not match the pinned commit"
             )
         nonwaivable.update(self._contract_violations(spec, raw_changed))
+        if ignored and spec.allowed_paths:
+            nonwaivable.add(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
+            extra_reasons.append(
+                f"Untrusted ignored input in worktree: {_display_path(ignored[0])!r}"
+            )
 
         # Build operation-aware status inventory and detect unsupported Git entries (T/160000/U)
         status_by_key: dict[str, FileChangeKind] = {}
@@ -3724,7 +3794,7 @@ class GitWorktreeSandbox:
             status_by_key[rec.display_path] = _status_code_to_change_kind(rec.status_code)
         for rec in (*cached_records, *head_records):
             status_by_key.setdefault(rec.display_path, _status_code_to_change_kind(rec.status_code))
-        for raw_item in raw_untracked:
+        for raw_item in (*raw_untracked, *ignored):
             if raw_item and raw_item != ".":
                 norm = _normalize_repo_rel_path(raw_item)
                 key = _display_path(norm if (norm and norm != ".") else raw_item)
@@ -4640,11 +4710,9 @@ class GitWorktreeSandbox:
                 except OSError:
                     symlink_paths.append(rec.raw_path)
 
+        # Omit --exclude-standard so dirty verification and retries also check ignored links.
         untracked_paths = self._split_nul_paths(
-            self._run_git(
-                ["ls-files", "--others", "--exclude-standard", "-z"],
-                cwd=checkout_path,
-            ).stdout
+            self._run_git(["ls-files", "--others", "-z"], cwd=checkout_path).stdout
         )
         for raw_path in untracked_paths:
             if not raw_path:
@@ -4694,15 +4762,13 @@ class GitWorktreeSandbox:
         self, worktree_path: Path, ignored_paths: Sequence[str] | None = None
     ) -> bool:
         """Return True if any ignored path is outside benign Python tool caches."""
-        benign_caches = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
         paths = (
             self._collect_ignored_porcelain_paths(worktree_path)
             if ignored_paths is None
             else ignored_paths
         )
-        return any(
-            not any(part in benign_caches for part in p.rstrip("/").split("/")) for p in paths
-        )
+        # Porcelain terminates directories with '/', unlike files and symlinks.
+        return any(self._PYTHON_CACHES.isdisjoint(p.split("/")[:-1]) for p in paths)
 
     def run_verify(
         self,
