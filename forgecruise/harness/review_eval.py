@@ -662,9 +662,15 @@ def build_blinded_spec(
 
 
 def verify_blinded_spec(case: ReviewEvalCase, spec: SpecContract) -> None:
-    """Check the spec and reviewer-visible ledger fields before dispatch."""
-    fields = [spec.id, spec.title, spec.body_markdown, *spec.allowed_paths]
-    for finding in case.prior_findings:
+    """Check the spec independently of the ledger selected by the orchestrator."""
+    _verify_blinded_fields(case, [spec.id, spec.title, spec.body_markdown, *spec.allowed_paths])
+
+
+def _verify_blinded_ledger(case: ReviewEvalCase, request: ReviewRequest) -> None:
+    if request.review_mode not in (ReviewMode.LEDGER_AUDIT, ReviewMode.DELTA_VERIFY):
+        return
+    fields: list[str] = []
+    for finding in request.prior_findings:
         fields.extend(
             (
                 finding.id,
@@ -673,9 +679,14 @@ def verify_blinded_spec(case: ReviewEvalCase, spec: SpecContract) -> None:
                 finding.title,
                 finding.detail,
                 finding.evidence_trace,
-                finding.disposition_reason,
             )
         )
+        if request.review_mode == ReviewMode.LEDGER_AUDIT:
+            fields.append(finding.disposition_reason)
+    _verify_blinded_fields(case, fields)
+
+
+def _verify_blinded_fields(case: ReviewEvalCase, fields: Sequence[str]) -> None:
     haystack = "\n".join(fields).casefold()
     if case.case_id.casefold() in haystack:
         raise ReviewEvalBlindingError(
@@ -714,8 +725,9 @@ def _sanitize_prior_findings(
 class _CountingRunnerProxy:
     """Transparent `AgentRunner` proxy counting review calls and provider latency."""
 
-    def __init__(self, inner: AgentRunner) -> None:
+    def __init__(self, inner: AgentRunner, case: ReviewEvalCase) -> None:
         self._inner = inner
+        self._case = case
         self.runner_kind: str = infer_runner_kind(inner)
         self.model: str | None = infer_runner_default_model(inner)
         self.effort: Any = getattr(inner, "effort", None)
@@ -740,6 +752,7 @@ class _CountingRunnerProxy:
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
+        _verify_blinded_ledger(self._case, request)
         with self._lock:
             self.call_count += 1
             self.recorded_requests.append(request)
@@ -1203,13 +1216,26 @@ def score_case_result(
     wall_duration_ms: int,
     provider_duration_ms: int,
     total_calls: int,
+    delta_attack_started: bool = False,
 ) -> ReviewEvalCaseResult:
     """Compute exact per-case TP/FP, refutation, ledger-escape, and outcome accounting."""
     active = [
         item for item in review_result.findings if item.disposition == FindingDisposition.ACTIVE
     ]
-    if review_result.completion_status != ReviewCompletionStatus.COMPLETE and case.prior_findings:
-        # A failed audit preserves the prior ledger for safety, without a new detection.
+    # Even fail-closed carryovers remain on the ledger for escape accounting.
+    active_origin_ids = {
+        fid
+        for item in active
+        if item.severity.blocks_merge
+        for fid in (item.origin_finding_id, item.id)
+        if fid is not None
+    }
+    if (
+        review_result.completion_status != ReviewCompletionStatus.COMPLETE
+        and not delta_attack_started
+        and case.prior_findings
+    ):
+        # Reaching DELTA_ATTACK means the audit already succeeded.
         prior_ids = {item.origin_finding_id or item.id for item in case.prior_findings}
         active = [item for item in active if (item.origin_finding_id or item.id) not in prior_ids]
     active_blocking = [item for item in active if item.severity.blocks_merge]
@@ -1238,9 +1264,6 @@ def score_case_result(
 
     # Unresolved ledger escape accounting for Round-1 LEDGER_AUDIT replay
     expected_unresolved_ids = case.expected_unresolved_ledger_ids
-    active_origin_ids = {
-        item.origin_finding_id for item in active_blocking if item.origin_finding_id is not None
-    } | {item.id for item in active_blocking}
     matched_oracle_origins = {
         oracle.origin_finding_id
         for oracle in case.expected_defects
@@ -1575,9 +1598,9 @@ def _evaluate_single_case(
     eval_run_id = f"eval-{uuid4().hex[:10]}"
     blinded_prior = _sanitize_prior_findings(case.prior_findings, eval_run_id=eval_run_id)
 
-    primary_proxy = _CountingRunnerProxy(target.runner)
+    primary_proxy = _CountingRunnerProxy(target.runner, case)
     verifier_proxy = (
-        _CountingRunnerProxy(target.skeptic_verifier_runner)
+        _CountingRunnerProxy(target.skeptic_verifier_runner, case)
         if target.skeptic_verifier_runner is not None
         else None
     )
@@ -1646,6 +1669,9 @@ def _evaluate_single_case(
         wall_duration_ms=wall_duration_ms,
         provider_duration_ms=provider_duration_ms,
         total_calls=total_calls,
+        delta_attack_started=any(
+            req.review_mode == ReviewMode.DELTA_ATTACK for req in primary_proxy.recorded_requests
+        ),
     )
 
 

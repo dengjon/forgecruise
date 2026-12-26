@@ -52,6 +52,7 @@ from forgecruise.config import (
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
+    _read_yaml_mapping,
     detect_git_origin_url,
     find_single_repo_root,
     find_workspace_root,
@@ -59,6 +60,7 @@ from forgecruise.config import (
     load_local_overrides,
     load_workspace_config,
     load_workspace_project_context,
+    normalize_git_url,
     project_config_path,
     project_dir_path,
     read_default_workspace_hint,
@@ -4309,6 +4311,27 @@ def _render_harness_eval_report(
             )
 
 
+def _discover_eval_workspace() -> WorkspaceContext | None:
+    """Use an implicit workspace hint only for a uniquely matching Git origin."""
+    hint = read_default_workspace_hint()
+    if hint is None or not (origin := detect_git_origin_url(Path("."))):
+        return None
+    key = normalize_git_url(origin)
+    cfg = load_workspace_config(hint)
+    matches = []
+    for project in list_workspace_projects(hint):
+        config_path = project_config_path(project_dir_path(hint, cfg, project))
+        url = _read_yaml_mapping(config_path).get("repo_url")
+        if key and isinstance(url, str) and normalize_git_url(url) == key:
+            matches.append(project)
+    if len(matches) > 1:
+        raise ConfigError(
+            f"Multiple projects match the Git origin in {hint}. "
+            f"Pass --project to select one of: {', '.join(matches)}."
+        )
+    return load_workspace_project_context(hint, matches[0]) if matches else None
+
+
 @harness_app.command("eval")
 def cmd_harness_eval(
     suite: Annotated[
@@ -4382,7 +4405,6 @@ def cmd_harness_eval(
         return
 
     ctx: WorkspaceContext | None = None
-    # A machine-local workspace hint alone cannot select a project in a standalone directory.
     if (
         path is not None
         or project is not None
@@ -4390,11 +4412,16 @@ def cmd_harness_eval(
         or find_workspace_root(Path(".")) is not None
         or os.environ.get(ENV_WORKSPACE, "").strip()
         or os.environ.get(ENV_PROJECT, "").strip()
-        or (read_default_workspace_hint() is not None and detect_git_origin_url(Path(".")))
     ):
         ctx, _spec_store, _lesson_store = _load_workspace(
             path, project=project, json_mode=json_mode
         )
+    else:
+        try:
+            ctx = _discover_eval_workspace()
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
 
     explicit_model = model.strip() if model and model.strip() else None
     if ctx is not None:
