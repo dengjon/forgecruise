@@ -24,6 +24,25 @@ export function formatDurationMs(ms: number | null | undefined): string {
   return `${hours}h ${String(minutes).padStart(2, "0")}m`;
 }
 
+export function formatMeasuredDurationMs(
+  ms: number | null | undefined,
+  measuredCountOrFlag: number | boolean | null | undefined,
+): string {
+  const isMeasured =
+    typeof measuredCountOrFlag === "boolean"
+      ? measuredCountOrFlag
+      : typeof measuredCountOrFlag === "number" &&
+        Number.isFinite(measuredCountOrFlag) &&
+        measuredCountOrFlag > 0;
+  if (!isMeasured || ms == null || !Number.isFinite(ms) || ms < 0) {
+    return "Unmeasured";
+  }
+  if (ms === 0) {
+    return "0ms";
+  }
+  return formatDurationMs(ms);
+}
+
 export function computeElapsedMs(
   startedAt: string | null | undefined,
   nowMs: number = Date.now(),
