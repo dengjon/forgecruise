@@ -3296,4 +3296,303 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       expect(req.method).toBe("GET");
     }
   });
+
+  it("clears selectedRun when switching the Owner filter so RunsView never keeps an out-of-scope owner's run pinned", async () => {
+    const multiProjects = [
+      {
+        project_id: "alpha",
+        project_name: "alpha",
+        default_branch: "main",
+        host: "github",
+        runner: "codex",
+        specs_count: 1,
+        active_runs_count: 0,
+        needs_you_count: 0,
+      },
+      {
+        project_id: "beta",
+        project_name: "beta",
+        default_branch: "main",
+        host: "github",
+        runner: "codex",
+        specs_count: 1,
+        active_runs_count: 0,
+        needs_you_count: 0,
+      },
+    ];
+
+    const ownerSpecs = [
+      {
+        ...MOCK_SPECS_SUMMARY[0],
+        id: "FIX-ALICE",
+        project_id: "alpha",
+        owner: "alice",
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[1],
+        id: "FIX-BOB",
+        project_id: "beta",
+        owner: "bob",
+      },
+    ];
+
+    const aliceRun = {
+      ...MOCK_RUNS[0],
+      id: "run-alice",
+      project_id: "alpha",
+      spec_id: "FIX-ALICE",
+      phase: "needs_human",
+    };
+    const bobRun = {
+      ...MOCK_RUNS[1],
+      id: "run-bob",
+      project_id: "beta",
+      spec_id: "FIX-BOB",
+      phase: "merged",
+    };
+
+    const runDetailRequests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const owner = url.searchParams.get("owner");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") {
+          payload = multiProjects;
+        } else if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, workspace_mode: "multi_project" };
+        } else if (url.pathname === "/api/specs") {
+          payload = owner
+            ? ownerSpecs.filter((s) => s.owner === owner)
+            : ownerSpecs;
+        } else if (url.pathname === "/api/runs") {
+          if (owner === "alice") payload = [aliceRun];
+          else if (owner === "bob") payload = [bobRun];
+          else payload = [aliceRun, bobRun];
+        } else if (url.pathname === "/api/runs/run-alice") {
+          runDetailRequests.push(url.pathname + url.search);
+          payload = {
+            ...aliceRun,
+            steps: [
+              {
+                id: "step-alice-1",
+                run_id: "run-alice",
+                round_num: 0,
+                kind: "verify",
+                status: "failed",
+                summary: "Alice failing verification step",
+                duration_ms: 1000,
+                output_excerpt: "",
+                diff_excerpt: "",
+                lessons_injected: [],
+              },
+            ],
+            findings: [],
+          };
+        } else if (url.pathname === "/api/runs/run-bob") {
+          runDetailRequests.push(url.pathname + url.search);
+          payload = {
+            ...bobRun,
+            steps: [
+              {
+                id: "step-bob-1",
+                run_id: "run-bob",
+                round_num: 0,
+                kind: "coding",
+                status: "passed",
+                summary: "Bob completed coding step",
+                duration_ms: 2000,
+                output_excerpt: "",
+                diff_excerpt: "",
+                lessons_injected: [],
+              },
+            ],
+            findings: [],
+          };
+        } else if (url.pathname === "/api/harness") {
+          payload = MOCK_HARNESS;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs");
+    render(<App />);
+
+    // Explicitly click Alice's run in the sidebar so selectedRun is populated
+    const aliceSidebarBtn = await screen.findByRole("button", {
+      name: /run-alice/i,
+    });
+    fireEvent.click(aliceSidebarBtn);
+
+    await waitFor(() => {
+      expect(window.location.search).toContain("run=run-alice");
+      expect(
+        screen.getByText("Alice failing verification step"),
+      ).toBeInTheDocument();
+    });
+
+    runDetailRequests.length = 0;
+
+    // Switch top-header Owner filter to @bob
+    const ownerSelect = screen.getByLabelText("Filter by owner");
+    fireEvent.change(ownerSelect, { target: { value: "bob" } });
+
+    await waitFor(() => {
+      expect(window.location.search).toContain("owner=bob");
+      expect(window.location.search).not.toContain("run=run-alice");
+      expect(
+        screen.getByText("Bob completed coding step"),
+      ).toBeInTheDocument();
+    });
+
+    expect(
+      screen.queryByText("Alice failing verification step"),
+    ).not.toBeInTheDocument();
+    expect(runDetailRequests).toContain("/api/runs/run-bob?project=beta");
+    expect(runDetailRequests).not.toContain("/api/runs/run-alice?project=alpha");
+  });
+
+  it("renders RunDetail instead of hanging on Loading for an unscoped out-of-list selectedRunId in multi-project All Projects mode", async () => {
+    const listedRun = {
+      ...MOCK_RUNS[0],
+      id: "run-listed-1",
+      project_id: "proj-beta",
+      spec_id: "FIX-200",
+      phase: "merged",
+    };
+
+    const unscopedEvidenceHarness = {
+      ...MOCK_HARNESS,
+      clusters: [
+        {
+          cluster_key: "step:coding:timeout",
+          project_id: null,
+          category: "coding",
+          count: 1,
+          occurrence_count: 1,
+          affected_attempts: 1,
+          affected_deliveries: 1,
+          merged_deliveries: 0,
+          measured_ms: 0,
+          measured_count: 0,
+          affected_specs: ["FIX-OLD"],
+          sample_title: "Unscoped historical timeout",
+          sample_reason: "Run is not present in the current runs sidebar list.",
+          latest_evidence: [
+            {
+              project_id: null,
+              spec_id: "FIX-OLD",
+              run_id: "run-unlisted-99",
+              step_id: "step-old-1",
+              step_kind: "coding",
+              outcome_code: "timeout",
+              round_num: 0,
+              summary: "Historical coding attempt timed out",
+              excerpt: "Timed out after 600s",
+              duration_ms: 0,
+              duration_measured: false,
+              occurred_at: "2026-12-20T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") {
+          payload = [
+            {
+              project_id: "proj-alpha",
+              project_name: "proj-alpha",
+              default_branch: "main",
+              host: "github",
+              runner: "codex",
+              specs_count: 1,
+              active_runs_count: 0,
+              needs_you_count: 0,
+            },
+            {
+              project_id: "proj-beta",
+              project_name: "proj-beta",
+              default_branch: "main",
+              host: "github",
+              runner: "codex",
+              specs_count: 1,
+              active_runs_count: 0,
+              needs_you_count: 0,
+            },
+          ];
+        } else if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, workspace_mode: "multi_project" };
+        } else if (url.pathname === "/api/specs") {
+          payload = [];
+        } else if (url.pathname === "/api/runs") {
+          payload = [listedRun];
+        } else if (url.pathname === "/api/runs/run-unlisted-99") {
+          // Multi-project backend resolves the unscoped GET /api/runs/<id> and tags project_id
+          payload = {
+            ...MOCK_RUNS[1],
+            id: "run-unlisted-99",
+            project_id: "proj-alpha",
+            spec_id: "FIX-OLD",
+            phase: "needs_human",
+            steps: [
+              {
+                id: "step-old-1",
+                run_id: "run-unlisted-99",
+                round_num: 0,
+                kind: "coding",
+                status: "failed",
+                summary: "Resolved unscoped multi-project detail step",
+                duration_ms: 0,
+                duration_measured: false,
+                outcome_code: "timeout",
+                output_excerpt: "Timed out after 600s",
+                diff_excerpt: "",
+                lessons_injected: [],
+              },
+            ],
+            findings: [],
+          };
+        } else if (url.pathname === "/api/harness") {
+          payload = unscopedEvidenceHarness;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=harness");
+    render(<App />);
+
+    const inspectBtn = await screen.findByRole("button", {
+      name: "Inspect failing attempt run-unlisted-99",
+    });
+    fireEvent.click(inspectBtn);
+
+    await waitFor(() => {
+      expect(window.location.search).toContain("tab=runs");
+      expect(window.location.search).toContain("run=run-unlisted-99");
+      expect(
+        screen.getByText("Resolved unscoped multi-project detail step"),
+      ).toBeInTheDocument();
+    });
+
+    expect(
+      screen.queryByText("Loading run details..."),
+    ).not.toBeInTheDocument();
+  });
 });

@@ -431,7 +431,7 @@ export function RunsView({
   const detail =
     rawDetail &&
     rawDetail.id === activeId &&
-    (rawDetail.project_id ?? null) === (activeProject ?? null)
+    (activeProject == null || (rawDetail.project_id ?? null) === activeProject)
       ? rawDetail
       : null;
 
