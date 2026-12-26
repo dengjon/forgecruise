@@ -528,15 +528,56 @@ class RuntimeStore:
         row = self._conn.execute("PRAGMA user_version;").fetchone()
         return int(row[0]) if row else 0
 
+    def _reject_newer_schema_version(self, version: int) -> None:
+        if version > LATEST_SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(
+                f"Unsupported runtime database schema version v{version} for {self.db_path} "
+                f"(expected <= v{LATEST_SCHEMA_VERSION}); refusing to open writer against "
+                "a newer schema."
+            )
+
+    def _verify_v7_columns(self, schema_version: int) -> None:
+        """Verify all `_V7_COLUMNS` tables and columns exist without acquiring a write lock."""
+        missing_tables: list[str] = []
+        missing_columns: list[str] = []
+        for table, columns in _V7_COLUMNS.items():
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()
+            if exists is None:
+                missing_tables.append(table)
+                continue
+            rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            existing = {str(row["name"]) for row in rows}
+            for col_name, _col_def in columns:
+                if col_name not in existing:
+                    missing_columns.append(f"{table}.{col_name}")
+        if missing_tables or missing_columns:
+            details: list[str] = []
+            if missing_tables:
+                details.append(f"missing tables: {', '.join(missing_tables)}")
+            if missing_columns:
+                details.append(f"missing columns: {', '.join(missing_columns)}")
+            raise sqlite3.DatabaseError(
+                f"Incompatible runtime database schema for {self.db_path} "
+                f"(v{schema_version}): {'; '.join(details)}."
+            )
+
     def _migrate_schema(self) -> None:
         """Apply versioned `PRAGMA user_version` migrations atomically under `BEGIN IMMEDIATE`."""
         with self._lock:
-            if self._schema_version() >= LATEST_SCHEMA_VERSION:
+            version = self._schema_version()
+            self._reject_newer_schema_version(version)
+            if version == LATEST_SCHEMA_VERSION:
+                self._verify_v7_columns(version)
                 return
 
         with self._write_tx():
             version = self._schema_version()
-            if version >= LATEST_SCHEMA_VERSION:
+            self._reject_newer_schema_version(version)
+            if version == LATEST_SCHEMA_VERSION:
+                self._verify_v7_columns(version)
                 return
 
             if version < 1:
@@ -639,8 +680,11 @@ class RuntimeStore:
             if version < 7:
                 for table, cols in _V7_COLUMNS.items():
                     self._ensure_columns(table, cols)
-                self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
-                version = LATEST_SCHEMA_VERSION
+                self._verify_v7_columns(7)
+                self._conn.execute("PRAGMA user_version = 7;")
+                version = 7
+            else:
+                self._verify_v7_columns(version)
 
             self._table_columns_cache.clear()
 

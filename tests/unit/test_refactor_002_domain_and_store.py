@@ -9,10 +9,12 @@ import os
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 import yaml
 from forgecruise import config as config_mod
+from forgecruise import store as store_mod
 from forgecruise.config import (
     ENV_CODING_EFFORT,
     ENV_CODING_MODEL,
@@ -74,11 +76,12 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     TimelineStep,
     compute_spec_sha,
 )
-from forgecruise.projections import build_spec_views
+from forgecruise.projections import build_spec_views, open_readonly_runtime_store
 from forgecruise.specs import (
     FilesystemSpecStore,
     SpecValidationError,
@@ -86,7 +89,12 @@ from forgecruise.specs import (
     render_spec_markdown,
     slugify,
 )
-from forgecruise.store import LATEST_SCHEMA_VERSION, SSE_QUEUE_MAXSIZE, RuntimeStore
+from forgecruise.store import (
+    _V7_COLUMNS,
+    LATEST_SCHEMA_VERSION,
+    SSE_QUEUE_MAXSIZE,
+    RuntimeStore,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Declarative Single-Model Layered Config
@@ -1184,3 +1192,713 @@ def test_runtime_store_closes_connection_when_init_configuration_fails(
     assert len(captured_conns) == 1
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         captured_conns[0].execute("SELECT 1")
+
+
+# ---------------------------------------------------------------------------
+# 7. Schema v7 Migration Pinning & Writer Schema Guards (FIX-024)
+# ---------------------------------------------------------------------------
+
+_V6_PARENT_2F59664_TIMELINE_STEPS_DDL = """
+CREATE TABLE timeline_steps (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    round_num INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    output_excerpt TEXT NOT NULL DEFAULT '',
+    diff_excerpt TEXT NOT NULL DEFAULT '',
+    lessons_injected_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+)
+"""
+
+_V6_PARENT_F029481_SPECS_INDEX_DDL = """
+CREATE TABLE specs_index (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    base_branch TEXT,
+    promote_from TEXT,
+    wait_for_branch_specs INTEGER NOT NULL DEFAULT 1,
+    merge_strategy TEXT,
+    integration_review INTEGER NOT NULL DEFAULT 1,
+    base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge',
+    spec_review INTEGER NOT NULL,
+    spec_approved INTEGER NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL,
+    authorized_protected_paths_json TEXT NOT NULL,
+    verify_cmd TEXT,
+    owner TEXT,
+    reviewers_json TEXT NOT NULL DEFAULT '[]',
+    dispatch_mode TEXT NOT NULL DEFAULT 'any',
+    coding_timeout_sec INTEGER,
+    review_timeout_sec INTEGER,
+    max_coding_continuations INTEGER,
+    coding_model TEXT,
+    coding_effort TEXT,
+    review_model TEXT,
+    review_effort TEXT,
+    file_path TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    body_markdown TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+
+def _extract_logical_schema(db_path: Path) -> dict[str, Any]:
+    """Return a logical schema snapshot independent of physical column order."""
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        tables = sorted(
+            str(r["name"])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+        schema: dict[str, Any] = {}
+        for table in tables:
+            columns = {
+                str(r["name"]): (
+                    str(r["type"]),
+                    int(r["notnull"]),
+                    None if r["dflt_value"] is None else str(r["dflt_value"]),
+                    int(r["pk"]),
+                )
+                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            foreign_keys = {
+                (
+                    str(r["table"]),
+                    str(r["from"]),
+                    str(r["to"]),
+                    str(r["on_update"]),
+                    str(r["on_delete"]),
+                    str(r["match"]),
+                )
+                for r in conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            }
+            explicit_indexes: dict[str, tuple[int, int, tuple[str, ...]]] = {}
+            auto_indexes: set[tuple[int, str, int, tuple[str, ...]]] = set()
+            for idx in conn.execute(f"PRAGMA index_list({table})").fetchall():
+                idx_name = str(idx["name"])
+                idx_cols = tuple(
+                    str(c["name"])
+                    for c in conn.execute(f"PRAGMA index_info({idx_name})").fetchall()
+                )
+                if str(idx["origin"]) == "c":
+                    explicit_indexes[idx_name] = (
+                        int(idx["unique"]),
+                        int(idx["partial"]),
+                        idx_cols,
+                    )
+                else:
+                    auto_indexes.add(
+                        (
+                            int(idx["unique"]),
+                            str(idx["origin"]),
+                            int(idx["partial"]),
+                            idx_cols,
+                        )
+                    )
+            schema[table] = {
+                "columns": columns,
+                "foreign_keys": foreign_keys,
+                "explicit_indexes": explicit_indexes,
+                "auto_indexes": auto_indexes,
+            }
+        return schema
+    finally:
+        conn.close()
+
+
+def _build_authentic_v6_db(
+    db_path: Path,
+    parent: Literal["2f59664", "f029481"],
+) -> None:
+    """Create a disposable v6 DB matching merge `e004a76` parent `2f59664` or `f029481`."""
+    with RuntimeStore(db_path):
+        pass
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys = OFF;")
+        if parent == "2f59664":
+            raw.execute("DROP TABLE timeline_steps")
+            raw.execute(_V6_PARENT_2F59664_TIMELINE_STEPS_DDL)
+            raw.execute("CREATE INDEX idx_steps_run_seq ON timeline_steps(run_id, seq)")
+            raw.execute(
+                """
+                INSERT INTO specs_index (
+                    id, slug, title, kind, status, target_branch,
+                    spec_review, spec_approved, depends_on_json,
+                    allowed_paths_json, authorized_protected_paths_json,
+                    verify_cmd, fast_verify_cmd, owner,
+                    file_path, archived, body_markdown, updated_at
+                ) VALUES (
+                    'FIX-024', 'v6-sentinel', 'Sentinel v6 Spec', 'fix', 'ready', 'main',
+                    0, 0, '[]', '["forgecruise/store.py"]', '[]',
+                    'pytest -q', 'pytest -q tests/unit/test_fast.py', 'dennis',
+                    'specs/active/FIX-024-v6-sentinel/spec.md', 0, '## Goal\nSentinel.\n',
+                    '2026-12-26T16:00:00Z'
+                )
+                """
+            )
+        else:
+            raw.execute("DROP TABLE specs_index")
+            raw.execute(_V6_PARENT_F029481_SPECS_INDEX_DDL)
+            raw.execute("CREATE INDEX idx_specs_index_owner ON specs_index(owner)")
+            raw.execute(
+                """
+                INSERT INTO specs_index (
+                    id, slug, title, kind, status, target_branch,
+                    spec_review, spec_approved, depends_on_json,
+                    allowed_paths_json, authorized_protected_paths_json,
+                    verify_cmd, owner,
+                    file_path, archived, body_markdown, updated_at
+                ) VALUES (
+                    'FIX-024', 'v6-sentinel', 'Sentinel v6 Spec', 'fix', 'ready', 'main',
+                    0, 0, '[]', '["forgecruise/store.py"]', '[]',
+                    'pytest -q', 'dennis',
+                    'specs/active/FIX-024-v6-sentinel/spec.md', 0, '## Goal\nSentinel.\n',
+                    '2026-12-26T16:00:00Z'
+                )
+                """
+            )
+
+        raw.execute(
+            """
+            INSERT INTO runs (
+                id, spec_id, phase, stage, branch_name, target_branch,
+                head_sha, started_at, updated_at
+            ) VALUES (
+                'run-001', 'FIX-024', 'coding', 'full', 'fc/FIX-024-v6-sentinel', 'main',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                '2026-12-26T16:01:00Z', '2026-12-26T16:02:00Z'
+            )
+            """
+        )
+        raw.execute("UPDATE run_counters SET value = 1 WHERE name = 'run'")
+
+        if parent == "2f59664":
+            raw.execute(
+                """
+                INSERT INTO timeline_steps (
+                    id, run_id, seq, round_num, kind, status, summary,
+                    duration_ms, started_at, finished_at
+                ) VALUES (
+                    'step-unknown-zero', 'run-001', 1, 0, 'coding', 'failed',
+                    'Legacy zero duration without measurement flag',
+                    0, '2026-12-26T16:01:00Z', '2026-12-26T16:01:00Z'
+                )
+                """
+            )
+            raw.execute(
+                """
+                INSERT INTO timeline_steps (
+                    id, run_id, seq, round_num, kind, status, summary,
+                    duration_ms, started_at, finished_at
+                ) VALUES (
+                    'step-legacy-verify', 'run-001', 2, 0, 'verify', 'passed',
+                    'Legacy verify duration',
+                    420, '2026-12-26T16:01:10Z', '2026-12-26T16:01:11Z'
+                )
+                """
+            )
+        else:
+            raw.execute(
+                """
+                INSERT INTO timeline_steps (
+                    id, run_id, seq, round_num, kind, status, summary,
+                    duration_ms, started_at, finished_at,
+                    outcome_code, continuation_index, local_exit_code,
+                    remote_checks_status, duration_measured
+                ) VALUES (
+                    'step-unknown-zero', 'run-001', 1, 0, 'coding', 'failed',
+                    'Unknown zero duration (NULL duration_measured)',
+                    0, '2026-12-26T16:01:00Z', '2026-12-26T16:01:00Z',
+                    NULL, NULL, NULL, NULL, NULL
+                )
+                """
+            )
+            raw.execute(
+                """
+                INSERT INTO timeline_steps (
+                    id, run_id, seq, round_num, kind, status, summary,
+                    duration_ms, started_at, finished_at,
+                    outcome_code, continuation_index, local_exit_code,
+                    remote_checks_status, duration_measured
+                ) VALUES (
+                    'step-measured-zero', 'run-001', 2, 0, 'verify', 'passed',
+                    'Measured instant verify (0ms, duration_measured=1)',
+                    0, '2026-12-26T16:01:10Z', '2026-12-26T16:01:10Z',
+                    'passed', 2, 0, 'passed', 1
+                )
+                """
+            )
+
+        raw.execute("PRAGMA foreign_keys = ON;")
+        assert raw.execute("PRAGMA foreign_key_check;").fetchall() == []
+        raw.execute("PRAGMA user_version = 6;")
+        raw.commit()
+    finally:
+        raw.close()
+
+
+@pytest.mark.parametrize("parent", ["2f59664", "f029481"])
+def test_v6_parent_shapes_ro_intact_upgrade_logical_parity_and_idempotency(
+    tmp_path: Path,
+    parent: Literal["2f59664", "f029481"],
+) -> None:
+    db_path = tmp_path / f"v6_{parent}.db"
+    fresh_v7_path = tmp_path / f"fresh_v7_{parent}.db"
+    _build_authentic_v6_db(db_path, parent)
+    with RuntimeStore(fresh_v7_path):
+        pass
+
+    # Confirm pre-migration v6 column shape matches the authentic parent layout.
+    pre_schema = _extract_logical_schema(db_path)
+    if parent == "2f59664":
+        assert "fast_verify_cmd" in pre_schema["specs_index"]["columns"]
+        for col_name, _ in _V7_COLUMNS["timeline_steps"]:
+            assert col_name not in pre_schema["timeline_steps"]["columns"]
+    else:
+        assert "fast_verify_cmd" not in pre_schema["specs_index"]["columns"]
+        for col_name, _ in _V7_COLUMNS["timeline_steps"]:
+            assert col_name in pre_schema["timeline_steps"]["columns"]
+
+    # 1. Read-only inspection reads sentinels accurately and leaves v6 completely intact.
+    with RuntimeStore(db_path, read_only=True) as ro:
+        assert ro.schema_version() == 6
+        executed_sql: list[str] = []
+        ro._conn.set_trace_callback(executed_sql.append)  # noqa: SLF001
+        spec_ro = ro.get_indexed_spec("FIX-024")
+        run_ro = ro.get_run("run-001")
+        steps_ro = ro.list_steps("run-001")
+        ro._conn.set_trace_callback(None)  # noqa: SLF001
+
+        assert spec_ro is not None
+        assert spec_ro.verify_cmd == "pytest -q"
+        if parent == "2f59664":
+            assert spec_ro.fast_verify_cmd == "pytest -q tests/unit/test_fast.py"
+        else:
+            assert spec_ro.fast_verify_cmd is None
+        assert run_ro is not None and run_ro.spec_id == "FIX-024"
+        assert len(steps_ro) == 2
+        assert steps_ro[0].duration_ms == 0
+        assert steps_ro[0].duration_measured is False
+        if parent == "f029481":
+            assert steps_ro[1].duration_ms == 0
+            assert steps_ro[1].duration_measured is True
+            assert steps_ro[1].outcome_code == StepOutcomeCode.PASSED.value
+            assert steps_ro[1].continuation_index == 2
+            assert steps_ro[1].local_exit_code == 0
+            assert steps_ro[1].remote_checks_status == CheckStatus.PASSED
+
+        assert all(
+            not any(
+                kw in sql.upper()
+                for kw in ("CREATE ", "ALTER ", "INSERT ", "UPDATE ", "BEGIN", "USER_VERSION =")
+            )
+            for sql in executed_sql
+        )
+
+    ro_check = open_readonly_runtime_store(db_path)
+    assert ro_check.status == "migration_required"
+    assert ro_check.error is not None and "v6" in ro_check.error
+    raw_verify = sqlite3.connect(str(db_path))
+    try:
+        assert int(raw_verify.execute("PRAGMA user_version;").fetchone()[0]) == 6
+    finally:
+        raw_verify.close()
+
+    # 2. Writer upgrade reaches v7, preserves sentinel rows, and matches fresh v7 logical schema.
+    with RuntimeStore(db_path) as upgraded:
+        assert upgraded.schema_version() == LATEST_SCHEMA_VERSION
+        spec_v7 = upgraded.get_indexed_spec("FIX-024")
+        run_v7 = upgraded.get_run("run-001")
+        steps_v7 = upgraded.list_steps("run-001")
+
+        assert spec_v7 is not None
+        assert spec_v7.verify_cmd == "pytest -q"
+        assert run_v7 is not None and run_v7.head_sha == "a" * 40
+        assert len(steps_v7) == 2
+
+        if parent == "2f59664":
+            assert spec_v7.fast_verify_cmd == "pytest -q tests/unit/test_fast.py"
+            assert steps_v7[0].id == "step-unknown-zero"
+            assert steps_v7[0].duration_ms == 0
+            assert steps_v7[0].duration_measured is False
+            assert steps_v7[0].outcome_code is None
+            assert steps_v7[1].id == "step-legacy-verify"
+            assert steps_v7[1].duration_ms == 420
+            assert steps_v7[1].duration_measured is False
+
+            # Adding a newly measured 0ms step preserves distinction from legacy NULL.
+            upgraded.add_step(
+                TimelineStep(
+                    id="step-measured-zero-post-v7",
+                    run_id="run-001",
+                    round_num=1,
+                    kind=StepKind.VERIFY,
+                    status=StepStatus.PASSED,
+                    summary="Measured 0ms after v7 upgrade",
+                    duration_ms=0,
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    continuation_index=1,
+                    local_exit_code=0,
+                    remote_checks_status=CheckStatus.PASSED,
+                    duration_measured=True,
+                )
+            )
+            raw_flags = dict(
+                upgraded._conn.execute(  # noqa: SLF001
+                    "SELECT id, duration_measured FROM timeline_steps"
+                ).fetchall()
+            )
+            assert raw_flags["step-unknown-zero"] is None
+            assert raw_flags["step-measured-zero-post-v7"] == 1
+            after_steps = {s.id: s for s in upgraded.list_steps("run-001")}
+            assert after_steps["step-unknown-zero"].duration_measured is False
+            assert after_steps["step-measured-zero-post-v7"].duration_measured is True
+        else:
+            assert spec_v7.fast_verify_cmd is None
+            assert steps_v7[0].id == "step-unknown-zero"
+            assert steps_v7[0].duration_ms == 0
+            assert steps_v7[0].duration_measured is False
+            assert steps_v7[0].outcome_code is None
+            assert steps_v7[1].id == "step-measured-zero"
+            assert steps_v7[1].duration_ms == 0
+            assert steps_v7[1].duration_measured is True
+            assert steps_v7[1].outcome_code == StepOutcomeCode.PASSED.value
+            assert steps_v7[1].continuation_index == 2
+            assert steps_v7[1].local_exit_code == 0
+            assert steps_v7[1].remote_checks_status == CheckStatus.PASSED
+
+            raw_flags = dict(
+                upgraded._conn.execute(  # noqa: SLF001
+                    "SELECT id, duration_measured FROM timeline_steps"
+                ).fetchall()
+            )
+            assert raw_flags["step-unknown-zero"] is None
+            assert raw_flags["step-measured-zero"] == 1
+
+            # Reconciled fast_verify_cmd column is now writable.
+            upgraded.upsert_spec(
+                spec_v7.model_copy(update={"fast_verify_cmd": "pytest -q tests/unit/test_v7.py"})
+            )
+            reloaded = upgraded.get_indexed_spec("FIX-024")
+            assert reloaded is not None
+            assert reloaded.fast_verify_cmd == "pytest -q tests/unit/test_v7.py"
+
+    # 3. Logical schema parity with a fresh v7 DB (independent of physical column order).
+    assert _extract_logical_schema(db_path) == _extract_logical_schema(fresh_v7_path)
+    if parent == "f029481":
+        # Verify physical column order genuinely differs (ALTER TABLE appended fast_verify_cmd).
+        with sqlite3.connect(str(db_path)) as c_mig, sqlite3.connect(str(fresh_v7_path)) as c_new:
+            mig_cols = [str(r[1]) for r in c_mig.execute("PRAGMA table_info(specs_index)")]
+            new_cols = [str(r[1]) for r in c_new.execute("PRAGMA table_info(specs_index)")]
+            assert mig_cols != new_cols
+            assert set(mig_cols) == set(new_cols)
+
+    # 4. Repeated writer opens are idempotent.
+    with RuntimeStore(db_path) as reopened:
+        assert reopened.schema_version() == LATEST_SCHEMA_VERSION
+        reopened._migrate_schema()  # noqa: SLF001
+        assert reopened.schema_version() == LATEST_SCHEMA_VERSION
+
+    # 5. Concurrent writer opens on a fresh authentic v6 DB upgrade idempotently without errors.
+    concurrent_v6_path = tmp_path / f"v6_concurrent_{parent}.db"
+    _build_authentic_v6_db(concurrent_v6_path, parent)
+
+    def _concurrent_open(_idx: int) -> tuple[int, str]:
+        with RuntimeStore(concurrent_v6_path) as st:
+            spec = st.get_indexed_spec("FIX-024")
+            assert spec is not None
+            return st.schema_version(), spec.title
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_concurrent_open, range(8)))
+
+    assert results == [(LATEST_SCHEMA_VERSION, "Sentinel v6 Spec")] * 8
+    assert _extract_logical_schema(concurrent_v6_path) == _extract_logical_schema(fresh_v7_path)
+
+
+def test_v7_current_writer_fast_path_is_readonly_and_rejects_incompatible_schemas(
+    tmp_path: Path,
+) -> None:
+    # 1. Current valid v7 fast path takes no write lock and issues zero writes/DDL.
+    valid_path = tmp_path / "valid_v7.db"
+    with RuntimeStore(valid_path):
+        pass
+
+    lock_holder = sqlite3.connect(str(valid_path), isolation_level=None)
+    try:
+        lock_holder.execute("BEGIN IMMEDIATE")
+        with RuntimeStore(valid_path) as fast_writer:
+            assert fast_writer.schema_version() == LATEST_SCHEMA_VERSION
+            traced_sql: list[str] = []
+            fast_writer._conn.set_trace_callback(traced_sql.append)  # noqa: SLF001
+            fast_writer._migrate_schema()  # noqa: SLF001
+            fast_writer._conn.set_trace_callback(None)  # noqa: SLF001
+            assert all(
+                not any(
+                    kw in sql.upper()
+                    for kw in (
+                        "BEGIN",
+                        "CREATE ",
+                        "ALTER ",
+                        "INSERT ",
+                        "UPDATE ",
+                        "USER_VERSION =",
+                    )
+                )
+                for sql in traced_sql
+            )
+    finally:
+        lock_holder.execute("ROLLBACK")
+        lock_holder.close()
+
+    # 2. Newer schema version (> LATEST_SCHEMA_VERSION) is rejected with observed & expected info.
+    newer_path = tmp_path / "newer_v8.db"
+    with RuntimeStore(newer_path):
+        pass
+    future_ver = LATEST_SCHEMA_VERSION + 1
+    with sqlite3.connect(str(newer_path)) as raw:
+        raw.execute(f"PRAGMA user_version = {future_ver};")
+        raw.commit()
+
+    with pytest.raises(sqlite3.DatabaseError) as newer_exc:
+        RuntimeStore(newer_path)
+    msg = str(newer_exc.value)
+    assert f"v{future_ver}" in msg
+    assert f"v{LATEST_SCHEMA_VERSION}" in msg
+
+    # Read-only inspection remains unaffected on the newer DB and version stays untouched.
+    with RuntimeStore(newer_path, read_only=True) as ro_newer:
+        assert ro_newer.schema_version() == future_ver
+
+    # 3. Current v7 missing reconciled column in `specs_index` is rejected explicitly.
+    missing_spec_col = tmp_path / "v7_missing_fast_verify.db"
+    _build_authentic_v6_db(missing_spec_col, "f029481")
+    with sqlite3.connect(str(missing_spec_col)) as raw:
+        raw.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+        raw.commit()
+
+    with pytest.raises(sqlite3.DatabaseError, match=r"specs_index\.fast_verify_cmd"):
+        RuntimeStore(missing_spec_col)
+
+    # 4. Current v7 missing reconciled columns in `timeline_steps` is rejected explicitly.
+    missing_step_cols = tmp_path / "v7_missing_step_cols.db"
+    _build_authentic_v6_db(missing_step_cols, "2f59664")
+    with sqlite3.connect(str(missing_step_cols)) as raw:
+        raw.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+        raw.commit()
+
+    with pytest.raises(sqlite3.DatabaseError) as step_col_exc:
+        RuntimeStore(missing_step_cols)
+    for col_name, _ in _V7_COLUMNS["timeline_steps"]:
+        assert f"timeline_steps.{col_name}" in str(step_col_exc.value)
+
+    # 5. Current v7 missing a required table altogether is rejected explicitly.
+    for dropped_table in ("timeline_steps", "specs_index"):
+        missing_table_path = tmp_path / f"v7_missing_{dropped_table}.db"
+        with RuntimeStore(missing_table_path):
+            pass
+        with sqlite3.connect(str(missing_table_path)) as raw:
+            raw.execute("PRAGMA foreign_keys = OFF;")
+            raw.execute(f"DROP TABLE {dropped_table}")
+            raw.commit()
+        with pytest.raises(sqlite3.DatabaseError, match=dropped_table):
+            RuntimeStore(missing_table_path)
+
+
+def test_writer_handles_competing_schema_advance_between_version_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_write_tx = RuntimeStore._write_tx  # noqa: SLF001
+
+    # 1. Competing writer advances v6 -> v8 (> LATEST_SCHEMA_VERSION) before BEGIN IMMEDIATE.
+    db_newer = tmp_path / "race_newer.db"
+    _build_authentic_v6_db(db_newer, "2f59664")
+    future_ver = LATEST_SCHEMA_VERSION + 1
+    bumped = False
+
+    def _race_to_newer(self: RuntimeStore) -> Any:
+        nonlocal bumped
+        if not bumped and self.db_path == db_newer:
+            bumped = True
+            with sqlite3.connect(str(db_newer)) as comp:
+                comp.execute(f"PRAGMA user_version = {future_ver};")
+                comp.commit()
+        return orig_write_tx(self)
+
+    monkeypatch.setattr(RuntimeStore, "_write_tx", _race_to_newer)
+    with pytest.raises(sqlite3.DatabaseError) as race_newer_exc:
+        RuntimeStore(db_newer)
+    assert bumped is True
+    assert f"v{future_ver}" in str(race_newer_exc.value)
+    assert f"v{LATEST_SCHEMA_VERSION}" in str(race_newer_exc.value)
+    with sqlite3.connect(str(db_newer)) as verify:
+        assert int(verify.execute("PRAGMA user_version;").fetchone()[0]) == future_ver
+
+    # 2. Competing writer stamps corrupt v7 (missing columns) before BEGIN IMMEDIATE.
+    db_corrupt_v7 = tmp_path / "race_corrupt_v7.db"
+    _build_authentic_v6_db(db_corrupt_v7, "2f59664")
+    stamped_corrupt = False
+
+    def _race_to_corrupt_v7(self: RuntimeStore) -> Any:
+        nonlocal stamped_corrupt
+        if not stamped_corrupt and self.db_path == db_corrupt_v7:
+            stamped_corrupt = True
+            with sqlite3.connect(str(db_corrupt_v7)) as comp:
+                comp.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+                comp.commit()
+        return orig_write_tx(self)
+
+    monkeypatch.setattr(RuntimeStore, "_write_tx", _race_to_corrupt_v7)
+    with pytest.raises(sqlite3.DatabaseError, match=r"timeline_steps\.duration_measured"):
+        RuntimeStore(db_corrupt_v7)
+    assert stamped_corrupt is True
+
+    # 3. Competing writer cleanly completes v6 -> v7 before BEGIN IMMEDIATE.
+    db_clean_v7 = tmp_path / "race_clean_v7.db"
+    _build_authentic_v6_db(db_clean_v7, "f029481")
+    upgraded_by_peer = False
+
+    def _race_to_clean_v7(self: RuntimeStore) -> Any:
+        nonlocal upgraded_by_peer
+        if not upgraded_by_peer and self.db_path == db_clean_v7:
+            upgraded_by_peer = True
+            monkeypatch.setattr(RuntimeStore, "_write_tx", orig_write_tx)
+            with RuntimeStore(db_clean_v7) as peer:
+                assert peer.schema_version() == LATEST_SCHEMA_VERSION
+        return orig_write_tx(self)
+
+    monkeypatch.setattr(RuntimeStore, "_write_tx", _race_to_clean_v7)
+    with RuntimeStore(db_clean_v7) as follower:
+        assert upgraded_by_peer is True
+        assert follower.schema_version() == LATEST_SCHEMA_VERSION
+        assert follower.get_indexed_spec("FIX-024") is not None
+
+
+def test_v6_to_v7_migration_rollback_on_injected_failure_and_postcondition_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_ensure_columns = RuntimeStore._ensure_columns  # noqa: SLF001
+
+    # 1. Injected failure after partial ALTER TABLE DDL rolls back DDL, version, and preserves data.
+    db_crash = tmp_path / "v6_injected_crash.db"
+    _build_authentic_v6_db(db_crash, "2f59664")
+    pre_schema = _extract_logical_schema(db_crash)
+
+    def _fail_mid_v7(
+        self: RuntimeStore,
+        table: str,
+        columns: tuple[tuple[str, str], ...],
+    ) -> None:
+        if self.db_path == db_crash and table == "timeline_steps":
+            orig_ensure_columns(self, table, columns[:1])
+            raise RuntimeError("injected failure before v7 version advance")
+        orig_ensure_columns(self, table, columns)
+
+    monkeypatch.setattr(RuntimeStore, "_ensure_columns", _fail_mid_v7)
+    with pytest.raises(RuntimeError, match="injected failure before v7 version advance"):
+        RuntimeStore(db_crash)
+
+    assert _extract_logical_schema(db_crash) == pre_schema
+    with RuntimeStore(db_crash, read_only=True) as ro_after_crash:
+        assert ro_after_crash.schema_version() == 6
+        spec = ro_after_crash.get_indexed_spec("FIX-024")
+        assert spec is not None and spec.fast_verify_cmd == "pytest -q tests/unit/test_fast.py"
+        assert ro_after_crash.get_run("run-001") is not None
+        assert [s.id for s in ro_after_crash.list_steps("run-001")] == [
+            "step-unknown-zero",
+            "step-legacy-verify",
+        ]
+
+    # 2. Pre-commit _V7_COLUMNS postcondition rejects partial DDL and rolls back before commit.
+    db_partial = tmp_path / "v6_partial_postcondition.db"
+    _build_authentic_v6_db(db_partial, "2f59664")
+    pre_partial_schema = _extract_logical_schema(db_partial)
+
+    def _omit_last_v7_col(
+        self: RuntimeStore,
+        table: str,
+        columns: tuple[tuple[str, str], ...],
+    ) -> None:
+        if self.db_path == db_partial and table == "timeline_steps":
+            orig_ensure_columns(self, table, columns[:-1])
+            return
+        orig_ensure_columns(self, table, columns)
+
+    monkeypatch.setattr(RuntimeStore, "_ensure_columns", _omit_last_v7_col)
+    with pytest.raises(sqlite3.DatabaseError, match=r"timeline_steps\.duration_measured"):
+        RuntimeStore(db_partial)
+
+    assert _extract_logical_schema(db_partial) == pre_partial_schema
+    with RuntimeStore(db_partial, read_only=True) as ro_after_partial:
+        assert ro_after_partial.schema_version() == 6
+        assert [s.id for s in ro_after_partial.list_steps("run-001")] == [
+            "step-unknown-zero",
+            "step-legacy-verify",
+        ]
+
+
+def test_v7_migration_pins_literal_version_under_simulated_future_schema_bump(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    simulated_latest = 8
+    monkeypatch.setattr(store_mod, "LATEST_SCHEMA_VERSION", simulated_latest)
+
+    parents: tuple[Literal["2f59664", "f029481"], ...] = ("2f59664", "f029481")
+    for parent in parents:
+        db_path = tmp_path / f"v6_future_bump_{parent}.db"
+        _build_authentic_v6_db(db_path, parent)
+
+        with RuntimeStore(db_path) as store:
+            # Must stamp literal 7 rather than LATEST_SCHEMA_VERSION (8).
+            assert store.schema_version() == 7
+            spec = store.get_indexed_spec("FIX-024")
+            assert spec is not None and spec.verify_cmd == "pytest -q"
+            assert len(store.list_steps("run-001")) == 2
+
+        # All six _V7_COLUMNS exist in their target tables.
+        schema = _extract_logical_schema(db_path)
+        for table, cols in _V7_COLUMNS.items():
+            for col_name, _ in cols:
+                assert col_name in schema[table]["columns"]
+
+    # Valid DB stamped at simulated latest v8 opens cleanly; v9 > v8 is rejected cleanly.
+    v8_path = tmp_path / "future_v8.db"
+    with RuntimeStore(v8_path):
+        pass
+    with sqlite3.connect(str(v8_path)) as raw:
+        raw.execute("PRAGMA user_version = 8;")
+        raw.commit()
+    with RuntimeStore(v8_path) as store_v8:
+        assert store_v8.schema_version() == 8
+
+    v9_path = tmp_path / "future_v9.db"
+    with RuntimeStore(v9_path):
+        pass
+    with sqlite3.connect(str(v9_path)) as raw:
+        raw.execute("PRAGMA user_version = 9;")
+        raw.commit()
+
+    with pytest.raises(sqlite3.DatabaseError) as v9_exc:
+        RuntimeStore(v9_path)
+    assert "v9" in str(v9_exc.value)
+    assert "v8" in str(v9_exc.value)
