@@ -41,6 +41,7 @@ from forgecruise.engine._helpers import (
     is_pr_ready_to_merge,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
+    resolve_fast_verify_cmd,
     resolve_merge_strategy,
     resolve_review_model_effort,
     resolve_review_profile,
@@ -259,6 +260,9 @@ class EngineRuntime:
 
     def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
         return resolve_verify_cmd(self.config, spec, stage=stage)
+
+    def resolve_fast_verify_cmd(self, spec: SpecContract) -> str | None:
+        return resolve_fast_verify_cmd(self.config, spec)
 
     def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
         return (

@@ -127,6 +127,13 @@ def _format_local_verify_failure(cmd_res: CommandExecutionResult) -> str:
     return f"{header}\n{body}" if body else header
 
 
+def _format_fast_verify_failure(cmd_res: CommandExecutionResult) -> str:
+    """Assemble pre-review fast_verify_cmd failure diagnostics."""
+    header = f"[Pre-review fast_verify_cmd failed (exit={cmd_res.exit_code})]"
+    body = cmd_res.combined_output.strip()
+    return f"{header}\n{body}" if body else header
+
+
 def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
     """Return a deterministic SHA-256 fingerprint stripping volatile timestamps/durations/paths."""
     text = failure_output.strip()
@@ -673,6 +680,13 @@ def resolve_verify_cmd(config: ProjectConfig, spec: SpecContract, *, stage: str)
     if stage == "converge":
         return config.converge_verify_cmd or config.default_verify_cmd
     return config.dispatch_verify_cmd or config.default_verify_cmd
+
+
+def resolve_fast_verify_cmd(config: ProjectConfig, spec: SpecContract) -> str | None:
+    """Resolve optional pre-review fast_verify_cmd (`SpecContract` overrides `ProjectConfig`)."""
+    if spec.fast_verify_cmd:
+        return spec.fast_verify_cmd
+    return config.fast_verify_cmd
 
 
 def safe_get_pull_request(

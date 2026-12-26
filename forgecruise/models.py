@@ -436,6 +436,7 @@ class SpecFrontmatter(BaseModel):
     allowed_paths: list[str] = Field(default_factory=list)
     authorized_protected_paths: list[str] = Field(default_factory=list)
     verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
     owner: str | None = Field(default=None)
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
@@ -542,7 +543,7 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner", "coding_model", "review_model")
+    @field_validator("verify_cmd", "fast_verify_cmd", "owner", "coding_model", "review_model")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -615,6 +616,7 @@ class SpecContract(SpecFrontmatter):
             allowed_paths=list(self.allowed_paths),
             authorized_protected_paths=list(self.authorized_protected_paths),
             verify_cmd=self.verify_cmd,
+            fast_verify_cmd=self.fast_verify_cmd,
             owner=self.owner,
             reviewers=list(self.reviewers),
             dispatch_mode=self.dispatch_mode,
@@ -635,7 +637,13 @@ def compute_spec_sha(spec: SpecContract) -> str:
             mode="json",
             exclude={
                 key
-                for key in ("coding_model", "coding_effort", "review_model", "review_effort")
+                for key in (
+                    "fast_verify_cmd",
+                    "coding_model",
+                    "coding_effort",
+                    "review_model",
+                    "review_effort",
+                )
                 if getattr(spec, key) is None
             },
         ),
@@ -1100,6 +1108,7 @@ class CodingRequest(BaseModel):
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
     verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
     verify_log_path: Path | None = Field(default=None)
     session_ref: str | None = None
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
