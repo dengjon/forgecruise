@@ -185,7 +185,7 @@ class SmokeCheckResult(BaseModel):
 
 
 class ProjectDbBackup(BaseModel):
-    """Pre-upgrade WAL-safe backup and `(run_count, latest_run_id)` watermark for one project."""
+    """Pre-upgrade WAL-safe backup and observational `(run_count, latest_run_id)` snapshot."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1764,26 +1764,6 @@ class SelfHostUpgradeController:
             )
         return backups
 
-    def _detect_post_upgrade_work(self, backups: Sequence[ProjectDbBackup]) -> str | None:
-        """Return an escalation reason if any project DB recorded new work after upgrade."""
-        for item in backups:
-            db_path = Path(item.db_path)
-            current = _read_db_watermark_readonly(db_path)
-            if current is None:
-                # Unreadable/corrupted DB from failed startup/migration has no verified new work.
-                continue
-            cur_count, cur_latest_id = current
-            if cur_count > item.run_count or (
-                cur_latest_id is not None and cur_latest_id != item.latest_run_id
-            ):
-                return (
-                    f"Project {item.project_id} recorded new runs after upgrade "
-                    f"(before: count={item.run_count}, latest={item.latest_run_id}; "
-                    f"after: count={cur_count}, latest={cur_latest_id}); "
-                    "refusing automatic DB rewind."
-                )
-        return None
-
     def apply_upgrade(
         self,
         drift: EngineDriftStatus,
@@ -1801,6 +1781,7 @@ class SelfHostUpgradeController:
                 scope=scope,
                 target_commit=target_sha,
                 reason=state.auto_upgrade_halt_reason or "auto_upgrade_halted",
+                quarantined=bool(target_sha and target_sha in state.quarantined_commits),
                 escalated=True,
             )
 
@@ -1823,6 +1804,19 @@ class SelfHostUpgradeController:
                 scope=scope,
                 target_commit=target_sha,
                 reason=skip_reason,
+            )
+
+        if scope == RestartScope.FULL_RESTART and self.serve_mode == ServeMode.EXTERNAL:
+            return UpgradeResult(
+                outcome="aborted",
+                scope=scope,
+                target_commit=target_sha,
+                reason=(
+                    "Refusing full_restart upgrade under serve_mode=external: "
+                    "cannot coordinate or restart an unmanaged external serve process "
+                    "without risking engine/web console drift. Upgrade manually or run "
+                    "with `--serve-mode managed` (or `--serve-mode none` if headless)."
+                ),
             )
 
         if not target_sha:
@@ -2014,6 +2008,27 @@ class SelfHostUpgradeController:
             detail=reason,
         )
 
+    def _stop_candidate_processes(
+        self,
+        *,
+        candidate_daemon_pid: int | None,
+        candidate_serve_pid: int | None,
+        manage_serve: bool,
+    ) -> list[str]:
+        """Stop only controller-started candidate processes and return any stop errors."""
+        stop_errors: list[str] = []
+        if candidate_daemon_pid is not None:
+            try:
+                self._stop_daemon(candidate_daemon_pid)
+            except Exception as stop_exc:
+                stop_errors.append(f"stop_daemon failed: {stop_exc}")
+        if manage_serve and candidate_serve_pid is not None:
+            try:
+                self._stop_serve(candidate_serve_pid)
+            except Exception as stop_exc:
+                stop_errors.append(f"stop_serve failed: {stop_exc}")
+        return stop_errors
+
     def _restart_lkg_services(
         self,
         state: SelfEvolveState,
@@ -2147,6 +2162,7 @@ class SelfHostUpgradeController:
             checked_out = False
             python_env_sync_attempted = False
             web_build_attempted = False
+            fence_release_attempted = False
             candidate_daemon_pid: int | None = None
             candidate_serve_pid: int | None = None
 
@@ -2169,6 +2185,7 @@ class SelfHostUpgradeController:
                     raise RuntimeError(f"Pre-start smoke check failed: {smoke.detail}")
 
                 # 5. Release fence, optional pre-dispatch precheck, start candidate daemon (+serve).
+                fence_release_attempted = True
                 fence.release()
 
                 if self._run_precheck is not None:
@@ -2228,25 +2245,36 @@ class SelfHostUpgradeController:
                 err_msg = _bound_diagnostic_text(str(exc))
                 db_rewound = False
 
-                # 6. Strict LKG Rollback & No-Silent-Rewind Guard (fail closed on rollback errors).
-                try:
-                    stop_errors: list[str] = []
-                    if candidate_daemon_pid is not None:
-                        try:
-                            self._stop_daemon(candidate_daemon_pid)
-                        except Exception as stop_exc:
-                            stop_errors.append(f"stop_daemon failed: {stop_exc}")
-                    if manage_serve and candidate_serve_pid is not None:
-                        try:
-                            self._stop_serve(candidate_serve_pid)
-                        except Exception as stop_exc:
-                            stop_errors.append(f"stop_serve failed: {stop_exc}")
+                # 6. Strict phase-based recovery rule:
+                # Once writer fence release has been attempted, any subsequent failure halts
+                # automatic recovery BEFORE artifact rollback so we never rewind a DB, never mix
+                # old binaries with uncertain post-fence data, and never restart the old writer.
+                if fence_release_attempted or not fence.active:
+                    stop_errors = self._stop_candidate_processes(
+                        candidate_daemon_pid=candidate_daemon_pid,
+                        candidate_serve_pid=candidate_serve_pid,
+                        manage_serve=manage_serve,
+                    )
+                    halt_note = (
+                        "Writer fence release was already attempted; halting automatic recovery "
+                        "before artifact rollback without DB rewind or LKG restart. "
+                        "Candidate evidence and backups preserved for manual reconciliation."
+                    )
                     if stop_errors:
-                        raise RuntimeError("; ".join(stop_errors))
+                        halt_note = f"{halt_note} ({'; '.join(stop_errors)})"
+                    return self._escalate_upgrade(
+                        state,
+                        scope=RestartScope.FULL_RESTART,
+                        lkg_commit=lkg_commit,
+                        target_sha=target_sha,
+                        reason=_compose_diagnostic_reason(err_msg, halt_note),
+                        db_rewound=False,
+                        backups=backups,
+                    )
 
-                    if not fence.active:
-                        self._acquire_fence_with_retry(fence)
-
+                # Pre-release continuously fenced path: verified-backup rollback is safe because
+                # no candidate or external writer was ever allowed to start after backup.
+                try:
                     try:
                         if checked_out:
                             self._restore_git_commit(lkg_commit)
@@ -2254,19 +2282,6 @@ class SelfHostUpgradeController:
                             self._restore_python_env(self.engine_repo, lkg_artifact_dir)
                         if web_build_attempted:
                             self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
-
-                        # Check No-Silent-Rewind Guard before touching any runtime.db!
-                        escalation_reason = self._detect_post_upgrade_work(backups)
-                        if escalation_reason is not None:
-                            return self._escalate_upgrade(
-                                state,
-                                scope=RestartScope.FULL_RESTART,
-                                lkg_commit=lkg_commit,
-                                target_sha=target_sha,
-                                reason=_compose_diagnostic_reason(err_msg, escalation_reason),
-                                db_rewound=False,
-                                backups=backups,
-                            )
 
                         for item in backups:
                             restore_runtime_db_from_backup(
