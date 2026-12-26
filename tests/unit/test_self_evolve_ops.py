@@ -9,11 +9,13 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import forgecruise.ops.lifecycle as lifecycle_mod
 import pytest
 from forgecruise.config import (
     ProjectConfig,
@@ -29,6 +31,7 @@ from forgecruise.config import (
 from forgecruise.detect import RunnerCapabilities
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
+    ControlIntentKind,
     FailureCluster,
     FindingSeverity,
     Lesson,
@@ -1569,7 +1572,13 @@ def test_lifecycle_refuses_db_rewind_when_new_work_recorded_post_upgrade(tmp_pat
         message="candidate that does work then fails health",
     )
 
+    daemon_starts: list[str] = []
+    serve_starts: list[str] = []
+    daemon_stops: list[int | None] = []
+    serve_stops: list[int | None] = []
+
     def _start_daemon_and_record_work() -> StartedProcess:
+        daemon_starts.append(_git(engine_repo, "rev-parse", "HEAD"))
         # Simulate candidate daemon recording a brand-new run before failing health probe!
         with RuntimeStore(ctx.runtime_db) as store:
             _insert_run(
@@ -1596,9 +1605,12 @@ def test_lifecycle_refuses_db_rewind_when_new_work_recorded_post_upgrade(tmp_pat
             "error": None,
         },
         start_daemon=_start_daemon_and_record_work,
-        stop_daemon=lambda _pid: None,
-        start_serve=lambda: StartedProcess(pid=8002),
-        stop_serve=lambda _pid: None,
+        stop_daemon=lambda pid: daemon_stops.append(pid),
+        start_serve=lambda: (
+            serve_starts.append(_git(engine_repo, "rev-parse", "HEAD")),
+            StartedProcess(pid=8002),
+        )[1],
+        stop_serve=lambda pid: serve_stops.append(pid),
         probe_health=lambda _url: HealthProbeResult(healthy=False, detail="health failed"),
         run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
         is_port_occupied=lambda _h, _p: False,
@@ -1618,7 +1630,15 @@ def test_lifecycle_refuses_db_rewind_when_new_work_recorded_post_upgrade(tmp_pat
     assert res.db_rewound is False
     assert res.escalated is True
     assert res.quarantined is True
-    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    # Halt decision happens BEFORE artifact rollback: candidate evidence stays intact.
+    assert _git(engine_repo, "rev-parse", "HEAD") == candidate_sha
+    assert len(res.backups) == 1
+    assert Path(res.backups[0].backup_path).is_file()
+    # Zero old-writer restart; only started candidate processes are stopped.
+    assert daemon_starts == [candidate_sha]
+    assert serve_starts == [candidate_sha]
+    assert daemon_stops == [8001]
+    assert serve_stops == [None, 8002]
 
     # New work MUST be preserved (NOT silently rewound)!
     with RuntimeStore(ctx.runtime_db, read_only=True) as store:
@@ -1630,7 +1650,10 @@ def test_lifecycle_refuses_db_rewind_when_new_work_recorded_post_upgrade(tmp_pat
     assert st.auto_upgrade_halted is True
     assert candidate_sha in st.quarantined_commits
     # Subsequent upgrade attempts stay halted until human clears quarantine/halt
-    assert controller.apply_upgrade(drift).outcome == "skipped"
+    retry_res = controller.apply_upgrade(drift)
+    assert retry_res.outcome == "skipped"
+    assert retry_res.escalated is True
+    assert retry_res.quarantined is True
 
 
 # ======================================================================
@@ -3035,8 +3058,10 @@ def test_lifecycle_external_and_none_serve_modes(tmp_path: Path) -> None:
         assert serve_calls == []
         assert probe_calls == []
 
-    # 3. Push a core runtime change -> daemon full_restart triggers & upgrades daemon only
-    #    without touching serve_release across fence failure, rollback, and success!
+    # 3. Push a core runtime change ->
+    #    - ServeMode.EXTERNAL refuses FULL_RESTART BEFORE drain, staging, backup, or mutation
+    #    - ServeMode.NONE upgrades daemon only without touching serve_release across fence failure,
+    #      rollback, and success!
     core_sha = _push_remote_commit(
         tmp_path,
         bare,
@@ -3045,6 +3070,59 @@ def test_lifecycle_external_and_none_serve_modes(tmp_path: Path) -> None:
         files={"forgecruise/core.py": "VALUE = 99\n"},
         message="core daemon update",
     )
+    drift_core_external = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+        self_evolve_state_path=state_path,
+        serve_mode=ServeMode.EXTERNAL,
+    )
+    assert drift_core_external.restart_scope == RestartScope.FULL_RESTART
+
+    ext_forbidden_calls: list[str] = []
+
+    def _forbid_ext(label: str) -> Callable[..., Any]:
+        def _inner(*_args: Any, **_kwargs: Any) -> Any:
+            ext_forbidden_calls.append(label)
+            raise AssertionError(f"{label} must never run under ServeMode.EXTERNAL FULL_RESTART")
+
+        return _inner
+
+    state_before_external = state_path.read_bytes()
+    ctrl_external = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.EXTERNAL,
+        run_cmd=_forbid_ext("run_cmd"),
+        drain_daemon=_forbid_ext("drain_daemon"),
+        start_daemon=_forbid_ext("start_daemon"),
+        stop_daemon=_forbid_ext("stop_daemon"),
+        start_serve=_forbid_ext("start_serve"),
+        stop_serve=_forbid_ext("stop_serve"),
+        probe_health=_forbid_ext("probe_health"),
+        inspect_daemon=_forbid_ext("inspect_daemon"),
+        run_smoke_check=_forbid_ext("run_smoke_check"),
+        build_web_assets=_forbid_ext("build_web_assets"),
+        sync_python_env=_forbid_ext("sync_python_env"),
+        sleep_fn=lambda _s: None,
+    )
+    for is_dry_run in (False, True):
+        ext_res = ctrl_external.apply_upgrade(drift_core_external, dry_run=is_dry_run)
+        assert ext_res.outcome == "aborted"
+        assert ext_res.scope == RestartScope.FULL_RESTART
+        assert ext_res.target_commit == core_sha
+        assert ext_res.quarantined is False
+        assert ext_res.escalated is False
+        assert ext_res.db_rewound is False
+        assert ext_res.backups == []
+        assert "serve_mode=external" in ext_res.reason
+    assert ext_forbidden_calls == []
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    assert not (ctrl_external.backups_dir / base_sha).exists()
+    assert state_path.read_bytes() == state_before_external
+
     drift_core = compute_engine_drift(
         engine_repo=engine_repo,
         watch_branch=branch,
@@ -3603,3 +3681,414 @@ def test_evaluator_branch_normalization_shared_schema_codex_flags_and_final_only
         SubprocessHarnessEvaluator(runner_kind="codex", runner_fn=_turn_failed_codex).evaluate(
             brief
         )
+
+
+# ======================================================================
+# 7. FEAT-061 Strict Post-Fence Recovery Regression Tests
+# ======================================================================
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "unreadable_db",
+        "same_run_in_place_update",
+        "intent_only_write",
+        "unchanged_watermarks",
+    ],
+)
+def test_lifecycle_post_fence_failure_halts_before_rollback_for_all_db_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Once writer fence release is attempted, any subsequent failure halts before rollback."""
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(
+            store,
+            run_id="run-before",
+            spec_id="FEAT-001",
+            phase=RunPhase.CODING,
+            status_reason="initial-status",
+        )
+
+    candidate_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={
+            "forgecruise/core.py": "VALUE = 999\n",
+            "web/dist/index.html": "<html>candidate-v2</html>\n",
+            "pyproject.toml": "[project]\nname = 'forgecruise'\nversion = '0.9.9'\n",
+        },
+        message=f"candidate {scenario}",
+    )
+
+    db_restore_calls: list[tuple[Path, Path]] = []
+
+    def _forbid_db_restore(backup_path: Path, target_db: Path) -> None:
+        db_restore_calls.append((backup_path, target_db))
+        raise AssertionError("restore_runtime_db_from_backup must never run after fence release")
+
+    monkeypatch.setattr(lifecycle_mod, "restore_runtime_db_from_backup", _forbid_db_restore)
+
+    drain_calls = 0
+    daemon_starts: list[str] = []
+    serve_starts: list[str] = []
+    daemon_stops: list[int | None] = []
+    serve_stops: list[int | None] = []
+    restore_web_calls = 0
+    restore_py_calls = 0
+
+    def _run_cmd(argv: list[str], cwd: Path | None, timeout: float | None) -> CommandOutcome:
+        if "-m" in argv and "venv" in argv:
+            venv_dir = Path(argv[-1])
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            py = venv_dir / "bin" / "python"
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            py.chmod(0o755)
+            return CommandOutcome(returncode=0)
+        if "-m" in argv and "pip" in argv:
+            return CommandOutcome(returncode=0)
+        if "-c" in argv and any("import forgecruise" in tok for tok in argv):
+            return CommandOutcome(returncode=0, stdout="forgecruise/__init__.py\n")
+        if "doctor" in argv:
+            return CommandOutcome(returncode=0, stdout='{"ok": true}\n')
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    def _build_web(repo: Path, lkg_dir: Path) -> None:
+        snap_dir = lkg_dir / "web_dist"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        (snap_dir / "index.html").write_text("<html>lkg-v1</html>\n", encoding="utf-8")
+
+    def _forbid_restore_web(_repo: Path, _lkg_dir: Path) -> None:
+        nonlocal restore_web_calls
+        restore_web_calls += 1
+        raise AssertionError("restore_web_assets must not run on post-fence halt")
+
+    def _forbid_restore_py(_repo: Path, _lkg_dir: Path) -> None:
+        nonlocal restore_py_calls
+        restore_py_calls += 1
+        raise AssertionError("restore_python_env must not run on post-fence halt")
+
+    def _drain(_t: float) -> DrainResult:
+        nonlocal drain_calls
+        drain_calls += 1
+        return DrainResult(drained=True)
+
+    def _start_candidate_daemon() -> StartedProcess:
+        daemon_starts.append(_git(engine_repo, "rev-parse", "HEAD"))
+        if scenario == "unreadable_db":
+            ctx.runtime_db.write_bytes(b"corrupted post-fence bytes")
+        elif scenario == "same_run_in_place_update":
+            with RuntimeStore(ctx.runtime_db) as store:
+                existing = store.get_run("run-before")
+                assert existing is not None
+                store.update_run(
+                    existing.model_copy(
+                        update={
+                            "phase": RunPhase.VERIFYING,
+                            "status_reason": "mutated-in-place-post-fence",
+                        }
+                    )
+                )
+        elif scenario == "intent_only_write":
+            with RuntimeStore(ctx.runtime_db) as store:
+                store.enqueue_intent(
+                    kind=ControlIntentKind.RETRY,
+                    spec_id="FEAT-001",
+                    payload={"source": "post-fence-intent"},
+                )
+        elif scenario == "unchanged_watermarks":
+            pass
+        else:
+            raise AssertionError(f"Unknown scenario: {scenario}")
+        return StartedProcess(pid=8101)
+
+    ctrl = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=1,
+        verify_interval_sec=0.0,
+        run_cmd=_run_cmd,
+        drain_daemon=_drain,
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "engine_commit": None,
+            "error": None,
+        },
+        start_daemon=_start_candidate_daemon,
+        stop_daemon=lambda pid: daemon_stops.append(pid),
+        start_serve=lambda: (
+            serve_starts.append(_git(engine_repo, "rev-parse", "HEAD")),
+            StartedProcess(pid=8102),
+        )[1],
+        stop_serve=lambda pid: serve_stops.append(pid),
+        probe_health=lambda _url: HealthProbeResult(healthy=False, detail="post-fence failure"),
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
+        build_web_assets=_build_web,
+        restore_web_assets=_forbid_restore_web,
+        restore_python_env=_forbid_restore_py,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+
+    drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"refs/remotes/origin/{branch}",
+        remote_head_sha=candidate_sha,
+        daemon_commit=base_sha,
+        changed_files=["forgecruise/core.py", "web/dist/index.html", "pyproject.toml"],
+        web_changed=True,
+        pyproject_changed=True,
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+    res = ctrl.apply_upgrade(drift)
+
+    # 1. Halts and quarantines without DB rewind or old-writer restart.
+    assert res.outcome == "escalated"
+    assert res.db_rewound is False
+    assert res.escalated is True
+    assert res.quarantined is True
+    assert db_restore_calls == []
+    assert daemon_starts == [candidate_sha]
+    assert serve_starts == [candidate_sha]
+    assert daemon_stops == [8101]
+    assert serve_stops == [None, 8102]
+
+    # 2. Halt happens BEFORE artifact rollback: candidate evidence & backups preserved.
+    assert _git(engine_repo, "rev-parse", "HEAD") == candidate_sha
+    assert restore_web_calls == 0
+    assert restore_py_calls == 0
+    assert (ctrl.venvs_dir / candidate_sha).is_dir()
+    assert (ctrl.artifacts_dir / base_sha / "web_dist" / "index.html").is_file()
+    assert len(res.backups) == 1
+    assert Path(res.backups[0].backup_path).is_file()
+
+    # 3. Uncertain post-fence DB state is never rewound.
+    if scenario == "unreadable_db":
+        assert ctx.runtime_db.read_bytes() == b"corrupted post-fence bytes"
+    elif scenario == "same_run_in_place_update":
+        with RuntimeStore(ctx.runtime_db, read_only=True) as store:
+            run = store.get_run("run-before")
+            assert run is not None
+            assert run.phase == RunPhase.VERIFYING
+            assert run.status_reason == "mutated-in-place-post-fence"
+            assert len(store.list_runs()) == 1
+    elif scenario == "intent_only_write":
+        with RuntimeStore(ctx.runtime_db, read_only=True) as store:
+            intents = store.list_pending_intents()
+            assert len(intents) == 1
+            assert intents[0].kind == ControlIntentKind.RETRY
+            assert intents[0].spec_id == "FEAT-001"
+            assert [r.id for r in store.list_runs()] == ["run-before"]
+    elif scenario == "unchanged_watermarks":
+        with RuntimeStore(ctx.runtime_db, read_only=True) as store:
+            run = store.get_run("run-before")
+            assert run is not None
+            assert run.status_reason == "initial-status"
+
+    # 4. Quarantined SHA & halt prevent repeated upgrade attempts.
+    st = load_self_evolve_state(ctrl.state_path)
+    assert st.auto_upgrade_halted is True
+    assert candidate_sha in st.quarantined_commits
+
+    retry_halted = ctrl.apply_upgrade(drift)
+    assert retry_halted.outcome == "skipped"
+    assert retry_halted.escalated is True
+    assert retry_halted.quarantined is True
+    assert drain_calls == 1
+
+    # Even if auto_upgrade_halted is manually cleared, the quarantined SHA is still skipped.
+    st.auto_upgrade_halted = False
+    st.auto_upgrade_halt_reason = None
+    save_self_evolve_state(ctrl.state_path, st, state_dir=ctrl.state_dir)
+    retry_quarantined = ctrl.apply_upgrade(drift)
+    assert retry_quarantined.outcome == "skipped"
+    assert retry_quarantined.quarantined is True
+    assert drain_calls == 1
+
+
+def test_lifecycle_post_fence_owned_only_cleanup_and_fence_release_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify owned-only candidate cleanup and fail-closed halt if fence.release() fails."""
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="run-lkg", spec_id="FEAT-001", phase=RunPhase.MERGED)
+
+    candidate_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 777\n"},
+        message="candidate owned cleanup",
+    )
+
+    terminated_pids: list[int] = []
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "_terminate_pid",
+        lambda pid, grace_sec=5.0: terminated_pids.append(pid) if pid is not None else None,
+    )
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "restore_runtime_db_from_backup",
+        lambda _b, _t: (_ for _ in ()).throw(
+            AssertionError("DB restore must never run after fence release")
+        ),
+    )
+
+    # Case A: Default _default_stop_daemon/_default_stop_serve terminate ONLY owned candidate PIDs,
+    # never unowned/recycled candidate PIDs, unrelated inspect_daemon PIDs, or previous LKG PIDs.
+    owned_pids = {(91001, "daemon"), (70002, "serve")}
+    daemon_starts = 0
+    serve_starts = 0
+
+    def _start_daemon_a() -> StartedProcess:
+        nonlocal daemon_starts
+        daemon_starts += 1
+        return StartedProcess(pid=91001)
+
+    def _start_serve_a() -> StartedProcess:
+        nonlocal serve_starts
+        serve_starts += 1
+        return StartedProcess(pid=91002)  # unowned / recycled PID
+
+    ctrl_owned = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.MANAGED,
+        verify_probes=1,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "pid": 99999,  # unrelated external PID must never be signaled
+            "engine_commit": None,
+            "error": None,
+        },
+        start_daemon=_start_daemon_a,
+        start_serve=_start_serve_a,
+        probe_health=lambda _url: HealthProbeResult(healthy=False, detail="unhealthy"),
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
+        verify_pid_owned=lambda pid, role: (pid, role) in owned_pids,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+
+    save_self_evolve_state(
+        ctrl_owned.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=70001),
+            serve_release=ServeReleaseState(
+                commit=base_sha, lkg_commit=base_sha, pid=70002, event_epoch="ep-old"
+            ),
+        ),
+        state_dir=ctrl_owned.state_dir,
+    )
+
+    drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"refs/remotes/origin/{branch}",
+        remote_head_sha=candidate_sha,
+        daemon_commit=base_sha,
+        changed_files=["forgecruise/core.py"],
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+    res_a = ctrl_owned.apply_upgrade(drift)
+    assert res_a.outcome == "escalated"
+    assert res_a.db_rewound is False
+    assert res_a.quarantined is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == candidate_sha
+    assert daemon_starts == 1
+    assert serve_starts == 1
+    # 70002 stopped pre-fence as owned old serve; post-fence ONLY owned 91001 stopped
+    # (never unowned/recycled 91002, unrelated 99999, or previous LKG 70001).
+    assert terminated_pids == [70002, 91001]
+
+    # Case B: Failure during fence.release() itself halts before rollback with zero restarts.
+    _git(engine_repo, "reset", "--hard", base_sha)
+    clear_quarantine(ctrl_owned.state_path, candidate_sha, state_dir=ctrl_owned.state_dir)
+
+    orig_fence_release = lifecycle_mod.WriterFence.release
+    release_attempts = 0
+
+    def _failing_first_release(self: lifecycle_mod.WriterFence) -> None:
+        nonlocal release_attempts
+        release_attempts += 1
+        orig_fence_release(self)
+        if release_attempts == 1:
+            raise OSError("simulated partial fence release error")
+
+    monkeypatch.setattr(lifecycle_mod.WriterFence, "release", _failing_first_release)
+
+    b_starts: list[str] = []
+    ctrl_fence_err = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {"alive": False, "lock_held": False, "error": None},
+        start_daemon=lambda: (b_starts.append("daemon"), StartedProcess(pid=92001))[1],
+        stop_daemon=lambda _pid: None,
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
+        sleep_fn=lambda _s: None,
+    )
+    res_b = ctrl_fence_err.apply_upgrade(drift)
+    assert res_b.outcome == "escalated"
+    assert res_b.db_rewound is False
+    assert res_b.quarantined is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == candidate_sha
+    assert b_starts == []
+    assert len(res_b.backups) == 1
+    assert Path(res_b.backups[0].backup_path).is_file()
+    assert load_self_evolve_state(ctrl_fence_err.state_path).auto_upgrade_halted is True
+
+    # Case C: Pre-dispatch precheck failure right after fence release also halts before rollback.
+    monkeypatch.setattr(lifecycle_mod.WriterFence, "release", orig_fence_release)
+    _git(engine_repo, "reset", "--hard", base_sha)
+    clear_quarantine(ctrl_fence_err.state_path, candidate_sha, state_dir=ctrl_fence_err.state_dir)
+
+    c_starts: list[str] = []
+    ctrl_precheck = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {"alive": False, "lock_held": False, "error": None},
+        start_daemon=lambda: (c_starts.append("daemon"), StartedProcess(pid=93001))[1],
+        stop_daemon=lambda _pid: None,
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
+        run_precheck=lambda: SmokeCheckResult(passed=False, detail="precheck failed post-fence"),
+        sleep_fn=lambda _s: None,
+    )
+    res_c = ctrl_precheck.apply_upgrade(drift)
+    assert res_c.outcome == "escalated"
+    assert res_c.db_rewound is False
+    assert res_c.quarantined is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == candidate_sha
+    assert c_starts == []
+    assert len(res_c.backups) == 1
+    assert Path(res_c.backups[0].backup_path).is_file()
+    assert load_self_evolve_state(ctrl_precheck.state_path).auto_upgrade_halted is True
