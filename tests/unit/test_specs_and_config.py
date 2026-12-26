@@ -28,12 +28,14 @@ from forgecruise.config import (
     ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
+    ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
     HostAuthConfig,
     HostKind,
+    LocalOverridesConfig,
     PrCreationMode,
     ProjectConfig,
     PrReportConfig,
@@ -2729,3 +2731,181 @@ def test_council_unavailable_seat_policy_config_validation_and_no_fallback_model
     null_council = ReviewPolicyConfig.model_validate({"council": None})
     assert null_council.council.unavailable_seat_policy == "peer_runner"
     assert null_council.council.members == []
+
+
+def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compat(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Validate verify_timeout_sec bounds, YAML int coercion, legacy compat, and precedence."""
+    from pydantic import ValidationError
+
+    # 1. Backward-compatible defaults (300s) and LocalOverridesConfig does not shadow defaults
+    assert ProjectConfig().verify_timeout_sec == 300
+    assert WorkspaceConfig().verify_timeout_sec == 300
+    assert "verify_timeout_sec" not in LocalOverridesConfig.model_fields
+    assert LocalOverridesConfig().verify_timeout_sec is None
+
+    # 2. Boundary values (29/30/3600/3601) and coexistence with smaller verify_total_budget_sec
+    assert ProjectConfig(verify_timeout_sec=30).verify_timeout_sec == 30
+    assert ProjectConfig(verify_timeout_sec=3600).verify_timeout_sec == 3600
+    cfg_smaller_budget = ProjectConfig(verify_timeout_sec=600, verify_total_budget_sec=240)
+    assert cfg_smaller_budget.verify_timeout_sec == 600
+    assert cfg_smaller_budget.verify_total_budget_sec == 240
+
+    for bad_val in (29, 3601, True, False, None, 600.5, "600.5", "abc", float("inf")):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_timeout_sec=bad_val)  # type: ignore[arg-type]
+
+    # 3. Integral string and integral float YAML normalization
+    assert ProjectConfig.model_validate({"verify_timeout_sec": "600"}).verify_timeout_sec == 600
+    assert ProjectConfig.model_validate({"verify_timeout_sec": " 450 "}).verify_timeout_sec == 450
+    assert ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec == 600
+    assert type(ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec) is (
+        int
+    )
+
+    # 4. Unknown-key rejection on ProjectConfig, WorkspaceConfig, and LocalOverridesConfig
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ValidationError):
+        WorkspaceConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ConfigError, match="verify_timeout_seconds"):
+        LocalOverridesConfig.model_validate({"verify_timeout_seconds": 600})
+
+    # 5. Single-repo legacy config without key -> 300, local override, env override, disabled
+    single_repo = tmp_path / "single-verify-timeout"
+    single_cfg_path = single_repo / ".forgecruise" / "config.yaml"
+    single_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "legacy-single", "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 300
+
+    # Explicit config value is NOT shadowed when local.yaml omits verify_timeout_sec
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "single", "verify_timeout_sec": "480"}),
+        encoding="utf-8",
+    )
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"owner_filter": "dennis"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 480
+
+    # Local override wins over config.yaml; env wins over local.yaml; apply_overrides=False skips
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600.0}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 600
+    assert load_config(single_repo, env={ENV_VERIFY_TIMEOUT_SEC: "900"}).verify_timeout_sec == 900
+    assert (
+        load_config(
+            single_repo,
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "900"},
+        ).verify_timeout_sec
+        == 480
+    )
+
+    # Null in local.yaml fails closed
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": None}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_timeout_sec"):
+        load_config(single_repo, env={})
+
+    # 6. Multi-project precedence:
+    #    workspace defaults -> project -> global local -> case-insensitive project local -> env
+    ws_root = tmp_path / "ws-verify-timeout"
+    ws_cfg_path = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    # Legacy workspace + project omitting verify_timeout_sec -> default 300
+    ws_cfg_path.write_text(yaml.safe_dump({"projects_dir": "projects"}), encoding="utf-8")
+    proj_dir = ws_root / "projects" / "web"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "web", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 300
+
+    # Layer 1: workspace defaults block
+    ws_cfg_path.write_text(
+        yaml.safe_dump({"projects_dir": "projects", "defaults": {"verify_timeout_sec": 420}}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 420
+
+    # Layer 2: project config overrides workspace defaults
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_timeout_sec": 540,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Unrelated local.yaml does not shadow project value
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"owner_filter": "alice"}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 540
+
+    # Layer 3a: global local override
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 600
+
+    # Layer 3b: case-insensitive project local override beats global local
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_timeout_sec": 600,
+                "projects": {
+                    "WEB": {
+                        "verify_timeout_sec": "720",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 720
+
+    # Layer 4: FORGECRUISE_VERIFY_TIMEOUT_SEC beats project local
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 1200
+    )
+
+    # Overrides disabled returns project-level value (540)
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 540
+    )
+
+    # Invalid / out-of-range env values raise ConfigError naming ENV_VERIFY_TIMEOUT_SEC
+    for bad_env_val in ("29", "3601", "not-an-int", "600.5", "true"):
+        with pytest.raises(ConfigError, match=ENV_VERIFY_TIMEOUT_SEC):
+            load_workspace_project_context(
+                ws_root,
+                "web",
+                env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
+            )

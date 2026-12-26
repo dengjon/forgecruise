@@ -60,6 +60,7 @@ ENV_HOST_ID = "FORGECRUISE_HOST_ID"
 ENV_HANDOFF_MODE = "FORGECRUISE_HANDOFF_MODE"
 ENV_CODING_TIMEOUT_SEC = "FORGECRUISE_CODING_TIMEOUT_SEC"
 ENV_REVIEW_TIMEOUT_SEC = "FORGECRUISE_REVIEW_TIMEOUT_SEC"
+ENV_VERIFY_TIMEOUT_SEC = "FORGECRUISE_VERIFY_TIMEOUT_SEC"
 ENV_MAX_CODING_CONTINUATIONS = "FORGECRUISE_MAX_CODING_CONTINUATIONS"
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
@@ -1020,6 +1021,7 @@ class ProjectConfig(BaseModel):
     fast_verify_cmd: str | None = None
     prepend_worktree_pythonpath: bool = Field(default=False)
     verify_env_allowlist: list[str] = Field(default_factory=list)
+    verify_timeout_sec: StrictInt = Field(default=300, ge=30, le=3600)
     verify_transient_retries: StrictInt = Field(default=0, ge=0, le=3)
     verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=7200)
     verify_proxy_url: str | None = None
@@ -1112,6 +1114,7 @@ class ProjectConfig(BaseModel):
         return validate_verify_cache_dir(value, key_name="verify_cache_dir", err_cls=ConfigError)
 
     @field_validator(
+        "verify_timeout_sec",
         "verify_transient_retries",
         "verify_total_budget_sec",
         "max_conflict_resolve_rounds",
@@ -1833,6 +1836,7 @@ def apply_env_overrides(
     for env_key, field_name, min_val, max_val in (
         (ENV_CODING_TIMEOUT_SEC, "coding_timeout_sec", 30, 7200),
         (ENV_REVIEW_TIMEOUT_SEC, "review_timeout_sec", 30, 7200),
+        (ENV_VERIFY_TIMEOUT_SEC, "verify_timeout_sec", 30, 3600),
         (ENV_MAX_CODING_CONTINUATIONS, "max_coding_continuations", 0, 5),
     ):
         raw_int = source.get(env_key, "").strip()
