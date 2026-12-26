@@ -1216,28 +1216,44 @@ def score_case_result(
     wall_duration_ms: int,
     provider_duration_ms: int,
     total_calls: int,
+    ledger_audit_started: bool = False,
     delta_attack_started: bool = False,
 ) -> ReviewEvalCaseResult:
     """Compute exact per-case TP/FP, refutation, ledger-escape, and outcome accounting."""
-    active = [
-        item for item in review_result.findings if item.disposition == FindingDisposition.ACTIVE
-    ]
-    # Even fail-closed carryovers remain on the ledger for escape accounting.
-    active_origin_ids = {
-        fid
-        for item in active
-        if item.severity.blocks_merge
-        for fid in (item.origin_finding_id, item.id)
+    prior_by_origin = {
+        fid: item.id
+        for item in case.prior_findings
+        for fid in (item.id, item.origin_finding_id)
         if fid is not None
     }
-    if (
-        review_result.completion_status != ReviewCompletionStatus.COMPLETE
-        and not delta_attack_started
-        and case.prior_findings
-    ):
-        # Reaching DELTA_ATTACK means the audit already succeeded.
-        prior_ids = {item.origin_finding_id or item.id for item in case.prior_findings}
-        active = [item for item in active if (item.origin_finding_id or item.id) not in prior_ids]
+    # Reaching DELTA_ATTACK confirms a valid audit, but omitted or rejected
+    # closures are retained automatically, without an unresolved verdict.
+    explicitly_unresolved = {
+        verdict.finding_id
+        for verdict in review_result.ledger_resolutions
+        if delta_attack_started and verdict.status == "unresolved"
+    }
+    active: list[ReviewFinding] = []
+    active_origin_ids: set[str] = set()
+    for item in review_result.findings:
+        if item.disposition != FindingDisposition.ACTIVE:
+            continue
+        prior_id = prior_by_origin.get(item.origin_finding_id or item.id)
+        if (
+            review_result.completion_status != ReviewCompletionStatus.COMPLETE
+            and prior_id is not None
+        ):
+            # Only split-review failures return the orchestrator's frozen ledger.
+            # A DELTA_VERIFY reviewer can supply an unrelated origin ID.
+            if ledger_audit_started and item.severity.blocks_merge:
+                active_origin_ids.add(prior_id)
+            if prior_id not in explicitly_unresolved:
+                continue
+        active.append(item)
+        if item.severity.blocks_merge:
+            active_origin_ids.add(item.id)
+            if item.origin_finding_id:
+                active_origin_ids.add(item.origin_finding_id)
     active_blocking = [item for item in active if item.severity.blocks_merge]
     matched_active, forbidden_hits = match_findings_to_oracles(
         active_blocking,
@@ -1660,6 +1676,7 @@ def _evaluate_single_case(
     if total_calls == 0:
         provider_duration_ms = max(0, review_result.duration_ms)
 
+    review_modes = {req.review_mode for req in primary_proxy.recorded_requests}
     return score_case_result(
         case,
         review_result,
@@ -1669,9 +1686,8 @@ def _evaluate_single_case(
         wall_duration_ms=wall_duration_ms,
         provider_duration_ms=provider_duration_ms,
         total_calls=total_calls,
-        delta_attack_started=any(
-            req.review_mode == ReviewMode.DELTA_ATTACK for req in primary_proxy.recorded_requests
-        ),
+        ledger_audit_started=ReviewMode.LEDGER_AUDIT in review_modes,
+        delta_attack_started=ReviewMode.DELTA_ATTACK in review_modes,
     )
 
 
