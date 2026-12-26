@@ -29,6 +29,7 @@ from forgecruise.review import (
     build_issue_ledger,
     enforce_frozen_delta_scope,
     evaluate_convergence_progress,
+    extract_diff_slice_for_findings,
     normalize_finding_fingerprint,
 )
 from forgecruise.runners._protocol import build_coding_prompt, build_review_prompt
@@ -902,5 +903,188 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
         attack_prompt_r2 = build_review_prompt(round2_attack_reqs[0])
         assert counterexample not in attack_prompt_r2
         assert "LES-901" not in attack_prompt_r2
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+@pytest.mark.parametrize("other_change", [True, False])
+def test_toolless_judge_labels_cumulative_only_candidate(
+    tmp_path: Path, other_change: bool
+) -> None:
+    earlier = "diff --git a/app/a.py b/app/a.py\n@@ -1 +1 @@\n-old\n+earlier\n"
+    delta = "diff --git a/app/b.py b/app/b.py\n@@ -1 +1 @@\n-old\n+latest\n" if other_change else ""
+    candidate = _make_finding(file_path="app/a.py", line=1)
+    prev, head = "2" * 40, "3" * 40
+    evidence, files = extract_diff_slice_for_findings(
+        earlier + delta, [candidate], prev_head_sha=prev, head_sha=head, delta_diff_text=delta
+    )
+    request = ReviewRequest(
+        run_id="run-001",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="1" * 40,
+        prev_head_sha=prev,
+        head_sha=head,
+        round_num=1,
+        diff_text=evidence,
+        changed_files=files,
+        review_mode=ReviewMode.SKEPTIC_VERIFY,
+        prior_findings=[candidate],
+    )
+    prompt = build_review_prompt(request, allow_shell_inspection=False)
+    assert files == ["app/a.py"]
+    assert "+latest" not in prompt
+    marker = f'# No incremental changes ({prev[:8]}..{head[:8]}): "app/a.py"'
+    assert (
+        prompt.index(marker)
+        < prompt.index("# Cumulative Base-to-Head Diff")
+        < prompt.index(earlier)
+    )
+    assert "# Incremental Delta Diff" not in prompt
+
+
+def test_delta_attack_and_incremental_skeptic_causal_attribution_calibration(
+    temp_repo: Path,
+) -> None:
+    """DELTA_ATTACK and incremental SKEPTIC_VERIFY prioritize prev->head causality cleanly."""
+    import json
+
+    from forgecruise.models import FindingVerificationVerdict
+    from forgecruise.runners._protocol import (
+        CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
+        SKEPTIC_VERIFY_JSON_SCHEMA,
+    )
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FIX-016-causal-cal", "main")
+    try:
+        (wt_path / "app" / "service.py").write_text(
+            "def parse(val: str) -> str:\n    return val.strip()\n",
+            encoding="utf-8",
+        )
+        sha_r0 = sandbox.commit_all(wt_path, "feat: round 0")
+
+        (wt_path / "app" / "service.py").write_text(
+            "def parse(val: str) -> str:\n    return val\n",
+            encoding="utf-8",
+        )
+        sha_r1 = sandbox.commit_all(wt_path, "fix: round 1 removes strip")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        primary_calls: list[ReviewRequest] = []
+        skeptic_calls: list[ReviewRequest] = []
+
+        class _RecordingRunner:
+            def __init__(self, runner_kind: str, model: str, handler: object) -> None:
+                self.runner_kind = runner_kind
+                self.model = model
+                self._handler = handler
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                assert callable(self._handler)
+                return self._handler(request)
+
+        def _primary_handler(req: ReviewRequest) -> ReviewResult:
+            primary_calls.append(req)
+            if req.review_mode == ReviewMode.DELTA_ATTACK:
+                return ReviewResult(
+                    summary="Potential delta regression",
+                    findings=[
+                        _make_finding(
+                            fid="r1-cand",
+                            round_num=1,
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/service.py",
+                            line=2,
+                            title="Removed whitespace strip in parse()",
+                            detail="Round 1 removed .strip() from parse(), breaking callers.",
+                            evidence_trace="app/service.py:2 -> parse(' x ') returns ' x '",
+                        )
+                    ],
+                )
+            return ReviewResult(summary="clean", findings=[])
+
+        def _skeptic_handler(req: ReviewRequest) -> ReviewResult:
+            skeptic_calls.append(req)
+            return ReviewResult(
+                summary="Confirmed incremental regression",
+                findings=[],
+                verdicts=[
+                    FindingVerificationVerdict(
+                        finding_id=f.id,
+                        confirmed=True,
+                        rationale="Verified via prev_head_sha..head_sha that .strip() was removed.",
+                    )
+                    for f in req.prior_findings
+                ],
+            )
+
+        primary = _RecordingRunner("codex", "gpt-6.3-astra", _primary_handler)
+        skeptic = _RecordingRunner("antigravity", "Gemini Neon", _skeptic_handler)
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=primary,  # type: ignore[arg-type]
+            skeptic_verifier_runner=skeptic,  # type: ignore[arg-type]
+            policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                skeptic_verifier_mode="auto",
+            ),
+        )
+        res = orchestrator.execute_review(
+            run_id="run-fix016",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/service.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=[],
+        )
+        assert res.passed is False
+        assert [req.review_mode for req in primary_calls] == [ReviewMode.DELTA_ATTACK]
+        assert len(skeptic_calls) == 1
+
+        # DELTA_ATTACK enforces prev->head causal attribution and excludes untouched defects
+        attack_prompt = build_review_prompt(primary_calls[0])
+        assert "Explicit Prev-to-Head Causal Attribution" in attack_prompt
+        assert "introduced or worsened between `prev_head_sha` and `head_sha`" in attack_prompt
+        assert "pre-existing unchanged defects" in attack_prompt
+        assert "Active Engineering Lessons" not in attack_prompt
+
+        # Non-council incremental SKEPTIC_VERIFY leads with Incremental Delta Diff first
+        sk_req = skeptic_calls[0]
+        assert sk_req.review_mode == ReviewMode.SKEPTIC_VERIFY
+        assert sk_req.prev_head_sha == sha_r0
+        assert "# Incremental Delta Diff" in sk_req.diff_text
+        assert "# Cumulative Base-to-Head Diff" in sk_req.diff_text
+        assert sk_req.diff_text.index("# Incremental Delta Diff") < sk_req.diff_text.index(
+            "# Cumulative Base-to-Head Diff"
+        )
+
+        # Shell-enabled & tool-less incremental prompts both deliver prev->head causal priority
+        sk_shell = build_review_prompt(sk_req, allow_shell_inspection=True)
+        assert sk_shell.index(f"{sha_r0} {sha_r1} -- <path>") < sk_shell.index(
+            f"{base_sha} {sha_r1} -- <path>"
+        )
+        assert "pre-existing unchanged defect in a touched file" in sk_shell
+        assert "NEVER auto-dismissing a proven severe security, boundary, or data-loss defect" in (
+            sk_shell
+        )
+
+        sk_toolless = build_review_prompt(sk_req, allow_shell_inspection=False)
+        assert "git diff " not in sk_toolless
+        assert f"Incremental Causal Priority (`{sha_r0}..{sha_r1}`)" in sk_toolless
+        assert "# Incremental Delta Diff" in sk_toolless
+        assert "# Cumulative Base-to-Head Diff" in sk_toolless
+
+        # Existing verdict JSON schemas remain unchanged (no new schema fields added)
+        for raw_schema in (SKEPTIC_VERIFY_JSON_SCHEMA, CODEX_SKEPTIC_VERIFY_JSON_SCHEMA):
+            schema = json.loads(raw_schema)
+            verdict_props = set(schema["properties"]["verdicts"]["items"]["properties"].keys())
+            assert verdict_props == {"finding_id", "confirmed", "adjusted_severity", "rationale"}
     finally:
         sandbox.cleanup_worktree(wt_path)

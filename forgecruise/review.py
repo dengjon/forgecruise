@@ -640,30 +640,39 @@ def _extract_skeptic_context_for_findings(
             diff_by_norm[norm] = (norm, chunk_text)
             diff_by_lower[norm.lower()] = (norm, chunk_text)
 
+    ref_range = (
+        f"{prev_head_sha[:8]}..{head_sha[:8]}"
+        if prev_head_sha and head_sha
+        else "prev_head_sha..head_sha"
+    )
+    cumulative_label = (
+        "# Cumulative Base-to-Working-Tree Diff"
+        if allow_worktree_head
+        else "# Cumulative Base-to-Head Diff"
+    )
+    delta_by_norm: dict[str, str] = {}
     if delta_diff_text.strip():
-        delta_by_norm: dict[str, str] = {}
+        same_as_full = delta_diff_text.strip() == full_diff_text.strip()
         for file_path, chunk_text in split_unified_diff_by_file(delta_diff_text):
             norm = _normalize_rel_path(file_path)
             if norm is None:
                 continue
             delta_by_norm[norm] = delta_by_norm.get(norm, "") + chunk_text
-        ref_range = (
-            f"{prev_head_sha[:8]}..{head_sha[:8]}"
-            if prev_head_sha and head_sha
-            else "prev_head_sha..head_sha"
-        )
         for norm, delta_chunk in delta_by_norm.items():
             safe_norm = json.dumps(norm, ensure_ascii=True).replace("`", r"\u0060")
-            labeled_delta = f"\n# Incremental Delta Diff ({ref_range}): {safe_norm}\n{delta_chunk}"
-            if norm in diff_by_norm:
-                prev_path, prev_chunk = diff_by_norm[norm]
-                combined = (prev_path, prev_chunk + labeled_delta)
-                diff_by_norm[norm] = combined
-                diff_by_lower[norm.lower()] = combined
-            else:
-                entry = (norm, labeled_delta.lstrip("\n"))
+            labeled_delta = f"# Incremental Delta Diff ({ref_range}): {safe_norm}\n{delta_chunk}"
+            if same_as_full or norm not in diff_by_norm:
+                entry = (norm, labeled_delta)
                 diff_by_norm[norm] = entry
                 diff_by_lower[norm.lower()] = entry
+            else:
+                prev_path, prev_chunk = diff_by_norm[norm]
+                combined = (
+                    prev_path,
+                    f"{labeled_delta}\n{cumulative_label}: {safe_norm}\n{prev_chunk}",
+                )
+                diff_by_norm[norm] = combined
+                diff_by_lower[norm.lower()] = combined
 
     # Collect per-finding referenced paths and focus line numbers.
     finding_paths: dict[str, list[str]] = {}
@@ -700,14 +709,15 @@ def _extract_skeptic_context_for_findings(
     missing_paths: set[str] = set()
 
     if has_fileless and full_diff_text.strip():
-        matched_chunks.append(full_diff_text)
         if delta_diff_text.strip():
-            ref_range = (
-                f"{prev_head_sha[:8]}..{head_sha[:8]}"
-                if prev_head_sha and head_sha
-                else "prev_head_sha..head_sha"
-            )
-            matched_chunks.append(f"\n# Incremental Delta Diff ({ref_range})\n{delta_diff_text}")
+            matched_chunks.append(f"# Incremental Delta Diff ({ref_range})\n{delta_diff_text}")
+        elif prev_head_sha:
+            matched_chunks.append(f"# No incremental changes ({ref_range})\n")
+        if prev_head_sha or delta_diff_text.strip():
+            if delta_diff_text.strip() != full_diff_text.strip():
+                matched_chunks.append(f"\n{cumulative_label}\n{full_diff_text}")
+        else:
+            matched_chunks.append(full_diff_text)
         for fb in fallback_changed_files:
             norm_fb = _normalize_rel_path(fb)
             if norm_fb and norm_fb not in seen_matched:
@@ -724,6 +734,11 @@ def _extract_skeptic_context_for_findings(
         if hit is not None:
             hit_path, hit_chunk = hit
             available_paths.add(target)
+            if prev_head_sha and hit_path not in delta_by_norm:
+                safe_path = json.dumps(hit_path, ensure_ascii=True).replace("`", r"\u0060")
+                matched_chunks.append(f"# No incremental changes ({ref_range}): {safe_path}\n")
+                if not has_fileless:
+                    matched_chunks.append(f"{cumulative_label}: {safe_path}\n")
             if hit_path not in seen_matched:
                 seen_matched.add(hit_path)
                 matched_files.append(hit_path)
