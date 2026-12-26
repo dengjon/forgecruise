@@ -466,6 +466,10 @@ def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> N
         if field_name not in data:
             continue
         val = data[field_name]
+        if isinstance(val, Mapping) and any(not isinstance(key, str) for key in val):
+            raise ConfigError(
+                f"Invalid configuration in {source}: `{field_name}` keys must be strings."
+            )
         if val is None or isinstance(val, (Mapping, BaseModel)):
             continue
         raise ConfigError(
@@ -715,7 +719,7 @@ class OrcaConfig(BaseModel):
     keep_worktree_on_needs_human: bool = Field(default=True)
     auto_register_repo: bool = Field(default=True)
 
-    def __init__(self, **data: Any) -> None:
+    def __init__(self, /, **data: Any) -> None:
         try:
             super().__init__(**data)
         except ValidationError as exc:

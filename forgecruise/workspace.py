@@ -3337,7 +3337,7 @@ class GitWorktreeSandbox:
         return _parse_raw_diff_z(raw_proc.stdout)
 
     _PYTHON_CACHES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
-    _BUILD_DIRS = _PYTHON_CACHES | {"node_modules", "dist", "build", ".venv"}
+    _BUILD_DIRS = _PYTHON_CACHES | {"node_modules", "dist", "build", ".venv", ".eggs", "htmlcov"}
 
     def _ignored_boundary_inputs(self, worktree_path: Path) -> list[str]:
         """Include self-hidden ignore files and inputs without walking caches or parsing rules."""
@@ -3356,19 +3356,33 @@ class GitWorktreeSandbox:
         root = worktree_path.resolve()
         for path in self._split_nul_paths(raw):
             parts = path.split("/")
-            build = next((i for i, p in enumerate(parts[:-1]) if p in self._BUILD_DIRS), None)
+            build = next(
+                (
+                    i
+                    for i, p in enumerate(parts[:-1])
+                    if p in self._BUILD_DIRS or p.endswith(".egg-info")
+                ),
+                None,
+            )
             file = root / path
+            try:
+                mode = file.lstat().st_mode
+            except FileNotFoundError:
+                # Git's ignored inventory may outlive a concurrently cleaned artifact.
+                continue
+            except OSError as exc:
+                raise WorkspaceError(f"Cannot inspect ignored path {path!r}: {exc}") from exc
             # Running pytest in place writes bytecode even below protected tests/.
             if (
                 file.parent.name == "__pycache__"
                 and file.suffix in {".pyc", ".pyo"}
-                and stat.S_ISREG(file.lstat().st_mode)
+                and stat.S_ISREG(mode)
             ):
                 continue
             if (build is None and path != ".coverage") or protected(path):
                 inputs.add(path)
                 continue
-            if file.is_symlink():
+            if stat.S_ISLNK(mode):
                 # Only links internal to the same generated tree (e.g. .bin/vite) are artifacts.
                 try:
                     target = file.resolve(strict=False)
@@ -3384,7 +3398,9 @@ class GitWorktreeSandbox:
             elif file.name == ".gitignore" and file.parent.name in self._PYTHON_CACHES:
                 cache_ignores.add(path)
             elif file.name == ".gitignore" or (
-                "node_modules" not in parts and file.suffix in {".py", ".pyi", ".pth", ".sh"}
+                build is not None
+                and parts[build] in self._PYTHON_CACHES
+                and file.suffix in {".py", ".pyi", ".pth", ".sh"}
             ):
                 inputs.add(path)
         # Include a cache's own ignore file when it conceals a boundary input.

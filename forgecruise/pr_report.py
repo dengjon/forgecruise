@@ -286,12 +286,14 @@ def _clean(
 
 
 def _clean_list(val: Any, secrets: Sequence[str] = (), limit: int = 10) -> list[str]:
-    rows = val.splitlines() if isinstance(val, str) else (val if isinstance(val, list) else [])
+    if isinstance(val, list):
+        val = "\n".join(x for x in val if isinstance(x, str))
+    if not isinstance(val, str):
+        return []
+    # Scrub multiline secrets before splitting bullets or applying the item limit.
+    rows = _scrub(val, secrets).splitlines()
     return [
-        c
-        for x in rows
-        if isinstance(x, str)
-        and (c := _clean(re.sub(r"^[-*+]\s+", "", x.strip()), secrets, 300, True))
+        c for x in rows if (c := _clean(re.sub(r"^[-*+]\s+", "", x.strip()), secrets, 300, True))
     ][:limit]
 
 
@@ -337,7 +339,7 @@ def _render_report(
     config: PrReportConfig | None,
     rows: Sequence[PromotionMemberRow] | None = None,
 ) -> str:
-    """Reserve required answers first. Add only complete, already redacted Markdown blocks."""
+    """Reserve control-plane outcomes and required answers before optional Markdown blocks."""
     c = ctx or PrReportContext()
     budget = config.max_body_bytes if config else DEFAULT_MAX_BODY_BYTES
     minimal = config is not None and config.format == "minimal"
@@ -350,7 +352,8 @@ def _render_report(
     def add(name: str, text: str) -> bool:
         nonlocal budget
         text = re.sub(r"<!--.*?-->", "", _scrub(text), flags=re.S)
-        text = text.replace("<!--", "").replace("-->", "").strip()
+        # Removing comments can join credential fragments. Budget the redacted result.
+        text = _scrub(text.replace("<!--", "").replace("-->", "").strip())
         if not text:
             return False
         prefix = "" if minimal or sections[name] else f"## {name}\n\n"
@@ -388,9 +391,31 @@ def _render_report(
         rollback = "Revert rebased commits" if strategy == "rebase" else f"Run `{revert}`"
         add(risk, f"- **Rollback:** {rollback} on the target branch.")
 
+        # Allocate control-plane outcomes before any variable-length narrative.
+        status = {"passed": "Passed", "failed": "Failed", "skipped": "Skipped"}
+        local = status.get(c.verify_status, "Pending")
+        if c.verify_status == "dispatch_passed":
+            local = "Dispatch local passed, Converge verification **Pending**"
+        mode = f" (`{c.verify_mode}`)" if c.verify_mode else ""
+        ci = "Pending" if c.remote_ci_status == "not_applicable" else c.remote_ci_status.title()
+        boundary = {True: "Passed", False: "Failed", None: "Pending"}[c.path_boundary_passed]
+        add(
+            verify,
+            f"- **Local verification:** {local}{mode}\n"
+            f"- **Remote CI:** {ci}\n- **Path boundary:** {boundary}",
+        )
+        rounds = max(1, c.review_rounds)
+        result = {
+            "passed": f"Passed ({rounds} round(s), {c.autofix_rounds} auto-fix round(s))",
+            "dispatch_passed": f"Dispatch passed ({rounds} round(s)), Converge **Pending**",
+            "failed": f"Failed ({rounds} round(s), {c.review_blocking_count} blocking)",
+            "skipped": "Skipped",
+        }.get(c.review_status, "Pending")
+        add(review, f"- **{c.review_label}:** {result} (`0 Lessons injected`)")
+
         def answer(name: str, *options: str, fallback: str) -> None:
             for value in options:
-                clean = _clean(value, cap=None)
+                clean = _clean(value, cap=900)
                 if clean and not _check_section(name, name.lower(), clean) and add(name, clean):
                     return
             add(name, fallback)
@@ -418,26 +443,6 @@ def _render_report(
         if promo:
             add(risk, f"- Branch `{spec.promote_from}` retained (`delete_source_branch=False`).")
 
-        status = {"passed": "Passed", "failed": "Failed", "skipped": "Skipped"}
-        local = status.get(c.verify_status, "Pending")
-        if c.verify_status == "dispatch_passed":
-            local = "Dispatch local passed, Converge verification **Pending**"
-        mode = f" (`{c.verify_mode}`)" if c.verify_mode else ""
-        ci = "Pending" if c.remote_ci_status == "not_applicable" else c.remote_ci_status.title()
-        boundary = {True: "Passed", False: "Failed", None: "Pending"}[c.path_boundary_passed]
-        add(
-            verify,
-            f"- **Local verification:** {local}{mode}\n"
-            f"- **Remote CI:** {ci}\n- **Path boundary:** {boundary}",
-        )
-        rounds = max(1, c.review_rounds)
-        result = {
-            "passed": f"Passed ({rounds} round(s), {c.autofix_rounds} auto-fix round(s))",
-            "dispatch_passed": f"Dispatch passed ({rounds} round(s)), Converge **Pending**",
-            "failed": f"Failed ({rounds} round(s), {c.review_blocking_count} blocking)",
-            "skipped": "Skipped",
-        }.get(c.review_status, "Pending")
-        add(review, f"- **{c.review_label}:** {result} (`0 Lessons injected`)")
         branch = c.branch_name or (spec.promote_from if promo else f"fc/{spec.id}-{spec.slug}")
         meta = f"**Spec:** `{spec.id}` (`{spec.kind.value}`) · **Target:** `{target}`"
         meta += f" · **Branch:** `{branch}`"
@@ -495,7 +500,8 @@ def _render_report(
                     break
         if not sections[changes]:
             add(changes, f"- Implements `{spec.id}`: {_clean(spec.title, single=True)}.")
-    return "\n".join("".join(blocks) for blocks in sections.values() if blocks)
+    body = "\n".join("".join(blocks) for blocks in sections.values() if blocks)
+    return _scrub(body)
 
 
 def render_structured_pr_body(
