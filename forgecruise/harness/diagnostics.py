@@ -1018,6 +1018,19 @@ def generate_suggestions(
                     cli_command=f"forgecruise run status{safe_flag}",
                     resolved=all_resolved,
                 )
+            elif outcome_key == StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value:
+                _add(
+                    category="verification",
+                    severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
+                    title="Check verification infrastructure before retrying",
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect the transient error and retry count in the failing step. "
+                        "Check network, proxy and dependency registry availability before retrying."
+                    ),
+                    cli_command=spec_show_cmd,
+                    resolved=all_resolved,
+                )
             elif outcome_key == StepOutcomeCode.VERIFY_FAILED.value:
                 _add(
                     category="verification",
@@ -1029,8 +1042,8 @@ def generate_suggestions(
                     title="Investigate failing verification commands and remote CI checks",
                     evidence=step_evidence,
                     action_hint=(
-                        "Inspect the failing attempt's local `verify_cmd` exit status and "
-                        "remote CI check results; reproduce locally and stabilize flaky tests "
+                        "Inspect the failing `fast_verify_cmd` or `verify_cmd` exit status and "
+                        "any remote CI results. Reproduce locally and stabilize flaky tests "
                         "or tighten Spec acceptance criteria."
                     ),
                     cli_command=spec_show_cmd,

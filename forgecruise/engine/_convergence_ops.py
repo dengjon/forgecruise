@@ -1274,12 +1274,17 @@ def execute_fast_verify(
         StepStatus.RUNNING,
         f"Executing fast_verify_cmd: {safe_cmd}",
         finished=False,
+        duration_measured=False,
     )
+    verify_t0 = time.monotonic()
     cmd_res = call_with_optional_stop_event(
         runtime.sandbox.run_verify,
         worktree_path,
         fast_verify_cmd,
         stop_event=stop_event,
+    )
+    step_duration_ms = (
+        cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
     )
 
     transient_failure = extract_transient_verify_failure(cmd_res)
@@ -1298,11 +1303,14 @@ def execute_fast_verify(
             verify_step,
             StepStatus.FAILED,
             step_summary,
-            duration_ms=cmd_res.duration_ms,
+            duration_ms=step_duration_ms,
             output_excerpt=_excerpt(failure_excerpt),
+            outcome_code=StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+            local_exit_code=cmd_res.exit_code,
+            duration_measured=True,
         )
         run = runtime.store.update_run(
-            run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+            run.model_copy(update={"verify_ms": run.verify_ms + step_duration_ms})
         )
         pause_reason = (
             f"Fast pre-review verification paused due to {transient_tag} "
@@ -1318,15 +1326,18 @@ def execute_fast_verify(
         return "paused", paused, ""
 
     run = runtime.store.update_run(
-        run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+        run.model_copy(update={"verify_ms": run.verify_ms + step_duration_ms})
     )
     if cmd_res.succeeded:
         runtime.finish_step(
             verify_step,
             StepStatus.PASSED,
             f"Fast pre-review verification passed ({safe_cmd})",
-            duration_ms=cmd_res.duration_ms,
+            duration_ms=step_duration_ms,
             output_excerpt=_excerpt(cmd_res.combined_output),
+            outcome_code=StepOutcomeCode.PASSED.value,
+            local_exit_code=cmd_res.exit_code,
+            duration_measured=True,
         )
         return "passed", run, ""
 
@@ -1335,8 +1346,11 @@ def execute_fast_verify(
         verify_step,
         StepStatus.FAILED,
         f"Fast pre-review verification failed (exit={cmd_res.exit_code})",
-        duration_ms=cmd_res.duration_ms,
+        duration_ms=step_duration_ms,
         output_excerpt=_excerpt(failure_log),
+        outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+        local_exit_code=cmd_res.exit_code,
+        duration_measured=True,
     )
     return "failed", run, failure_log
 
