@@ -2375,3 +2375,1218 @@ def test_planner_local_git_lagging_pr_head_still_schedules_new_human_commit(
     assert len(plans_human) == 1
     assert plans_human[0].action == "converge"
     assert plans_human[0].head_sha == h3
+
+
+# ---------------------------------------------------------------------------
+# FIX-023: Reuse a clean dispatch round in same-host FULL convergence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("coding_mode", ["different_runners", "same_runner_different_profiles"])
+@pytest.mark.parametrize("fast_verify_cmd", [None, "true"])
+def test_fix_023_clean_dispatch_reuse_in_two_pass_full_stage(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    coding_mode: str,
+    fast_verify_cmd: str | None,
+) -> None:
+    """Clean round-0 dispatch in two-pass FULL reuses review/verify while preserving PR & CI."""
+    branch_name = f"feat/fix023-{coding_mode[:4]}-{'fast' if fast_verify_cmd else 'nofast'}"
+    _create_branch(temp_repo, branch_name)
+    cfg_updates: dict[str, Any] = {
+        "review_runner": RunnerKind.MOCK,
+        "converge_runner": RunnerKind.MOCK,
+        "default_verify_cmd": "pytest -q",
+        "fast_verify_cmd": fast_verify_cmd,
+    }
+    if coding_mode == "same_runner_different_profiles":
+        cfg_updates.update(
+            {
+                "coding_model": "dispatch-coding-m",
+                "coding_effort": ReasoningEffort.LOW,
+                "converge_model": "converge-coding-m",
+                "converge_effort": ReasoningEffort.HIGH,
+                "review_model": "shared-review-m",
+                "review_effort": ReasoningEffort.MEDIUM,
+            }
+        )
+    cfg = _init_fc_repo(temp_repo, **cfg_updates)
+
+    events: list[str] = []
+    verify_cmds: list[str] = []
+    pr_bodies: list[str] = []
+    pr_comments: list[tuple[int, str]] = []
+    get_pr_calls: list[int] = []
+    coding_requests: list[tuple[str, str | None, ReasoningEffort | None]] = []
+
+    class _RecordingCodingRunner(MockRunner):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self.tag = tag
+
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            events.append(f"coding:{self.tag}")
+            coding_requests.append((self.tag, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _RecordingReviewRunner(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            events.append(f"review:{request.round_num}")
+            return ReviewResult(
+                summary="Dispatch independent review passed cleanly.",
+                findings=[],
+                duration_ms=37,
+            )
+
+    class _RecordingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            events.append(f"verify:{verify_cmd}")
+            verify_cmds.append(verify_cmd)
+            res = super().run_verify(worktree_path, verify_cmd, **kwargs)
+            return res.model_copy(update={"duration_ms": max(res.duration_ms, 23)})
+
+    class _RecordingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            events.append("pr_sync")
+            pr_bodies.append(str(kwargs.get("body", "")))
+            return super().ensure_pull_request(**kwargs)
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            if pr_number is not None:
+                get_pr_calls.append(pr_number)
+            return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            events.append("pr_comment")
+            pr_comments.append((pr_number, body))
+            super().post_comment(pr_number=pr_number, body=body)
+
+    dispatch_runner = _RecordingCodingRunner("dispatch")
+    converge_runner = (
+        dispatch_runner
+        if coding_mode == "same_runner_different_profiles"
+        else _RecordingCodingRunner("converge")
+    )
+    review_runner = _RecordingReviewRunner()
+    sandbox = _RecordingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RecordingHost(temp_repo, runtime_store)
+
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_runner,
+        review_runner=review_runner,
+        converge_runner=converge_runner,
+        converge_review_runner=review_runner,
+        sandbox=sandbox,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"reuse-{coding_mode[:4]}-{'fast' if fast_verify_cmd else 'plain'}",
+        title="Reuse clean round-0 dispatch",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert run.head_sha is not None and run.pr_number is not None
+
+    # 1 independent review, 1 full local verify, 1/0 fast verify calls
+    assert len(review_runner.review_calls) == 0  # overridden run_review records in events
+    assert events.count("review:0") == 1
+    assert verify_cmds.count("pytest -q") == 1
+    assert verify_cmds.count("true") == (1 if fast_verify_cmd else 0)
+    assert len(coding_requests) == 1
+    assert coding_requests[0][0] == "dispatch"
+    if coding_mode == "same_runner_different_profiles":
+        assert coding_requests[0][1] == "dispatch-coding-m"
+        assert coding_requests[0][2] == ReasoningEffort.LOW
+
+    # Dispatch validated strictly before PR creation
+    first_pr_idx = events.index("pr_sync")
+    assert events.index("review:0") < first_pr_idx
+    assert events.index("verify:pytest -q") < first_pr_idx
+    if fast_verify_cmd:
+        assert events.index("verify:true") < first_pr_idx
+
+    # Fresh converge path check + PR sync + remote CI poll all ran; no synthetic review/verify steps
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    path_steps = [s for s in detail.steps if s.kind == StepKind.PATH_CHECK]
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    pr_sync_steps = [s for s in detail.steps if s.kind == StepKind.PR_SYNC]
+    assert len(path_steps) == 2 and all(s.status == StepStatus.PASSED for s in path_steps)
+    assert len(review_steps) == 1 and review_steps[0].status == StepStatus.PASSED
+    assert len(verify_steps) == (2 if fast_verify_cmd else 1)
+    assert len(pr_sync_steps) == 1
+    assert detail.findings == []
+    assert get_pr_calls  # Remote CI check polled the PR
+
+    # Exactly 1 head-aligned review comment marking reused dispatch evidence and naming head_sha
+    assert len(pr_comments) == 1
+    c_pr, c_body = pr_comments[0]
+    assert c_pr == run.pr_number
+    assert "reused dispatch evidence" in c_body.lower()
+    assert run.head_sha in c_body
+    assert "Dispatch independent review passed cleanly." in c_body
+
+    # Reviewed boundary retained + accurate final PR body and local timings
+    assert run.boundary_check is not None
+    assert run.boundary_check.passed is True
+    assert run.boundary_check.audited_by_review is True
+    assert run.review_ms == 37
+    assert run.verify_ms >= (46 if fast_verify_cmd else 23)
+    assert run.coding_ms > 0
+    assert len(pr_bodies) >= 2  # initial PR sync + final refreshed PR body
+    final_body = pr_bodies[-1]
+    assert "- **Independent Review:** Passed (1 round(s), 0 auto-fix round(s))" in final_body
+    assert "- **Local verification:** Passed" in final_body
+    assert "- **Remote CI:** Passed" in final_body
+    assert "- **Path boundary:** Passed" in final_body
+
+
+@pytest.mark.parametrize(
+    "invalidation_mode",
+    [
+        "distinct_reviewer_object",
+        "different_review_model",
+        "different_review_effort",
+        "different_full_verify_cmd",
+        "different_fast_verify_cmd",
+        "missing_fingerprint",
+        "stale_fingerprint",
+        "changed_head",
+        "changed_base",
+    ],
+)
+def test_fix_023_invalidation_matrix_falls_back_to_full_convergence(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    invalidation_mode: str,
+) -> None:
+    """Every profile, command, reviewer, fingerprint, base, or head mismatch invalidates reuse."""
+    branch_name = f"feat/inv-{invalidation_mode[:18]}"
+    _create_branch(temp_repo, branch_name)
+    if invalidation_mode == "changed_base":
+        _commit_on_branch(temp_repo, branch_name, "app/base_seed.py", "SEED = 1\n", "chore: seed")
+
+    cfg_updates: dict[str, Any] = {
+        "converge_runner": RunnerKind.MOCK,
+        "default_verify_cmd": "pytest -q",
+        "fast_verify_cmd": "true",
+    }
+    if invalidation_mode == "different_review_model":
+        cfg_updates.update(
+            {"review_runner": None, "coding_model": "model-a", "converge_model": "model-b"}
+        )
+    elif invalidation_mode == "different_review_effort":
+        cfg_updates.update(
+            {
+                "review_runner": None,
+                "coding_effort": ReasoningEffort.LOW,
+                "converge_effort": ReasoningEffort.HIGH,
+            }
+        )
+    elif invalidation_mode == "different_full_verify_cmd":
+        cfg_updates.update(
+            {
+                "review_runner": RunnerKind.MOCK,
+                "dispatch_verify_cmd": "true",
+                "converge_verify_cmd": "pytest -q",
+            }
+        )
+    else:
+        cfg_updates["review_runner"] = RunnerKind.MOCK
+
+    cfg = _init_fc_repo(temp_repo, **cfg_updates)
+
+    review_calls: list[tuple[str, str | None, ReasoningEffort | None, str]] = []
+    verify_cmds: list[str] = []
+    pr_comments: list[str] = []
+
+    class _TrackingReviewer(MockRunner):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self.tag = tag
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_calls.append((self.tag, request.model, request.effort, request.head_sha))
+            return ReviewResult(summary=f"{self.tag} review ok", findings=[], duration_ms=15)
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _TrackingHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    dispatch_coder = MockRunner()
+    converge_coder = MockRunner()
+    dispatch_reviewer = _TrackingReviewer("dispatch_rev")
+    converge_reviewer = (
+        _TrackingReviewer("converge_rev")
+        if invalidation_mode == "distinct_reviewer_object"
+        else dispatch_reviewer
+    )
+    sandbox = _TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _TrackingHost(temp_repo, runtime_store)
+
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=dispatch_reviewer,
+        converge_runner=converge_coder,
+        converge_review_runner=converge_reviewer,
+        sandbox=sandbox,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"inv-{invalidation_mode.replace('_', '-')[:24]}",
+        title=f"Invalidate reuse on {invalidation_mode}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _wrapped_conv_run(*args: Any, **kwargs: Any) -> Any:
+        pass_cfg = kwargs["cfg"]
+        if pass_cfg.stage == "converge":
+            wt = kwargs["worktree_path"]
+            run_rec = kwargs["run"]
+            if invalidation_mode == "different_fast_verify_cmd":
+                engine.runtime.config = engine.runtime.config.model_copy(
+                    update={"fast_verify_cmd": "python3 -c 'pass'"}
+                )
+            elif invalidation_mode == "missing_fingerprint":
+                with runtime_store._lock:
+                    runtime_store._conn.execute(
+                        "DELETE FROM verified_runs WHERE run_id = ?", (run_rec.id,)
+                    )
+            elif invalidation_mode == "stale_fingerprint":
+                runtime_store.record_verification(run_rec.id, "0" * 64)
+            elif invalidation_mode == "changed_head":
+                (wt / "app" / "inter_pass.py").write_text("EXTRA = 2\n", encoding="utf-8")
+                _git(wt, "add", "app/inter_pass.py")
+                _git(wt, "commit", "-m", "chore: inter-pass commit")
+            elif invalidation_mode == "changed_base":
+                parent_sha = _git(wt, "rev-parse", f"{kwargs['base_sha']}~1")
+                kwargs["base_sha"] = parent_sha
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _wrapped_conv_run  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+
+    # Reuse was invalidated: BOTH dispatch and converge ran review and verify
+    assert len(review_calls) == 2
+    assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+    if invalidation_mode == "distinct_reviewer_object":
+        assert [c[0] for c in review_calls] == ["dispatch_rev", "converge_rev"]
+    elif invalidation_mode == "different_review_model":
+        assert [c[1] for c in review_calls] == ["model-a", "model-b"]
+    elif invalidation_mode == "different_review_effort":
+        assert [c[2] for c in review_calls] == [ReasoningEffort.LOW, ReasoningEffort.HIGH]
+    elif invalidation_mode == "different_full_verify_cmd":
+        assert verify_cmds.count("pytest -q") == 1
+        assert verify_cmds.count("true") == 3  # dispatch fast + dispatch full + converge fast
+    elif invalidation_mode == "different_fast_verify_cmd":
+        assert "python3 -c 'pass'" in verify_cmds
+        assert verify_cmds.count("pytest -q") == 2
+    else:
+        assert verify_cmds.count("pytest -q") == 2
+        assert verify_cmds.count("true") == 2
+    if invalidation_mode == "changed_head":
+        assert review_calls[0][3] != review_calls[1][3]
+        assert review_calls[1][3] == run.head_sha
+    assert run.boundary_check is not None and run.boundary_check.audited_by_review is True
+
+
+@pytest.mark.parametrize("tamper_case", ["dirty_in_scope", "untrusted_ignored", "tampered_spec"])
+def test_fix_023_dirty_tree_untrusted_input_and_tampered_spec_take_integrity_gate(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    tamper_case: str,
+) -> None:
+    """Dirty tree, untrusted ignored input, or tampered spec between passes takes Gate #2."""
+    branch_name = f"feat/gate-{tamper_case[:12]}"
+    _create_branch(temp_repo, branch_name)
+    if tamper_case == "untrusted_ignored":
+        _commit_on_branch(temp_repo, branch_name, ".gitignore", "*.ignored\n", "chore: gitignore")
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        review_runner=RunnerKind.MOCK,
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+    verify_cmds: list[str] = []
+    pr_created: list[int] = []
+
+    class _CountingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _CountingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            pr_created.append(pr.number)
+            return pr
+
+    review_runner = MockRunner()
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner(),
+        review_runner=review_runner,
+        converge_runner=MockRunner(),
+        converge_review_runner=review_runner,
+        sandbox=_CountingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        host=_CountingHost(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"gate-{tamper_case.replace('_', '-')}",
+        title=f"Integrity gate on {tamper_case}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec = spec_store.mark_ready(spec.id)
+    spec_path = spec_store.resolve_spec_path(spec)
+    original_spec_bytes = spec_path.read_bytes()
+
+    orig_conv_run = engine.convergence.run
+
+    def _mutating_conv_run(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge":
+            wt = kwargs["worktree_path"]
+            if tamper_case == "dirty_in_scope":
+                (wt / "app" / "dirty_uncommitted.py").write_text("DIRTY = 1\n", encoding="utf-8")
+            elif tamper_case == "untrusted_ignored":
+                (wt / "secret.ignored").write_text("UNTRACKED = 1\n", encoding="utf-8")
+            elif tamper_case == "tampered_spec":
+                spec_store.save_spec(spec.model_copy(update={"allowed_paths": ["docs/", "app/"]}))
+                assert spec_store.get_spec(spec.id).allowed_paths == ["docs/", "app/"]
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _mutating_conv_run  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert pr_created == []
+    assert len(review_runner.review_calls) == 1  # only dispatch review ran
+    assert verify_cmds == ["true", "pytest -q"]  # zero converge fast/full verify ran
+    assert run.boundary_check is not None
+    expected_reason = {
+        "dirty_in_scope": fc_models.BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+        "untrusted_ignored": fc_models.BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT,
+        "tampered_spec": fc_models.BoundaryNonWaivableReason.SPEC_TAMPERED,
+    }[tamper_case]
+    assert expected_reason in run.boundary_check.nonwaivable_reasons
+    if tamper_case == "tampered_spec":
+        assert spec_path.read_bytes() == original_spec_bytes
+
+
+@pytest.mark.parametrize("failure_kind", ["review_blocker", "fast_verify_fail", "full_verify_fail"])
+@pytest.mark.parametrize("budget_mode", ["available", "exhausted"])
+def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    failure_kind: str,
+    budget_mode: str,
+) -> None:
+    """Dispatch failure repairs via dispatch runner before PR; converge re-reviews after repair."""
+    branch_name = f"feat/dfail-{failure_kind[:6]}-{budget_mode[:4]}"
+    _create_branch(temp_repo, branch_name)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=1 if budget_mode == "available" else 0,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="python3 -c 'import app.gate as g; assert g.FAST_OK'"
+        if failure_kind == "fast_verify_fail"
+        else None,
+    )
+
+    coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
+    pr_created: list[int] = []
+    pr_comments: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("dispatch", request.round_num, request.model, request.effort))
+            assert pr_created == [], "Dispatch coding/autofix must execute before PR creation"
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("converge", request.round_num, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _Host(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            pr_created.append(pr.number)
+            return pr
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    initial_files: dict[str, str]
+    autofix_files: dict[int, dict[str, str]]
+    findings: dict[int, list[MockFindingSpec]] = {}
+    if failure_kind == "fast_verify_fail":
+        initial_files = {"app/gate.py": "FAST_OK = False\n"}
+        autofix_files = {1: {"app/gate.py": "FAST_OK = True\n"}}
+    elif failure_kind == "full_verify_fail":
+        initial_files = {"app/gate.py": "FULL_OK = False\n"}
+        autofix_files = {1: {"app/gate.py": "FULL_OK = True\n"}}
+    else:
+        initial_files = {"app/gate.py": "VAL = 1\n"}
+        autofix_files = {1: {"app/gate.py": "VAL = 2\n"}}
+        findings = {
+            0: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=1,
+                    title="Round 0 blocker",
+                    detail="Must set VAL = 2.",
+                )
+            ],
+            1: [],
+        }
+
+    dispatch_coder = _DispatchCoder(
+        {"FIX-001": MockScenario(initial_files=initial_files, autofix_files_by_round=autofix_files)}
+    )
+    converge_coder = _ConvergeCoder()
+    review_runner = MockRunner({"FIX-001": MockScenario(findings_by_round=findings)})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=review_runner,
+        converge_runner=converge_coder,
+        converge_review_runner=review_runner,
+        host=_Host(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"dfail-{failure_kind.replace('_', '-')[:16]}-{budget_mode[:4]}",
+        title="Dispatch failure handling",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+        verify_cmd="python3 -c 'import app.gate as g; assert g.FULL_OK'"
+        if failure_kind == "full_verify_fail"
+        else "pytest -q",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    if budget_mode == "exhausted":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert run.pr_number is None
+        assert pr_created == []
+        assert coding_log == [("dispatch", 0, "dispatch-m", ReasoningEffort.LOW)]
+    else:
+        assert run.phase == RunPhase.MERGED, run.status_reason
+        assert coding_log == [
+            ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
+            ("dispatch", 1, "dispatch-m", ReasoningEffort.LOW),
+        ]
+        # Converge MUST NOT reuse after dispatch Auto-Fix; it runs its own full review!
+        expected_reviews = 2 if failure_kind == "fast_verify_fail" else 3
+        assert len(review_runner.review_calls) == expected_reviews
+        assert review_runner.review_calls[-1].round_num == 1
+        assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+
+@pytest.mark.parametrize(
+    "guard_case",
+    [
+        "blocking_council",
+        "advisory_council",
+        "advisory_nit",
+        "tier1_truncation",
+        "non_tier1_truncation",
+        "pending_audit",
+        "incomplete_audit",
+    ],
+)
+def test_fix_023_council_advisory_truncation_and_audit_disable_reuse(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    guard_case: str,
+) -> None:
+    """Council (blocking/advisory), nits, truncation, and audit states disable reuse cleanly."""
+    from forgecruise.config import CouncilPolicyConfig
+
+    is_council = guard_case in {"blocking_council", "advisory_council"}
+    target_branch = "main" if is_council else f"feat/guard-{guard_case[:14]}"
+    if not is_council:
+        _create_branch(temp_repo, target_branch)
+
+    base_cfg = load_config(temp_repo)
+    review_policy = base_cfg.review_policy
+    if is_council:
+        council_mode = "blocking" if guard_case == "blocking_council" else "advisory"
+        review_policy = review_policy.model_copy(
+            update={
+                "council": CouncilPolicyConfig(
+                    mode=council_mode,
+                    seats=2,
+                    max_parallel_seats=2,
+                    on_protected_branches=True,
+                    auto_detect_peer_runner=False,
+                )
+            }
+        )
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        review_policy=review_policy,
+    )
+
+    pr_comments: list[str] = []
+    review_invocations: list[ReviewRequest] = []
+
+    class _GuardedReviewer(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_invocations.append(request)
+            if guard_case == "advisory_nit" and len(review_invocations) == 1:
+                return ReviewResult(
+                    summary="Dispatch review with minor nit.",
+                    findings=[
+                        fc_models.ReviewFinding(
+                            id="nit-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            severity=FindingSeverity.NIT,
+                            title="Minor naming nit",
+                            detail="Consider renaming helper.",
+                            file_path="app/fc_fix_001.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=20,
+                )
+            if guard_case == "tier1_truncation" and len(review_invocations) == 1:
+                return ReviewResult(
+                    summary="Dispatch review with tier-1 truncation.",
+                    findings=[],
+                    duration_ms=20,
+                    diff_coverage_ratio=0.5,
+                    tier1_coverage_ratio=0.5,
+                    truncated_bytes=400,
+                    tier1_truncated_bytes=400,
+                    truncated_files=["app/fc_fix_001.py"],
+                )
+            if guard_case == "non_tier1_truncation" and len(review_invocations) == 1:
+                return ReviewResult(
+                    summary="Dispatch review with non-tier-1 truncation.",
+                    findings=[],
+                    duration_ms=20,
+                    diff_coverage_ratio=0.8,
+                    tier1_coverage_ratio=1.0,
+                    truncated_bytes=200,
+                    tier1_truncated_bytes=0,
+                    truncated_files=["docs/large.md"],
+                )
+            return ReviewResult(summary="Clean review pass.", findings=[], duration_ms=20)
+
+    class _CommentHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    review_runner = _GuardedReviewer()
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner(),
+        review_runner=review_runner,
+        converge_runner=MockRunner(),
+        converge_review_runner=review_runner,
+        host=_CommentHost(temp_repo, runtime_store),
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"guard-{guard_case.replace('_', '-')}",
+        title=f"Guard {guard_case}",
+        target_branch=target_branch,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _audit_mutator(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge" and guard_case in {
+            "pending_audit",
+            "incomplete_audit",
+        }:
+            target_status = (
+                fc_models.FinalAuditStatus.PENDING
+                if guard_case == "pending_audit"
+                else fc_models.FinalAuditStatus.INCOMPLETE
+            )
+            run_id = kwargs["run"].id
+            with runtime_store._lock:
+                runtime_store._conn.execute(
+                    """
+                    INSERT INTO run_review_audit_state
+                        (run_id, final_audit_status, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        final_audit_status = excluded.final_audit_status,
+                        updated_at = excluded.updated_at
+                    """,
+                    (run_id, target_status.value, utc_now_iso()),
+                )
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _audit_mutator  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+    if guard_case == "blocking_council":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        council_evs = runtime_store.list_events_by_types(
+            ["review.council_completed"], run_ids=[run.id]
+        )
+        assert len(council_evs) == 1
+        assert council_evs[0].payload["mode"] == "blocking"
+        assert len(review_invocations) >= 3  # 1 dispatch + 2 blocking Council seats
+    elif guard_case == "advisory_council":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        council_evs = runtime_store.list_events_by_types(
+            ["review.council_completed"], run_ids=[run.id]
+        )
+        assert len(council_evs) == 1
+        assert council_evs[0].payload["mode"] == "advisory"
+        assert len(review_invocations) >= 4  # 1 dispatch + 1 converge + 2 advisory Council seats
+    elif guard_case == "incomplete_audit":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "incomplete" in run.status_reason.lower()
+    else:
+        assert run.phase == RunPhase.MERGED, run.status_reason
+        assert len(review_invocations) == 2  # both dispatch and converge reviewed
+        if guard_case in {"tier1_truncation", "non_tier1_truncation"}:
+            trunc_evs = runtime_store.list_events_by_types(
+                ["review.coverage_truncated"], run_ids=[run.id]
+            )
+            assert len(trunc_evs) == 1
+        if guard_case == "advisory_nit":
+            assert any(
+                f.severity == FindingSeverity.NIT for f in runtime_store.list_findings(run.id)
+            )
+
+
+def test_fix_023_clean_dispatch_then_remote_ci_failure_repairs_via_converge_runner(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Same-head remote CI failure after reuse repairs with converge runner and reruns checks."""
+    _create_branch(temp_repo, "feat/fix023-ci-fail")
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+
+    coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
+    verify_cmds: list[str] = []
+    pr_comments: list[str] = []
+    failed_sha: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("dispatch", request.round_num, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("converge", request.round_num, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _FirstShaCiFailHost(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            if not failed_sha:
+                failed_sha.append(pr.head_sha)
+            if pr.head_sha == failed_sha[0]:
+                return pr.model_copy(
+                    update={
+                        "checks_status": CheckStatus.FAILED,
+                        "checks_summary": "remote-ci-job failed on first sha",
+                    }
+                )
+            return pr
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            return "AssertionError: remote integration check failed on sha0"
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    dispatch_coder = _DispatchCoder(
+        {"FIX-001": MockScenario(initial_files={"app/ci_mod.py": "V = 1\n"})}
+    )
+    converge_coder = _ConvergeCoder(
+        {"FIX-001": MockScenario(autofix_files_by_round={1: {"app/ci_mod.py": "V = 2\n"}})}
+    )
+    review_runner = MockRunner()
+    host = _FirstShaCiFailHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=review_runner,
+        converge_runner=converge_coder,
+        converge_review_runner=review_runner,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="ci-fail-after-reuse",
+        title="Remote CI failure after clean dispatch reuse",
+        target_branch="feat/fix023-ci-fail",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert len(failed_sha) == 1 and run.head_sha != failed_sha[0]
+
+    # Round 0 coded via dispatch runner; CI repair round 1 ran via converge runner + profile
+    assert coding_log == [
+        ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
+        ("converge", 1, "converge-m", ReasoningEffort.HIGH),
+    ]
+    # Round 0 reused dispatch (1 review/fast/full); round 1 reran fast + full review + full verify
+    assert len(review_runner.review_calls) == 2
+    assert review_runner.review_calls[0].head_sha == failed_sha[0]
+    assert review_runner.review_calls[1].head_sha == run.head_sha
+    assert review_runner.review_calls[1].prev_head_sha is None  # full review on repaired commit
+    assert verify_cmds == ["true", "pytest -q", "true", "pytest -q"]
+
+    # Remote CI failure evidence preserved on timeline
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    ci_fail_steps = [
+        s
+        for s in detail.steps
+        if s.kind == StepKind.VERIFY and s.remote_checks_status == CheckStatus.FAILED
+    ]
+    assert len(ci_fail_steps) == 1
+    assert "remote integration check failed" in ci_fail_steps[0].output_excerpt
+    assert any("reused dispatch evidence" in c.lower() and failed_sha[0] in c for c in pr_comments)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "eligible_conflict",
+        "ineligible_conflict",
+        "polling_failure",
+        "target_drift_trial_merge",
+        "protected_target_approval",
+        "lagging_pr_head_no_comment",
+    ],
+)
+def test_fix_023_clean_dispatch_conflict_polling_drift_and_protected_gate(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    scenario: str,
+) -> None:
+    """Clean dispatch reuse preserves conflict, polling, trial-merge drift, and Gate #4 paths."""
+    from forgecruise.config import CouncilPolicyConfig
+
+    target_branch = "main" if scenario == "protected_target_approval" else f"feat/s-{scenario[:12]}"
+    if target_branch != "main":
+        _create_branch(temp_repo, target_branch)
+    if scenario in {"eligible_conflict", "ineligible_conflict"}:
+        _commit_on_branch(temp_repo, target_branch, "app/shared.py", "VAL = 0\n", "chore: seed")
+
+    base_cfg = load_config(temp_repo)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+        auto_resolve_conflicts=(scenario == "eligible_conflict"),
+        max_conflict_resolve_rounds=2 if scenario == "eligible_conflict" else 0,
+        merge_freshness_policy=(
+            MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+            if scenario == "target_drift_trial_merge"
+            else base_cfg.merge_freshness_policy
+        ),
+        review_policy=base_cfg.review_policy.model_copy(
+            update={"council": CouncilPolicyConfig(mode="off")}
+        ),
+    )
+
+    events: list[str] = []
+    pr_comments: list[str] = []
+    trial_merge_calls: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            events.append("coding:dispatch")
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            events.append("coding:converge")
+            # Write clean conflict-resolved file
+            target_file = request.worktree_path / "app" / "shared.py"
+            target_file.write_text("VAL = 'resolved'\n", encoding="utf-8")
+            return CodingResult(summary="resolved merge conflict", duration_ms=15)
+
+    class _Sandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            events.append(f"verify:{verify_cmd}")
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+        def run_verify_with_trial_merge(
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            trial_merge_calls.append(verify_cmd)
+            return super().run_verify_with_trial_merge(
+                worktree_path, target_branch, verify_cmd, **kwargs
+            )
+
+    class _Host(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            events.append(f"pr_sync:{kwargs['head_sha'][:8]}")
+            pr = super().ensure_pull_request(**kwargs)
+            if scenario == "lagging_pr_head_no_comment":
+                return pr.model_copy(update={"head_sha": "1" * 40})
+            return pr
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            if scenario == "polling_failure" and pr_number is not None:
+                raise GitHostError("transient 502 while polling PR")
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            if scenario == "lagging_pr_head_no_comment":
+                return pr.model_copy(update={"head_sha": "1" * 40})
+            return pr
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    dispatch_coder = _DispatchCoder(
+        {"FIX-001": MockScenario(initial_files={"app/shared.py": "VAL = 'ours'\n"})}
+        if scenario in {"eligible_conflict", "ineligible_conflict"}
+        else {}
+    )
+    converge_coder = _ConvergeCoder()
+    review_runner = MockRunner()
+    host = _Host(temp_repo, runtime_store)
+    sandbox = _Sandbox(temp_repo, protected_paths=cfg.protected_paths)
+
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=review_runner,
+        converge_runner=converge_coder,
+        converge_review_runner=review_runner,
+        sandbox=sandbox,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"sc-{scenario.replace('_', '-')[:22]}",
+        title=f"Scenario {scenario}",
+        target_branch=target_branch,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_verify_trial = engine.runtime.verify_merge_trial
+
+    def _spy_verify_trial(trial: Any, verify_cmd: str, **kwargs: Any) -> Any:
+        trial_merge_calls.append(verify_cmd)
+        return orig_verify_trial(trial, verify_cmd, **kwargs)
+
+    engine.runtime.verify_merge_trial = _spy_verify_trial  # type: ignore[method-assign]
+
+    orig_conv_run = engine.convergence.run
+
+    def _inject_target_advance(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge":
+            if scenario in {"eligible_conflict", "ineligible_conflict"}:
+                _commit_on_branch(
+                    temp_repo,
+                    target_branch,
+                    "app/shared.py",
+                    "VAL = 'theirs'\n",
+                    "feat: conflicting target advance",
+                )
+            elif scenario == "target_drift_trial_merge":
+                _commit_on_branch(
+                    temp_repo,
+                    target_branch,
+                    "app/unrelated_drift.py",
+                    "DRIFT = 1\n",
+                    "feat: non-conflicting target drift",
+                )
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _inject_target_advance  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+
+    if scenario == "eligible_conflict":
+        assert run.phase == RunPhase.MERGED, run.status_reason
+        assert "coding:converge" in events
+        # Post-conflict checks (fast + full verify) ran BEFORE publishing the resolved commit
+        post_conflict_idx = events.index("coding:converge")
+        post_events = events[post_conflict_idx + 1 :]
+        pub_idx = next(i for i, e in enumerate(post_events) if e.startswith("pr_sync:"))
+        assert post_events.index("verify:true") < pub_idx
+        assert post_events.index("verify:pytest -q") < pub_idx
+        assert len(review_runner.review_calls) == 2
+    elif scenario == "ineligible_conflict":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "conflict" in run.status_reason.lower()
+        assert "coding:converge" not in events
+    elif scenario == "polling_failure":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "polling" in run.status_reason.lower()
+    elif scenario == "target_drift_trial_merge":
+        assert run.phase == RunPhase.MERGED, run.status_reason
+        assert len(review_runner.review_calls) == 1  # dispatch reused before landing
+        assert trial_merge_calls == ["pytest -q"]  # trial-merge verification ran on target drift
+        assert len(pr_comments) == 1 and "reused dispatch evidence" in pr_comments[0].lower()
+    elif scenario == "protected_target_approval":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert len(review_runner.review_calls) == 1
+        assert len(pr_comments) == 1 and "reused dispatch evidence" in pr_comments[0].lower()
+        merged = engine.approve_pr(spec.id, approver="alice")
+        assert merged.phase == RunPhase.MERGED
+    elif scenario == "lagging_pr_head_no_comment":
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert len(review_runner.review_calls) == 1
+        assert pr_comments == []  # positive PR head identity required before commenting
+
+
+def test_fix_023_handoff_and_boundary_resume_never_activate_dispatch_reuse(
+    tmp_path: Path, git_repo_factory: Any
+) -> None:
+    """Persisted dispatch fingerprints never activate reuse across handoff or boundary resume."""
+    from forgecruise.config import BoundaryPolicyConfig
+    from forgecruise.models import AllowedPathsMode
+
+    # 1. Separate DISPATCH -> CONVERGE handoff with matching fingerprint still reviews in Converge
+    bare = tmp_path / "bare-handoff.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    repo = git_repo_factory(tmp_path / "repo-handoff")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    _create_branch(repo, "feat/handoff-no-reuse")
+    _git(repo, "push", "-u", "origin", "feat/handoff-no-reuse")
+
+    cfg = _init_fc_repo(
+        repo,
+        handoff_mode=HandoffMode.GIT_STATE,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+    )
+    channel = GitStateChannel(repo, single_repo=True)
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        pr_comments: list[str] = []
+
+        class _Host(LocalGitAdapter):
+            def post_comment(self, *, pr_number: int, body: str) -> None:
+                pr_comments.append(body)
+                super().post_comment(pr_number=pr_number, body=body)
+
+        review_runner = MockRunner()
+        engine, spec_store, _, _ = _make_engine(
+            repo,
+            store,
+            cfg=cfg,
+            runner=MockRunner(),
+            review_runner=review_runner,
+            converge_runner=MockRunner(),
+            converge_review_runner=review_runner,
+            host=_Host(repo, store),
+            handoff_channel=channel,
+        )
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="handoff-no-reuse",
+            title="Handoff must not reuse via persisted fingerprint",
+            target_branch="feat/handoff-no-reuse",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec.id)
+
+        d_runs = engine.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(d_runs) == 1 and d_runs[0].phase == RunPhase.HANDED_OFF
+        assert len(review_runner.review_calls) == 1
+
+        c_runs = engine.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(c_runs) == 1 and c_runs[0].phase == RunPhase.MERGED
+        assert len(review_runner.review_calls) == 2  # Converge ran its own review
+        assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+    # 2. Boundary-approved FULL run resumes cleanly without activating same-run dispatch reuse
+    repo2 = git_repo_factory(tmp_path / "repo-boundary")
+    _create_branch(repo2, "feat/boundary-no-reuse")
+    cfg2 = _init_fc_repo(
+        repo2,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.HARD),
+    )
+    with RuntimeStore(runtime_db_path(repo2)) as store2:
+        pr_comments2: list[str] = []
+
+        class _Host2(LocalGitAdapter):
+            def post_comment(self, *, pr_number: int, body: str) -> None:
+                pr_comments2.append(body)
+                super().post_comment(pr_number=pr_number, body=body)
+
+        rev2 = MockRunner()
+        coder2 = MockRunner({"FIX-001": MockScenario(initial_files={"other/extra.py": "X = 1\n"})})
+        eng2, ss2, _, _ = _make_engine(
+            repo2,
+            store2,
+            cfg=cfg2,
+            runner=coder2,
+            review_runner=rev2,
+            converge_runner=MockRunner(),
+            converge_review_runner=rev2,
+            host=_Host2(repo2, store2),
+        )
+        spec2 = ss2.create_spec(
+            kind=SpecKind.FIX,
+            slug="boundary-no-reuse",
+            title="Boundary resume must not reuse dispatch",
+            target_branch="feat/boundary-no-reuse",
+            allowed_paths=["app/"],
+        )
+        ss2.mark_ready(spec2.id)
+
+        paused_runs = eng2.tick(spec_id=spec2.id)
+        assert len(paused_runs) == 1
+        paused = paused_runs[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha is not None
+
+        eng2.request_boundary_approval(spec2.id, run_id=paused.id, expected_sha=paused.head_sha)
+        resumed_runs = eng2.tick(spec_id=spec2.id)
+        assert len(resumed_runs) == 1 and resumed_runs[0].phase == RunPhase.MERGED
+        assert len(rev2.review_calls) == 1  # fresh review after boundary resume
+        assert not any("reused dispatch evidence" in c.lower() for c in pr_comments2)
