@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from forgecruise.config import ReviewPolicyConfig, load_config, runtime_db_path, specs_root_path
 from forgecruise.engine import WorkflowEngine
 from forgecruise.harness.telemetry import compute_telemetry
@@ -808,6 +810,28 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
     assert r0_files == {"app/early_mod/a.py", "app/late_mod/z.py"}
 
 
+@pytest.fixture(scope="function")
+def deterministic_coding_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[int], None]:
+    """Patch `_coding.elapsed_ms_since` to a deterministic value (default 1 ms)."""
+    measured_ms = 1
+
+    def _set_measured_ms(value: int) -> None:
+        nonlocal measured_ms
+        measured_ms = value
+
+    def _fake_elapsed_ms_since(_started_mono: float) -> int:
+        return measured_ms
+
+    monkeypatch.setattr(
+        "forgecruise.engine._coding.elapsed_ms_since",
+        _fake_elapsed_ms_since,
+    )
+    return _set_measured_ms
+
+
+@pytest.mark.usefixtures("deterministic_coding_clock")
 def test_coding_timeout_with_progress_continues_accumulates_ms_and_merges(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -877,9 +901,21 @@ def test_coding_timeout_with_progress_continues_accumulates_ms_and_merges(
     assert cont_events[0].payload["changed_files_count"] == 1
 
 
+@pytest.mark.parametrize(
+    ("measured_ms", "expected_coding_ms"),
+    [
+        pytest.param(1, 60, id="runner-reported-dominates"),
+        pytest.param(95, 95, id="measured-clock-dominates"),
+    ],
+)
 def test_coding_timeout_zero_progress_stalls_immediately_to_gate3(
-    temp_repo: Path, runtime_store: RuntimeStore
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    deterministic_coding_clock: Callable[[int], None],
+    measured_ms: int,
+    expected_coding_ms: int,
 ) -> None:
+    deterministic_coding_clock(measured_ms)
     _create_branch(temp_repo, "feat/timeout-stalled")
     runner = MockRunner(
         {
@@ -906,7 +942,12 @@ def test_coding_timeout_zero_progress_stalls_immediately_to_gate3(
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "stalled" in run.status_reason.lower()
-    assert run.coding_ms == 60
+    assert run.coding_ms == expected_coding_ms
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    coding_steps = [step for step in detail.steps if step.kind == StepKind.CODING]
+    assert len(coding_steps) == 1
+    assert coding_steps[0].duration_ms == expected_coding_ms
     assert len(runner.coding_calls) == 1
     assert not any(
         ev.event_type == "run.coding_continuation" for ev in runtime_store.list_events(since_id=0)
@@ -948,6 +989,7 @@ def test_coding_timeout_after_boundary_violation_triggers_gate2_without_continua
     )
 
 
+@pytest.mark.usefixtures("deterministic_coding_clock")
 def test_coding_timeout_budget_exhausted_and_zero_continuations_pause_cleanly(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -1016,9 +1058,11 @@ def test_coding_timeout_budget_exhausted_and_zero_continuations_pause_cleanly(
     assert runs2[0].phase == RunPhase.NEEDS_HUMAN
     assert runs2[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "1 attempt(s)" in runs2[0].status_reason
+    assert runs2[0].coding_ms == 50
     assert len([c for c in runner.coding_calls if c[0].spec.id == "FIX-002"]) == 1
 
 
+@pytest.mark.usefixtures("deterministic_coding_clock")
 def test_autofix_timeout_with_progress_continues_accumulates_autofix_ms_and_merges(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
