@@ -1420,21 +1420,8 @@ def build_review_prompt(
         header_lines.append(f"- Focus files: `{', '.join(request.omitted_tier1_files)}`")
 
     if allow_shell_inspection:
-        if is_dirty_tree:
-            inspection_lines = [
-                "## Repository Inspection Protocol (Dirty Working Tree)",
-                "- Inspect tracked + staged + unstaged edits against `base_sha` natively inside "
-                "this read-only worktree:",
-                f"  - Full or per-file diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
-                f"--no-textconv --no-renames {request.base_sha} -- <path>`",
-                "  - Working-tree status: `git -c core.hooksPath=/dev/null status --short`",
-                "  - Read any untracked files listed below directly from disk in the worktree.",
-                "- Inspect callers, references, and tests directly in the worktree.",
-                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
-                "- If any required file or diff range cannot be inspected completely, set "
-                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
-            ]
-        else:
+        inspection_lines = []
+        if not is_dirty_tree or is_incremental_skeptic:
             if is_incremental_skeptic:
                 inspection_lines = [
                     "## Pinned-Ref Repository Inspection Protocol (Incremental Causal Primary)",
@@ -1482,12 +1469,28 @@ def build_review_prompt(
                     + (f" (or `{prev_sha}:<path>` for previous revision)" if has_prev_sha else ""),
                     "- Inspect untouched callers, downstream consumers, and tests directly in the "
                     "read-only worktree.",
-                    "- Strictly read-only: NEVER create, modify, delete, stage, or commit any "
-                    "file.",
-                    "- If any required file or diff range cannot be inspected completely, set "
-                    '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
                 ]
             )
+        if is_dirty_tree:
+            inspection_lines.extend(
+                [
+                    "## Repository Inspection Protocol (Dirty Working Tree)",
+                    "- Inspect tracked + staged + unstaged edits against `base_sha` natively "
+                    "inside this read-only worktree:",
+                    f"  - Full or per-file diff: `git -c core.hooksPath=/dev/null diff "
+                    f"--no-ext-diff --no-textconv --no-renames {request.base_sha} -- <path>`",
+                    "  - Working-tree status: `git -c core.hooksPath=/dev/null status --short`",
+                    "  - Read any untracked files listed below directly from disk in the worktree.",
+                    "- Inspect callers, references, and tests directly in the worktree.",
+                ]
+            )
+        inspection_lines.extend(
+            [
+                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
+                "- If any required file or diff range cannot be inspected completely, set "
+                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
+            ]
+        )
     else:
         header_lines.append(
             "- Review Environment: Read-only sandbox with shell/Bash commands disabled. "
@@ -1514,10 +1517,10 @@ def build_review_prompt(
         if is_incremental_skeptic:
             inspection_lines.append(
                 f"- Incremental Causal Priority (`{prev_sha}..{request.head_sha}`): "
-                "Evaluate whether each candidate defect was introduced or worsened by the "
-                "incremental delta FIRST using the supplied incremental delta diff, while "
-                "using the supplied cumulative/caller context and read-only file views to "
-                "verify impact on untouched callers and deleted guards."
+                "Check the labeled incremental evidence FIRST. A candidate path with no "
+                "incremental changes can still be affected by a change elsewhere. Use "
+                "cumulative diffs and file views to verify caller impact and deleted guards. "
+                "A cumulative hunk alone cannot establish when a defect was introduced."
             )
         inspection_lines.append(
             "- If you cannot inspect the complete diff or all relevant files, set "
@@ -1777,8 +1780,7 @@ def build_review_prompt(
                 f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
                 if use_delta_scope
                 else (
-                    f"## Candidate Incremental & Caller Context Diff "
-                    f"(`{prev_sha}..{request.head_sha}` primary)"
+                    "## Candidate Diff and Caller Context"
                     if is_incremental_skeptic
                     else ("## Candidate File Unified Diff" if is_skeptic else "## Unified Diff")
                 )

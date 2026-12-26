@@ -29,6 +29,7 @@ from forgecruise.review import (
     build_issue_ledger,
     enforce_frozen_delta_scope,
     evaluate_convergence_progress,
+    extract_diff_slice_for_findings,
     normalize_finding_fingerprint,
 )
 from forgecruise.runners._protocol import build_coding_prompt, build_review_prompt
@@ -904,6 +905,42 @@ def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger
         assert "LES-901" not in attack_prompt_r2
     finally:
         sandbox.cleanup_worktree(wt_path)
+
+
+@pytest.mark.parametrize("other_change", [True, False])
+def test_toolless_judge_labels_cumulative_only_candidate(
+    tmp_path: Path, other_change: bool
+) -> None:
+    earlier = "diff --git a/app/a.py b/app/a.py\n@@ -1 +1 @@\n-old\n+earlier\n"
+    delta = "diff --git a/app/b.py b/app/b.py\n@@ -1 +1 @@\n-old\n+latest\n" if other_change else ""
+    candidate = _make_finding(file_path="app/a.py", line=1)
+    prev, head = "2" * 40, "3" * 40
+    evidence, files = extract_diff_slice_for_findings(
+        earlier + delta, [candidate], prev_head_sha=prev, head_sha=head, delta_diff_text=delta
+    )
+    request = ReviewRequest(
+        run_id="run-001",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="1" * 40,
+        prev_head_sha=prev,
+        head_sha=head,
+        round_num=1,
+        diff_text=evidence,
+        changed_files=files,
+        review_mode=ReviewMode.SKEPTIC_VERIFY,
+        prior_findings=[candidate],
+    )
+    prompt = build_review_prompt(request, allow_shell_inspection=False)
+    assert files == ["app/a.py"]
+    assert "+latest" not in prompt
+    marker = f'# No incremental changes ({prev[:8]}..{head[:8]}): "app/a.py"'
+    assert (
+        prompt.index(marker)
+        < prompt.index("# Cumulative Base-to-Head Diff")
+        < prompt.index(earlier)
+    )
+    assert "# Incremental Delta Diff" not in prompt
 
 
 def test_delta_attack_and_incremental_skeptic_causal_attribution_calibration(

@@ -1815,6 +1815,19 @@ def test_skeptic_verify_prompt_full_vs_incremental_shell_and_toolless(tmp_path: 
     assert "materiality_category" not in inc_shell
     assert "precondition_count" not in inc_shell
 
+    dirty_req = inc_req.model_copy(
+        update={"include_working_tree": True, "untracked_files": ["app/new.py"]}
+    )
+    dirty_shell = build_review_prompt(dirty_req, allow_shell_inspection=True)
+    working_diff = f"--no-renames {base_sha} -- <path>"
+    assert (
+        dirty_shell.index(prev_cmd) < dirty_shell.index(base_cmd) < dirty_shell.index(working_diff)
+    )
+    assert f"show {head_sha}:<path>" in dirty_shell
+    assert "git -c core.hooksPath=/dev/null status --short" in dirty_shell
+    assert "Read any untracked files" in dirty_shell
+    assert '"app/new.py"' in dirty_shell
+
     # 2. Shell-enabled full Judge (prev_head_sha=None) stays base_sha..head_sha primary
     full_shell = build_review_prompt(full_req, allow_shell_inspection=True)
     assert "Prev Head SHA" not in full_shell
