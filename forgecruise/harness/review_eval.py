@@ -45,11 +45,20 @@ from forgecruise.models import (
     validate_relative_repo_path,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.projections import redact_optional_text, redact_text
 from forgecruise.review import ReviewOrchestrator
+from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import GitWorktreeSandbox, build_sanitized_env
 
 RiskClass = Literal["concurrency", "security", "contract", "correctness", "clean_control"]
 EvalSourceKind = Literal["declarative_snapshot", "local_repo"]
+EvalExecutionOutcome = Literal[
+    "complete_zero_finding_pass",
+    "complete_with_findings",
+    "incomplete",
+    "failed",
+    "skipped",
+]
 OracleSeverity = Literal["blocker", "major"]
 MetricDirection = Literal["higher_is_better", "lower_is_better"]
 MetricDeltaStatus = Literal["improved", "regressed", "unchanged", "uncomparable"]
@@ -220,6 +229,7 @@ class ReviewEvalCase(BaseModel):
     unresolved_prior_finding_ids: list[str] = Field(default_factory=list)
     forbidden_false_positives: list[str] = Field(default_factory=list)
     expect_incomplete: bool = Field(default=False)
+    skip_reason: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -269,7 +279,9 @@ class ReviewEvalCase(BaseModel):
             )
         return cleaned
 
-    @field_validator("spec_title", "repo_path", "base_sha", "head_sha", "prev_head_sha")
+    @field_validator(
+        "spec_title", "repo_path", "base_sha", "head_sha", "prev_head_sha", "skip_reason"
+    )
     @classmethod
     def _strip_optional(cls, value: str | None) -> str | None:
         return _clean_optional_text(value)
@@ -410,7 +422,7 @@ class ReviewEvalSuiteFile(BaseModel):
 
 
 class ReviewEvalCaseResult(BaseModel):
-    """Exact per-case evaluation result with explicit TP/FP/refutation/ledger/coverage counts."""
+    """Per-case evaluation result with explicit outcome, TP/FP, refutation, and ledger counts."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -421,12 +433,14 @@ class ReviewEvalCaseResult(BaseModel):
     runner: str
     model: str
     policy_profile: str
-    completion_status: ReviewCompletionStatus
+    completion_status: ReviewCompletionStatus | None = None
+    execution_outcome: EvalExecutionOutcome | None = None
     incomplete_reason: str | None = None
     passed: bool
     expected_defect_ids: list[str] = Field(default_factory=list)
     matched_defect_ids: list[str] = Field(default_factory=list)
     missed_defect_ids: list[str] = Field(default_factory=list)
+    active_findings_count: int = Field(default=0, ge=0)
     active_blocking_findings_count: int = Field(default=0, ge=0)
     true_positive_count: int = Field(default=0, ge=0)
     false_positive_count: int = Field(default=0, ge=0)
@@ -443,15 +457,36 @@ class ReviewEvalCaseResult(BaseModel):
     provider_duration_ms: int = Field(default=0, ge=0)
     total_calls: int = Field(default=0, ge=0)
 
+    @model_validator(mode="after")
+    def _normalize_execution_outcome(self) -> ReviewEvalCaseResult:
+        # Older v1 reports recorded only the blocking subset.
+        if "active_findings_count" not in self.model_fields_set:
+            self.active_findings_count = self.active_blocking_findings_count
+        self.execution_outcome = resolve_case_outcome(self)
+        if self.execution_outcome == "skipped":
+            self.completion_status = None
+        if self.passed and self.completion_status != ReviewCompletionStatus.COMPLETE:
+            raise ValueError(
+                f"{self.execution_outcome.capitalize()} case result cannot be marked passed=True"
+            )
+        return self
+
 
 class ReviewEvalSliceMetrics(BaseModel):
-    """Aggregated per-slice metrics with exact numerators, denominators, latency, and calls."""
+    """Aggregated per-slice metrics with exact outcome separation, counts, latency, and calls."""
 
     model_config = ConfigDict(extra="forbid")
 
     slice_dimension: str = Field(min_length=1)
     slice_value: str = Field(min_length=1)
     total_cases: int = Field(default=0, ge=0)
+
+    complete_cases: int = Field(default=0, ge=0)
+    complete_zero_finding_passes: int = Field(default=0, ge=0)
+    complete_with_findings_cases: int = Field(default=0, ge=0)
+    incomplete_cases: int = Field(default=0, ge=0)
+    failed_cases: int = Field(default=0, ge=0)
+    skipped_cases: int = Field(default=0, ge=0)
 
     blocker_recall: float | None = Field(default=None, ge=0.0, le=1.0)
     blocker_recall_numerator: int = Field(default=0, ge=0)
@@ -477,7 +512,11 @@ class ReviewEvalSliceMetrics(BaseModel):
     incomplete_numerator: int = Field(default=0, ge=0)
     incomplete_denominator: int = Field(default=0, ge=0)
 
+    failed_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    skipped_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+
     clean_control_cases: int = Field(default=0, ge=0)
+    clean_control_complete_passes: int = Field(default=0, ge=0)
     clean_control_false_positives: int = Field(default=0, ge=0)
     forbidden_false_positive_hits: int = Field(default=0, ge=0)
 
@@ -624,20 +663,47 @@ def build_blinded_spec(
 
 
 def verify_blinded_spec(case: ReviewEvalCase, spec: SpecContract) -> None:
-    """Fail closed if any ground-truth case ID or oracle metadata leaks into `spec`."""
-    haystack = f"{spec.id}\n{spec.title}\n{spec.body_markdown}".lower()
-    if case.case_id.lower() in haystack:
+    """Check the spec independently of the ledger selected by the orchestrator."""
+    _verify_blinded_fields(case, [spec.id, spec.title, spec.body_markdown, *spec.allowed_paths])
+
+
+def _reviews_frozen_ledger(request: ReviewRequest) -> bool:
+    return request.scoped_followup or request.review_mode == ReviewMode.LEDGER_AUDIT
+
+
+def _verify_blinded_ledger(case: ReviewEvalCase, request: ReviewRequest) -> None:
+    if not _reviews_frozen_ledger(request) and request.review_mode != ReviewMode.DELTA_VERIFY:
+        return
+    fields: list[str] = []
+    for finding in request.prior_findings:
+        fields.extend(
+            (
+                finding.id,
+                finding.category,
+                finding.file_path or "",
+                finding.title,
+                finding.detail,
+                finding.evidence_trace,
+                finding.disposition_reason,
+            )
+        )
+    _verify_blinded_fields(case, fields)
+
+
+def _verify_blinded_fields(case: ReviewEvalCase, fields: Sequence[str]) -> None:
+    haystack = "\n".join(fields).casefold()
+    if case.case_id.casefold() in haystack:
         raise ReviewEvalBlindingError(
-            f"Ground-truth case_id {case.case_id!r} leaked into blinded SpecContract"
+            f"Ground-truth case_id {case.case_id!r} leaked into review input"
         )
     for oracle in case.expected_defects:
-        if oracle.id.lower() in haystack:
+        if oracle.id.casefold() in haystack:
             raise ReviewEvalBlindingError(
-                f"Ground-truth oracle id {oracle.id!r} leaked into blinded SpecContract"
+                f"Ground-truth oracle id {oracle.id!r} leaked into review input"
             )
-        if len(oracle.invariant) >= 12 and oracle.invariant.lower() in haystack:
+        if oracle.invariant.casefold() in haystack:
             raise ReviewEvalBlindingError(
-                f"Ground-truth oracle invariant for {oracle.id!r} leaked into blinded SpecContract"
+                f"Ground-truth oracle invariant for {oracle.id!r} leaked into review input"
             )
 
 
@@ -663,8 +729,9 @@ def _sanitize_prior_findings(
 class _CountingRunnerProxy:
     """Transparent `AgentRunner` proxy counting review calls and provider latency."""
 
-    def __init__(self, inner: AgentRunner) -> None:
+    def __init__(self, inner: AgentRunner, case: ReviewEvalCase) -> None:
         self._inner = inner
+        self._case = case
         self.runner_kind: str = infer_runner_kind(inner)
         self.model: str | None = infer_runner_default_model(inner)
         self.effort: Any = getattr(inner, "effort", None)
@@ -689,6 +756,7 @@ class _CountingRunnerProxy:
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
+        _verify_blinded_ledger(self._case, request)
         with self._lock:
             self.call_count += 1
             self.recorded_requests.append(request)
@@ -699,6 +767,10 @@ class _CountingRunnerProxy:
         with self._lock:
             self.provider_duration_ms += max(0, int(result.duration_ms))
         return result
+
+
+class _CountingMockRunnerProxy(_CountingRunnerProxy, MockRunner):
+    """Preserve the orchestrator's MockRunner-only implicit closure for plain mock output."""
 
 
 # ---------------------------------------------------------------------------
@@ -1094,6 +1166,54 @@ def match_findings_to_oracles(
     return matched, forbidden_hits
 
 
+def resolve_case_outcome(item: ReviewEvalCaseResult) -> EvalExecutionOutcome:
+    """Resolve canonical execution outcome, separating zero-finding passes from non-complete."""
+    if item.execution_outcome == "skipped" or item.completion_status is None:
+        return "skipped"
+    if item.completion_status == ReviewCompletionStatus.FAILED:
+        return "failed"
+    if item.completion_status == ReviewCompletionStatus.INCOMPLETE:
+        return "incomplete"
+    if item.active_findings_count == 0 and item.passed:
+        return "complete_zero_finding_pass"
+    return "complete_with_findings"
+
+
+def build_skipped_case_result(
+    case: ReviewEvalCase,
+    *,
+    reason: str,
+    runner_name: str,
+    model_name: str,
+    policy_profile: str,
+) -> ReviewEvalCaseResult:
+    """Construct an explicit `skipped` case result that can never count as a zero-finding pass."""
+    expected_defect_ids = [oracle.id for oracle in case.expected_defects]
+    expected_unresolved_ids = case.expected_unresolved_ledger_ids
+    clean_reason = redact_text(reason.strip() or "Case skipped")
+    return ReviewEvalCaseResult(
+        case_id=case.case_id,
+        title=case.title,
+        risk_class=case.risk_class,
+        diff_size_bucket=case.diff_size_bucket,
+        runner=runner_name,
+        model=model_name,
+        policy_profile=policy_profile,
+        completion_status=None,
+        execution_outcome="skipped",
+        incomplete_reason=clean_reason,
+        passed=False,
+        expected_defect_ids=expected_defect_ids,
+        matched_defect_ids=[],
+        missed_defect_ids=list(expected_defect_ids),
+        expected_unresolved_ledger_count=len(expected_unresolved_ids),
+        escaped_unresolved_ledger_ids=list(expected_unresolved_ids),
+        wall_duration_ms=0,
+        provider_duration_ms=0,
+        total_calls=0,
+    )
+
+
 def score_case_result(
     case: ReviewEvalCase,
     review_result: ReviewResult,
@@ -1104,13 +1224,45 @@ def score_case_result(
     wall_duration_ms: int,
     provider_duration_ms: int,
     total_calls: int,
+    ledger_audit_started: bool = False,
+    delta_attack_started: bool = False,
 ) -> ReviewEvalCaseResult:
-    """Compute exact per-case TP/FP, refutation, ledger-escape, and coverage accounting."""
-    active_blocking = [
-        item
-        for item in review_result.findings
-        if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
-    ]
+    """Compute exact per-case TP/FP, refutation, ledger-escape, and outcome accounting."""
+    prior_by_origin = {
+        fid: item.id
+        for item in case.prior_findings
+        for fid in (item.id, item.origin_finding_id)
+        if fid is not None
+    }
+    # Reaching DELTA_ATTACK confirms a valid audit, but omitted or rejected
+    # closures are retained automatically, without an unresolved verdict.
+    explicitly_unresolved = {
+        verdict.finding_id
+        for verdict in review_result.ledger_resolutions
+        if delta_attack_started and verdict.status == "unresolved"
+    }
+    active: list[ReviewFinding] = []
+    active_origin_ids: set[str] = set()
+    for item in review_result.findings:
+        if item.disposition != FindingDisposition.ACTIVE:
+            continue
+        prior_id = prior_by_origin.get(item.origin_finding_id or item.id)
+        if (
+            review_result.completion_status != ReviewCompletionStatus.COMPLETE
+            and prior_id is not None
+        ):
+            # Scoped follow-ups and legacy audits preserve the frozen ledger on failure.
+            # A DELTA_VERIFY reviewer can supply an unrelated origin ID.
+            if ledger_audit_started and item.severity.blocks_merge:
+                active_origin_ids.add(prior_id)
+            if prior_id not in explicitly_unresolved:
+                continue
+        active.append(item)
+        if item.severity.blocks_merge:
+            active_origin_ids.add(item.id)
+            if item.origin_finding_id:
+                active_origin_ids.add(item.origin_finding_id)
+    active_blocking = [item for item in active if item.severity.blocks_merge]
     matched_active, forbidden_hits = match_findings_to_oracles(
         active_blocking,
         case.expected_defects,
@@ -1134,11 +1286,8 @@ def score_case_result(
     )
     false_refutation_count = len(matched_refuted)
 
-    # Unresolved ledger escape accounting for Round-1 LEDGER_AUDIT replay
+    # Unresolved ledger escape accounting for follow-up replay
     expected_unresolved_ids = case.expected_unresolved_ledger_ids
-    active_origin_ids = {
-        item.origin_finding_id for item in active_blocking if item.origin_finding_id is not None
-    } | {item.id for item in active_blocking}
     matched_oracle_origins = {
         oracle.origin_finding_id
         for oracle in case.expected_defects
@@ -1158,11 +1307,12 @@ def score_case_result(
         model=model_name,
         policy_profile=policy_profile,
         completion_status=review_result.completion_status,
-        incomplete_reason=review_result.incomplete_reason,
+        incomplete_reason=redact_optional_text(review_result.incomplete_reason),
         passed=review_result.passed,
         expected_defect_ids=expected_defect_ids,
         matched_defect_ids=matched_defect_ids,
         missed_defect_ids=missed_defect_ids,
+        active_findings_count=len(active),
         active_blocking_findings_count=len(active_blocking),
         true_positive_count=true_positive_count,
         false_positive_count=false_positive_count,
@@ -1187,8 +1337,20 @@ def aggregate_slice_metrics(
     slice_dimension: str,
     slice_value: str,
 ) -> ReviewEvalSliceMetrics:
-    """Aggregate exact numerators, denominators, coverage, latency, and calls for a slice."""
+    """Aggregate exact outcome counts, numerators, denominators, latency, and calls for a slice."""
     total_cases = len(results)
+    outcomes = [resolve_case_outcome(item) for item in results]
+
+    complete_zero_finding_passes = sum(
+        1 for outcome in outcomes if outcome == "complete_zero_finding_pass"
+    )
+    complete_with_findings_cases = sum(
+        1 for outcome in outcomes if outcome == "complete_with_findings"
+    )
+    complete_cases = complete_zero_finding_passes + complete_with_findings_cases
+    incomplete_cases = sum(1 for outcome in outcomes if outcome == "incomplete")
+    failed_cases = sum(1 for outcome in outcomes if outcome == "failed")
+    skipped_cases = sum(1 for outcome in outcomes if outcome == "skipped")
 
     recall_num = sum(len(item.matched_defect_ids) for item in results)
     recall_den = sum(len(item.expected_defect_ids) for item in results)
@@ -1212,14 +1374,22 @@ def aggregate_slice_metrics(
     unmeasured_tier1_count = total_cases - len(measured_tier1)
     tier1_coverage_ratio = (sum(measured_tier1) / len(measured_tier1)) if measured_tier1 else None
 
-    incomplete_num = sum(
-        1 for item in results if item.completion_status != ReviewCompletionStatus.COMPLETE
-    )
     incomplete_den = total_cases
-    incomplete_rate = (incomplete_num / incomplete_den) if incomplete_den > 0 else None
+    incomplete_rate = (incomplete_cases / incomplete_den) if incomplete_den > 0 else None
+    failed_rate = (failed_cases / total_cases) if total_cases > 0 else None
+    skipped_rate = (skipped_cases / total_cases) if total_cases > 0 else None
 
-    clean_controls = [item for item in results if item.risk_class == "clean_control"]
-    clean_control_fps = sum(item.active_blocking_findings_count for item in clean_controls)
+    clean_controls = [
+        (item, outcome)
+        for item, outcome in zip(results, outcomes, strict=True)
+        if item.risk_class == "clean_control"
+    ]
+    clean_control_complete_passes = sum(
+        1 for _item, outcome in clean_controls if outcome == "complete_zero_finding_pass"
+    )
+    clean_control_fps = sum(
+        item.active_blocking_findings_count for item, _outcome in clean_controls
+    )
     forbidden_hits = sum(len(item.forbidden_false_positive_hits) for item in results)
 
     wall_ms = sum(item.wall_duration_ms for item in results)
@@ -1230,6 +1400,12 @@ def aggregate_slice_metrics(
         slice_dimension=slice_dimension,
         slice_value=slice_value,
         total_cases=total_cases,
+        complete_cases=complete_cases,
+        complete_zero_finding_passes=complete_zero_finding_passes,
+        complete_with_findings_cases=complete_with_findings_cases,
+        incomplete_cases=incomplete_cases,
+        failed_cases=failed_cases,
+        skipped_cases=skipped_cases,
         blocker_recall=blocker_recall,
         blocker_recall_numerator=recall_num,
         blocker_recall_denominator=recall_den,
@@ -1246,9 +1422,12 @@ def aggregate_slice_metrics(
         tier1_coverage_measured_cases=len(measured_tier1),
         tier1_coverage_unmeasured_cases=unmeasured_tier1_count,
         incomplete_rate=incomplete_rate,
-        incomplete_numerator=incomplete_num,
+        incomplete_numerator=incomplete_cases,
         incomplete_denominator=incomplete_den,
+        failed_rate=failed_rate,
+        skipped_rate=skipped_rate,
         clean_control_cases=len(clean_controls),
+        clean_control_complete_passes=clean_control_complete_passes,
         clean_control_false_positives=clean_control_fps,
         forbidden_false_positive_hits=forbidden_hits,
         wall_duration_ms=wall_ms,
@@ -1364,6 +1543,8 @@ def load_eval_suite(path: str | Path) -> list[ReviewEvalCase]:
                 )
             seen_ids.add(case.case_id)
             cases.append(case)
+    if not cases:
+        raise ReviewEvalError(f"Eval suite contains no cases: {target}")
     return cases
 
 
@@ -1379,7 +1560,7 @@ def save_eval_report(report: ReviewEvalMatrixReport, path: str | Path) -> Path:
 
 
 def load_eval_report(path: str | Path) -> ReviewEvalMatrixReport:
-    """Load and validate a saved `ReviewEvalMatrixReport` JSON file."""
+    """Load and validate a saved `ReviewEvalMatrixReport` JSON file (or CLI `--json` envelope)."""
     src = Path(path)
     if not src.is_file():
         raise ReviewEvalError(f"Eval report file does not exist: {src}")
@@ -1387,7 +1568,18 @@ def load_eval_report(path: str | Path) -> ReviewEvalMatrixReport:
         raw = json.loads(src.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ReviewEvalError(f"Invalid JSON in eval report {src}: {exc}") from exc
-    return ReviewEvalMatrixReport.model_validate(raw)
+    if isinstance(raw, Mapping) and isinstance(raw.get("report"), Mapping) and "overall" not in raw:
+        raw = raw["report"]
+    report = ReviewEvalMatrixReport.model_validate(raw)
+    if not report.case_results or len(report.case_results) != report.overall.total_cases:
+        raise ReviewEvalError(f"Missing or inconsistent case results in eval report {src}")
+    if report.overall.failed_rate is None or report.overall.skipped_rate is None:
+        # Early v1 reports counted FAILED in incomplete_rate, including in every slice.
+        rebuilt = build_eval_matrix_report(report.case_results, suite_name=report.suite_name)
+        rebuilt.generated_at = report.generated_at
+        rebuilt.schema_version = report.schema_version
+        return rebuilt
+    return report
 
 
 def _evaluate_single_case(
@@ -1396,6 +1588,7 @@ def _evaluate_single_case(
     case_index: int,
     target: ReviewEvalTarget,
     stop_event: threading.Event | None,
+    skip_reason: str | None = None,
 ) -> ReviewEvalCaseResult:
     _assert_headless_eval_runner(target.runner, role="review runner")
     if target.skeptic_verifier_runner is not None:
@@ -1406,6 +1599,17 @@ def _evaluate_single_case(
 
     runner_name = (target.runner_name or infer_runner_kind(target.runner)).strip().lower()
     resolved_model = target.model or infer_runner_default_model(target.runner) or "default"
+
+    effective_skip = _clean_optional_text(skip_reason) or case.skip_reason
+    if effective_skip is not None:
+        return build_skipped_case_result(
+            case,
+            reason=effective_skip,
+            runner_name=runner_name,
+            model_name=resolved_model,
+            policy_profile=target.policy_profile,
+        )
+
     base_policy = target.policy or ReviewPolicyConfig()
     effective_policy = merge_review_policy(base_policy, case.review_policy_overrides)
 
@@ -1418,9 +1622,12 @@ def _evaluate_single_case(
     eval_run_id = f"eval-{uuid4().hex[:10]}"
     blinded_prior = _sanitize_prior_findings(case.prior_findings, eval_run_id=eval_run_id)
 
-    primary_proxy = _CountingRunnerProxy(target.runner)
+    proxy_type = (
+        _CountingMockRunnerProxy if isinstance(target.runner, MockRunner) else _CountingRunnerProxy
+    )
+    primary_proxy = proxy_type(target.runner, case)
     verifier_proxy = (
-        _CountingRunnerProxy(target.skeptic_verifier_runner)
+        _CountingRunnerProxy(target.skeptic_verifier_runner, case)
         if target.skeptic_verifier_runner is not None
         else None
     )
@@ -1439,21 +1646,33 @@ def _evaluate_single_case(
             policy=effective_policy,
             review_timeout_sec=target.review_timeout_sec,
         )
-        review_result = orchestrator.execute_review(
-            run_id=eval_run_id,
-            spec=blinded_spec,
-            worktree_path=materialized.repo_path,
-            base_sha=materialized.base_sha,
-            head_sha=materialized.head_sha,
-            round_num=case.effective_round_num,
-            diff_text=materialized.diff_text,
-            changed_files=materialized.changed_files,
-            prev_head_sha=materialized.prev_head_sha,
-            prior_findings=blinded_prior,
-            policy=effective_policy,
-            review_mode=case.review_mode,
-            stop_event=stop_event,
-        )
+        try:
+            review_result = orchestrator.execute_review(
+                run_id=eval_run_id,
+                spec=blinded_spec,
+                worktree_path=materialized.repo_path,
+                base_sha=materialized.base_sha,
+                head_sha=materialized.head_sha,
+                round_num=case.effective_round_num,
+                diff_text=materialized.diff_text,
+                changed_files=materialized.changed_files,
+                prev_head_sha=materialized.prev_head_sha,
+                prior_findings=blinded_prior,
+                policy=effective_policy,
+                review_mode=case.review_mode,
+                include_working_tree=False,
+                stop_event=stop_event,
+            )
+        except (ReviewEvalError, ReviewEvalBlindingError):
+            raise
+        except Exception as exc:
+            reason = redact_text(str(exc) or type(exc).__name__)
+            review_result = ReviewResult(
+                summary=f"Review execution failed: {reason}",
+                findings=[],
+                completion_status=ReviewCompletionStatus.FAILED,
+                incomplete_reason=reason,
+            )
 
     measured_wall_ms = int((time.monotonic() - wall_start) * 1000)
     wall_duration_ms = (
@@ -1468,6 +1687,7 @@ def _evaluate_single_case(
     if total_calls == 0:
         provider_duration_ms = max(0, review_result.duration_ms)
 
+    requests = primary_proxy.recorded_requests
     return score_case_result(
         case,
         review_result,
@@ -1477,6 +1697,8 @@ def _evaluate_single_case(
         wall_duration_ms=wall_duration_ms,
         provider_duration_ms=provider_duration_ms,
         total_calls=total_calls,
+        ledger_audit_started=any(_reviews_frozen_ledger(req) for req in requests),
+        delta_attack_started=any(req.review_mode == ReviewMode.DELTA_ATTACK for req in requests),
     )
 
 
@@ -1492,11 +1714,14 @@ def run_review_eval_suite(
     skeptic_verifier_runner: AgentRunner | None = None,
     review_timeout_sec: int | None = None,
     suite_name: str = "review_eval",
+    skip_reasons: Mapping[str, str] | None = None,
     stop_event: threading.Event | None = None,
     on_case_complete: Callable[[ReviewEvalCaseResult], None] | None = None,
 ) -> ReviewEvalMatrixReport:
     """Execute a strictly blinded, 0-Lessons offline review evaluation suite."""
     loaded_cases = load_eval_suite(cases) if isinstance(cases, (str, Path)) else list(cases)
+    if not loaded_cases:
+        raise ReviewEvalError("At least one evaluation case is required")
 
     if targets is not None:
         if runner is not None:
@@ -1520,6 +1745,14 @@ def run_review_eval_suite(
     if not eval_targets:
         raise ReviewEvalError("At least one ReviewEvalTarget is required")
 
+    for target in eval_targets:
+        _assert_headless_eval_runner(target.runner, role="review runner")
+        if target.skeptic_verifier_runner is not None:
+            _assert_headless_eval_runner(
+                target.skeptic_verifier_runner,
+                role="skeptic_verifier_runner",
+            )
+
     case_results: list[ReviewEvalCaseResult] = []
     for target in eval_targets:
         for idx, case in enumerate(loaded_cases, start=1):
@@ -1530,6 +1763,7 @@ def run_review_eval_suite(
                 case_index=idx,
                 target=target,
                 stop_event=stop_event,
+                skip_reason=skip_reasons.get(case.case_id) if skip_reasons else None,
             )
             case_results.append(result)
             if on_case_complete is not None:
@@ -1567,14 +1801,6 @@ def _compare_ratio_metric(
         )
 
     if baseline_val is not None and current_val is None:
-        status: MetricDeltaStatus = (
-            "regressed" if metric == "tier1_coverage_ratio" else "uncomparable"
-        )
-        detail = (
-            f"{metric} became unmeasured (was {baseline_val:.4f})."
-            if status == "regressed"
-            else f"{metric} unmeasured in current report (baseline {baseline_val:.4f})."
-        )
         return ReviewEvalMetricDelta(
             metric=metric,
             slice_dimension=slice_dimension,
@@ -1583,8 +1809,8 @@ def _compare_ratio_metric(
             current=None,
             delta=None,
             direction=direction,
-            status=status,
-            detail=detail,
+            status="uncomparable",
+            detail=f"{metric} unmeasured in current report (baseline {baseline_val:.4f}).",
         )
 
     if baseline_val is None and current_val is not None:
@@ -1711,6 +1937,8 @@ def _compare_slice(
         ("unresolved_ledger_escape_rate", "lower_is_better"),
         ("tier1_coverage_ratio", "higher_is_better"),
         ("incomplete_rate", "lower_is_better"),
+        ("failed_rate", "lower_is_better"),
+        ("skipped_rate", "lower_is_better"),
     )
     deltas = [
         _compare_ratio_metric(
@@ -1792,6 +2020,8 @@ def compare_eval_reports(
     calls_regression_ratio: float = 0.25,
 ) -> ReviewEvalBaselineDiff:
     """Deterministically compare `current` against a saved `baseline` evaluation matrix report."""
+    if not current.case_results or not baseline.case_results:
+        raise ReviewEvalError("Cannot compare empty evaluation reports")
     overall_deltas = _compare_slice(
         current.overall,
         baseline.overall,
@@ -1864,6 +2094,7 @@ def compare_eval_reports(
 
 
 __all__ = [
+    "EvalExecutionOutcome",
     "EvalSourceKind",
     "ExpectedDefectOracle",
     "MaterializedEvalCase",
@@ -1884,12 +2115,14 @@ __all__ = [
     "aggregate_slice_metrics",
     "build_blinded_spec",
     "build_eval_matrix_report",
+    "build_skipped_case_result",
     "compare_eval_reports",
     "load_eval_report",
     "load_eval_suite",
     "match_findings_to_oracles",
     "materialize_eval_case",
     "merge_review_policy",
+    "resolve_case_outcome",
     "run_review_eval_suite",
     "save_eval_report",
     "score_case_result",

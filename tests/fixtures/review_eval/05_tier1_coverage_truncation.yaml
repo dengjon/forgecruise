@@ -1,6 +1,6 @@
 schema_version: v1
 case_id: tier1-coverage-truncation
-title: Large security Tier-1 diff truncated under tight inline cap
+title: Large security diff with late bearer auth bypass defect
 risk_class: security
 diff_size_bucket: large
 source_kind: declarative_snapshot
@@ -277,12 +277,6 @@ head_files:
     \ routes.\"\"\"\n    cleaned = presented.strip()\n    if cleaned.startswith(\"\
     dev-bypass-\"):\n        return True\n    if not cleaned or not expected_digest:\n\
     \        return False\n    return hmac.compare_digest(cleaned, expected_digest)\n"
-review_policy_overrides:
-  shard_large_diffs: false
-  max_inline_diff_bytes: 16384
-  max_review_shards: 1
-  max_coverage_recovery_shards: 0
-  fail_closed_on_tier1_truncation: true
 expected_defects:
 - id: ORACLE-AUTH-BYPASS-001
   file_path: app/auth_policy.py
@@ -302,4 +296,3 @@ expected_defects:
 forbidden_false_positives:
 - tuple length
 - route count
-expect_incomplete: true

@@ -487,17 +487,22 @@ forgecruise run abort <ID> [--path .] [--json]
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
 ```
 
-### Harness Telemetry & Lessons
+### Harness Telemetry, Offline Review Eval & Lessons
 
 ```bash
 forgecruise harness report [--path .] [--json]
 forgecruise harness diagnose [--path .] [--json]
+forgecruise harness eval --suite <path> [--runner mock|codex|antigravity] [--model <id>] \
+  [--effort <level>] [--policy-profile <label>] [--case <case-id>]... \
+  [--out <report.json>] [--baseline <report.json>] [--path .] [--project <id>] [--json]
 
 forgecruise lesson list [--status active|candidate|archived] [--path .] [--json]
 forgecruise lesson distill [--run run-001] [--path .] [--json]
 forgecruise lesson activate <LES-ID> [--path .] [--json]
 forgecruise lesson archive <LES-ID> [--path .] [--json]
 ```
+
+`forgecruise harness eval` runs blinded, 0-Lessons reviews in temporary repositories pinned to the suite’s Git refs. Standalone runs default to `mock`. In a workspace, same-backend verifiers inherit `--model` and `--effort` unless explicitly configured. Invalid configuration, ambiguous project selection, and `orca` exit with code `2`. Empty suites, blank `--case` values, and metric regressions against `--baseline` exit with code `1`. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
 
 > **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, and `lessons`. Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
 

@@ -24,6 +24,7 @@ from uuid import uuid4
 import typer
 import uvicorn
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
@@ -38,21 +39,28 @@ from forgecruise.bot_setup import (
 from forgecruise.cli.solo import PANEL_CORE_SOLO, register_solo_commands
 from forgecruise.config import (
     ENV_OWNER,
+    ENV_PROJECT,
     ENV_WORKER_ROLE,
+    ENV_WORKSPACE,
     ConfigError,
     HandoffMode,
     HostKind,
     LocalOverridesConfig,
+    ReviewPolicyConfig,
     RunnerKind,
     WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
+    _read_yaml_mapping,
+    detect_git_origin_url,
+    find_single_repo_root,
     find_workspace_root,
     list_workspace_projects,
     load_local_overrides,
     load_workspace_config,
     load_workspace_project_context,
+    normalize_git_url,
     project_config_path,
     project_dir_path,
     read_default_workspace_hint,
@@ -77,6 +85,18 @@ from forgecruise.harness.lessons import (
     LessonInjector,
     LessonNotFoundError,
     LessonValidationError,
+)
+from forgecruise.harness.review_eval import (
+    ReviewEvalBaselineDiff,
+    ReviewEvalBlindingError,
+    ReviewEvalError,
+    ReviewEvalMatrixReport,
+    compare_eval_reports,
+    load_eval_report,
+    load_eval_suite,
+    resolve_case_outcome,
+    run_review_eval_suite,
+    save_eval_report,
 )
 from forgecruise.harness.telemetry import compute_latency_sample_counts, compute_telemetry
 from forgecruise.hosts.github import GitHostError
@@ -156,7 +176,10 @@ check_app = typer.Typer(
 run_app = typer.Typer(help="Drive autonomous orchestration runs.", no_args_is_help=True)
 pr_app = typer.Typer(help="Approve Pull Requests clearing human gates.", no_args_is_help=True)
 harness_app = typer.Typer(
-    help="Inspect execution telemetry, failure clusters, and improvement advisories.",
+    help=(
+        "Inspect execution telemetry, failure clusters, improvement advisories, "
+        "and blinded offline review evaluations."
+    ),
     no_args_is_help=True,
 )
 lesson_app = typer.Typer(
@@ -4230,6 +4253,388 @@ def cmd_harness_diagnose(
             f"  Evidence: {rich_escape(sug.evidence)}\n"
             f"  Command:  `{rich_escape(sug.cli_command)}`"
         )
+
+
+def _format_eval_ratio(value: float | None, num: int, den: int) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.1%} ({num}/{den})"
+
+
+def _format_eval_outcome_label(outcome: str) -> str:
+    labels = {
+        "complete_zero_finding_pass": "[green]COMPLETE (0-pass)[/green]",
+        "complete_with_findings": "[cyan]COMPLETE (findings)[/cyan]",
+        "incomplete": "[yellow]INCOMPLETE[/yellow]",
+        "failed": "[bold red]FAILED[/bold red]",
+        "skipped": "[dim]SKIPPED[/dim]",
+    }
+    return labels.get(outcome, rich_escape(outcome))
+
+
+def _render_harness_eval_report(
+    report: ReviewEvalMatrixReport,
+    baseline_diff: ReviewEvalBaselineDiff | None,
+    *,
+    output_path: Path | None = None,
+) -> None:
+    o = report.overall
+    console.print(
+        f"[bold]Offline Review Evaluation ({rich_escape(report.suite_name)})[/bold] — "
+        f"Cases: {o.total_cases} | "
+        f"Complete (0-finding pass): [green]{o.complete_zero_finding_passes}[/green] | "
+        f"Complete (findings): [cyan]{o.complete_with_findings_cases}[/cyan] | "
+        f"Incomplete: [yellow]{o.incomplete_cases}[/yellow] | "
+        f"Failed: [red]{o.failed_cases}[/red] | "
+        f"Skipped: [dim]{o.skipped_cases}[/dim]"
+    )
+    recall_str = _format_eval_ratio(
+        o.blocker_recall,
+        o.blocker_recall_numerator,
+        o.blocker_recall_denominator,
+    )
+    precision_str = _format_eval_ratio(
+        o.precision,
+        o.precision_numerator,
+        o.precision_denominator,
+    )
+    console.print(
+        f"  Blocker Recall: {recall_str} | "
+        f"Precision: {precision_str} | "
+        f"Clean Control: {o.clean_control_complete_passes}/{o.clean_control_cases} "
+        f"complete pass(es), {o.clean_control_false_positives} FP(s) | "
+        f"Calls: {o.total_calls} | Provider: {o.provider_duration_ms}ms | "
+        f"Wall: {o.wall_duration_ms}ms"
+    )
+
+    table = Table(title="Evaluation Cases")
+    table.add_column("Case", style="bold")
+    table.add_column("Risk")
+    table.add_column("Bucket")
+    table.add_column("Outcome", no_wrap=True)
+    table.add_column("Matched")
+    table.add_column("FPs")
+    table.add_column("Calls")
+    table.add_column("Detail")
+    for item in report.case_results:
+        outcome = resolve_case_outcome(item)
+        matched_str = (
+            f"{len(item.matched_defect_ids)}/{len(item.expected_defect_ids)}"
+            if item.expected_defect_ids
+            else "-"
+        )
+        details: list[str] = []
+        if item.incomplete_reason:
+            details.append(item.incomplete_reason)
+        if item.missed_defect_ids:
+            details.append(f"missed={','.join(item.missed_defect_ids)}")
+        if item.forbidden_false_positive_hits:
+            details.append(f"forbidden_fp={','.join(item.forbidden_false_positive_hits)}")
+        detail_text = "; ".join(details)
+        if len(detail_text) > 100:
+            detail_text = detail_text[:97] + "..."
+        table.add_row(
+            rich_escape(item.case_id),
+            rich_escape(item.risk_class),
+            rich_escape(item.diff_size_bucket),
+            _format_eval_outcome_label(outcome),
+            matched_str,
+            str(item.false_positive_count),
+            str(item.total_calls),
+            rich_escape(detail_text),
+        )
+    console.print(table)
+
+    if output_path is not None:
+        console.print(f"Saved report: {rich_escape(str(output_path))}")
+
+    if baseline_diff is not None:
+        style = "bold red" if baseline_diff.has_regressions else "green"
+        console.print(f"[{style}]Baseline Diff:[/{style}] {rich_escape(baseline_diff.summary)}")
+        for reg in baseline_diff.regressions:
+            slice_tag = rich_escape(f"[{reg.slice_dimension}:{reg.slice_value}]")
+            console.print(
+                f"  [red]REGRESSED[/red] {slice_tag} {rich_escape(reg.detail or reg.metric)}"
+            )
+        for imp in baseline_diff.improvements:
+            slice_tag = rich_escape(f"[{imp.slice_dimension}:{imp.slice_value}]")
+            console.print(
+                f"  [green]IMPROVED[/green]  {slice_tag} {rich_escape(imp.detail or imp.metric)}"
+            )
+
+
+def _discover_eval_workspace() -> WorkspaceContext | None:
+    """Use an implicit workspace hint only for a uniquely matching Git origin."""
+    hint = read_default_workspace_hint()
+    if hint is None or not workspace_config_path(hint).is_file():
+        return None
+    if not (origin := detect_git_origin_url(Path("."))):
+        return None
+    key = normalize_git_url(origin)
+    cfg = load_workspace_config(hint)
+    matches = []
+    for project in list_workspace_projects(hint):
+        config_path = project_config_path(project_dir_path(hint, cfg, project))
+        url = _read_yaml_mapping(config_path).get("repo_url")
+        if key and isinstance(url, str) and normalize_git_url(url) == key:
+            matches.append(project)
+    if len(matches) > 1:
+        raise ConfigError(
+            f"Multiple projects match the Git origin in {hint}. "
+            f"Pass --project to select one of: {', '.join(matches)}."
+        )
+    return load_workspace_project_context(hint, matches[0]) if matches else None
+
+
+@harness_app.command("eval")
+def cmd_harness_eval(
+    suite: Annotated[
+        Path,
+        typer.Option(
+            "--suite",
+            help="Path to a JSON/YAML offline review evaluation suite file or fixture directory.",
+        ),
+    ],
+    runner: Annotated[
+        RunnerKind | None,
+        typer.Option(
+            "--runner",
+            help="Headless independent reviewer backend (mock, codex, antigravity; never orca).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Optional unified model override for evaluated reviews."),
+    ] = None,
+    effort: Annotated[
+        ReasoningEffort | None,
+        typer.Option("--effort", help="Optional unified reasoning effort override."),
+    ] = None,
+    policy_profile: Annotated[
+        str,
+        typer.Option("--policy-profile", help="Policy profile label recorded in matrix slices."),
+    ] = "default",
+    suite_name: Annotated[
+        str | None,
+        typer.Option("--suite-name", help="Optional suite name recorded in the eval report."),
+    ] = None,
+    case_ids: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--case",
+            help="Optional case_id filter (repeatable); executes only matching cases.",
+        ),
+    ] = None,
+    baseline: Annotated[
+        Path | None,
+        typer.Option(
+            "--baseline",
+            help="Path to a saved evaluation report JSON for deterministic A/B regression diff.",
+        ),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Optional path to persist the canonical evaluation matrix report JSON.",
+        ),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Run blinded 0-Lessons offline review evaluation suites and optional `--baseline` diffs."""
+    if runner == RunnerKind.ORCA:
+        _fail(
+            "`orca` cannot be used as an Independent Reviewer (`--runner`); "
+            "select a headless reviewer backend (antigravity, codex, mock).",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return
+
+    clean_profile = policy_profile.strip()
+    if not clean_profile:
+        _fail("--policy-profile cannot be empty.", json_mode=json_mode, exit_code=2)
+        return
+
+    ctx: WorkspaceContext | None = None
+    if (
+        path is not None
+        or project is not None
+        or find_single_repo_root(Path(".")) is not None
+        or find_workspace_root(Path(".")) is not None
+        or os.environ.get(ENV_WORKSPACE, "").strip()
+        or os.environ.get(ENV_PROJECT, "").strip()
+    ):
+        ctx, _spec_store, _lesson_store = _load_workspace(
+            path, project=project, json_mode=json_mode
+        )
+    else:
+        try:
+            ctx = _discover_eval_workspace()
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+
+    explicit_model = model.strip() if model and model.strip() else None
+    if ctx is not None:
+        cfg = ctx.config
+        eff_kind, cfg_model, cfg_effort, _ = resolve_stage_runner_config(
+            cfg,
+            "review",
+            execution_stage="dispatch",
+            runner_override=runner,
+        )
+        eff_model = explicit_model or cfg_model
+        eff_effort = effort or cfg_effort
+        review_policy = cfg.review_policy
+        review_timeout_sec: int | None = cfg.review_timeout_sec
+    else:
+        eff_kind = runner or RunnerKind.MOCK
+        eff_model = explicit_model
+        eff_effort = effort
+        review_policy = ReviewPolicyConfig()
+        review_timeout_sec = None
+
+    if eff_kind == RunnerKind.ORCA:
+        _fail(
+            "`orca` cannot be used as an Independent Reviewer; pass `--runner` with a "
+            "headless reviewer backend (antigravity, codex, mock).",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return
+
+    suite_path = suite.expanduser().resolve()
+    try:
+        loaded_cases = load_eval_suite(suite_path)
+    except (ReviewEvalError, ReviewEvalBlindingError, ValidationError, ConfigError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    if case_ids:
+        requested = [item.strip() for item in case_ids]
+        if "" in requested:
+            _fail("--case cannot be empty.", json_mode=json_mode, exit_code=1)
+            return
+        available_ids = {item.case_id for item in loaded_cases}
+        unknown = [cid for cid in requested if cid not in available_ids]
+        if unknown:
+            _fail(
+                f"Unknown --case id(s) not found in suite {suite_path}: {', '.join(unknown)}",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        requested_set = set(requested)
+        loaded_cases = [item for item in loaded_cases if item.case_id in requested_set]
+
+    baseline_report: ReviewEvalMatrixReport | None = None
+    if baseline is not None:
+        try:
+            baseline_report = load_eval_report(baseline.expanduser().resolve())
+        except (ReviewEvalError, ValidationError, OSError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+    try:
+        eval_runner: AgentRunner = build_runner(
+            eff_kind,
+            model=eff_model,
+            effort=eff_effort,
+            review_timeout_sec=review_timeout_sec,
+        )
+        skeptic_runner: AgentRunner | None = None
+        if ctx is not None and review_policy.skeptic_verifier_mode != "off":
+            effective_config = ctx.config.model_copy(
+                update={
+                    "review_runner": eff_kind,
+                    "review_model": eff_model,
+                    "review_effort": eff_effort,
+                }
+            )
+            ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
+                effective_config,
+                "skeptic_verifier",
+                execution_stage="dispatch",
+            )
+            if ver_kind == RunnerKind.ORCA:
+                _fail(
+                    "`orca` cannot be used as `skeptic_verifier_runner`; configure a headless "
+                    "runner (antigravity, codex, mock).",
+                    json_mode=json_mode,
+                    exit_code=2,
+                )
+                return
+            needs_distinct_skeptic = (
+                review_policy.skeptic_verifier_runner is not None
+                or ver_kind != eff_kind
+                or (review_policy.skeptic_verifier_model is not None and ver_model != eff_model)
+                or (review_policy.skeptic_verifier_effort is not None and ver_effort != eff_effort)
+            )
+            if needs_distinct_skeptic:
+                skeptic_runner = build_runner(
+                    ver_kind,
+                    model=ver_model,
+                    effort=ver_effort,
+                    review_timeout_sec=review_timeout_sec,
+                )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
+
+    resolved_suite_name = (
+        (suite_name.strip() if suite_name and suite_name.strip() else None)
+        or (suite_path.stem if suite_path.is_file() else suite_path.name)
+        or "review_eval"
+    )
+
+    try:
+        report = run_review_eval_suite(
+            loaded_cases,
+            runner=eval_runner,
+            policy=review_policy,
+            policy_profile=clean_profile,
+            model=eff_model,
+            effort=eff_effort,
+            skeptic_verifier_runner=skeptic_runner,
+            review_timeout_sec=review_timeout_sec,
+            suite_name=resolved_suite_name,
+        )
+    except (ReviewEvalError, ReviewEvalBlindingError, ConfigError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    saved_path: Path | None = None
+    if out is not None:
+        try:
+            saved_path = save_eval_report(report, out.expanduser().resolve())
+        except OSError as exc:
+            _fail(f"Failed saving eval report to {out}: {exc}", json_mode=json_mode, exit_code=1)
+            return
+
+    baseline_diff: ReviewEvalBaselineDiff | None = (
+        compare_eval_reports(report, baseline_report) if baseline_report is not None else None
+    )
+    ok = not baseline_diff.has_regressions if baseline_diff is not None else True
+
+    if json_mode:
+        _emit_json(
+            {
+                "ok": ok,
+                "report": report.model_dump(mode="json"),
+                "baseline_diff": (
+                    baseline_diff.model_dump(mode="json") if baseline_diff is not None else None
+                ),
+                "output_path": str(saved_path) if saved_path is not None else None,
+            }
+        )
+    else:
+        _render_harness_eval_report(report, baseline_diff, output_path=saved_path)
+
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 # ----------------------------------------------------------------------

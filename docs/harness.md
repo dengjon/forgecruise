@@ -66,3 +66,22 @@ ForgeCruise prevents this by construction:
 
 - `AgentRunner.run_coding(request: CodingRequest, lessons: list[Lesson]) -> CodingResult` accepts scoped `active` lessons.
 - `AgentRunner.run_review(request: ReviewRequest) -> ReviewResult` **does not accept a `lessons` parameter**, `ReviewRequest` contains no lesson fields, and every `review` timeline step records `lessons_injected: []`.
+
+## Blinded Offline Review Evaluation (`forgecruise/harness/review_eval.py`)
+
+Benchmark independent review changes empirically against fixed defect and clean-control suites using `forgecruise harness eval` (without touching top-level `forgecruise review <ID> --worktree <dir>` or mutating any policy/prompt configuration):
+
+```bash
+# Execute a blinded offline suite (works standalone without .forgecruise/config.yaml) and save a baseline
+forgecruise harness eval --suite tests/fixtures/review_eval --runner mock --out baseline.json --json
+
+# Compare a candidate runner/model/policy against a saved baseline (exits 1 on regression)
+forgecruise harness eval --suite tests/fixtures/review_eval --runner codex --model gpt-5-codex \
+  --baseline baseline.json --json
+```
+
+Key evaluation guarantees:
+
+- **0-Lessons & 0-Oracle Blinding**: Each fixture is materialized into a clean, hook-disabled temporary Git repository pinned at `base_sha..head_sha` (`include_working_tree=False`) with zero lessons, zero oracle identifiers/invariants, and zero future fix commits visible to the reviewer. Headless reviewers only (`orca` is rejected with exit code `2`).
+- **Explicit Outcome Separation**: A `COMPLETE` review counts as `complete_zero_finding_pass` only when it has no active findings of any severity. Even a minor or nit counts as `complete_with_findings`. Reports track `INCOMPLETE`, `FAILED`, and `SKIPPED` separately. Prior blockers preserved after a failed or incomplete audit earn no detection credit.
+- **Deterministic `--baseline` A/B Diffs**: `compare_eval_reports()` compares blocker recall, precision, false-refutation rate, unresolved ledger escape rate, clean-control false positives, `incomplete_rate`, `failed_rate`, `skipped_rate`, and call/latency budgets across overall and sliced dimensions (`risk_class`, `diff_size_bucket`, `runner`, `model`, `policy_profile`). `--baseline` accepts both `--out` report JSON files and captured `--json` CLI envelopes. For older v1 reports that grouped failures with incomplete reviews, the evaluator rebuilds all slices from `case_results`.
