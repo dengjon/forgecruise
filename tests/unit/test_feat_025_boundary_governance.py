@@ -607,6 +607,26 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
         )
         assert BoundaryNonWaivableReason.SYMLINK_ESCAPE not in res_build_dirs.nonwaivable_reasons
 
+        # Escaping symlink smuggled inside ignored `web/node_modules/` MUST fail closed!
+        (wt_ign / "web" / "node_modules" / "escape").symlink_to(outside)
+        res_ign_sym_escape = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_ign_sym_escape.passed is False
+        assert res_ign_sym_escape.waivable is False
+        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in res_ign_sym_escape.nonwaivable_reasons
+        assert (
+            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT
+            in res_ign_sym_escape.nonwaivable_reasons
+        )
+        (wt_ign / "web" / "node_modules" / "escape").unlink()
+
+        # Ordinary ignored file matching unchanged .gitignore (`*.secret`) fails closed!
+        (wt_ign / "app" / "hidden.secret").write_text("sneaky\n", encoding="utf-8")
+        res_secret = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_secret.passed is False
+        assert res_secret.waivable is False
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_secret.nonwaivable_reasons
+        (wt_ign / "app" / "hidden.secret").unlink()
+
         # Untracked symlink escaping worktree still fails closed with SYMLINK_ESCAPE
         (wt_ign / "app" / "escape_link").symlink_to(outside)
         res_sym_escape = sandbox.check_path_boundaries(wt_ign, base_ign, spec)

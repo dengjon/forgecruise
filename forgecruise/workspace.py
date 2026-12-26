@@ -3337,7 +3337,15 @@ class GitWorktreeSandbox:
         return _parse_raw_diff_z(raw_proc.stdout)
 
     _PYTHON_CACHES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
-    _BUILD_DIRS = _PYTHON_CACHES | {"node_modules", "dist", "build", ".venv", ".eggs", "htmlcov"}
+    _BUILD_DIRS = _PYTHON_CACHES | {
+        "node_modules",
+        "dist",
+        "build",
+        ".venv",
+        ".eggs",
+        "htmlcov",
+        "coverage",
+    }
 
     def _ignored_boundary_inputs(self, worktree_path: Path) -> list[str]:
         """Include self-hidden ignore files and inputs without walking caches or parsing rules."""
@@ -3379,7 +3387,17 @@ class GitWorktreeSandbox:
                 and stat.S_ISREG(mode)
             ):
                 continue
-            if (build is None and path != ".coverage") or protected(path):
+            if (
+                stat.S_ISREG(mode)
+                and not protected(path)
+                and (
+                    file.name == ".coverage"
+                    or file.name.startswith(".coverage.")
+                    or file.suffix == ".tsbuildinfo"
+                )
+            ):
+                continue
+            if build is None or protected(path):
                 inputs.add(path)
                 continue
             if stat.S_ISLNK(mode):
