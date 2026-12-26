@@ -8,8 +8,12 @@ from pathlib import Path
 import pytest
 from forgecruise.config import ReviewPolicyConfig, load_config
 from forgecruise.models import (
+    CodingRequest,
     FindingDisposition,
     FindingSeverity,
+    LedgerResolutionVerdict,
+    Lesson,
+    LessonStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -27,6 +31,7 @@ from forgecruise.review import (
     evaluate_convergence_progress,
     normalize_finding_fingerprint,
 )
+from forgecruise.runners._protocol import build_coding_prompt, build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.workspace import GitWorktreeSandbox
 
@@ -727,5 +732,175 @@ def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
         assert res_fail.passed is False
         assert res_fail.incomplete_reason is not None
         assert "Unable to inspect full delta" in res_fail.incomplete_reason
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_two_round_carried_finding_disposition_reason_reaches_autofix_and_ledger_audit_prompts(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-carry-reason", "main")
+    counterexample = "COUNTEREXAMPLE_R1: parse('   ') still raises KeyError at app/fix_target.py:1"
+    lesson = Lesson(
+        id="LES-901",
+        title="Coding-only lesson must never leak to review",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FEAT],
+        path_globs=["app/**"],
+        cue="Editing app/fix_target.py",
+        guidance="Normalize whitespace before lookup.",
+    )
+    try:
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 1\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+        full_diff_r0 = sandbox.get_diff(wt_path, base_sha)
+
+        def _handler(req: ReviewRequest) -> ReviewResult:
+            if req.review_mode == ReviewMode.FULL:
+                return ReviewResult(
+                    summary="Initial blocker found.",
+                    findings=[
+                        ReviewFinding(
+                            id="run-carry-r0-f1",
+                            run_id=req.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            category="correctness",
+                            file_path="app/fix_target.py",
+                            line=1,
+                            title="Missing empty-input guard",
+                            detail="Empty or whitespace input raises KeyError.",
+                            evidence_trace="app/fix_target.py:1 -> parse('') -> KeyError",
+                            spec_clause="## Goal: Deliver convergent review.",
+                        )
+                    ],
+                )
+            if req.review_mode == ReviewMode.LEDGER_AUDIT:
+                return ReviewResult(
+                    summary="Ledger item still open.",
+                    findings=[],
+                    ledger_resolutions=[
+                        LedgerResolutionVerdict(
+                            finding_id=item.id,
+                            status="unresolved",
+                            rationale="Partial fix still breaks on whitespace-only input.",
+                            anchors=[],
+                            still_blocking_detail=counterexample,
+                        )
+                        for item in req.prior_findings
+                    ],
+                )
+            return ReviewResult(summary="Delta attack clean.", findings=[])
+
+        runner = MockRunner({spec.id: MockScenario(review_handler=_handler)})
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
+        )
+
+        # Round 0: initial blocking finding
+        res_r0 = orchestrator.execute_review(
+            run_id="run-carry",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r0,
+            round_num=0,
+            diff_text=full_diff_r0,
+            changed_files=["app/fix_target.py"],
+        )
+        assert res_r0.passed is False
+        ledger_r0 = build_issue_ledger(res_r0.findings)
+
+        # Round 1: incomplete fix -> LEDGER_AUDIT retains finding with distinctive counterexample
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 2\n", encoding="utf-8")
+        sha_r1 = sandbox.commit_all(wt_path, "fix: round 1 partial guard")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        res_r1 = orchestrator.execute_review(
+            run_id="run-carry",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=ledger_r0,
+        )
+        assert res_r1.passed is False
+        ledger_r1 = build_issue_ledger(res_r1.findings)
+        assert len(ledger_r1) == 1
+        assert ledger_r1[0].origin_finding_id == "run-carry-r0-f1"
+        assert counterexample in ledger_r1[0].disposition_reason
+
+        # Auto-Fix Round 2 prompt receives carried id, origin_finding_id, trace, clause, and reason
+        autofix_prompt = build_coding_prompt(
+            CodingRequest(
+                run_id="run-carry",
+                spec=spec,
+                worktree_path=wt_path,
+                base_sha=base_sha,
+                head_sha=sha_r1,
+                round_num=2,
+                is_autofix=True,
+                prior_findings=ledger_r1,
+            ),
+            [lesson],
+        )
+        assert f"finding_id=`{ledger_r1[0].id}`" in autofix_prompt
+        assert "origin_finding_id=`run-carry-r0-f1`" in autofix_prompt
+        assert "app/fix_target.py:1 -> parse('') -> KeyError" in autofix_prompt
+        assert "## Goal: Deliver convergent review." in autofix_prompt
+        assert counterexample in autofix_prompt
+        assert "LES-901" in autofix_prompt
+        assert "smallest coherent local patch" in autofix_prompt
+
+        # Round 2 LEDGER_AUDIT receives bounded disposition_reason without leaking Lessons/coding
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 3\n", encoding="utf-8")
+        sha_r2 = sandbox.commit_all(wt_path, "fix: round 2 whitespace guard")
+        full_diff_r2 = sandbox.get_diff(wt_path, base_sha)
+
+        orchestrator.execute_review(
+            run_id="run-carry",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r2,
+            round_num=2,
+            diff_text=full_diff_r2,
+            changed_files=["app/fix_target.py"],
+            prev_head_sha=sha_r1,
+            prior_findings=ledger_r1,
+        )
+        round2_ledger_reqs = [
+            req
+            for req in runner.review_calls
+            if req.round_num == 2 and req.review_mode == ReviewMode.LEDGER_AUDIT
+        ]
+        assert len(round2_ledger_reqs) == 1
+        audit_prompt_r2 = build_review_prompt(round2_ledger_reqs[0])
+        assert counterexample in audit_prompt_r2
+        assert "Latest disposition reason:" in audit_prompt_r2
+        assert "LES-901" not in audit_prompt_r2
+        assert "Active Engineering Lessons" not in audit_prompt_r2
+        assert "Auto-Fix Closing Instructions" not in audit_prompt_r2
+        assert "smallest coherent local patch" not in audit_prompt_r2
+        assert "forgecruise-pr-notes" not in audit_prompt_r2
+
+        round2_attack_reqs = [
+            req
+            for req in runner.review_calls
+            if req.round_num == 2 and req.review_mode == ReviewMode.DELTA_ATTACK
+        ]
+        assert len(round2_attack_reqs) == 1
+        attack_prompt_r2 = build_review_prompt(round2_attack_reqs[0])
+        assert counterexample not in attack_prompt_r2
+        assert "LES-901" not in attack_prompt_r2
     finally:
         sandbox.cleanup_worktree(wt_path)
