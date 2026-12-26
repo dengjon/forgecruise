@@ -833,11 +833,19 @@ class PathBoundaryCheck(BaseModel):
     added_test_files: list[str] = Field(default_factory=list)
     modified_or_deleted_test_files: list[str] = Field(default_factory=list)
     verification_control_files: list[str] = Field(default_factory=list)
-    dot_typo_roots: list[str] = Field(default_factory=list)
     diff_stats: DiffBudgetStats = Field(default_factory=DiffBudgetStats)
     nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
     waivable: bool = False
     audited_by_review: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_dot_typo_roots(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "dot_typo_roots" in data:
+            cleaned = dict(data)
+            cleaned.pop("dot_typo_roots", None)
+            return cleaned
+        return data
 
     @model_validator(mode="after")
     def _compute_waivable(self) -> PathBoundaryCheck:

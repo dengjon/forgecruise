@@ -1754,11 +1754,6 @@ def cmd_check_paths(
                 "  [yellow]Advisory outside allowed_paths:[/yellow] "
                 + rich_escape(redact_text(", ".join(boundary.advisory_outside_allowed)))
             )
-        if boundary.dot_typo_roots:
-            signal_console.print(
-                "  [yellow]Suspected dot-typo roots:[/yellow] "
-                + rich_escape(redact_text(", ".join(boundary.dot_typo_roots)))
-            )
 
     if not boundary.passed:
         raise typer.Exit(code=1)
