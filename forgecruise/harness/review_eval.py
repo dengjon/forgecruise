@@ -439,6 +439,7 @@ class ReviewEvalCaseResult(BaseModel):
     expected_defect_ids: list[str] = Field(default_factory=list)
     matched_defect_ids: list[str] = Field(default_factory=list)
     missed_defect_ids: list[str] = Field(default_factory=list)
+    active_findings_count: int = Field(default=0, ge=0)
     active_blocking_findings_count: int = Field(default=0, ge=0)
     true_positive_count: int = Field(default=0, ge=0)
     false_positive_count: int = Field(default=0, ge=0)
@@ -457,31 +458,16 @@ class ReviewEvalCaseResult(BaseModel):
 
     @model_validator(mode="after")
     def _normalize_execution_outcome(self) -> ReviewEvalCaseResult:
-        if self.execution_outcome == "skipped" or self.completion_status is None:
-            if self.passed:
-                raise ValueError("Skipped case result cannot be marked passed=True")
+        # Older v1 reports recorded only the blocking subset.
+        if "active_findings_count" not in self.model_fields_set:
+            self.active_findings_count = self.active_blocking_findings_count
+        self.execution_outcome = resolve_case_outcome(self)
+        if self.execution_outcome == "skipped":
             self.completion_status = None
-            self.execution_outcome = "skipped"
-            return self
-
-        if self.completion_status == ReviewCompletionStatus.FAILED:
-            if self.passed:
-                raise ValueError("Failed case result cannot be marked passed=True")
-            self.execution_outcome = "failed"
-            return self
-
-        if self.completion_status == ReviewCompletionStatus.INCOMPLETE:
-            if self.passed:
-                raise ValueError("Incomplete case result cannot be marked passed=True")
-            self.execution_outcome = "incomplete"
-            return self
-
-        derived: EvalExecutionOutcome = (
-            "complete_zero_finding_pass"
-            if self.active_blocking_findings_count == 0 and self.passed
-            else "complete_with_findings"
-        )
-        self.execution_outcome = derived
+        if self.passed and self.completion_status != ReviewCompletionStatus.COMPLETE:
+            raise ValueError(
+                f"{self.execution_outcome.capitalize()} case result cannot be marked passed=True"
+            )
         return self
 
 
@@ -676,20 +662,33 @@ def build_blinded_spec(
 
 
 def verify_blinded_spec(case: ReviewEvalCase, spec: SpecContract) -> None:
-    """Fail closed if any ground-truth case ID or oracle metadata leaks into `spec`."""
-    haystack = f"{spec.id}\n{spec.title}\n{spec.body_markdown}".lower()
-    if case.case_id.lower() in haystack:
+    """Check the spec and reviewer-visible ledger fields before dispatch."""
+    fields = [spec.id, spec.title, spec.body_markdown, *spec.allowed_paths]
+    for finding in case.prior_findings:
+        fields.extend(
+            (
+                finding.id,
+                finding.category,
+                finding.file_path or "",
+                finding.title,
+                finding.detail,
+                finding.evidence_trace,
+                finding.disposition_reason,
+            )
+        )
+    haystack = "\n".join(fields).casefold()
+    if case.case_id.casefold() in haystack:
         raise ReviewEvalBlindingError(
-            f"Ground-truth case_id {case.case_id!r} leaked into blinded SpecContract"
+            f"Ground-truth case_id {case.case_id!r} leaked into review input"
         )
     for oracle in case.expected_defects:
-        if oracle.id.lower() in haystack:
+        if oracle.id.casefold() in haystack:
             raise ReviewEvalBlindingError(
-                f"Ground-truth oracle id {oracle.id!r} leaked into blinded SpecContract"
+                f"Ground-truth oracle id {oracle.id!r} leaked into review input"
             )
-        if len(oracle.invariant) >= 12 and oracle.invariant.lower() in haystack:
+        if oracle.invariant.casefold() in haystack:
             raise ReviewEvalBlindingError(
-                f"Ground-truth oracle invariant for {oracle.id!r} leaked into blinded SpecContract"
+                f"Ground-truth oracle invariant for {oracle.id!r} leaked into review input"
             )
 
 
@@ -1154,7 +1153,7 @@ def resolve_case_outcome(item: ReviewEvalCaseResult) -> EvalExecutionOutcome:
         return "failed"
     if item.completion_status == ReviewCompletionStatus.INCOMPLETE:
         return "incomplete"
-    if item.active_blocking_findings_count == 0 and item.passed:
+    if item.active_findings_count == 0 and item.passed:
         return "complete_zero_finding_pass"
     return "complete_with_findings"
 
@@ -1206,11 +1205,14 @@ def score_case_result(
     total_calls: int,
 ) -> ReviewEvalCaseResult:
     """Compute exact per-case TP/FP, refutation, ledger-escape, and outcome accounting."""
-    active_blocking = [
-        item
-        for item in review_result.findings
-        if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
+    active = [
+        item for item in review_result.findings if item.disposition == FindingDisposition.ACTIVE
     ]
+    if review_result.completion_status != ReviewCompletionStatus.COMPLETE and case.prior_findings:
+        # A failed audit preserves the prior ledger for safety, without a new detection.
+        prior_ids = {item.origin_finding_id or item.id for item in case.prior_findings}
+        active = [item for item in active if (item.origin_finding_id or item.id) not in prior_ids]
+    active_blocking = [item for item in active if item.severity.blocks_merge]
     matched_active, forbidden_hits = match_findings_to_oracles(
         active_blocking,
         case.expected_defects,
@@ -1263,6 +1265,7 @@ def score_case_result(
         expected_defect_ids=expected_defect_ids,
         matched_defect_ids=matched_defect_ids,
         missed_defect_ids=missed_defect_ids,
+        active_findings_count=len(active),
         active_blocking_findings_count=len(active_blocking),
         true_positive_count=true_positive_count,
         false_positive_count=false_positive_count,
@@ -1493,6 +1496,8 @@ def load_eval_suite(path: str | Path) -> list[ReviewEvalCase]:
                 )
             seen_ids.add(case.case_id)
             cases.append(case)
+    if not cases:
+        raise ReviewEvalError(f"Eval suite contains no cases: {target}")
     return cases
 
 
@@ -1518,7 +1523,16 @@ def load_eval_report(path: str | Path) -> ReviewEvalMatrixReport:
         raise ReviewEvalError(f"Invalid JSON in eval report {src}: {exc}") from exc
     if isinstance(raw, Mapping) and isinstance(raw.get("report"), Mapping) and "overall" not in raw:
         raw = raw["report"]
-    return ReviewEvalMatrixReport.model_validate(raw)
+    report = ReviewEvalMatrixReport.model_validate(raw)
+    if not report.case_results or len(report.case_results) != report.overall.total_cases:
+        raise ReviewEvalError(f"Missing or inconsistent case results in eval report {src}")
+    if report.overall.failed_rate is None or report.overall.skipped_rate is None:
+        # Early v1 reports counted FAILED in incomplete_rate, including in every slice.
+        rebuilt = build_eval_matrix_report(report.case_results, suite_name=report.suite_name)
+        rebuilt.generated_at = report.generated_at
+        rebuilt.schema_version = report.schema_version
+        return rebuilt
+    return report
 
 
 def _evaluate_single_case(
@@ -1653,6 +1667,8 @@ def run_review_eval_suite(
 ) -> ReviewEvalMatrixReport:
     """Execute a strictly blinded, 0-Lessons offline review evaluation suite."""
     loaded_cases = load_eval_suite(cases) if isinstance(cases, (str, Path)) else list(cases)
+    if not loaded_cases:
+        raise ReviewEvalError("At least one evaluation case is required")
 
     if targets is not None:
         if runner is not None:
@@ -1951,6 +1967,8 @@ def compare_eval_reports(
     calls_regression_ratio: float = 0.25,
 ) -> ReviewEvalBaselineDiff:
     """Deterministically compare `current` against a saved `baseline` evaluation matrix report."""
+    if not current.case_results or not baseline.case_results:
+        raise ReviewEvalError("Cannot compare empty evaluation reports")
     overall_deltas = _compare_slice(
         current.overall,
         baseline.overall,

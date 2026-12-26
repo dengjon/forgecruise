@@ -39,7 +39,9 @@ from forgecruise.bot_setup import (
 from forgecruise.cli.solo import PANEL_CORE_SOLO, register_solo_commands
 from forgecruise.config import (
     ENV_OWNER,
+    ENV_PROJECT,
     ENV_WORKER_ROLE,
+    ENV_WORKSPACE,
     ConfigError,
     HandoffMode,
     HostKind,
@@ -50,6 +52,8 @@ from forgecruise.config import (
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
+    detect_git_origin_url,
+    find_single_repo_root,
     find_workspace_root,
     list_workspace_projects,
     load_local_overrides,
@@ -4378,13 +4382,19 @@ def cmd_harness_eval(
         return
 
     ctx: WorkspaceContext | None = None
-    if path is not None or project is not None:
+    # A machine-local workspace hint alone cannot select a project in a standalone directory.
+    if (
+        path is not None
+        or project is not None
+        or find_single_repo_root(Path(".")) is not None
+        or find_workspace_root(Path(".")) is not None
+        or os.environ.get(ENV_WORKSPACE, "").strip()
+        or os.environ.get(ENV_PROJECT, "").strip()
+        or (read_default_workspace_hint() is not None and detect_git_origin_url(Path(".")))
+    ):
         ctx, _spec_store, _lesson_store = _load_workspace(
             path, project=project, json_mode=json_mode
         )
-    else:
-        with suppress(ConfigError):
-            ctx = resolve_workspace(Path("."), project=None, explicit_path=False)
 
     explicit_model = model.strip() if model and model.strip() else None
     if ctx is not None:
@@ -4423,7 +4433,10 @@ def cmd_harness_eval(
         return
 
     if case_ids:
-        requested = [item.strip() for item in case_ids if item.strip()]
+        requested = [item.strip() for item in case_ids]
+        if "" in requested:
+            _fail("--case cannot be empty.", json_mode=json_mode, exit_code=1)
+            return
         available_ids = {item.case_id for item in loaded_cases}
         unknown = [cid for cid in requested if cid not in available_ids]
         if unknown:
@@ -4453,11 +4466,17 @@ def cmd_harness_eval(
         )
         skeptic_runner: AgentRunner | None = None
         if ctx is not None and review_policy.skeptic_verifier_mode != "off":
+            effective_config = ctx.config.model_copy(
+                update={
+                    "review_runner": eff_kind,
+                    "review_model": eff_model,
+                    "review_effort": eff_effort,
+                }
+            )
             ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
-                ctx.config,
+                effective_config,
                 "skeptic_verifier",
                 execution_stage="dispatch",
-                runner_override=runner,
             )
             if ver_kind == RunnerKind.ORCA:
                 _fail(

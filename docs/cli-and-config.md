@@ -500,7 +500,7 @@ forgecruise lesson activate <LES-ID> [--path .] [--json]
 forgecruise lesson archive <LES-ID> [--path .] [--json]
 ```
 
-> `forgecruise harness eval` runs strictly blinded, 0-Lessons offline review benchmarks against pinned-ref temporary repositories (usable standalone even without `.forgecruise/config.yaml`), rejects `orca` with exit `2`, clearly separates `COMPLETE` zero-finding passes from `INCOMPLETE`, `FAILED`, and `SKIPPED` outcomes, and exits `1` when `--baseline <report.json>` detects metric regressions. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
+`forgecruise harness eval` runs blinded, 0-Lessons reviews in temporary repositories pinned to the suite’s Git refs. Standalone runs default to `mock`. In a workspace, same-backend verifiers inherit `--model` and `--effort` unless explicitly configured. Invalid configuration, ambiguous project selection, and `orca` exit with code `2`. Empty suites, blank `--case` values, and metric regressions against `--baseline` exit with code `1`. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
 
 ### Read-Only Web Engineering Console Server
 
