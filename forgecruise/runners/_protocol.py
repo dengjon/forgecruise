@@ -1356,6 +1356,7 @@ def build_review_prompt(
     is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
     is_final_audit = request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
     use_delta_scope = is_delta_verify or is_ledger_audit or is_delta_attack
+    is_incremental_skeptic = is_skeptic and bool(request.prev_head_sha)
     is_dirty_tree = bool(request.include_working_tree and not use_delta_scope)
     prev_sha = request.prev_head_sha or request.base_sha
     diff_from_sha = prev_sha if use_delta_scope else request.base_sha
@@ -1434,25 +1435,46 @@ def build_review_prompt(
                 '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
             ]
         else:
-            inspection_lines = [
-                "## Pinned-Ref Repository Inspection Protocol",
-                "- Inspect diffs, callers, and tests natively inside this read-only worktree "
-                "using hook-disabled Git commands:",
-                f"  - File status: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
-                f"--no-textconv --name-status --no-renames "
-                f"{diff_from_sha} {request.head_sha} --`",
-                f"  - Diff stats: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
-                f"--no-textconv --numstat --no-renames "
-                f"{diff_from_sha} {request.head_sha} --`",
-                f"  - Per-file or full diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
-                f"--no-textconv --no-renames {diff_from_sha} {request.head_sha} -- <path>`",
-            ]
-            if not use_delta_scope and request.prev_head_sha:
-                inspection_lines.append(
-                    f"  - Incremental delta diff: `git -c core.hooksPath=/dev/null diff "
+            if is_incremental_skeptic:
+                inspection_lines = [
+                    "## Pinned-Ref Repository Inspection Protocol (Incremental Causal Primary)",
+                    "- Inspect the incremental causal delta (`prev_head_sha..head_sha`) FIRST "
+                    "inside this read-only worktree using hook-disabled Git commands, then consult "
+                    "cumulative base-to-head diffs, pinned blobs, and untouched callers as needed:",
+                    f"  - Primary incremental causal diff (`prev_head_sha..head_sha`): "
+                    f"`git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv "
+                    f"--no-renames {prev_sha} {request.head_sha} -- <path>`",
+                    f"  - Incremental file status: `git -c core.hooksPath=/dev/null diff "
+                    f"--no-ext-diff --no-textconv --name-status --no-renames "
+                    f"{prev_sha} {request.head_sha} --`",
+                    f"  - Incremental diff stats: `git -c core.hooksPath=/dev/null diff "
+                    f"--no-ext-diff --no-textconv --numstat --no-renames "
+                    f"{prev_sha} {request.head_sha} --`",
+                    f"  - Cumulative base-to-head diff (for untouched caller and deleted-guard "
+                    f"verification): `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                    f"--no-textconv --no-renames {request.base_sha} {request.head_sha} -- <path>`",
+                ]
+            else:
+                inspection_lines = [
+                    "## Pinned-Ref Repository Inspection Protocol",
+                    "- Inspect diffs, callers, and tests natively inside this read-only worktree "
+                    "using hook-disabled Git commands:",
+                    f"  - File status: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                    f"--no-textconv --name-status --no-renames "
+                    f"{diff_from_sha} {request.head_sha} --`",
+                    f"  - Diff stats: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
+                    f"--no-textconv --numstat --no-renames "
+                    f"{diff_from_sha} {request.head_sha} --`",
+                    f"  - Per-file or full diff: `git -c core.hooksPath=/dev/null diff "
                     f"--no-ext-diff --no-textconv --no-renames "
-                    f"{prev_sha} {request.head_sha} -- <path>`"
-                )
+                    f"{diff_from_sha} {request.head_sha} -- <path>`",
+                ]
+                if not use_delta_scope and request.prev_head_sha:
+                    inspection_lines.append(
+                        f"  - Incremental delta diff: `git -c core.hooksPath=/dev/null diff "
+                        f"--no-ext-diff --no-textconv --no-renames "
+                        f"{prev_sha} {request.head_sha} -- <path>`"
+                    )
             inspection_lines.extend(
                 [
                     f"  - Pinned file blob: `git -c core.hooksPath=/dev/null show "
@@ -1489,6 +1511,14 @@ def build_review_prompt(
                 "- Rely on the control-plane-supplied diff below and inspect repository files "
                 "in the read-only worktree using file-view tools."
             )
+        if is_incremental_skeptic:
+            inspection_lines.append(
+                f"- Incremental Causal Priority (`{prev_sha}..{request.head_sha}`): "
+                "Evaluate whether each candidate defect was introduced or worsened by the "
+                "incremental delta FIRST using the supplied incremental delta diff, while "
+                "using the supplied cumulative/caller context and read-only file views to "
+                "verify impact on untouched callers and deleted guards."
+            )
         inspection_lines.append(
             "- If you cannot inspect the complete diff or all relevant files, set "
             '`"incomplete_reason"` in your JSON response to explain what was omitted.'
@@ -1504,9 +1534,37 @@ def build_review_prompt(
             "output, runtime crash, data corruption/loss, unauthorized disclosure, or "
             "approval/boundary bypass) for any finding to remain merge-blocking (`blocker` or "
             "`major`).",
-            "- Challenge speculative, unreachable, already-guarded, or out-of-spec claims: "
-            "set `confirmed: false` with concrete `file:line` or Spec rationale whenever a "
-            "candidate finding is a false positive or mischaracterizes the code.",
+            "- Structured Rationale Requirement: Keep each verdict's `rationale` concise and "
+            "explicitly name: "
+            "(1) the pinned code premise (`file:line` verified in the repo), "
+            "(2) the reachable trigger (or why the claimed path is unreachable/guarded), "
+            + (
+                f"(3) explicit causal comparison against `prev_head_sha` (`{prev_sha}`) "
+                f"vs `head_sha` (`{request.head_sha}`) establishing whether this incremental "
+                "commit introduced, exposed, or worsened the defect — including deleted guards "
+                "or newly broken untouched callers — rather than a pre-existing unchanged defect "
+                "in a touched file (while NEVER auto-dismissing a proven severe security, "
+                "boundary, or data-loss defect solely because a line was unchanged), and "
+                if is_incremental_skeptic
+                else "(3) when `prev_head_sha` is present for an incremental candidate, explicit "
+                "causal comparison against `prev_head_sha` (while never auto-dismissing a proven "
+                "severe security, boundary, or data-loss defect solely because a line was "
+                "unchanged), and "
+            )
+            + "(4) the violated Spec/invariant obligation or concrete user/system harm justifying "
+            "the verdict severity.",
+            "- Decision Calibration (Existing Verdict Schema):",
+            "  - Refute (`confirmed: false`) whenever the factual premise is disproved in the "
+            "pinned repo (false positive, already guarded, unreachable, or mischaracterizes the "
+            "code), citing concrete `file:line` or Spec rationale.",
+            "  - Lower `adjusted_severity` to `minor` (`confirmed: true`, "
+            '`adjusted_severity: "minor"`) when technically reachable but immaterial or '
+            "non-violating (or reduce `blocker` to `major` when real and blocking but "
+            "overstated).",
+            "  - Confirm blocking severity (`confirmed: true`, `adjusted_severity: null` or "
+            "blocking) when real harm or an explicit Spec/boundary violation is proven.",
+            "  - Preserve uncertainty (`confirmed: true`) or set `incomplete_reason` whenever "
+            "required evidence is unavailable.",
             "- Rebuttable Non-Blocking Presumptions — downgrade to `minor` advisory "
             '(`confirmed: true`, `adjusted_severity: "minor"`) unless a concrete, reachable '
             "trigger and real consequence are proven:",
@@ -1524,9 +1582,6 @@ def build_review_prompt(
             "- Missing reviewer context is NEVER grounds for refutation: if you cannot verify a "
             "referenced file or caller from the read-only worktree, preserve the finding "
             "(`confirmed: true`) or report `incomplete_reason` rather than refuting it.",
-            "- Confirm genuine defects (`confirmed: true`) only when the claimed failure path "
-            "is demonstrably real; optionally set `adjusted_severity` to a strictly lower "
-            "severity (`major|minor|nit`) if the real defect is non-blocking or overstated.",
             "- Never escalate severity upward, never fabricate new findings, and emit one "
             "verdict per candidate `finding_id`.",
         ]
@@ -1585,6 +1640,13 @@ def build_review_prompt(
                     "hunk in `prev_head_sha..head_sha` with fresh eyes to catch regressions, "
                     "races, unverified state transitions, destructive side effects, or broken "
                     "invariants introduced by this commit.",
+                    "- Explicit Prev-to-Head Causal Attribution: For every new `blocker` or "
+                    "`major` finding, cite in `evidence_trace` and `detail` why the defect was "
+                    "introduced or worsened between `prev_head_sha` and `head_sha` (including "
+                    "deleted guards/validations or newly broken untouched-caller assumptions). "
+                    "Do NOT report pre-existing unchanged defects that merely coexist in a "
+                    "touched file unless this incremental commit introduced, exposed, or "
+                    "worsened them.",
                     "- Dual-Anchor Cross-File Causal Regressions: Report defects on files in "
                     "the incremental delta, OR on an untouched caller/consumer file ONLY when you "
                     "supply BOTH `changed_anchor` (a pinned `head`/`prev` anchor inside a delta "
@@ -1714,7 +1776,12 @@ def build_review_prompt(
             diff_heading = (
                 f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
                 if use_delta_scope
-                else ("## Candidate File Unified Diff" if is_skeptic else "## Unified Diff")
+                else (
+                    f"## Candidate Incremental & Caller Context Diff "
+                    f"(`{prev_sha}..{request.head_sha}` primary)"
+                    if is_incremental_skeptic
+                    else ("## Candidate File Unified Diff" if is_skeptic else "## Unified Diff")
+                )
             )
             lines.extend(["", diff_heading, "```diff", raw_diff, "```"])
         elif raw_diff and patch_file_path is not None:

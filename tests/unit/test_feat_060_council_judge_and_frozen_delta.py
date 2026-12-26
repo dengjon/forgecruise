@@ -1736,3 +1736,431 @@ def test_apply_ledger_audit_resolutions_head_prev_deletion_and_fail_closed(tmp_p
     )
     assert "`full_council`" in comment
     assert f"`{prev_sha[:12]}..{head_sha[:12]}`" in comment
+
+
+def test_skeptic_verify_prompt_full_vs_incremental_shell_and_toolless(tmp_path: Path) -> None:
+    """Compare full vs incremental SKEPTIC_VERIFY prompts in shell-enabled and tool-less modes."""
+    base_sha = "1" * 40
+    prev_sha = "2" * 40
+    head_sha = "3" * 40
+    spec = SpecContract(
+        id="FIX-016",
+        slug="causal-judge",
+        title="Causal Judge calibration",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        body_markdown="## Goal\nVerify prev-to-head causal attribution.",
+    )
+    candidate = _mk_finding(
+        "f-inc-1",
+        file_path="app/core.py",
+        line=12,
+        title="Possible null deref in touched file",
+        detail="Check whether Round 1 introduced or worsened this path.",
+    )
+    full_req = ReviewRequest(
+        run_id="run-full-judge",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha=base_sha,
+        prev_head_sha=None,
+        head_sha=head_sha,
+        round_num=0,
+        diff_text="CANDIDATE_AND_CALLER_SLICE",
+        delta_diff_text="UNUSED_DELTA_ONLY_MARKER",
+        changed_files=["app/core.py", "app/caller.py"],
+        review_mode=ReviewMode.SKEPTIC_VERIFY,
+        prior_findings=[candidate],
+    )
+    inc_req = full_req.model_copy(
+        update={
+            "run_id": "run-inc-judge",
+            "round_num": 1,
+            "prev_head_sha": prev_sha,
+        }
+    )
+
+    # 1. Shell-enabled incremental Judge leads with prev_head_sha..head_sha ahead of base..head
+    inc_shell = build_review_prompt(inc_req, allow_shell_inspection=True)
+    prev_cmd = (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{prev_sha} {head_sha} -- <path>"
+    )
+    base_cmd = (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{base_sha} {head_sha} -- <path>"
+    )
+    assert prev_cmd in inc_shell
+    assert base_cmd in inc_shell
+    assert inc_shell.index(prev_cmd) < inc_shell.index(base_cmd)
+    assert f"(or `{prev_sha}:<path>` for previous revision)" in inc_shell
+    # Candidate + untouched caller inventory stays intact (use_delta_scope not flipped)
+    assert '"app/core.py"' in inc_shell
+    assert '"app/caller.py"' in inc_shell
+    # 4-part structured rationale & unchanged-in-touched-file calibration
+    assert "Structured Rationale Requirement" in inc_shell
+    assert "(1) the pinned code premise" in inc_shell
+    assert "(2) the reachable trigger" in inc_shell
+    assert f"against `prev_head_sha` (`{prev_sha}`) vs `head_sha` (`{head_sha}`)" in inc_shell
+    assert "pre-existing unchanged defect in a touched file" in inc_shell
+    assert "NEVER auto-dismissing a proven severe security, boundary, or data-loss defect" in (
+        inc_shell
+    )
+    assert "(4) the violated Spec/invariant obligation or concrete user/system harm" in inc_shell
+    assert "Refute (`confirmed: false`)" in inc_shell
+    assert 'adjusted_severity: "minor"' in inc_shell
+    assert "Preserve uncertainty (`confirmed: true`) or set `incomplete_reason`" in inc_shell
+    assert "Active Engineering Lessons" not in inc_shell
+    assert "materiality_category" not in inc_shell
+    assert "precondition_count" not in inc_shell
+
+    # 2. Shell-enabled full Judge (prev_head_sha=None) stays base_sha..head_sha primary
+    full_shell = build_review_prompt(full_req, allow_shell_inspection=True)
+    assert "Prev Head SHA" not in full_shell
+    assert "Incremental Causal Primary" not in full_shell
+    assert base_cmd in full_shell
+    assert prev_sha not in full_shell
+    assert "Structured Rationale Requirement" in full_shell
+    assert "Active Engineering Lessons" not in full_shell
+
+    # 3. Tool-less incremental vs full Judge preserves diff_text slice and avoids shell commands
+    inc_toolless = build_review_prompt(inc_req, allow_shell_inspection=False)
+    assert "git diff " not in inc_toolless
+    assert f"Incremental Causal Priority (`{prev_sha}..{head_sha}`)" in inc_toolless
+    assert "CANDIDATE_AND_CALLER_SLICE" in inc_toolless
+    assert "UNUSED_DELTA_ONLY_MARKER" not in inc_toolless
+    assert "pre-existing unchanged defect in a touched file" in inc_toolless
+
+    full_toolless = build_review_prompt(full_req, allow_shell_inspection=False)
+    assert "git diff " not in full_toolless
+    assert "Incremental Causal Priority" not in full_toolless
+    assert "## Candidate File Unified Diff" in full_toolless
+    assert "CANDIDATE_AND_CALLER_SLICE" in full_toolless
+
+
+def test_incremental_judge_deleted_guard_dual_anchor_boundary_harm_and_missing_context(
+    tmp_path: Path,
+) -> None:
+    """Verify deleted-guard, dual-anchor caller, retained ledger, boundary harm, missing context."""
+    repo = _init_repo(tmp_path)
+    sandbox = GitWorktreeSandbox(
+        repo,
+        protected_paths=[],
+        worktrees_root=repo / ".forgecruise" / "state" / "worktrees",
+        state_dir=repo / ".forgecruise" / "state",
+    )
+    (repo / "app" / "guard.py").write_text(
+        "def check_path(path: str) -> str:\n"
+        "    if path.startswith('..'):\n"
+        "        raise PermissionError('escape')\n"
+        "    return path\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "caller.py").write_text(
+        "from app.guard import check_path\n\n"
+        "def run_caller(raw: str) -> int:\n"
+        "    return len(check_path(raw))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base with guard and caller")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Round 0 commit introduces a ledger bug in app/r0_bug.py and adds a stricter check in guard.py
+    (repo / "app" / "r0_bug.py").write_text("BROKEN_R0 = True\n", encoding="utf-8")
+    (repo / "app" / "guard.py").write_text(
+        "def check_path(path: str) -> str | None:\n"
+        "    if path.startswith('..'):\n"
+        "        raise PermissionError('escape')\n"
+        "    if not path:\n"
+        "        raise ValueError('empty')\n"
+        "    return path\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "round 0")
+    sha_r0 = _git(repo, "rev-parse", "HEAD")
+
+    # Round 1 commit deletes the boundary guard AND returns None on empty path (breaks caller.py!)
+    (repo / "app" / "guard.py").write_text(
+        "def check_path(path: str) -> str | None:\n"
+        "    if not path:\n"
+        "        return None\n"
+        "    return path\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "round 1 removes boundary guard and breaks caller")
+    sha_r1 = _git(repo, "rev-parse", "HEAD")
+    full_diff_r1 = sandbox.get_diff(repo, base_sha)
+
+    spec = SpecContract(
+        id="FIX-616",
+        slug="delta-causal-e2e",
+        title="Delta causal end-to-end",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+        body_markdown="## Goal\nKeep path boundary guard intact and preserve caller invariants.",
+    )
+    prior_ledger_item = _mk_finding(
+        "run-e2e-r0-f1",
+        run_id="run-e2e",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/r0_bug.py",
+        line=1,
+        title="PRIOR_LEDGER_SECRET_BUG",
+        detail="Must remain unresolved and bypass Judge re-adjudication.",
+    )
+
+    attack_requests: list[ReviewRequest] = []
+    judge_requests: list[ReviewRequest] = []
+
+    def _primary_codex(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(
+                summary="r0 item still unresolved",
+                findings=[],
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id=item.id,
+                        status="unresolved",
+                        rationale="app/r0_bug.py still defines BROKEN_R0 = True.",
+                        still_blocking_detail="Still broken.",
+                    )
+                    for item in req.prior_findings
+                ],
+            )
+        if req.review_mode == ReviewMode.DELTA_ATTACK:
+            attack_requests.append(req)
+            return ReviewResult(
+                summary="Found deleted boundary guard and untouched caller crash",
+                findings=[
+                    ReviewFinding(
+                        id="f-del-guard",
+                        run_id=req.run_id,
+                        round_num=1,
+                        severity=FindingSeverity.BLOCKER,
+                        category="boundary",
+                        file_path="app/guard.py",
+                        line=1,
+                        title="Deleted path traversal boundary guard",
+                        detail=(
+                            "Round 1 deleted the '..' traversal guard in app/guard.py, "
+                            "allowing path-boundary escapes."
+                        ),
+                        evidence_trace=(
+                            "prev app/guard.py:2-3 deleted -> check_path('../secret') returns "
+                            "unvalidated traversal path"
+                        ),
+                        changed_anchor=CodeAnchor(
+                            side="prev",
+                            file_path="app/guard.py",
+                            start_line=2,
+                            end_line=3,
+                            quote=(
+                                "    if path.startswith('..'):\n"
+                                "        raise PermissionError('escape')"
+                            ),
+                        ),
+                    ),
+                    ReviewFinding(
+                        id="f-caller-crash",
+                        run_id=req.run_id,
+                        round_num=1,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/caller.py",
+                        line=4,
+                        title="Untouched caller crashes with TypeError on None",
+                        detail="Round 1 changed check_path('') to return None, crashing len().",
+                        evidence_trace=(
+                            "app/guard.py:3 returns None -> app/caller.py:4 len(None) -> TypeError"
+                        ),
+                        changed_anchor=CodeAnchor(
+                            side="head",
+                            file_path="app/guard.py",
+                            start_line=2,
+                            end_line=3,
+                            quote="    if not path:\n        return None",
+                        ),
+                        impact_anchor=CodeAnchor(
+                            side="head",
+                            file_path="app/caller.py",
+                            start_line=3,
+                            end_line=4,
+                            quote=(
+                                "def run_caller(raw: str) -> int:\n    return len(check_path(raw))"
+                            ),
+                        ),
+                    ),
+                ],
+            )
+        return ReviewResult(summary="clean", findings=[])
+
+    def _agy_judge(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if req.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            judge_requests.append(req)
+            return ReviewResult(
+                summary="Confirmed deleted boundary guard and caller crash",
+                findings=[],
+                verdicts=[
+                    FindingVerificationVerdict(
+                        finding_id=f.id,
+                        confirmed=True,
+                        rationale=(
+                            "Verified against prev_head_sha..head_sha: regression introduced in "
+                            "Round 1 with concrete harm."
+                        ),
+                    )
+                    for f in req.prior_findings
+                ],
+            )
+        return ReviewResult(summary="seat clean", findings=[])
+
+    codex_runner = _ScriptedRunner(
+        runner_kind="codex", model="gpt-6.3-astra", on_review=_primary_codex
+    )
+    agy_runner = _ScriptedRunner(
+        runner_kind="antigravity", model="Gemini Neon", on_review=_agy_judge
+    )
+    m_codex = ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured")
+    m_agy = ResolvedCouncilMember("antigravity", "Gemini Neon", None, "configured")
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=2,
+        members=(m_agy, m_codex),
+    )
+    targets = (
+        BoundCouncilTarget("configured", 0, m_agy, agy_runner, "/bin/agy"),
+        BoundCouncilTarget("configured", 1, m_codex, codex_runner, "/bin/codex"),
+    )
+
+    orch = ReviewOrchestrator(
+        sandbox=sandbox,
+        runner=codex_runner,
+        policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            skeptic_verifier_mode="auto",
+        ),
+    )
+    res = orch.execute_review(
+        run_id="run-e2e",
+        spec=spec,
+        worktree_path=repo,
+        base_sha=base_sha,
+        head_sha=sha_r1,
+        round_num=1,
+        diff_text=full_diff_r1,
+        changed_files=["app/r0_bug.py", "app/guard.py"],
+        stage="converge",
+        prev_head_sha=sha_r0,
+        prior_findings=[prior_ledger_item],
+        prior_review_verified=True,
+        council_plan=plan,
+        council_member_targets=targets,
+    )
+
+    assert res.passed is False
+    # 1. DELTA_ATTACK received zero prior ledger and explicit causal-attribution rubric
+    assert len(attack_requests) == 1
+    assert attack_requests[0].prior_findings == []
+    attack_prompt = build_review_prompt(attack_requests[0])
+    assert "PRIOR_LEDGER_SECRET_BUG" not in attack_prompt
+    assert "Frozen Issue Ledger" not in attack_prompt
+    assert "Explicit Prev-to-Head Causal Attribution" in attack_prompt
+    assert "pre-existing unchanged defects" in attack_prompt
+    assert "deleted guards/validations" in attack_prompt
+
+    # 2. Incremental Council Judge saw ONLY the 2 new DELTA_ATTACK findings (never retained ledger!)
+    assert len(judge_requests) == 1
+    j_req = judge_requests[0]
+    assert j_req.prev_head_sha == sha_r0
+    assert {f.title for f in j_req.prior_findings} == {
+        "Deleted path traversal boundary guard",
+        "Untouched caller crashes with TypeError on None",
+    }
+    assert all(f.title != "PRIOR_LEDGER_SECRET_BUG" for f in j_req.prior_findings)
+    # No duplicated delta diff for app/guard.py and untouched caller context is included
+    assert j_req.diff_text.count("diff --git a/app/guard.py b/app/guard.py") == 1
+    assert "# Incremental Delta Diff" in j_req.diff_text
+    assert "# Candidate File Context: app/caller.py" in j_req.diff_text
+
+    # Judge prompt leads with sha_r0..sha_r1 ahead of base_sha..sha_r1
+    j_prompt = build_review_prompt(j_req)
+    assert j_prompt.index(f"{sha_r0} {sha_r1} -- <path>") < j_prompt.index(
+        f"{base_sha} {sha_r1} -- <path>"
+    )
+    assert "pre-existing unchanged defect in a touched file" in j_prompt
+
+    # 3. Deleted-guard boundary harm, dual-anchor caller, and retained ledger stay blocking
+    by_title = {f.title: f for f in res.findings}
+    del_guard = by_title["Deleted path traversal boundary guard"]
+    assert del_guard.disposition == FindingDisposition.ACTIVE
+    assert del_guard.severity == FindingSeverity.BLOCKER
+    assert by_title["Untouched caller crashes with TypeError on None"].disposition == (
+        FindingDisposition.ACTIVE
+    )
+    assert by_title["Untouched caller crashes with TypeError on None"].severity == (
+        FindingSeverity.MAJOR
+    )
+    assert by_title["PRIOR_LEDGER_SECRET_BUG"].disposition == FindingDisposition.ACTIVE
+    assert by_title["PRIOR_LEDGER_SECRET_BUG"].severity == FindingSeverity.BLOCKER
+
+    # 4. Missing-context candidate in incremental Council Judge is preserved unadjudicated
+    judge_calls_missing: list[ReviewRequest] = []
+    agy_no_call = _ScriptedRunner(
+        runner_kind="antigravity",
+        model="Gemini Neon",
+        on_review=lambda req, _stop: (
+            judge_calls_missing.append(req) or ReviewResult(summary="unexpected", findings=[])
+        ),
+    )
+    missing_cand = _mk_finding(
+        "f-missing-ctx",
+        run_id="run-miss",
+        round_num=1,
+        severity=FindingSeverity.MAJOR,
+        file_path="app/guard.py",
+        line=1,
+        title="Candidate whose delta hunk is unavailable",
+    )
+    out_findings, out_verdicts, _ms, _logs, miss_summary = orch._run_council_judge_pass(
+        [missing_cand],
+        raw_candidates=[missing_cand],
+        grounding_logs=[],
+        run_id="run-miss",
+        spec=spec,
+        worktree_path=repo,
+        base_sha=base_sha,
+        head_sha=sha_r1,
+        round_num=1,
+        stage="converge",
+        diff_text="",
+        changed_files=["app/guard.py"],
+        prev_head_sha=sha_r0,
+        use_delta=True,
+        allow_worktree_head=False,
+        untracked_files=(),
+        effective_review_timeout=60,
+        active_policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+        stop_event=None,
+        council_result=None,
+        council_member_targets=(
+            BoundCouncilTarget("configured", 0, m_agy, agy_no_call, "/bin/agy"),
+        ),
+        protected_finding_ids=(),
+        delta_diff_text="",
+    )
+    assert judge_calls_missing == []
+    assert out_verdicts == []
+    assert out_findings[0].disposition == FindingDisposition.ACTIVE
+    assert out_findings[0].severity == FindingSeverity.MAJOR
+    assert miss_summary is not None
+    assert miss_summary.unadjudicated_finding_ids == ["f-missing-ctx"]
+    assert miss_summary.unadjudicated_reasons == {"f-missing-ctx": "missing_context"}
