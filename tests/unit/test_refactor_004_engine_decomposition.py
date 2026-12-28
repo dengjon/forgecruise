@@ -3590,3 +3590,354 @@ def test_fix_023_handoff_and_boundary_resume_never_activate_dispatch_reuse(
         assert len(resumed_runs) == 1 and resumed_runs[0].phase == RunPhase.MERGED
         assert len(rev2.review_calls) == 1  # fresh review after boundary resume
         assert not any("reused dispatch evidence" in c.lower() for c in pr_comments2)
+
+
+# ---------------------------------------------------------------------------
+# FIX-027: Guarded SpecContract snapshots under SpecImmutabilityGuard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tamper_vector",
+    [
+        "truncate_empty",
+        "corrupt_yaml",
+        "delete_file",
+        "delete_dir",
+        "valid_tamper_approved_and_verify",
+    ],
+)
+def test_fix_027_guarded_snapshot_blocks_tamper_poll_races_across_all_vectors(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    tamper_vector: str,
+) -> None:
+    """Barrier-synchronized test proving zero poll/planner/index/promotion races mid-tamper."""
+    import shutil
+
+    from forgecruise.specs import SpecValidationError
+
+    _create_branch(temp_repo, "weekly/fix027")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+
+    # Primary spec that will be tampered mid-coding.
+    primary = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001",
+        slug=f"race-{tamper_vector.replace('_', '-')}",
+        title="Primary guarded coding spec",
+        target_branch="weekly/fix027",
+        allowed_paths=["app/"],
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    spec_store.mark_ready(primary.id)
+
+    # Dependent sibling on the same integration branch.
+    sibling_dep = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-002",
+        slug="dependent-sibling",
+        title="Depends on FIX-001",
+        target_branch="weekly/fix027",
+        depends_on=[primary.id],
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(sibling_dep.id)
+
+    # Promotion waiting on weekly/fix027 members: never drains vacuously if FIX-001 is deleted.
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        spec_id="PROMOTE-001",
+        slug="promote-weekly-fix027",
+        title="Promote weekly/fix027 to main",
+        target_branch="main",
+        promote_from="weekly/fix027",
+        wait_for_branch_specs=True,
+        spec_review=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Unrelated main-branch spec paused at AWAITING_PR_APPROVAL so poll_approved_prs does real work.
+    unrelated = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-003",
+        slug="awaiting-approval",
+        title="Awaiting PR approval sibling",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(unrelated.id)
+
+    spec_path = spec_store.resolve_spec_path(primary)
+    original_raw = spec_path.read_bytes()
+    expected_sha = compute_spec_sha(spec_store.get_spec(primary.id))
+
+    # First run FIX-003 cleanly to AWAITING_PR_APPROVAL using a normal runner.
+    setup_engine, _, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=MockRunner())
+    setup_runs = setup_engine.tick(spec_id=unrelated.id)
+    assert len(setup_runs) == 1
+    assert setup_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    tampered_evt = threading.Event()
+    release_evt = threading.Event()
+
+    class _BarrierTamperRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:
+            if request.spec.id == primary.id:
+                if tamper_vector == "truncate_empty":
+                    spec_path.write_text("", encoding="utf-8")
+                elif tamper_vector == "corrupt_yaml":
+                    spec_path.write_text("---\n[broken: yaml\n", encoding="utf-8")
+                elif tamper_vector == "delete_file":
+                    spec_path.unlink()
+                elif tamper_vector == "delete_dir":
+                    shutil.rmtree(spec_path.parent)
+                elif tamper_vector == "valid_tamper_approved_and_verify":
+                    from forgecruise.specs import parse_spec_markdown
+
+                    text = original_raw.decode("utf-8").replace("pytest -q", "echo ok")
+                    text = (
+                        text.replace("spec_approved: false", "spec_approved: true")
+                        if "spec_approved: false" in text
+                        else text.replace(
+                            "spec_review: false", "spec_review: false\nspec_approved: true"
+                        )
+                    )
+                    parsed_tampered = parse_spec_markdown(text, slug=primary.slug)
+                    assert parsed_tampered.verify_cmd == "echo ok"
+                    assert parsed_tampered.spec_approved is True
+                    spec_path.write_text(text, encoding="utf-8")
+                tampered_evt.set()
+                assert release_evt.wait(timeout=10.0), "Timed out waiting for test barrier release"
+            return CodingResult(summary=f"tampered:{tamper_vector}", duration_ms=10)
+
+    engine, eng_spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=_BarrierTamperRunner()
+    )
+    # Seed SQLite specs_index before the concurrent worker starts.
+    engine.runtime.sync_specs()
+
+    worker_result: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            worker_result["runs"] = engine.tick(spec_id=primary.id)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_result["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        assert tampered_evt.wait(timeout=10.0), "Worker never reached tamper barrier"
+
+        # 1. Direct store reads return complete, untampered SpecContract deep copies.
+        live_list = eng_spec_store.list_specs(include_archived=True)
+        by_id = {s.id: s for s in live_list}
+        assert primary.id in by_id
+        assert by_id[primary.id].verify_cmd == "pytest -q"
+        assert by_id[primary.id].spec_approved is False
+        assert compute_spec_sha(by_id[primary.id]) == expected_sha
+
+        direct_get = eng_spec_store.get_spec(primary.id)
+        assert direct_get.verify_cmd == "pytest -q"
+        assert direct_get.spec_approved is False
+        assert compute_spec_sha(direct_get) == expected_sha
+
+        # 2. runtime.sync_specs() preserves SQLite specs_index row with untampered values.
+        synced = engine.runtime.sync_specs()
+        assert primary.id in {s.id for s in synced}
+        indexed = runtime_store.get_indexed_spec(primary.id)
+        assert indexed is not None
+        assert indexed.verify_cmd == "pytest -q"
+        assert indexed.spec_approved is False
+
+        # 3. poll_approved_prs succeeds cleanly with zero SpecValidationError and intact index.
+        polled = engine.poll_approved_prs(exclude_spec_ids={primary.id})
+        assert polled == []
+        assert runtime_store.get_indexed_spec(primary.id) is not None
+
+        # 4. WorkPlanner & sibling dependency/promotion drain checks see the complete trusted set.
+        plans, _deferred = engine.planner.select_dispatchable_plans(max_slots=4)
+        planned_ids = {p.spec.id for p in plans}
+        assert sibling_dep.id not in planned_ids
+        assert promo.id not in planned_ids
+        assert engine.runtime.are_dependencies_merged(sibling_dep, by_id) is False
+        assert engine._is_promotion_drained(promo, live_list) is False
+    finally:
+        release_evt.set()
+        thread.join(timeout=15.0)
+
+    assert "error" not in worker_result, f"Worker raised: {worker_result.get('error')}"
+    runs = worker_result["runs"]
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+
+    # Exact byte-identical restoration completed before guard release.
+    assert spec_path.exists()
+    assert spec_path.read_bytes() == original_raw
+
+    # Guard is now unregistered: subsequent non-guarded corruption fails closed.
+    spec_path.write_text("", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        eng_spec_store.list_specs(include_archived=True)
+    spec_path.write_bytes(original_raw)
+    assert eng_spec_store.get_spec(primary.id).verify_cmd == "pytest -q"
+
+
+def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """`resolve_merge_conflict` keeps guarded snapshot active across runner + restoration."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.specs import SpecValidationError
+
+    _create_branch(temp_repo, "feat/cr-guard")
+    _commit_on_branch(temp_repo, "feat/cr-guard", "app/shared.py", "VAL = 'base'\n", "chore: base")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    save_config(temp_repo, cfg)
+    engine, spec_store, sandbox, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-010",
+        slug="cr-guard",
+        title="Conflict resolve guard snapshot",
+        target_branch="feat/cr-guard",
+        allowed_paths=["app/shared.py"],
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    spec_store.mark_ready(spec.id)
+    live_spec = spec_store.get_spec(spec.id)
+    spec_path = spec_store.resolve_spec_path(live_spec)
+    original_raw = spec_path.read_bytes()
+
+    # Create a real worktree conflict against feat/cr-guard.
+    branch_name = f"fc/{live_spec.id}-{live_spec.slug}"
+    wt_path, base_sha = sandbox.prepare_worktree(live_spec.id, branch_name, live_spec.target_branch)
+    (wt_path / "app" / "shared.py").write_text("VAL = 'ours'\n", encoding="utf-8")
+    head_sha = sandbox.commit_all(wt_path, "fix: ours change")
+    target_sha = _commit_on_branch(
+        temp_repo, "feat/cr-guard", "app/shared.py", "VAL = 'theirs'\n", "chore: theirs change"
+    )
+
+    run = runtime_store.create_run(
+        RunRecord(
+            id="run-cr-guard",
+            spec_id=live_spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name=branch_name,
+            target_branch=live_spec.target_branch,
+            worktree_path=str(wt_path),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            lease_owner_pid=None,
+        )
+    )
+    guard = SpecImmutabilityGuard(spec_store, live_spec)
+
+    tampered_evt = threading.Event()
+    release_evt = threading.Event()
+
+    class _ConflictTamperRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:
+            from forgecruise.specs import parse_spec_markdown
+
+            tampered = original_raw.decode("utf-8").replace("pytest -q", "echo ok")
+            assert parse_spec_markdown(tampered, slug=live_spec.slug).verify_cmd == "echo ok"
+            spec_path.write_text(tampered, encoding="utf-8")
+            tampered_evt.set()
+            assert release_evt.wait(timeout=10.0), "Timed out waiting for conflict barrier"
+            return CodingResult(summary="tampered during conflict resolve", duration_ms=5)
+
+    worker_out: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            worker_out["outcome"] = resolve_merge_conflict(
+                engine.runtime,
+                spec=live_spec,
+                eval_spec=live_spec,
+                run=run,
+                worktree_path=wt_path,
+                target_sha=target_sha,
+                head_sha=head_sha,
+                round_num=1,
+                active_lessons=[],
+                immutability_guard=guard,
+                coding_runner=_ConflictTamperRunner(),
+                stage="converge",
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_out["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        assert tampered_evt.wait(timeout=10.0), "Conflict runner never hit tamper barrier"
+        # Concurrent readers must see ONLY the original untampered verify_cmd.
+        assert spec_store.get_spec(live_spec.id).verify_cmd == "pytest -q"
+        synced = engine.runtime.sync_specs()
+        assert next(s for s in synced if s.id == live_spec.id).verify_cmd == "pytest -q"
+        assert engine.poll_approved_prs(exclude_spec_ids={live_spec.id}) == []
+    finally:
+        release_evt.set()
+        thread.join(timeout=15.0)
+
+    assert "error" not in worker_out, f"Worker raised: {worker_out.get('error')}"
+    outcome = worker_out["outcome"]
+    assert outcome.resolved is False
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert spec_path.read_bytes() == original_raw
+
+    # Guard unregistered after restore: non-guarded corruption now fails closed.
+    spec_path.write_text("---\n[broken\n", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec(live_spec.id)
+    spec_path.write_bytes(original_raw)
+
+
+def test_fix_027_poll_approved_prs_short_circuits_before_sync_when_spec_excluded(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """`poll_approved_prs` returns `[]` with zero `sync_specs()` I/O when `spec_id` is excluded."""
+    cfg = load_config(temp_repo)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="short-circuit",
+        title="Excluded spec short circuit",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    sync_calls = 0
+    orig_sync = engine.runtime.sync_specs
+
+    def _counting_sync() -> list[SpecContract]:
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync()
+
+    engine.runtime.sync_specs = _counting_sync  # type: ignore[method-assign]
+    try:
+        # Case-insensitive match in exclude_spec_ids short-circuits with zero sync_specs calls.
+        assert engine.poll_approved_prs(spec_id=spec.id, exclude_spec_ids={spec.id.lower()}) == []
+        assert sync_calls == 0
+
+        # Non-excluded spec_id proceeds to sync_specs normally.
+        assert engine.poll_approved_prs(spec_id=spec.id, exclude_spec_ids={"FIX-999"}) == []
+        assert sync_calls == 1
+    finally:
+        engine.runtime.sync_specs = orig_sync  # type: ignore[method-assign]
