@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -1591,17 +1591,34 @@ def cmd_spec_convert(
     scope = f"project:{ctx.project_id or ctx.config.project_name}"
     orch_lock_path = ctx.state_dir / "orchestrator.lock"
     ws_lock_path = (
-        state_dir_path(ctx.workspace_root) / "workspace-daemon.lock"
+        daemon_artifact_paths(state_dir_path(ctx.workspace_root), workspace_scope=True)[0]
         if ctx.mode == WorkspaceMode.MULTI_PROJECT
         else None
     )
 
-    with (
-        _spec_lock(ctx, mode="spec_convert", json_mode=json_mode),
-        ProcessFileLock(
-            orch_lock_path, mode="spec_convert", skip_if_locked=True, scope=scope
-        ) as orch_lock,
-    ):
+    with ExitStack() as lock_stack:
+        if ws_lock_path is not None:
+            ws_lock = lock_stack.enter_context(
+                ProcessFileLock(
+                    ws_lock_path,
+                    mode="spec_convert",
+                    skip_if_locked=True,
+                    scope=f"workspace:{ctx.workspace_root.name}",
+                )
+            )
+            if ws_lock.skipped:
+                detail = f" ({ws_lock.holder_details})" if ws_lock.holder_details else ""
+                _fail(
+                    f"Cannot convert {spec_id.strip().upper()}: workspace daemon holds "
+                    f"active lock{detail}. Drain the workspace daemon first.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+        orch_lock = lock_stack.enter_context(
+            ProcessFileLock(orch_lock_path, mode="spec_convert", skip_if_locked=True, scope=scope)
+        )
         if orch_lock.skipped:
             detail = f" ({orch_lock.holder_details})" if orch_lock.holder_details else ""
             _fail(
@@ -1611,22 +1628,8 @@ def cmd_spec_convert(
                 exit_code=1,
             )
             return
-        if ws_lock_path is not None:
-            with ProcessFileLock(
-                ws_lock_path,
-                mode="spec_convert",
-                skip_if_locked=True,
-                scope=f"workspace:{ctx.workspace_root.name}",
-            ) as ws_lock:
-                if ws_lock.skipped:
-                    detail = f" ({ws_lock.holder_details})" if ws_lock.holder_details else ""
-                    _fail(
-                        f"Cannot convert {spec_id.strip().upper()}: workspace daemon holds "
-                        f"active lock{detail}. Drain the workspace daemon first.",
-                        json_mode=json_mode,
-                        exit_code=1,
-                    )
-                    return
+
+        lock_stack.enter_context(_spec_lock(ctx, mode="spec_convert", json_mode=json_mode))
 
         handoff_channel: GitStateChannel | None = None
         channel_project_id: str | None = None

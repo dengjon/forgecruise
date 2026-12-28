@@ -7,7 +7,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from forgecruise.config import WorkerRole
+from forgecruise.config import WorkerRole, validate_branch_policy_for_spec
 from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
     PromotionCheck,
@@ -114,6 +114,8 @@ class WorkPlanner:
         )
         if handled:
             return phase1_plan
+        if validate_branch_policy_for_spec(self.runtime.config, spec) is not None:
+            return None
 
         # 1c. Handoff envelope marked ready_for_converge on fc/state
         if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:

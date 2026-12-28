@@ -1204,3 +1204,316 @@ def test_backports_auto_populate_no_default_and_merged_only_tracking(temp_repo: 
     assert [(item.source_spec_id, item.target_branch) for item in pending_after] == [
         (s1["id"], "release/2.0")
     ]
+
+
+# ---------------------------------------------------------------------------
+# 5. Auto-Fix Round 1 Regressions (Locking, Converge Policy, Gate #4 Reason)
+# ---------------------------------------------------------------------------
+
+
+def test_spec_convert_multi_project_holds_scheduler_lock_across_conversion(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-project `spec convert` uses `.forgecruise/state/scheduler.lock` and holds all locks."""
+    import importlib
+
+    cli_main = importlib.import_module("forgecruise.cli.main")
+
+    ws_root = tmp_path / "mp-ws"
+    (ws_root / ".forgecruise").mkdir(parents=True)
+    (ws_root / ".forgecruise" / "workspace.yaml").write_text(
+        yaml.safe_dump({"projects_dir": "projects"}), encoding="utf-8"
+    )
+    proj_dir = ws_root / "projects" / "svc"
+    proj_dir.mkdir(parents=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "svc", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "svc", env={})
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="mp-lock-check",
+        title="Multi-project locked conversion",
+        target_branch="main",
+    )
+    spec_store.mark_ready(spike.id)
+
+    cli = CliRunner()
+    scheduler_lock = ws_root / ".forgecruise" / "state" / "scheduler.lock"
+    orch_lock = ctx.state_dir / "orchestrator.lock"
+    specs_lock = ctx.state_dir / "specs.lock"
+
+    # 1. Refuses conversion when WorkspaceDaemon holds `scheduler.lock`
+    with ProcessFileLock(scheduler_lock, mode="workspace_daemon", scope="workspace:mp-ws"):
+        blocked = cli.invoke(
+            cli_app,
+            [
+                "spec",
+                "convert",
+                spike.id,
+                "--to",
+                "fix",
+                "--path",
+                str(ws_root),
+                "--project",
+                "svc",
+                "--json",
+            ],
+        )
+        assert blocked.exit_code == 1
+        assert "workspace daemon" in blocked.output.lower()
+    # Never creates stray `workspace-daemon.lock`
+    assert not (ws_root / ".forgecruise" / "state" / "workspace-daemon.lock").exists()
+
+    # 2. Holds scheduler.lock, orchestrator.lock, AND specs.lock across `run_convert_spec(...)`
+    orig_convert = cli_main.run_convert_spec
+    observed_locks: dict[str, bool] = {}
+
+    def _spy_convert(**kwargs: Any) -> Any:
+        for name, lpath in (
+            ("scheduler", scheduler_lock),
+            ("orchestrator", orch_lock),
+            ("specs", specs_lock),
+        ):
+            with ProcessFileLock(lpath, mode="probe", skip_if_locked=True, scope="probe") as probe:
+                observed_locks[name] = probe.skipped
+        return orig_convert(**kwargs)
+
+    monkeypatch.setattr(cli_main, "run_convert_spec", _spy_convert)
+    ok_res = cli.invoke(
+        cli_app,
+        [
+            "spec",
+            "convert",
+            spike.id,
+            "--to",
+            "fix",
+            "--path",
+            str(ws_root),
+            "--project",
+            "svc",
+            "--json",
+        ],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert observed_locks == {"scheduler": True, "orchestrator": True, "specs": True}
+    assert not (ws_root / ".forgecruise" / "state" / "workspace-daemon.lock").exists()
+
+
+def test_planner_converge_phase1_and_converge_stage_enforce_branch_policies(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Phases 1c/1d/1e and direct `converge_spec` enforce `allowed_kinds` while keeping 1a merge."""
+    from forgecruise.config import WorkerRole
+
+    _create_branch(temp_repo, "release/3.0")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "branch_policies": [
+                BranchPolicyRule(branches=["release/*"], allowed_kinds=[SpecKind.FIX])
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    runner = MockRunner()
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=runner)
+
+    disallowed = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="disallowed-converge",
+        title="Feature targeting fix-only release branch",
+        target_branch="release/3.0",
+        spec_review=False,
+        allowed_paths=["app/"],
+    )
+    disallowed = spec_store.save_spec(disallowed.model_copy(update={"status": SpecStatus.READY}))
+    head_sha = _git(temp_repo, "rev-parse", "HEAD")
+    branch_name = f"fc/{disallowed.id}-{disallowed.slug}"
+    _create_branch(temp_repo, branch_name, "release/3.0")
+    pr = host.ensure_pull_request(
+        spec=disallowed,
+        branch_name=branch_name,
+        target_branch="release/3.0",
+        head_sha=head_sha,
+        body="test pr",
+    )
+
+    specs = spec_store.list_specs(include_archived=True)
+
+    # Phase 1c: HandoffState.READY_FOR_CONVERGE must NOT be planned
+    env_1c = HandoffEnvelope(
+        project_id=cfg.project_name,
+        spec_id=disallowed.id,
+        spec_sha=compute_spec_sha(disallowed),
+        executor_host="dispatch-host",
+        stage=HandoffStage.HANDOFF,
+        state=HandoffState.READY_FOR_CONVERGE,
+        branch_name=branch_name,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        head_sha=head_sha,
+    )
+    plans_1c = engine.planner.collect_plans(
+        specs=specs,
+        envelopes_by_id={disallowed.id: env_1c},
+        effective_role=WorkerRole.CONVERGE,
+        effective_owner=None,
+        normalized_spec_id=disallowed.id,
+    )
+    assert plans_1c == []
+
+    # Phase 1e: WorkerRole.CONVERGE open PR discovery without fc/state must NOT be planned
+    plans_1e = engine.planner.collect_plans(
+        specs=specs,
+        envelopes_by_id={},
+        effective_role=WorkerRole.CONVERGE,
+        effective_owner=None,
+        normalized_spec_id=disallowed.id,
+    )
+    assert plans_1e == []
+
+    # Phase 1d: Same-host HANDED_OFF run must NOT be planned
+    handed_run = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=disallowed.id,
+            phase=RunPhase.HANDED_OFF,
+            branch_name=branch_name,
+            target_branch="release/3.0",
+            head_sha=head_sha,
+            pr_number=pr.number,
+            pr_url=pr.url,
+        )
+    )
+    plans_1d = engine.planner.collect_plans(
+        specs=specs,
+        envelopes_by_id={},
+        effective_role=WorkerRole.ALL,
+        effective_owner=None,
+        normalized_spec_id=disallowed.id,
+    )
+    assert plans_1d == []
+
+    # Direct converge_spec fails closed BEFORE checkout, verification, or review
+    runner.review_calls.clear()
+    conv_run = engine.converge_spec(disallowed, pr=pr)
+    assert conv_run.phase == RunPhase.NEEDS_HUMAN
+    assert conv_run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "does not allow kind 'feat'" in conv_run.status_reason
+    assert runner.review_calls == []
+
+    # Phase 1a external merge reconciliation STILL works even if policy changed later
+    runtime_store.update_run(
+        handed_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.AWAITING_PR_APPROVAL,
+            }
+        )
+    )
+    # Use the latest run (conv_run) transitioned to AWAITING_PR_APPROVAL + merged PR
+    runtime_store.update_run(
+        conv_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.AWAITING_PR_APPROVAL,
+                "pr_number": pr.number,
+                "pr_url": pr.url,
+                "head_sha": head_sha,
+            }
+        )
+    )
+    host.merge_pull_request(
+        pr_number=pr.number, target_branch="release/3.0", commit_title="external merge"
+    )
+    plans_ext = engine.planner.collect_plans(
+        specs=specs,
+        envelopes_by_id={},
+        effective_role=WorkerRole.ALL,
+        effective_owner=None,
+        normalized_spec_id=disallowed.id,
+    )
+    assert [p.action for p in plans_ext] == ["record_external_merge"]
+
+
+def test_auto_merge_false_with_pending_checks_reports_approval_gate_and_cli(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Non-protected `auto_merge: false` with PENDING checks reports approval hold & pr approve."""
+    _create_branch(temp_repo, "staging/pending-ci")
+    _create_branch(temp_repo, "staging/req-ci")
+
+    class _PendingChecksHost(LocalGitAdapter):
+        def _with_pending(self, pr: PullRequestInfo) -> PullRequestInfo:
+            return pr.model_copy(update={"checks_status": CheckStatus.PENDING})
+
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            return self._with_pending(super().ensure_pull_request(**kwargs))
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            return self._with_pending(pr) if pr is not None else None
+
+        def approve_pull_request(
+            self, *, pr_number: int, approver: str = "engineer"
+        ) -> PullRequestInfo:
+            return self._with_pending(
+                super().approve_pull_request(pr_number=pr_number, approver=approver)
+            )
+
+    # Case 1: Default require_checks_on_unprotected=False -> approval is what's blocking!
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": ["main"],
+            "require_checks_on_unprotected": False,
+            "branch_policies": [BranchPolicyRule(branches=["staging/*"], auto_merge=False)],
+        }
+    )
+    save_config(temp_repo, cfg)
+    host = _PendingChecksHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, host=host)
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pending-ci-hold",
+        title="Manual hold with pending checks",
+        target_branch="staging/pending-ci",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s1.id, config=cfg)
+
+    r1 = engine.tick(spec_id=s1.id)[0]
+    assert r1.phase == RunPhase.NEEDS_HUMAN
+    assert r1.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "awaiting human pr approval" in r1.status_reason.lower()
+    assert "waiting for ci checks" not in r1.status_reason.lower()
+    assert r1.suggested_cli == f"forgecruise pr approve {s1.id}"
+
+    # Approving releases the hold cleanly even while checks remain PENDING
+    landed = engine.approve_pr(s1.id, approver="alice")
+    assert landed.phase == RunPhase.MERGED
+
+    # Case 2: require_checks_on_unprotected=True with PENDING checks -> truly waiting for CI
+    cfg_req = cfg.model_copy(update={"require_checks_on_unprotected": True})
+    save_config(temp_repo, cfg_req)
+    engine_req, _, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg_req, host=host)
+
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="req-ci-pending",
+        title="Manual hold with required pending checks",
+        target_branch="staging/req-ci",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s2.id, config=cfg_req)
+
+    r2 = engine_req.tick(spec_id=s2.id)[0]
+    assert r2.phase == RunPhase.NEEDS_HUMAN
+    assert r2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "waiting for ci checks" in r2.status_reason.lower()
+    assert r2.suggested_cli == f"forgecruise run once --spec {s2.id}"

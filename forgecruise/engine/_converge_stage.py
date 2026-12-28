@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 
-from forgecruise.config import WorkerRole
+from forgecruise.config import WorkerRole, validate_branch_policy_for_spec
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._conflict_resolve import (
     has_committed_conflict_resolution,
@@ -85,6 +85,8 @@ def run_converge_stage(
 
     if pr is not None and (error := validate_pr_branch_identity(spec, run.branch_name, pr)):
         return runtime.pause_cb(spec, run, error, handoff_stage=HandoffStage.CONVERGE)
+    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=HandoffStage.CONVERGE)
     if resolved_handoff and resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha:
         reason = (
             f"Spec contract drift detected before converge for {spec.id}: "

@@ -1512,12 +1512,27 @@ class EngineRuntime:
             elif (
                 not self.config.is_protected_branch(spec.target_branch)
                 and self.requires_human_approval(spec.target_branch)
+                and not run.pr_approved
                 and reason.startswith("Waiting for CI checks to pass on ")
-                and "checks=passed" in reason
+                and (
+                    "checks=passed)" in reason
+                    if self.config.require_checks_on_unprotected
+                    else "checks=failed)" not in reason
+                )
             ):
-                pr_suffix = f" (PR #{run.pr_number})" if run.pr_number is not None else ""
+                pr_num = run.pr_number
+                if pr_num is None:
+                    pr_match = re.search(r"\(PR #(\d+),", reason)
+                    if pr_match:
+                        pr_num = int(pr_match.group(1))
+                pr_suffix = f" (PR #{pr_num})" if pr_num is not None else ""
+                prefix = (
+                    "All checks and AI review passed"
+                    if "checks=passed)" in reason
+                    else "Local verification and AI review passed"
+                )
                 reason = (
-                    f"All checks and AI review passed; awaiting human PR approval per branch "
+                    f"{prefix}; awaiting human PR approval per branch "
                     f"policy on {spec.target_branch!r}{pr_suffix}."
                 )
                 suggested_cli = f"forgecruise pr approve {spec.id}{self.cli_flag}"
