@@ -845,6 +845,106 @@ def _extract_agent_read_text(
     )
 
 
+def _extract_agent_show_state(payload: dict[str, Any]) -> str:
+    """Extract Orca session state from `agent show` with active > failed > idle precedence."""
+    result = _unwrap_result(payload)
+    containers: list[Mapping[str, Any]] = [result]
+    if payload is not result:
+        containers.append(payload)
+    for source in (result, payload) if payload is not result else (result,):
+        places = source.get("places")
+        if isinstance(places, list):
+            containers.extend(place for place in places if isinstance(place, Mapping))
+
+    states: list[str] = []
+    for container in containers:
+        for key in ("state", "mainAgentState"):
+            raw = container.get(key)
+            if isinstance(raw, str) and (norm := raw.strip().lower()):
+                states.append(norm)
+
+    for state in states:
+        if state in _ACTIVE_AGENT_STATES:
+            return state
+    for state in states:
+        if state in _FAILED_AGENT_STATES:
+            return state
+    for state in states:
+        if state in _IDLE_AGENT_STATES:
+            return state
+    return ""
+
+
+def _extract_terminal_error_entry(
+    payload: dict[str, Any],
+    *,
+    prior_entry_count: int = 0,
+    request_id: str | None = None,
+    prompt_text: str | None = None,
+) -> str | None:
+    """Return trailing error text if the current turn ended on an error entry without reply."""
+    result = _unwrap_result(payload)
+    is_limited = any(
+        src.get(k)
+        for src in (result, payload)
+        for k in ("limited", "truncated", "hasMore", "has_more")
+    )
+    dict_items = _find_transcript_list(result)
+    if dict_items is None:
+        return None
+
+    turn_entries: list[dict[str, Any]] | None = None
+    if request_id:
+        by_req = [
+            item
+            for item in dict_items
+            if str(item.get("requestId") or item.get("request_id") or "").strip() == request_id
+        ]
+        if by_req:
+            turn_entries = by_req
+
+    if turn_entries is None:
+        last_user_idx = matched_prompt_idx = -1
+        cleaned_prompt = prompt_text.strip() if isinstance(prompt_text, str) else ""
+        for idx, item in enumerate(dict_items):
+            if _entry_role(item) in _USER_ROLES:
+                last_user_idx = idx
+                if (
+                    cleaned_prompt
+                    and (entry_txt := _extract_message_text(item))
+                    and (
+                        entry_txt == cleaned_prompt
+                        or cleaned_prompt.startswith(entry_txt)
+                        or entry_txt.startswith(cleaned_prompt)
+                    )
+                ):
+                    matched_prompt_idx = idx
+        target_user_idx = matched_prompt_idx if matched_prompt_idx >= 0 else last_user_idx
+
+        if prior_entry_count <= 0:
+            start_idx = target_user_idx + 1 if target_user_idx >= 0 else 0
+        elif is_limited:
+            if matched_prompt_idx < 0:
+                return None
+            start_idx = matched_prompt_idx + 1
+        else:
+            start_idx = max(prior_entry_count, target_user_idx + 1)
+        turn_entries = dict_items[start_idx:]
+
+    for item in reversed(turn_entries):
+        kind = str(item.get("kind") or "").strip().lower()
+        role = str(item.get("role") or "").strip().lower()
+        if kind == "error" or role == "error":
+            return (
+                _extract_message_text(item)
+                or _first_str(item.get("error"), item.get("detail"))
+                or "Orca agent session ended with an error entry"
+            )
+        if _entry_role(item) in _ASSISTANT_ROLES and _extract_message_text(item):
+            return None
+    return None
+
+
 class OrcaCLIClient:
     """Safe, deterministic subprocess wrapper around the Orca CLI (`--json`)."""
 
@@ -2155,8 +2255,60 @@ class OrcaAgentRunner:
             if state in _FAILED_AGENT_STATES:
                 detail = str(result.get("error") or result.get("detail") or state)
                 raise RunnerExecutionError(f"Orca agent session failed ({state}): {detail}")
+
+            confirmed_payload: dict[str, Any] | None = None
             if state in _IDLE_AGENT_STATES:
-                return payload
+                confirmed_payload = payload
+            elif not state:
+                show_payload: dict[str, Any] = {}
+                try:
+                    show_payload = self.client.agent_show(session_ref)
+                except OrcaCLIError:
+                    show_state = ""
+                else:
+                    show_state = _extract_agent_show_state(show_payload)
+
+                if show_state in _FAILED_AGENT_STATES:
+                    show_result = _unwrap_result(show_payload)
+                    detail = str(
+                        show_result.get("error") or show_result.get("detail") or show_state
+                    )
+                    raise RunnerExecutionError(
+                        f"Orca agent session failed ({show_state}): {detail}"
+                    )
+                if show_state in _IDLE_AGENT_STATES:
+                    try:
+                        fresh_payload = self.client.agent_read(
+                            session_ref, limit=_ORCA_AGENT_READ_LIMIT
+                        )
+                    except OrcaCLIError as exc:
+                        raise OrcaCancellationUnconfirmedError(
+                            f"Orca `agent read` failed while confirming idle session "
+                            f"{session_ref}: {exc}; preserving worktree."
+                        ) from exc
+                    fresh_result = _unwrap_result(fresh_payload)
+                    fresh_state = (
+                        _first_str(fresh_result.get("state"), fresh_payload.get("state")) or ""
+                    ).lower()
+                    if fresh_state in _FAILED_AGENT_STATES:
+                        detail = str(
+                            fresh_result.get("error") or fresh_result.get("detail") or fresh_state
+                        )
+                        raise RunnerExecutionError(
+                            f"Orca agent session failed ({fresh_state}): {detail}"
+                        )
+                    if not fresh_state or fresh_state in _IDLE_AGENT_STATES:
+                        confirmed_payload = fresh_payload
+
+            if confirmed_payload is not None:
+                if err_text := _extract_terminal_error_entry(
+                    confirmed_payload,
+                    prior_entry_count=prior_entry_count,
+                    request_id=request_id,
+                    prompt_text=prompt_text,
+                ):
+                    raise RunnerExecutionError(f"Orca agent session ended with error: {err_text}")
+                return confirmed_payload
             now = self._monotonic()
             if now >= deadline:
                 confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)

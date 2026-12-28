@@ -2624,6 +2624,21 @@ def test_orca_14323_top_level_outcome_polling_terminal_close_and_orphan_safety(
                 stderr="",
             )
 
+        if sub == ["agent", "show"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "places": [{"state": "working", "mainAgentState": "working"}],
+                        },
+                    }
+                ),
+                stderr="",
+            )
+
         if sub == ["agent", "cancel"]:
             return subprocess.CompletedProcess(
                 argv, 1, stdout="", stderr="Unknown command: agent cancel"
@@ -2673,6 +2688,7 @@ def test_orca_14323_top_level_outcome_polling_terminal_close_and_orphan_safety(
         ["agent", "launch"],
         ["agent", "read"],
         ["agent", "read"],
+        ["agent", "show"],
         ["agent", "read"],
         ["agent", "read"],
     ]
@@ -2863,3 +2879,639 @@ def test_factory_verify_timeout_sec_parity_and_budget_cap_without_sleeping(
         )
         res_cancel = sb.run_verify(wt, "pytest -q")
         assert res_cancel.exit_code == 143
+
+
+def test_extract_agent_show_state_precedence_and_terminal_error_entry() -> None:
+    """Verify FIX-029 state precedence (active > failed > idle) and window-safe error detection."""
+    from forgecruise.ade.orca import _extract_agent_show_state, _extract_terminal_error_entry
+
+    # 1. Active > Failed > Idle > Unknown across top-level and all places[].{state, mainAgentState}
+    assert (
+        _extract_agent_show_state(
+            {"ok": True, "result": {"places": [{"state": "done", "mainAgentState": "working"}]}}
+        )
+        == "working"
+    )
+    assert (
+        _extract_agent_show_state(
+            {
+                "ok": True,
+                "result": {
+                    "places": [
+                        {"state": "done", "mainAgentState": "done"},
+                        {"state": "working", "mainAgentState": "done"},
+                    ]
+                },
+            }
+        )
+        == "working"
+    )
+    assert (
+        _extract_agent_show_state(
+            {
+                "ok": True,
+                "result": {
+                    "state": "done",
+                    "places": [{"state": "failed"}, {"mainAgentState": "running"}],
+                },
+            }
+        )
+        == "running"
+    )
+    assert (
+        _extract_agent_show_state(
+            {
+                "ok": True,
+                "result": {
+                    "mainAgentState": "done",
+                    "places": [{"state": "failed", "mainAgentState": "done"}],
+                },
+            }
+        )
+        == "failed"
+    )
+    assert (
+        _extract_agent_show_state(
+            {"ok": True, "result": {"places": [{"state": "done", "mainAgentState": "done"}]}}
+        )
+        == "done"
+    )
+    assert (
+        _extract_agent_show_state(
+            {
+                "ok": True,
+                "state": "idle",
+                "result": {"places": [{"state": "unknown_state"}]},
+            }
+        )
+        == "idle"
+    )
+    assert (
+        _extract_agent_show_state(
+            {"ok": True, "result": {"places": [{"state": "streaming_tools"}]}}
+        )
+        == ""
+    )
+
+    # 2. Fresh launch limited=True with scrolled-off initial prompt + trailing error entry
+    live_175_payload = {
+        "ok": True,
+        "result": {
+            "limited": True,
+            "entries": [
+                {"kind": "tool", "name": "run_command", "text": "pytest -q"},
+                {"kind": "error", "text": "⚠ There was a network issue. Please try again."},
+            ],
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(live_175_payload, prior_entry_count=0, prompt_text="Fix bug")
+        == "⚠ There was a network issue. Please try again."
+    )
+
+    # Blank error entry uses deterministic fallback message; trailing tool/empty reply does not mask
+    blank_error_payload = {
+        "ok": True,
+        "result": {
+            "entries": [
+                {"role": "user", "text": "Fix bug"},
+                {"kind": "error", "text": "   "},
+                {"kind": "tool", "name": "status", "text": "done"},
+                {"role": "assistant", "text": ""},
+            ]
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(
+            blank_error_payload, prior_entry_count=0, prompt_text="Fix bug"
+        )
+        == "Orca agent session ended with an error entry"
+    )
+
+    # 3. Prior-turn error followed by new prompt + clean assistant reply returns None
+    recovered_payload = {
+        "ok": True,
+        "result": {
+            "limited": False,
+            "entries": [
+                {"role": "user", "text": "Old prompt"},
+                {"kind": "error", "text": "Transient failure"},
+                {"role": "user", "text": "New prompt"},
+                {"role": "assistant", "text": "Completed cleanly."},
+            ],
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(
+            recovered_payload, prior_entry_count=2, prompt_text="New prompt"
+        )
+        is None
+    )
+
+    # Transient mid-turn error followed by final assistant reply returns None
+    transient_then_reply = {
+        "ok": True,
+        "result": {
+            "entries": [
+                {"role": "user", "text": "Fix bug"},
+                {"kind": "error", "text": "Retrying after transient error"},
+                {"kind": "message", "role": "assistant", "text": "All tests pass."},
+            ]
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(
+            transient_then_reply, prior_entry_count=0, prompt_text="Fix bug"
+        )
+        is None
+    )
+
+    # 4. Continued session limited=True without prompt/request match returns None
+    ambiguous_limited = {
+        "ok": True,
+        "result": {
+            "limited": True,
+            "entries": [
+                {"role": "user", "text": "Earlier prompt"},
+                {"kind": "error", "text": "Stale error from earlier turn"},
+            ],
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(
+            ambiguous_limited, prior_entry_count=50, prompt_text="Current prompt"
+        )
+        is None
+    )
+
+    # 5. Continued session limited=True WITH prompt match at index 98 and error at index 99
+    #    must NOT apply max(prior_entry_count=100, 99) on a shifted sliding window
+    shifted_entries: list[dict[str, Any]] = [
+        {"kind": "tool", "name": "noop", "text": f"entry-{i}"} for i in range(98)
+    ]
+    shifted_entries.append({"role": "user", "text": "Current shifted prompt"})
+    shifted_entries.append({"kind": "error", "text": "Shifted window error"})
+    assert (
+        _extract_terminal_error_entry(
+            {"ok": True, "result": {"limited": True, "entries": shifted_entries}},
+            prior_entry_count=100,
+            prompt_text="Current shifted prompt",
+        )
+        == "Shifted window error"
+    )
+
+    # 6. Request ID attribution isolates current turn error vs prior turn error
+    req_tagged = {
+        "ok": True,
+        "result": {
+            "limited": True,
+            "entries": [
+                {"requestId": "req-old", "kind": "error", "text": "Old error"},
+                {"requestId": "req-new", "role": "assistant", "text": "New reply"},
+            ],
+        },
+    }
+    assert (
+        _extract_terminal_error_entry(req_tagged, prior_entry_count=10, request_id="req-new")
+        is None
+    )
+    assert (
+        _extract_terminal_error_entry(req_tagged, prior_entry_count=10, request_id="req-old")
+        == "Old error"
+    )
+
+
+def test_orca_poll_agent_show_fallback_and_terminal_error_fast_fail(tmp_path: Path) -> None:
+    """Verify FIX-029 live Orca 1.4.323 agent_show fallback, fresh read, and error fail-fast."""
+    calls: list[list[str]] = []
+    now = [0.0]
+    scenario = "run_175_error"
+    read_step = 0
+    show_step = 0
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal read_step, show_step
+        calls.append(list(argv))
+        sub = argv[1:3]
+
+        if sub == ["agent", "launch"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "outcome": {
+                                "kind": "structured",
+                                "handle": "orca_session_id:live-175",
+                            },
+                            "receipt": {"mode": "structured"},
+                            "prompt": {
+                                "delivery": "submit",
+                                "outcome": "journaled",
+                                "messageId": "msg-175",
+                            },
+                        },
+                    }
+                ),
+                stderr="",
+            )
+
+        if sub == ["agent", "read"]:
+            read_step += 1
+            if scenario == "run_175_error":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": None,
+                                "limited": True,
+                                "entries": [
+                                    {"kind": "tool", "name": "edit_file", "text": "edited"},
+                                    {
+                                        "kind": "error",
+                                        "text": "⚠ There was a network issue. Try again later.",
+                                    },
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "late_assistant_reply":
+                if read_step == 1:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "ok": True,
+                                "result": {
+                                    "state": None,
+                                    "limited": True,
+                                    "entries": [
+                                        {"kind": "tool", "name": "run_command", "text": "pytest"},
+                                    ],
+                                },
+                            }
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": None,
+                                "limited": True,
+                                "entries": [
+                                    {"kind": "tool", "name": "run_command", "text": "pytest"},
+                                    {
+                                        "kind": "message",
+                                        "role": "assistant",
+                                        "text": "Late-arriving final reply captured.",
+                                    },
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "fresh_read_resumes_working":
+                if read_step == 1:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"ok": True, "result": {"state": None, "entries": []}}),
+                        stderr="",
+                    )
+                if read_step == 2:
+                    # Mandatory fresh read reports newer active state -> must keep polling
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {"ok": True, "result": {"state": "working", "entries": []}}
+                        ),
+                        stderr="",
+                    )
+                if read_step == 3:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"ok": True, "result": {"state": None, "entries": []}}),
+                        stderr="",
+                    )
+                if read_step == 4:
+                    # Mandatory fresh read reports explicit unknown state -> must keep polling
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {"ok": True, "result": {"state": "streaming_tools", "entries": []}}
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "idle",
+                                "entries": [
+                                    {"role": "assistant", "text": "Finished after resumed work."}
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "show_active_precedence_then_done":
+                if read_step <= 3:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"ok": True, "result": {"entries": []}}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "entries": [
+                                    {"role": "assistant", "text": "Completed after active places."}
+                                ]
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "show_failed_beats_idle":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"entries": []}}),
+                    stderr="",
+                )
+            if scenario == "show_cli_err_then_idle":
+                if read_step == 1:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"ok": True, "result": {"entries": []}}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "idle",
+                                "entries": [
+                                    {"role": "assistant", "text": "Recovered after show error."}
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "fresh_read_cli_err":
+                if read_step == 1:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"ok": True, "result": {"entries": []}}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "ipc_error", "message": "fresh read fail"}}
+                    ),
+                    stderr="",
+                )
+            if scenario == "direct_idle_with_error_tail":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "idle",
+                                "entries": [
+                                    {"role": "user", "text": "task"},
+                                    {"kind": "error", "text": "Provider rate limit exceeded"},
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+
+        if sub == ["agent", "show"]:
+            show_step += 1
+            if scenario in {
+                "run_175_error",
+                "late_assistant_reply",
+                "fresh_read_resumes_working",
+                "fresh_read_cli_err",
+            }:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "places": [{"state": "done", "mainAgentState": "done"}],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "show_active_precedence_then_done":
+                if show_step == 1:
+                    # Single place: state=done, mainAgentState=working -> active wins
+                    payload_show = {
+                        "ok": True,
+                        "result": {"places": [{"state": "done", "mainAgentState": "working"}]},
+                    }
+                elif show_step == 2:
+                    # Multi-place [done, working] -> active wins
+                    payload_show = {
+                        "ok": True,
+                        "result": {
+                            "places": [
+                                {"state": "done", "mainAgentState": "done"},
+                                {"state": "working", "mainAgentState": "working"},
+                            ]
+                        },
+                    }
+                else:
+                    payload_show = {
+                        "ok": True,
+                        "result": {"places": [{"state": "done", "mainAgentState": "done"}]},
+                    }
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps(payload_show), stderr=""
+                )
+            if scenario == "show_failed_beats_idle":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "places": [{"state": "failed", "mainAgentState": "done"}],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if scenario == "show_cli_err_then_idle":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "ipc_error", "message": "temporary show"}}
+                    ),
+                    stderr="",
+                )
+
+        raise AssertionError(f"Unexpected Orca command ({scenario}): {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    runner = OrcaAgentRunner(
+        orca_config=OrcaConfig(surface="chat", poll_interval_sec=1.0),
+        client=client,
+        monotonic_fn=lambda: now[0],
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + max(s, 1.0)),
+    )
+    req = CodingRequest(
+        run_id="run-175",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        timeout_sec=1800,
+    )
+
+    def _reset(next_scenario: str) -> None:
+        nonlocal scenario, read_step, show_step
+        calls.clear()
+        now[0] = 0.0
+        read_step = 0
+        show_step = 0
+        scenario = next_scenario
+
+    # 1. Exact live Orca 1.4.323 run-175 scenario: fails fast on first poll without hanging
+    _reset("run_175_error")
+    with pytest.raises(
+        RunnerExecutionError, match=r"⚠ There was a network issue\. Try again later\."
+    ) as exc_175:
+        runner.run_coding(req, [])
+    assert not isinstance(exc_175.value, OrcaCancellationUnconfirmedError)
+    assert now[0] == 0.0
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],
+        ["agent", "read"],
+    ]
+
+    # 2. Missing state -> agent_show done -> mandatory fresh read captures late final reply
+    _reset("late_assistant_reply")
+    res_late = runner.run_coding(req, [])
+    assert res_late.output_log == "Late-arriving final reply captured."
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],
+        ["agent", "read"],
+    ]
+
+    # 3. Missing state -> agent_show done -> fresh read reports working / unknown -> keeps polling
+    _reset("fresh_read_resumes_working")
+    res_resumed = runner.run_coding(req, [])
+    assert res_resumed.output_log == "Finished after resumed work."
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],
+        ["agent", "read"],  # working -> continue polling
+        ["agent", "read"],
+        ["agent", "show"],
+        ["agent", "read"],  # streaming_tools -> continue polling
+        ["agent", "read"],  # idle -> done
+    ]
+
+    # 4. Active beats idle across single place and multi-place until all places done
+    _reset("show_active_precedence_then_done")
+    res_prec = runner.run_coding(req, [])
+    assert res_prec.output_log == "Completed after active places."
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],  # done + working -> continue
+        ["agent", "read"],
+        ["agent", "show"],  # [done, working] -> continue
+        ["agent", "read"],
+        ["agent", "show"],  # done -> mandatory fresh read
+        ["agent", "read"],
+    ]
+
+    # 5. Failed beats idle in agent_show -> raises RunnerExecutionError immediately
+    _reset("show_failed_beats_idle")
+    with pytest.raises(RunnerExecutionError, match="Orca agent session failed") as exc_fail:
+        runner.run_coding(req, [])
+    assert not isinstance(exc_fail.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],
+    ]
+
+    # 6. Transient agent_show CLI error is treated as unknown and continues polling safely
+    _reset("show_cli_err_then_idle")
+    res_show_err = runner.run_coding(req, [])
+    assert res_show_err.output_log == "Recovered after show error."
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "show"],
+        ["agent", "read"],
+    ]
+
+    # 7. Mandatory fresh agent_read failure after agent_show idle preserves worktree
+    _reset("fresh_read_cli_err")
+    with pytest.raises(OrcaCancellationUnconfirmedError, match="agent read") as exc_fresh_fail:
+        runner.run_coding(req, [])
+    assert exc_fresh_fail.value.preserve_worktree is True
+
+    # 8. Direct idle state from agent_read with trailing error entry also fails fast
+    _reset("direct_idle_with_error_tail")
+    with pytest.raises(RunnerExecutionError, match="Provider rate limit exceeded") as exc_direct:
+        runner.run_coding(req, [])
+    assert not isinstance(exc_direct.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [["agent", "launch"], ["agent", "read"]]
