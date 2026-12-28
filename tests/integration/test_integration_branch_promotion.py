@@ -5,11 +5,18 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from forgecruise.config import HandoffMode, ProjectConfig, load_config, specs_root_path
+from forgecruise.config import (
+    BoundaryPolicyConfig,
+    HandoffMode,
+    ProjectConfig,
+    load_config,
+    specs_root_path,
+)
 from forgecruise.engine import WorkflowEngine
 from forgecruise.handoff import GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    AllowedPathsMode,
     BaseSyncStrategy,
     CheckStatus,
     FindingSeverity,
@@ -22,11 +29,15 @@ from forgecruise.models import (
     PullRequestInfo,
     RunPhase,
     RunRecord,
+    RunStage,
     SpecContract,
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
+    StepStatus,
 )
+from forgecruise.models import TestIntegrityMode as IntegrityMode
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -71,7 +82,9 @@ def _build_engine(
 ) -> tuple[WorkflowEngine, FilesystemSpecStore, MockRunner, GitWorktreeSandbox]:
     cfg = config or load_config(repo)
     spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
-    sandbox = GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths)
+    sandbox = GitWorktreeSandbox(
+        repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+    )
     resolved_host = host or LocalGitAdapter(repo, store)
     resolved_runner = runner or MockRunner()
     lesson_list = list(lessons or [])
@@ -1507,3 +1520,722 @@ def test_promotion_missing_prior_evidence_defers_boundary_resume_and_midflight_l
     assert merged_p2.phase == RunPhase.MERGED
     assert (temp_repo / "app" / "w2.py").is_file()
     assert (temp_repo / "scripts" / "extra_wave2.sh").is_file()
+
+
+def _seed_shared_test_file(repo: Path, rel_path: str = "tests/test_shared.py") -> str:
+    """Commit a multi-section test file on `main` so top/bottom edits merge cleanly."""
+    content = (
+        "# top-section\n"
+        "def test_top() -> None:\n"
+        "    assert 1 + 1 == 2\n"
+        "\n"
+        "# padding-1\n"
+        "# padding-2\n"
+        "# padding-3\n"
+        "# padding-4\n"
+        "# padding-5\n"
+        "\n"
+        "# bottom-section\n"
+        "def test_bottom() -> None:\n"
+        "    assert 2 + 2 == 4\n"
+    )
+    return _commit_on_branch(repo, "main", {rel_path: content}, f"test: seed {rel_path}")
+
+
+def _edit_shared_test_top(repo: Path, branch: str, rel_path: str, tag: str) -> str:
+    prev = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(repo, "checkout", branch)
+    try:
+        current = (repo / rel_path).read_text(encoding="utf-8")
+        _, sep, rest = current.partition("# padding-1\n")
+        assert sep, f"missing padding marker in {rel_path}"
+        updated = (
+            f"# top-section ({tag})\n"
+            "def test_top() -> None:\n"
+            f"    assert {len(tag) + 1} > 0\n"
+            "\n"
+            f"{sep}{rest}"
+        )
+        (repo / rel_path).write_text(updated, encoding="utf-8")
+        _git(repo, "add", rel_path)
+        _git(repo, "commit", "-m", f"test: top edit {tag}")
+        return _git(repo, "rev-parse", "HEAD")
+    finally:
+        _git(repo, "checkout", prev)
+
+
+def _edit_shared_test_bottom(repo: Path, branch: str, rel_path: str, tag: str) -> str:
+    prev = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(repo, "checkout", branch)
+    try:
+        current = (repo / rel_path).read_text(encoding="utf-8")
+        head, sep, _ = current.partition("# padding-5\n")
+        assert sep, f"missing padding marker in {rel_path}"
+        updated = (
+            f"{head}{sep}\n"
+            f"# bottom-section ({tag})\n"
+            "def test_bottom() -> None:\n"
+            f"    assert {len(tag) + 2} > 0\n"
+        )
+        (repo / rel_path).write_text(updated, encoding="utf-8")
+        _git(repo, "add", rel_path)
+        _git(repo, "commit", "-m", f"test: bottom edit {tag}")
+        return _git(repo, "rev-parse", "HEAD")
+    finally:
+        _git(repo, "checkout", prev)
+
+
+def test_promotion_trial_merge_target_drift_fails_fast_before_review_and_keeps_worktree_clean(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Test 1: `trial_merge` Promotion fails fast in preflight with 0 review/coding/PR calls."""
+    _seed_shared_test_file(temp_repo, "tests/test_shared.py")
+    _git(temp_repo, "branch", "feat/enterprise-hooks", "main")
+    source_head = _edit_shared_test_bottom(
+        temp_repo, "feat/enterprise-hooks", "tests/test_shared.py", "source-v1"
+    )
+    target_head = _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "target-v1")
+
+    class _CountingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.pr_calls = 0
+
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            self.pr_calls += 1
+            return super().ensure_pull_request(**kwargs)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    host = _CountingHost(temp_repo, runtime_store)
+    runner = MockRunner()
+    engine, spec_store, _, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, host=host
+    )
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-hooks-drift",
+        title="Promote hooks with target test drift",
+        target_branch="main",
+        promote_from="feat/enterprise-hooks",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["app/", "tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick(spec_id=promo.id)
+    assert len(runs) == 1
+    paused = runs[0]
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert len(runner.review_calls) == 0
+    assert len(runner.coding_calls) == 0
+    assert host.pr_calls == 0
+    assert paused.pr_number is None
+
+    reason = paused.status_reason
+    assert "tests/test_shared.py" in reason
+    assert "merge 'main' into 'feat/enterprise-hooks'" in reason
+    assert "base_sync_strategy: merge_base" in reason
+    assert promo.id in reason
+
+    detail = runtime_store.get_run_detail(paused.id)
+    assert detail is not None
+    pr_sync_steps = [s for s in detail.steps if s.kind == StepKind.PR_SYNC]
+    assert len(pr_sync_steps) == 1
+    assert pr_sync_steps[0].status == StepStatus.FAILED
+    assert pr_sync_steps[0].outcome_code == StepOutcomeCode.PR_MERGE_CONFLICT.value
+    assert pr_sync_steps[0].duration_measured is True
+
+    # Branch refs, retained worktree HEAD, and worktree list hygiene (no leaked scratch checkouts)
+    assert _git(temp_repo, "rev-parse", "refs/heads/feat/enterprise-hooks") == source_head
+    assert _git(temp_repo, "rev-parse", "refs/heads/main") == target_head
+    assert paused.worktree_path is not None
+    wt_path = Path(paused.worktree_path)
+    assert _git(wt_path, "rev-parse", "HEAD") == source_head
+    assert _git(wt_path, "status", "--porcelain") == ""
+    wt_list = _git(temp_repo, "worktree", "list", "--porcelain")
+    assert "trial-merge-scratch" not in wt_list
+
+    # Also verify >5 drifting paths preview truncation (+N more)
+    _git(temp_repo, "branch", "feat/many-tests", "main")
+    for idx in range(7):
+        _seed_shared_test_file(temp_repo, f"tests/test_many_{idx}.py")
+    _git(temp_repo, "branch", "-f", "feat/many-tests", "main")
+    for idx in range(7):
+        _edit_shared_test_bottom(
+            temp_repo, "feat/many-tests", f"tests/test_many_{idx}.py", f"src-{idx}"
+        )
+    for idx in range(7):
+        _edit_shared_test_top(temp_repo, "main", f"tests/test_many_{idx}.py", f"tgt-{idx}")
+
+    promo_many = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-many-drift",
+        title="Promote many drifting tests",
+        target_branch="main",
+        promote_from="feat/many-tests",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_many.id)
+    paused_many = engine.tick(spec_id=promo_many.id)[0]
+    assert paused_many.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "(+2 more)" in paused_many.status_reason
+    assert len(runner.review_calls) == 0
+
+
+def test_promotion_gate2_precedence_and_post_claim_forward_target_drift(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Test 2: Gate #2 beats clean forward drift; post-claim target drift clears approvals."""
+    _seed_shared_test_file(temp_repo, "tests/test_shared.py")
+    _git(temp_repo, "branch", "feat/gate2-drift", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/gate2-drift", "tests/test_shared.py", "src-g2")
+    _commit_on_branch(
+        temp_repo,
+        "feat/gate2-drift",
+        {".github/workflows/promo_ci.yml": "name: Promo CI\n"},
+        "ci: touch protected path on integration branch",
+    )
+    # Advance main linearly on shared test file BEFORE initial Promotion run
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "tgt-g2-1")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    runner = MockRunner()
+    engine, spec_store, _, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner
+    )
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-gate2-precedence",
+        title="Promote with Gate #2 violation and target test drift",
+        target_branch="main",
+        promote_from="feat/gate2-drift",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["app/", "tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Part A: Initial execute_promotion MUST pause at Gate #2 (never masked by Gate #3 drift!)
+    paused_g2 = engine.tick(spec_id=promo.id)[0]
+    assert paused_g2.phase == RunPhase.NEEDS_HUMAN
+    assert paused_g2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_g2.head_sha is not None
+    assert len(runner.review_calls) == 0
+
+    # Approve boundary at that pinned target_sha -> resume fails fast in preflight with 0 reviews!
+    engine.request_boundary_approval(promo.id, run_id=paused_g2.id, expected_sha=paused_g2.head_sha)
+    resumed_drift = engine.tick(spec_id=promo.id)[0]
+    assert resumed_drift.id == paused_g2.id
+    assert resumed_drift.phase == RunPhase.NEEDS_HUMAN
+    assert resumed_drift.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "tests/test_shared.py" in resumed_drift.status_reason
+    assert "merge 'main' into 'feat/gate2-drift'" in resumed_drift.status_reason
+    assert len(runner.review_calls) == 0
+    resumed_detail = runtime_store.get_run_detail(resumed_drift.id)
+    assert resumed_detail is not None
+    resumed_pr_sync = [s for s in resumed_detail.steps if s.kind == StepKind.PR_SYNC]
+    assert len(resumed_pr_sync) == 1
+    assert resumed_pr_sync[0].round_num == paused_g2.autofix_round
+    assert resumed_pr_sync[0].status == StepStatus.FAILED
+    assert resumed_pr_sync[0].outcome_code == StepOutcomeCode.PR_MERGE_CONFLICT.value
+    assert resumed_pr_sync[0].duration_measured is True
+
+    # Part B(i): Post-claim forward target drift when source STILL requires the invalidated grant
+    engine.retry_spec(promo.id)
+    paused_b1 = engine.tick(spec_id=promo.id)[0]
+    assert paused_b1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_b1.head_sha is not None
+    engine.request_boundary_approval(promo.id, run_id=paused_b1.id, expected_sha=paused_b1.head_sha)
+    plans_b1, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+    assert len(plans_b1) == 1
+    claimed_b1 = engine.claim_spec_run(promo, plan=plans_b1[0])
+    assert claimed_b1 is not None
+    claimed_run_b1, _ = claimed_b1
+    # Mark pr_approved=True to prove BOTH boundary_approval and pr_approved are cleared in SQLite
+    claimed_run_b1 = runtime_store.update_run(
+        claimed_run_b1.model_copy(update={"pr_approved": True})
+    )
+    prev_rev_b1 = claimed_run_b1.pause_revision
+    assert claimed_run_b1.boundary_approval is not None
+
+    # Advance main forward AFTER claim!
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "tgt-g2-post-claim-1")
+
+    resumed_b1 = engine.promotion.resume_promotion_after_boundary_approval(promo, claimed_run_b1)
+    assert resumed_b1.id == paused_b1.id
+    assert resumed_b1.phase == RunPhase.NEEDS_HUMAN
+    assert resumed_b1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert len(runner.review_calls) == 0
+    persisted_b1 = runtime_store.get_run(paused_b1.id)
+    assert persisted_b1 is not None
+    assert persisted_b1.boundary_approval is None
+    assert persisted_b1.pr_approved is False
+    assert persisted_b1.pause_revision > prev_rev_b1
+
+    # Part B(ii): Post-claim forward target drift when source PASSES without the invalidated grant
+    engine.retry_spec(promo.id)
+    paused_b2 = engine.tick(spec_id=promo.id)[0]
+    assert paused_b2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_b2.head_sha is not None
+    engine.request_boundary_approval(promo.id, run_id=paused_b2.id, expected_sha=paused_b2.head_sha)
+    plans_b2, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+    assert len(plans_b2) == 1
+    claimed_b2 = engine.claim_spec_run(promo, plan=plans_b2[0])
+    assert claimed_b2 is not None
+    claimed_run_b2, _ = claimed_b2
+    claimed_run_b2 = runtime_store.update_run(
+        claimed_run_b2.model_copy(update={"pr_approved": True})
+    )
+    prev_rev_b2 = claimed_run_b2.pause_revision
+    assert claimed_run_b2.boundary_approval is not None
+
+    # Advance main forward on shared test AND authorize the protected path on the spec so
+    # `source.passed` holds without the invalidated grant.
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "tgt-g2-post-claim-2")
+    promo_authorized = promo.model_copy(
+        update={"authorized_protected_paths": [".github/workflows/promo_ci.yml"]}
+    )
+
+    resumed_b2 = engine.promotion.resume_promotion_after_boundary_approval(
+        promo_authorized, claimed_run_b2
+    )
+    assert resumed_b2.id == paused_b2.id
+    assert resumed_b2.phase == RunPhase.NEEDS_HUMAN
+    assert resumed_b2.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "tests/test_shared.py" in resumed_b2.status_reason
+    assert "merge 'main' into 'feat/gate2-drift'" in resumed_b2.status_reason
+    assert len(runner.review_calls) == 0
+    persisted_b2 = runtime_store.get_run(paused_b2.id)
+    assert persisted_b2 is not None
+    assert persisted_b2.boundary_approval is None
+    assert persisted_b2.pr_approved is False
+    assert persisted_b2.pause_revision > prev_rev_b2
+
+
+def test_promotion_target_rollback_lost_prior_squash_and_intact_prior_squash(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Test 3: Rollback/lost-squash beat Gate #2 unconditionally; intact prior squash passes."""
+    base_commit_a = _git(temp_repo, "rev-parse", "main")
+    _seed_shared_test_file(temp_repo, "tests/test_shared.py")
+    _git(temp_repo, "branch", "feat/rollback-branch", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/rollback-branch", "tests/test_shared.py", "rb-src")
+    _commit_on_branch(
+        temp_repo,
+        "feat/rollback-branch",
+        {".github/workflows/rb_ci.yml": "name: RB CI\n"},
+        "ci: add protected file on rollback branch",
+    )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    runner = MockRunner()
+    engine, spec_store, _, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner
+    )
+
+    promo_rb = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-rollback",
+        title="Promote rollback precedence",
+        target_branch="main",
+        promote_from="feat/rollback-branch",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["app/", "tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_rb.id)
+
+    # Part A: Pause at Gate #2 -> approve & claim -> rewind `main` backward to `base_commit_a`.
+    # Even though `source` fails Gate #2 without the grant, Gate #3 rollback MUST win!
+    paused_rb = engine.tick(spec_id=promo_rb.id)[0]
+    assert paused_rb.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_rb.head_sha is not None
+    engine.request_boundary_approval(
+        promo_rb.id, run_id=paused_rb.id, expected_sha=paused_rb.head_sha
+    )
+    plans_rb, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo_rb.id)
+    claimed_rb = engine.claim_spec_run(promo_rb, plan=plans_rb[0])
+    assert claimed_rb is not None
+    claimed_run_rb, _ = claimed_rb
+    claimed_run_rb = runtime_store.update_run(
+        claimed_run_rb.model_copy(update={"pr_approved": True})
+    )
+    assert claimed_run_rb.boundary_approval is not None
+
+    # Move `main` backward to `base_commit_a` (not a descendant of `run.base_sha`)!
+    _git(temp_repo, "reset", "--hard", base_commit_a)
+
+    resumed_rb = engine.promotion.resume_promotion_after_boundary_approval(promo_rb, claimed_run_rb)
+    assert resumed_rb.phase == RunPhase.NEEDS_HUMAN
+    assert resumed_rb.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "moved backward or diverged" in resumed_rb.status_reason
+    assert len(runner.review_calls) == 0
+    persisted_rb = runtime_store.get_run(paused_rb.id)
+    assert persisted_rb is not None
+    assert persisted_rb.boundary_approval is None
+    assert persisted_rb.pr_approved is False
+
+    # Part B & C: Prior squashed Promotion head — intact vs post-claim rewound past squash
+    pre_squash_main = _git(temp_repo, "rev-parse", "main")
+    _git(temp_repo, "branch", "feat/squash-train", "main")
+    prior_head = _commit_on_branch(
+        temp_repo,
+        "feat/squash-train",
+        {"app/wave1.py": "W1 = 1\n"},
+        "feat: wave 1 on squash train",
+    )
+    # Simulate squash landing of PROMOTE-001 on `main` (prior_head is NOT an ancestor of main!)
+    squash_merge_sha = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/wave1.py": "W1 = 1\n"},
+        "feat: squash land wave 1 (PROMOTE-001)",
+    )
+    promo1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-squash-w1",
+        title="Wave 1 squash promotion",
+        target_branch="main",
+        promote_from="feat/squash-train",
+        merge_strategy=MergeStrategy.SQUASH,
+        wait_for_branch_specs=False,
+    )
+    runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=promo1.id,
+            phase=RunPhase.MERGED,
+            stage=RunStage.CONVERGE,
+            branch_name="feat/squash-train",
+            target_branch="main",
+            head_sha=prior_head,
+            merge_sha=squash_merge_sha,
+        )
+    )
+    spec_store.archive_spec(promo1.id)
+
+    # Wave 2 on feat/squash-train adds app/wave2.py + protected CI file
+    _commit_on_branch(
+        temp_repo,
+        "feat/squash-train",
+        {
+            "app/wave2.py": "W2 = 2\n",
+            ".github/workflows/w2_ci.yml": "name: Wave2 CI\n",
+        },
+        "feat: wave 2 with protected CI edit",
+    )
+    promo2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-squash-w2",
+        title="Wave 2 promotion after prior squash",
+        target_branch="main",
+        promote_from="feat/squash-train",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["app/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo2.id)
+
+    # Initial execute_promotion resolves audit_base_sha = prior_head (intact prior squash!).
+    # Preflight MUST honor `_is_prior_squash_base_intact` instead of falsely raising rollback,
+    # so Wave 2 pauses cleanly at Gate #2 for `.github/workflows/w2_ci.yml`!
+    paused_sq = engine.tick(spec_id=promo2.id)[0]
+    assert paused_sq.base_sha == prior_head
+    assert paused_sq.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_sq.head_sha is not None
+    assert paused_sq.worktree_path is not None
+
+    # Part C: Directly confirm preflight honors intact prior squash when source passes too
+    _, env_sq, digest_sq = engine.promotion.compute_promotion_envelope_and_digest(
+        promo2.model_copy(update={"authorized_protected_paths": [".github/workflows/w2_ci.yml"]}),
+        source_sha=paused_sq.head_sha,
+        target_sha=squash_merge_sha,
+        audit_base_sha=prior_head,
+    )
+    preflight_intact = engine.runtime.preflight_promotion_target_drift(
+        promo2.model_copy(update={"authorized_protected_paths": [".github/workflows/w2_ci.yml"]}),
+        paused_sq,
+        Path(paused_sq.worktree_path),
+        target_sha=squash_merge_sha,
+        digest=digest_sq,
+        envelope=env_sq,
+    )
+    assert preflight_intact is None
+
+    # Part B: Approve & claim Wave 2, then rewind `main` past the prior squash merge commit!
+    # `_prior_promoted_source_heads` raises WorkspaceError -> clears BOTH approvals in SQLite!
+    engine.request_boundary_approval(
+        promo2.id, run_id=paused_sq.id, expected_sha=paused_sq.head_sha
+    )
+    plans_sq, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo2.id)
+    claimed_sq = engine.claim_spec_run(promo2, plan=plans_sq[0])
+    assert claimed_sq is not None
+    claimed_run_sq, _ = claimed_sq
+    claimed_run_sq = runtime_store.update_run(
+        claimed_run_sq.model_copy(update={"pr_approved": True})
+    )
+    assert claimed_run_sq.boundary_approval is not None
+
+    _git(temp_repo, "reset", "--hard", pre_squash_main)
+
+    resumed_lost_sq = engine.promotion.resume_promotion_after_boundary_approval(
+        promo2, claimed_run_sq
+    )
+    assert resumed_lost_sq.phase == RunPhase.NEEDS_HUMAN
+    assert resumed_lost_sq.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert promo1.id in resumed_lost_sq.status_reason
+    assert len(runner.review_calls) == 0
+    persisted_sq = runtime_store.get_run(paused_sq.id)
+    assert persisted_sq is not None
+    assert persisted_sq.boundary_approval is None
+    assert persisted_sq.pr_approved is False
+
+
+def test_promotion_preflight_non_sensitive_drift_remediation_merge_base_and_no_review(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Test 4: Non-sensitive drift, merge remediation, merge_base, and no-review skip."""
+    _seed_shared_test_file(temp_repo, "tests/test_shared.py")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    runner = MockRunner()
+    engine, spec_store, _, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner
+    )
+
+    # 1. Unrelated non-review-sensitive target commit passes preflight and lands cleanly
+    _git(temp_repo, "branch", "feat/unrelated-ok", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/unrelated-ok", "tests/test_shared.py", "unrel-src")
+    _commit_on_branch(
+        temp_repo, "main", {"docs/unrelated.md": "# Unrelated docs\n"}, "docs: unrelated change"
+    )
+    promo_unrel = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-unrelated-ok",
+        title="Promote with unrelated target commit",
+        target_branch="main",
+        promote_from="feat/unrelated-ok",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_unrel.id)
+    run_unrel = engine.tick(spec_id=promo_unrel.id)[0]
+    assert run_unrel.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(promo_unrel.id, approver="lead").phase == RunPhase.MERGED
+
+    # 2. Shared test drift fails fast -> merging `main` into `promote_from` unblocks cleanly
+    _git(temp_repo, "branch", "feat/merge-remediate", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/merge-remediate", "tests/test_shared.py", "remed-src")
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "remed-tgt")
+
+    promo_remed = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-remediate",
+        title="Promote remediated by merging target into source",
+        target_branch="main",
+        promote_from="feat/merge-remediate",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        allowed_paths=["tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_remed.id)
+    runner.review_calls.clear()
+    blocked_remed = engine.tick(spec_id=promo_remed.id)[0]
+    assert blocked_remed.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "tests/test_shared.py" in blocked_remed.status_reason
+    assert "merge 'main' into 'feat/merge-remediate'" in blocked_remed.status_reason
+    assert len(runner.review_calls) == 0
+
+    # Engineer follows remediation: merge `main` into `feat/merge-remediate`, then retry
+    assert blocked_remed.worktree_path is not None
+    _git(Path(blocked_remed.worktree_path), "merge", "--no-edit", "main")
+    engine.retry_spec(promo_remed.id)
+    unblocked_remed = engine.tick(spec_id=promo_remed.id)[0]
+    assert unblocked_remed.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(runner.review_calls) >= 1
+    assert engine.approve_pr(promo_remed.id, approver="lead").phase == RunPhase.MERGED
+
+    # 3. `base_sync_strategy: merge_base` skips trial_merge preflight and lands cleanly
+    _git(temp_repo, "branch", "feat/mb-remediate", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/mb-remediate", "tests/test_shared.py", "mb-src")
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "mb-tgt")
+
+    promo_mb = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-mb-ok",
+        title="Promote using merge_base strategy",
+        target_branch="main",
+        promote_from="feat/mb-remediate",
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+        allowed_paths=["tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_mb.id)
+    run_mb = engine.tick(spec_id=promo_mb.id)[0]
+    assert run_mb.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(promo_mb.id, approver="lead").phase == RunPhase.MERGED
+
+    # 4. `integration_review: false` skips preflight cleanly even with shared test drift
+    _git(temp_repo, "branch", "feat/no-review-ok", "main")
+    _edit_shared_test_bottom(temp_repo, "feat/no-review-ok", "tests/test_shared.py", "norev-src")
+    _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "norev-tgt")
+
+    promo_norev = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-no-review-ok",
+        title="Promote with integration_review disabled",
+        target_branch="main",
+        promote_from="feat/no-review-ok",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        integration_review=False,
+        allowed_paths=["tests/"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo_norev.id)
+    runner.review_calls.clear()
+    run_norev = engine.tick(spec_id=promo_norev.id)[0]
+    assert run_norev.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(runner.review_calls) == 0
+    assert engine.approve_pr(promo_norev.id, approver="lead").phase == RunPhase.MERGED
+
+    # 5. Verify `_review_merge_signals` preserves original wording for non-promotion & merge_base
+    import pytest
+    from forgecruise.engine._runtime import MergeTrial
+    from forgecruise.workspace import WorkspaceError
+
+    _git(temp_repo, "branch", "feat/wording-check", "main")
+    w_base = _git(temp_repo, "rev-parse", "main")
+    w_head = _edit_shared_test_bottom(
+        temp_repo, "feat/wording-check", "tests/test_shared.py", "word-src"
+    )
+    w_target = _edit_shared_test_top(temp_repo, "main", "tests/test_shared.py", "word-tgt")
+    probe = engine.sandbox.probe_merge_tree(w_target, w_head)
+    assert probe.status == "clean" and probe.tree_oid is not None
+    w_merged = _git(
+        temp_repo,
+        "commit-tree",
+        probe.tree_oid,
+        "-p",
+        w_target,
+        "-p",
+        w_head,
+        "-m",
+        "wording check merge",
+    )
+    w_run = RunRecord(
+        id="run-wording",
+        spec_id="FIX-999",
+        phase=RunPhase.VERIFYING,
+        branch_name="feat/wording-check",
+        target_branch="main",
+        base_sha=w_base,
+        head_sha=w_head,
+    )
+    w_trial = MergeTrial(w_target, w_head, w_merged, "digest")
+    with (
+        engine.sandbox._verification_checkout(w_head) as src_checkout,  # noqa: SLF001
+        engine.sandbox._verification_checkout(w_merged) as checkout,  # noqa: SLF001
+    ):
+        for non_tm_spec in (
+            SpecContract(
+                id="FIX-999",
+                slug="regular-spec",
+                kind=SpecKind.FIX,
+                title="Regular spec",
+                target_branch="main",
+                allowed_paths=["tests/"],
+            ),
+            SpecContract(
+                id="PROMOTE-999",
+                slug="mb-promo",
+                kind=SpecKind.FEAT,
+                title="Merge-base promo",
+                target_branch="main",
+                promote_from="feat/wording-check",
+                base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+                allowed_paths=["tests/"],
+            ),
+        ):
+            src_chk = engine.sandbox.check_path_boundaries(src_checkout, w_base, non_tm_spec)
+            mrg_chk = engine.sandbox.check_path_boundaries(checkout, w_target, non_tm_spec)
+            with pytest.raises(
+                WorkspaceError,
+                match=(
+                    r"^Target-relative merge changed review-sensitive test, control, "
+                    r"or advisory files; retry to re-audit against the updated target branch\.$"
+                ),
+            ):
+                engine.runtime._review_merge_signals(  # noqa: SLF001
+                    w_run, non_tm_spec, checkout, w_trial, src_chk, mrg_chk
+                )
+
+        # Budget-warning-only drift omits path list cleanly on trial_merge Promotion
+        budget_spec = SpecContract(
+            id="PROMOTE-998",
+            slug="budget-only-promo",
+            kind=SpecKind.FEAT,
+            title="Budget warning only promo",
+            target_branch="main",
+            promote_from="feat/wording-check",
+            base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+            allowed_paths=["tests/"],
+        )
+        from forgecruise.models import DiffBudgetStats, PathBoundaryCheck
+
+        src_budget = PathBoundaryCheck(
+            passed=True, diff_stats=DiffBudgetStats(exceeds_budget=False)
+        )
+        mrg_budget = PathBoundaryCheck(passed=True, diff_stats=DiffBudgetStats(exceeds_budget=True))
+        with pytest.raises(
+            WorkspaceError,
+            match=(
+                r"^Target-relative merge changed review-sensitive test, control, or advisory "
+                r"files; merge 'main' into 'feat/wording-check' \(or set base_sync_strategy: "
+                r"merge_base\) and retry Promotion PROMOTE-998\.$"
+            ),
+        ):
+            engine.runtime._review_merge_signals(  # noqa: SLF001
+                w_run, budget_spec, checkout, w_trial, src_budget, mrg_budget
+            )

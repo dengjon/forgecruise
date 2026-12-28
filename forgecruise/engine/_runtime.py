@@ -72,6 +72,7 @@ from forgecruise.handoff import (
     HandoffError,
 )
 from forgecruise.models import (
+    BaseSyncStrategy,
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
     CheckStatus,
@@ -854,6 +855,56 @@ class EngineRuntime:
                 "the promotion branch or use 'merge'/'squash'."
             )
 
+    def _check_promotion_target_history(
+        self, spec: SpecContract, base_sha: str, target_sha: str
+    ) -> str | None:
+        """Reject target branch rollbacks or non-linear history divergence from `base_sha`."""
+        if not target_sha or target_sha == base_sha:
+            return None
+        anc = self.run_target_git(
+            ["merge-base", "--is-ancestor", base_sha, target_sha], check=False
+        )
+        if anc.returncode != 0 and not self._is_prior_squash_base_intact(
+            spec, base_sha, target_sha
+        ):
+            return (
+                "Promotion target branch history moved backward or diverged from audited "
+                "base_sha; retry to re-audit."
+            )
+        return None
+
+    def _remap_boundary_grant_for_merge_tree(
+        self,
+        checkout: Path,
+        run: RunRecord,
+        target_sha: str,
+        digest: str,
+    ) -> BoundaryApprovalGrant | None:
+        """Remap a matching `run.boundary_approval` onto `target_sha` for merge-tree checks."""
+        grant = run.boundary_approval
+        if grant is None or grant.spec_sha != digest or not run.base_sha or not run.head_sha:
+            return None
+        # The source check bound the grant to the original base. Only reuse
+        # entries whose literal pre/post images also match target..merge.
+        verified = self.sandbox.verify_boundary_grant(
+            checkout,
+            run.base_sha,
+            run.head_sha,
+            digest,
+            self.boundary_policy_digest(),
+            grant,
+        )
+        if not verified:
+            return None
+        return grant.model_copy(
+            update={
+                "base_sha": target_sha,
+                "approved_entries": [
+                    entry for entry in grant.approved_entries if entry.path in verified
+                ],
+            }
+        )
+
     def _review_merge_signals(
         self,
         run: RunRecord,
@@ -880,20 +931,157 @@ class EngineRuntime:
             )
         )
         new_warning = merged.diff_stats.exceeds_budget and not source.diff_stats.exceeds_budget
-        if not new_warning:
+        is_promo_trial_merge = (
+            envelope.is_promotion
+            and bool(envelope.promote_from)
+            and envelope.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE
+        )
+        drifting_paths: list[str] = []
+        if paths and (not new_warning or is_promo_trial_merge):
             before = self._snapshot_tree_entries(checkout, trial.target_sha, paths)
             after = self._snapshot_tree_entries(checkout, trial.checkout_sha, paths)
+            base_before = self._snapshot_tree_entries(checkout, run.base_sha, paths)
+            head_after = self._snapshot_tree_entries(checkout, trial.head_sha, paths)
+            present = before.keys() | after.keys()
             if (
-                set(paths) == before.keys() | after.keys()
-                and before == self._snapshot_tree_entries(checkout, run.base_sha, paths)
-                and after == self._snapshot_tree_entries(checkout, trial.head_sha, paths)
+                not new_warning
+                and set(paths) == present
+                and before == base_before
+                and after == head_after
             ):
                 return
+            drifting_paths = [
+                path
+                for path in paths
+                if (
+                    path not in present
+                    or before.get(path) != base_before.get(path)
+                    or after.get(path) != head_after.get(path)
+                )
+            ]
+        elif not new_warning:
+            return
+
+        if is_promo_trial_merge:
+            paths_detail = ""
+            if drifting_paths:
+                preview = ", ".join(drifting_paths[:5])
+                if len(drifting_paths) > 5:
+                    preview = f"{preview} (+{len(drifting_paths) - 5} more)"
+                paths_detail = f" ({preview})"
+            raise WorkspaceError(
+                "Target-relative merge changed review-sensitive test, control, or advisory "
+                f"files{paths_detail}; merge {envelope.target_branch!r} into "
+                f"{envelope.promote_from!r} (or set base_sync_strategy: merge_base) and retry "
+                f"Promotion {envelope.id}."
+            )
 
         raise WorkspaceError(
             "Target-relative merge changed review-sensitive test, control, or advisory files; "
             "retry to re-audit against the updated target branch."
         )
+
+    def preflight_promotion_target_drift(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        wt_path: Path,
+        *,
+        target_sha: str,
+        digest: str,
+        envelope: SpecContract,
+    ) -> str | None:
+        """Fail fast before holistic review if a `trial_merge` target drifted on sensitive files."""
+        from forgecruise.workspace import GitWorktreeSandbox
+
+        if (
+            not spec.is_promotion
+            or not spec.promote_from
+            or not spec.integration_review
+            or spec.base_sync_strategy != BaseSyncStrategy.TRIAL_MERGE
+            or not run.base_sha
+            or not run.head_sha
+            or not target_sha
+            or target_sha == run.base_sha
+            or not isinstance(self.sandbox, GitWorktreeSandbox)
+        ):
+            return None
+
+        try:
+            # Step 1 (Ancestry / Rollback Guard): rollback/divergence wins unconditionally.
+            if history_err := self._check_promotion_target_history(spec, run.base_sha, target_sha):
+                return history_err
+
+            # Step 2 (Gate #2 Source Boundary Precedence): never mask Gate #2 with Gate #3 drift.
+            valid_grant = (
+                run.boundary_approval
+                if (run.boundary_approval is not None and run.boundary_approval.spec_sha == digest)
+                else None
+            )
+            source = self.sandbox.check_path_boundaries(
+                wt_path,
+                run.base_sha,
+                envelope,
+                grant=valid_grant,
+                expected_head_sha=run.head_sha,
+                spec_sha=digest,
+            )
+            if not source.passed:
+                return None
+
+            # Step 3 (Merge-Tree Probe & Gate #2 Merged Boundary Precedence)
+            probe = self.sandbox.probe_merge_tree(target_sha, run.head_sha)
+            if probe.status != "clean" or not probe.tree_oid:
+                detail = probe.error or f"Merge conflicts: {', '.join(probe.conflict_files)}"
+                return f"Cannot audit merge tree: {detail}"
+
+            merged_sha = self.run_target_git(
+                [
+                    "-c",
+                    "user.name=ForgeCruise",
+                    "-c",
+                    "user.email=agent@forgecruise.local",
+                    "commit-tree",
+                    probe.tree_oid,
+                    "-p",
+                    target_sha,
+                    "-p",
+                    run.head_sha,
+                    "-m",
+                    "Preflight promotion target drift",
+                ],
+                check=True,
+            ).stdout.strip()
+            with self.sandbox._verification_checkout(merged_sha) as checkout:
+                remapped_grant = self._remap_boundary_grant_for_merge_tree(
+                    checkout, run, target_sha, digest
+                )
+                merged = self.sandbox.check_path_boundaries(
+                    checkout,
+                    target_sha,
+                    envelope,
+                    expected_head_sha=merged_sha,
+                    spec_sha=digest,
+                    grant=remapped_grant,
+                )
+                if not merged.passed:
+                    return None
+                self._review_merge_signals(
+                    run,
+                    envelope,
+                    checkout,
+                    MergeTrial(target_sha, run.head_sha, merged_sha, digest),
+                    source,
+                    merged,
+                )
+            return None
+        except (
+            WorkspaceError,
+            OSError,
+            ValueError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            return f"Cannot audit merge tree: {exc}"
 
     def _check_merge_tree(
         self,
@@ -934,26 +1122,7 @@ class EngineRuntime:
             check=True,
         ).stdout.strip()
         with self.sandbox._verification_checkout(merged_sha) as checkout:
-            grant = run.boundary_approval
-            if grant:
-                # The source check bound the grant to the original base. Only reuse
-                # entries whose literal pre/post images also match target..merge.
-                verified = self.sandbox.verify_boundary_grant(
-                    checkout,
-                    run.base_sha,
-                    run.head_sha,
-                    digest,
-                    self.boundary_policy_digest(),
-                    grant,
-                )
-                grant = grant.model_copy(
-                    update={
-                        "base_sha": target_sha,
-                        "approved_entries": [
-                            entry for entry in grant.approved_entries if entry.path in verified
-                        ],
-                    }
-                )
+            grant = self._remap_boundary_grant_for_merge_tree(checkout, run, target_sha, digest)
             merged = self.sandbox.check_path_boundaries(
                 checkout,
                 target_sha,
@@ -1084,27 +1253,22 @@ class EngineRuntime:
         try:
             # Reject target branch rollbacks or non-linear history divergence from `run.base_sha`
             # without attempting to recompute a replacement diff inside `regate_promotion`.
-            if target_sha and target_sha != run.base_sha:
-                anc = self.run_target_git(
-                    ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
+            if history_err := self._check_promotion_target_history(
+                current, run.base_sha, target_sha
+            ):
+                invalidated = run.model_copy(
+                    update={
+                        "boundary_approval": None,
+                        "pr_approved": False,
+                        "pause_revision": run.pause_revision + 1,
+                    }
                 )
-                if anc.returncode != 0 and not self._is_prior_squash_base_intact(
-                    current, run.base_sha, target_sha
-                ):
-                    invalidated = run.model_copy(
-                        update={
-                            "boundary_approval": None,
-                            "pr_approved": False,
-                            "pause_revision": run.pause_revision + 1,
-                        }
-                    )
-                    return self.pause_cb(
-                        current,
-                        invalidated,
-                        "Promotion target branch history moved backward or diverged from audited "
-                        "base_sha; retry to re-audit.",
-                        handoff_stage=HandoffStage.CONVERGE,
-                    )
+                return self.pause_cb(
+                    current,
+                    invalidated,
+                    history_err,
+                    handoff_stage=HandoffStage.CONVERGE,
+                )
 
             _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
                 current,
@@ -1113,7 +1277,16 @@ class EngineRuntime:
                 audit_base_sha=run.base_sha,
             )
         except WorkspaceError as exc:
-            return self.pause_cb(current, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
+            invalidated = run.model_copy(
+                update={
+                    "boundary_approval": None,
+                    "pr_approved": False,
+                    "pause_revision": run.pause_revision + 1,
+                }
+            )
+            return self.pause_cb(
+                current, invalidated, str(exc), handoff_stage=HandoffStage.CONVERGE
+            )
         grant = run.boundary_approval
         if grant is not None and digest != grant.spec_sha:
             reason = (
