@@ -218,7 +218,43 @@ class TestParseNameStatusRenamesZ:
 # ----------------------------------------------------------------------
 
 
+def _store_merged_dependency(store: RuntimeStore, sha: str) -> str:
+    dep = _make_spec("FEAT-001", status=SpecStatus.MERGED)
+    store.sync_specs([dep])
+    store.create_run(
+        RunRecord(
+            id="run-001",
+            spec_id=dep.id,
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            merge_sha=sha,
+        )
+    )
+    return dep.id
+
+
 class TestProbeSpecDrift:
+    def test_non_utf8_paths_match_before_display_escaping(
+        self, tmp_path: Path, runtime_store: RuntimeStore
+    ) -> None:
+        repo = tmp_path / "target"
+        _init_git_repo(repo)
+        _commit_files(repo, {"pkg/old.py": "content\n"}, "base")
+        sha = _commit_files(repo, {"pkg/old.py": None, "pkg/new_\udcff.py": "content\n"}, "move")
+        dep_id = _store_merged_dependency(runtime_store, sha)
+        spec = _make_spec(allowed_paths=["pkg/old.py", "pkg/new_?.py"], depends_on=[dep_id])
+        report = probe_spec_drift(repo, spec, store=runtime_store)
+        context = format_drift_context_for_coding(report)
+        assert "renamed_to" in context and "udcff" in context
+        displayed = r"pkg/new_\udcff.py"
+        old, glob = report.path_statuses
+        assert old.status == "renamed" and old.renamed_to == [displayed]
+        assert glob.status == "touched_upstream" and glob.touched_files == [displayed]
+        assert displayed in report.upstream_merges[0].changed_files
+        assert displayed in report.warnings[0]
+        json.dumps(report.to_dict(), ensure_ascii=False).encode("utf-8")
+
     def test_classifies_exists_renamed_deleted_missing_and_touched(self, tmp_path: Path) -> None:
         repo = tmp_path / "repo"
         _init_git_repo(repo)
@@ -481,6 +517,7 @@ class TestProbeSpecDrift:
         # 3. Promisor / partial clone (remote.origin.promisor & extensions.partialClone)
         for cfg_key, cfg_val in (
             ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
             ("extensions.partialClone", "origin"),
         ):
             promisor = tmp_path / f"promisor-{cfg_key.replace('.', '_')}"
@@ -515,6 +552,38 @@ class TestProbeSpecDrift:
             assert any("promisor" in n.lower() for n in report_prom.notes)
             # Never invokes `git diff` on promisor clones!
             assert not any("diff" in cmd for cmd in seen_cmds)
+            assert not any("--verify" in cmd or "ls-tree" in cmd for cmd in seen_cmds)
+
+    @pytest.mark.parametrize("missing", ["base", "tree", "dependency"])
+    def test_partial_clone_does_not_fetch_missing_objects(
+        self, tmp_path: Path, runtime_store: RuntimeStore, missing: str
+    ) -> None:
+        origin, clone = tmp_path / "origin", tmp_path / "partial"
+        _init_git_repo(origin)
+        _git(origin, "config", "uploadpack.allowFilter", "true")
+        base = _commit_files(origin, {"pkg/a.py": "1\n"}, "base")
+        clone_filter = "tree:0" if missing == "tree" else "blob:none"
+        _git(
+            tmp_path,
+            "clone",
+            "--no-checkout",
+            f"--filter={clone_filter}",
+            origin.as_uri(),
+            str(clone),
+        )
+        unseen = _commit_files(origin, {"pkg/b.py": "2\n"}, "unfetched")
+        deps = [_store_merged_dependency(runtime_store, unseen)] if missing == "dependency" else []
+        spec = _make_spec(allowed_paths=["pkg/", "pkg/*.py"], depends_on=deps)
+        pinned = {"base": unseen, "tree": None, "dependency": base}[missing]
+        packs = clone / ".git/objects/pack"
+        before = set(packs.iterdir())
+        report = probe_spec_drift(clone, spec, base_sha=pinned, store=runtime_store)
+        assert set(packs.iterdir()) == before
+        assert report.base_sha == (pinned or base)
+        assert report.history_incomplete and report.baseline_source == "unknown"
+        assert not report.has_drift and not report.upstream_merges
+        assert [item.status for item in report.path_statuses] == ["unknown", "unknown"]
+        assert any("promisor" in note.lower() for note in report.notes)
 
     def test_origin_tracking_ref_takes_precedence_over_stale_local_branch(
         self, tmp_path: Path
@@ -940,6 +1009,26 @@ class TestPromptAndExecutionIntegration:
 
 
 class TestSpecCheckDriftCli:
+    @pytest.mark.parametrize("json_mode", [False, True])
+    def test_non_utf8_rename_preserves_valid_exit_code(
+        self, tmp_path: Path, json_mode: bool
+    ) -> None:
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        init_single_repo(repo, project_name="demo", default_branch="main")
+        _commit_files(repo, {"old.py": "content\n"}, "base")
+        _commit_files(repo, {"old.py": None, "new_\udcff.py": "content\n"}, "move")
+        spec = _make_spec(allowed_paths=["old.py"])
+        FilesystemSpecStore(repo / "specs", repo_root=repo).save_spec(spec)
+        args = ["spec", "check", spec.id, "--path", str(repo), "--drift"]
+        result = CliRunner().invoke(app, args + (["--json"] if json_mode else []))
+        assert result.exit_code == 0, result.exception
+        if json_mode:
+            item = json.loads(result.output)["drift"]["path_statuses"][0]
+            assert item["renamed_to"] == [r"new_\udcff.py"]
+        else:
+            assert r"new_\udcff.py" in result.output
+
     def test_single_repo_backward_compat_drift_exit_codes_no_db_created_and_escaping(
         self, tmp_path: Path
     ) -> None:

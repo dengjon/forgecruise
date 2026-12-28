@@ -17,7 +17,12 @@ from forgecruise.runners._protocol import (
     _prompt_path,
     _prompt_token,
 )
-from forgecruise.workspace import _normalize_repo_rel_path, _run_git_hardened, match_repo_path_rule
+from forgecruise.workspace import (
+    _display_path,
+    _normalize_repo_rel_path,
+    _run_git_hardened,
+    match_repo_path_rule,
+)
 
 if TYPE_CHECKING:
     from forgecruise.store import RuntimeStore
@@ -36,7 +41,6 @@ _DRIFT_STATUSES: frozenset[str] = frozenset(
 )
 _FULL_HEX_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _STATUS_TOKEN_RE = re.compile(r"^[AMDRCTUXB][0-9]*$")
-_TRUTHY_CONFIG_VALUES: frozenset[str] = frozenset({"true", "1", "yes", "on"})
 
 DEFAULT_MAX_WALL_SEC = 5.0
 DEFAULT_MAX_GIT_CALLS = 32
@@ -305,11 +309,14 @@ def _resolve_base_commit(
     *,
     target_branch: str,
     pinned_base_sha: str | None,
+    refs_only: bool,
 ) -> tuple[str | None, str | None]:
-    """Resolve and verify the exact 40-char commit OID for `pinned_base_sha` or `target_branch`."""
+    """Resolve a full OID, skipping object verification in partial clones."""
     if pinned_base_sha is not None:
         if not _is_valid_full_sha(pinned_base_sha):
             return None, f"Invalid pinned base_sha format: {pinned_base_sha!r}"
+        if refs_only:
+            return pinned_base_sha.lower(), None
         try:
             rc, stdout, _stderr = runner.run(
                 ["rev-parse", "--verify", f"{pinned_base_sha}^{{commit}}"]
@@ -324,12 +331,25 @@ def _resolve_base_commit(
     if not _is_valid_branch_token(target_branch):
         return None, f"Invalid target_branch refname: {target_branch!r}"
 
-    for ref in (
-        f"refs/remotes/origin/{target_branch}^{{commit}}",
-        f"refs/heads/{target_branch}^{{commit}}",
-    ):
+    refs = (f"refs/remotes/origin/{target_branch}", f"refs/heads/{target_branch}")
+    if refs_only:
+        # Read ref metadata only. Even peeling a ref to a commit can trigger a lazy fetch.
         try:
-            rc, stdout, _stderr = runner.run(["rev-parse", "--verify", ref])
+            rc, stdout, _ = runner.run(
+                ["for-each-ref", "--format=%(refname) %(objectname)", "--", *refs]
+            )
+        except _BudgetExceededError:
+            return None, "Drift probe budget exceeded while resolving target_branch."
+        if rc == 0:
+            tips = dict(line.split(" ", 1) for line in stdout.split("\n") if " " in line)
+            for ref in refs:
+                if _is_valid_full_sha(tips.get(ref)):
+                    return tips[ref].lower(), None
+        return None, f"Target branch {target_branch!r} could not be resolved locally."
+
+    for ref in refs:
+        try:
+            rc, stdout, _stderr = runner.run(["rev-parse", "--verify", f"{ref}^{{commit}}"])
         except _BudgetExceededError:
             return None, "Drift probe budget exceeded while resolving target_branch."
         verified = stdout.strip()
@@ -354,22 +374,18 @@ def _is_promisor_repo(runner: _GitProbeRunner) -> tuple[bool, bool]:
     for record in stdout.split("\x00"):
         if not record:
             continue
-        if "\n" in record:
-            key, val = record.split("\n", 1)
-            has_value = True
-        else:
-            key, val = record, ""
-            has_value = False
+        key, sep, val = record.partition("\n")
         key_lower = key.strip().lower()
         val_clean = val.strip().lower()
-        if key_lower == "extensions.partialclone" and val_clean:
+        if key_lower == "extensions.partialclone":
             return True, False
-        if (
-            key_lower.startswith("remote.")
-            and key_lower.endswith(".promisor")
-            and (not has_value or val_clean in _TRUTHY_CONFIG_VALUES)
-        ):
-            return True, False
+        if key_lower.startswith("remote."):
+            if key_lower.endswith(".partialclonefilter"):
+                return True, False
+            if key_lower.endswith(".promisor") and (
+                not sep or val_clean not in {"false", "0", "no", "off", ""}
+            ):
+                return True, False
     return False, False
 
 
@@ -504,7 +520,6 @@ def _collect_upstream_merges(
     base_sha: str,
     store: RuntimeStore | None,
     specs_by_id: Mapping[str, SpecContract] | None,
-    is_promisor: bool,
     warnings: list[str],
     notes: list[str],
 ) -> tuple[list[UpstreamMergeSummary], bool]:
@@ -558,7 +573,7 @@ def _collect_upstream_merges(
         title = dep_spec.title if dep_spec is not None else ""
 
         changed: list[str] = [p for p in dep_run.changed_files if p.strip()]
-        if not changed and not is_promisor:
+        if not changed:
             try:
                 rc, stdout, _stderr = runner.run(
                     [
@@ -592,7 +607,7 @@ def _collect_upstream_merges(
                 spec_id=dep_key,
                 title=title,
                 merge_sha=candidate_sha,
-                changed_files=deduped[:_MAX_RECORDED_DEP_FILES],
+                changed_files=[_display_path(p) for p in deduped[:_MAX_RECORDED_DEP_FILES]],
                 changed_files_total=len(deduped),
             )
         )
@@ -644,8 +659,9 @@ def _classify_allowed_paths(
                 if match_repo_path_rule(entry.path, rule) and entry.path not in touched_seen:
                     touched_seen.append(entry.path)
 
-        renamed_to = sorted(renamed_to_seen)[:_MAX_RECORDED_ITEM_PATHS]
-        touched_files = sorted(touched_seen)[:_MAX_RECORDED_ITEM_PATHS]
+        # Match raw Git paths first: escaping a surrogate changes '?' and separator semantics.
+        renamed_to = [_display_path(p) for p in sorted(renamed_to_seen)[:_MAX_RECORDED_ITEM_PATHS]]
+        touched_files = [_display_path(p) for p in sorted(touched_seen)[:_MAX_RECORDED_ITEM_PATHS]]
 
         status: AllowedPathDriftStatus
         if exists is None:
@@ -701,10 +717,17 @@ def probe_spec_drift(
     if resolved_root is None:
         return _unavailable_report(spec, note=root_err or "Target repository is unavailable.")
 
+    is_promisor, config_failed = _is_promisor_repo(runner)
+    if config_failed:
+        return _unavailable_report(
+            spec, note="Unable to inspect local Git config; skipped object reads to avoid fetches."
+        )
+
     resolved_base, base_err = _resolve_base_commit(
         runner,
         target_branch=spec.target_branch,
         pinned_base_sha=base_sha,
+        refs_only=is_promisor,
     )
     if resolved_base is None:
         return _unavailable_report(
@@ -719,16 +742,14 @@ def probe_spec_drift(
     baseline_source: Literal["recent_window", "unknown"] = "unknown"
     diff_entries: list[NameStatusEntry] = []
 
-    is_promisor, config_failed = _is_promisor_repo(runner)
-    if config_failed:
-        history_incomplete = True
-        notes.append("Unable to inspect local Git config; skipped rename/history diff.")
-    elif is_promisor:
+    if is_promisor:
         history_incomplete = True
         notes.append(
-            "Partial/promisor clone detected; skipped rename and history diffs "
-            "to avoid implicit object fetches."
+            "Partial/promisor clone detected. Skipped commit verification, history, path "
+            "and dependency checks to avoid implicit object fetches."
         )
+        path_statuses = [AllowedPathDriftItem(rule, "unknown") for rule in spec.allowed_paths]
+        upstream_merges: list[UpstreamMergeSummary] = []
     else:
         try:
             rc_shallow, out_shallow, _ = runner.run(["rev-parse", "--is-shallow-repository"])
@@ -801,33 +822,32 @@ def probe_spec_drift(
                 baseline_source = "unknown"
                 notes.append("Drift probe budget exceeded during recent history diff.")
 
-    exists_by_rule, exist_incomplete = _check_allowed_paths_existence(
-        runner,
-        resolved_base,
-        list(spec.allowed_paths),
-    )
-    if exist_incomplete:
-        history_incomplete = True
+        exists_by_rule, exist_incomplete = _check_allowed_paths_existence(
+            runner,
+            resolved_base,
+            list(spec.allowed_paths),
+        )
+        if exist_incomplete:
+            history_incomplete = True
 
-    path_statuses = _classify_allowed_paths(
-        list(spec.allowed_paths),
-        exists_by_rule=exists_by_rule,
-        diff_entries=diff_entries,
-        warnings=warnings,
-    )
+        path_statuses = _classify_allowed_paths(
+            list(spec.allowed_paths),
+            exists_by_rule=exists_by_rule,
+            diff_entries=diff_entries,
+            warnings=warnings,
+        )
 
-    upstream_merges, dep_incomplete = _collect_upstream_merges(
-        runner,
-        spec=spec,
-        base_sha=resolved_base,
-        store=store,
-        specs_by_id=specs_by_id,
-        is_promisor=is_promisor or config_failed,
-        warnings=warnings,
-        notes=notes,
-    )
-    if dep_incomplete:
-        history_incomplete = True
+        upstream_merges, dep_incomplete = _collect_upstream_merges(
+            runner,
+            spec=spec,
+            base_sha=resolved_base,
+            store=store,
+            specs_by_id=specs_by_id,
+            warnings=warnings,
+            notes=notes,
+        )
+        if dep_incomplete:
+            history_incomplete = True
 
     if runner.budget_exceeded:
         history_incomplete = True
