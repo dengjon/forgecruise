@@ -6,6 +6,7 @@ import contextlib
 import re
 import shlex
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from forgecruise.models import (
     Lesson,
     NeedsHumanGate,
     PathBoundaryCheck,
+    PendingBackport,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -32,6 +34,7 @@ from forgecruise.models import (
     RunStage,
     RuntimeEvent,
     SpecContract,
+    SpecKind,
     SpecStatus,
     SpecView,
     StepStatus,
@@ -397,6 +400,11 @@ def project_spec_views(
             for dep_id in spec.depends_on
             if dep_id not in by_id or _effective_status(by_id[dep_id]) != SpecStatus.MERGED
         ]
+        pending_merge_after = [
+            ma_id
+            for ma_id in spec.merge_after
+            if ma_id not in by_id or _effective_status(by_id[ma_id]) != SpecStatus.MERGED
+        ]
 
         branch_member_ids: list[str] = []
         branch_merged_count = 0
@@ -462,7 +470,12 @@ def project_spec_views(
                 active_gate = envelope.gate
                 gate_reason = envelope.reason
                 if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-                    suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                    if spec.kind == SpecKind.SPIKE:
+                        suggested_cli = (
+                            f"forgecruise spec convert {quoted_spec} --to feat{safe_project_flag}"
+                        )
+                    else:
+                        suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
                 elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                     suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                 else:
@@ -473,7 +486,15 @@ def project_spec_views(
                 suggested_cli = latest_run.suggested_cli
                 if suggested_cli is None:
                     if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-                        suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                        if spec.kind == SpecKind.SPIKE:
+                            suggested_cli = (
+                                f"forgecruise spec convert {quoted_spec} "
+                                f"--to feat{safe_project_flag}"
+                            )
+                        else:
+                            suggested_cli = (
+                                f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                            )
                     elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                         suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                     else:
@@ -563,6 +584,7 @@ def project_spec_views(
                 **base_payload,
                 dependents=sorted(dependents_map.get(spec.id, [])),
                 unmet_dependencies=unmet,
+                pending_merge_after=pending_merge_after,
                 active_gate=active_gate,
                 gate_reason=gate_reason,
                 suggested_cli=suggested_cli,
@@ -627,6 +649,53 @@ def build_spec_views(
         handoff_mode=handoff_mode,
         local_host_id=local_host_id,
     )
+
+
+def compute_pending_backports(specs: Sequence[SpecContract]) -> list[PendingBackport]:
+    """Compute pending backports purely from active + archived Git Spec contracts.
+
+    Only `MERGED` source Specs with `backport_targets` produce pending backports, and a
+    `(source_spec_id, target_branch)` pair is cleared ONLY when a matching backport Spec
+    (`backport_of == source.id` and `target_branch == target`) is itself `MERGED`.
+    """
+    if not specs:
+        return []
+
+    merged_pairs: set[tuple[str, str]] = set()
+    in_progress_by_pair: dict[tuple[str, str], list[str]] = {}
+
+    for item in specs:
+        if item.backport_of is None:
+            continue
+        pair = (item.backport_of.strip().upper(), item.target_branch)
+        if item.status == SpecStatus.MERGED:
+            merged_pairs.add(pair)
+        elif item.status != SpecStatus.CLOSED:
+            in_progress_by_pair.setdefault(pair, []).append(item.id)
+
+    pending: list[PendingBackport] = []
+    for source in sorted(specs, key=lambda item: item.id):
+        if source.status != SpecStatus.MERGED or not source.backport_targets:
+            continue
+        for target_branch in source.backport_targets:
+            if target_branch == source.target_branch:
+                continue
+            pair = (source.id.strip().upper(), target_branch)
+            if pair in merged_pairs:
+                continue
+            pending.append(
+                PendingBackport(
+                    source_spec_id=source.id,
+                    source_title=source.title,
+                    source_kind=source.kind,
+                    source_branch=source.target_branch,
+                    target_branch=target_branch,
+                    in_progress_spec_ids=sorted(set(in_progress_by_pair.get(pair, ()))),
+                )
+            )
+
+    pending.sort(key=lambda item: (item.source_spec_id, item.target_branch))
+    return pending
 
 
 # ----------------------------------------------------------------------

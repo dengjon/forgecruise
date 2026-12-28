@@ -40,8 +40,11 @@ from forgecruise.engine._helpers import (
     build_verify_context,
     call_with_optional_stop_event,
     fetch_remote_ci_log,
+    format_spike_pause,
     is_pr_ready_to_merge,
     match_verify_profile,
+    pr_approval_policy_error,
+    requires_human_approval,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
     resolve_fast_verify_cmd,
@@ -83,6 +86,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecKind,
     SpecStatus,
     StepKind,
     StepOutcomeCode,
@@ -240,7 +244,23 @@ class EngineRuntime:
         pr_number: int | None = None,
         spec_id: str | None = None,
         run_id: str | None = None,
+        observe_only: bool = False,
     ) -> PullRequestInfo | None:
+        # The queued approval worker fetches the live PR before calling run_approve_pr.
+        # Polling and recovery must still observe external merges on blocked Specs.
+        if not observe_only and spec_id and run_id and pr_number is not None:
+            run = self.store.get_run(run_id)
+            # An interrupted MERGING run can still carry its previous approval gate.
+            if (
+                run
+                and run.phase == RunPhase.NEEDS_HUMAN
+                and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+            ):
+                spec = self.spec_store.get_spec(spec_id)
+                if reason := pr_approval_policy_error(self.config, spec, self.cli_flag):
+                    from forgecruise.scheduler import _ApprovePrPrecheckError
+
+                    raise _ApprovePrPrecheckError(reason)
         return safe_get_pull_request(
             self.host,
             self.store,
@@ -262,6 +282,37 @@ class EngineRuntime:
 
     def is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
         return is_pr_ready_to_merge(self.config, target_branch, pr)
+
+    def requires_human_approval(self, target_branch: str) -> bool:
+        return requires_human_approval(self.config, target_branch)
+
+    def has_stale_spike_approval(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        pr: PullRequestInfo | None = None,
+    ) -> bool:
+        """Require fresh approval of the current PR and head after SPIKE conversion."""
+        if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
+            return False
+        number = pr.number if pr is not None else run.pr_number
+        events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
+        for event in reversed(events):
+            if event.spec_id != spec.id:
+                continue
+            if event.event_type == "spec.converted":
+                # Hosts can retain reviews across pushes to the same PR.
+                return event.payload.get("invalidated_head_sha") == run.head_sha or (
+                    number is not None and event.payload.get("invalidated_pr_number") == number
+                )
+            if (
+                event.event_type == "pr.approved"
+                and number is not None
+                and event.payload.get("pr_number") == number
+                and event.payload.get("head_sha") == run.head_sha
+            ):
+                return False
+        return False
 
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
@@ -1462,6 +1513,36 @@ class EngineRuntime:
         boundary_check: PathBoundaryCheck | None = None,
         extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
+        if gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+            if spec.kind == SpecKind.SPIKE:
+                reason, suggested_cli = format_spike_pause(spec.id, self.cli_flag)
+            elif (
+                not self.config.is_protected_branch(spec.target_branch)
+                and self.requires_human_approval(spec.target_branch)
+                and not run.pr_approved
+                and reason.startswith("Waiting for CI checks to pass on ")
+                and (
+                    "checks=passed)" in reason
+                    if self.config.require_checks_on_unprotected
+                    else "checks=failed)" not in reason
+                )
+            ):
+                pr_num = run.pr_number
+                if pr_num is None:
+                    pr_match = re.search(r"\(PR #(\d+),", reason)
+                    if pr_match:
+                        pr_num = int(pr_match.group(1))
+                pr_suffix = f" (PR #{pr_num})" if pr_num is not None else ""
+                prefix = (
+                    "All checks and AI review passed"
+                    if "checks=passed)" in reason
+                    else "Local verification and AI review passed"
+                )
+                reason = (
+                    f"{prefix}; awaiting human PR approval per branch "
+                    f"policy on {spec.target_branch!r}{pr_suffix}."
+                )
+                suggested_cli = f"forgecruise pr approve {spec.id}{self.cli_flag}"
         updates: dict[str, Any] = {
             "phase": RunPhase.NEEDS_HUMAN,
             "needs_human_gate": gate,

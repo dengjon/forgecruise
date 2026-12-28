@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 import threading
-import time
 
+from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._planner_rules import promotion_members_ready
@@ -13,8 +13,8 @@ from forgecruise.engine._promotion_ops import (
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
-    record_promotion_conflict_step,
     resume_promotion_after_boundary_approval,
+    validate_promotion_preconditions,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
@@ -125,6 +125,7 @@ class PromotionEnvelope:
         source_branch = spec.promote_from
         if (
             not source_branch
+            or validate_branch_policy_for_spec(self.runtime.config, spec) is not None
             or not promotion_members_ready(spec, all_specs)
             or not self.runtime.sandbox.branch_exists(source_branch)
             or not self.runtime.sandbox.branch_exists(spec.target_branch)
@@ -314,28 +315,15 @@ class PromotionCoordinator(PromotionEnvelope):
                 "run.started", msg, spec_id=spec.id, run_id=run.id, payload=payload
             )
 
-        merge_check_t0 = time.monotonic()
-        try:
-            mergeable, conflicts, ahead = rt.sandbox.check_branch_mergeability(
-                source_branch, target_branch
-            )
-        except WorkspaceError as exc:
-            return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
-
-        if ahead == 0:
-            zero_msg = (
-                f"Promotion branch {source_branch!r} has 0 commits ahead of "
-                f"{target_branch!r}; nothing to promote."
-            )
-            return rt.pause_cb(spec, run, zero_msg, handoff_stage=h_stage)
-        if not mergeable:
-            files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
-            msg = (
-                f"Promotion branch {source_branch!r} has merge conflicts with "
-                f"{target_branch!r} in: {files}"
-            )
-            record_promotion_conflict_step(rt, run.id, msg, merge_check_t0)
-            return rt.pause_cb(spec, run, msg, handoff_stage=h_stage)
+        if paused := validate_promotion_preconditions(
+            rt,
+            spec,
+            run,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            handoff_stage=h_stage,
+        ):
+            return paused
 
         try:
             wt_path, merge_base_sha, head_sha = rt.sandbox.prepare_promotion_worktree(

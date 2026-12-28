@@ -9,17 +9,29 @@ import inspect
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from forgecruise.config import (
+    BranchPolicyRule as BranchPolicyRule,
+)
 from forgecruise.config import (
     ProjectConfig,
     PrReportConfig,
     RunnerKind,
     VerifyProfileRule,
     WorkerRole,
+)
+from forgecruise.config import (
+    match_branch_policy as match_branch_policy,
+)
+from forgecruise.config import (
+    requires_human_approval as requires_human_approval,
+)
+from forgecruise.config import (
+    validate_branch_policy_for_spec as validate_branch_policy_for_spec,
 )
 from forgecruise.models import (
     CheckStatus,
@@ -36,6 +48,8 @@ from forgecruise.models import (
     ReasoningEffort,
     RunRecord,
     SpecContract,
+    SpecKind,
+    SpecStatus,
     StepOutcomeCode,
     compute_spec_sha,
 )
@@ -729,6 +743,8 @@ def is_pr_ready_to_merge(config: ProjectConfig, target_branch: str, pr: PullRequ
         return False
     if config.is_protected_branch(target_branch):
         return pr.approved and pr.checks_status == CheckStatus.PASSED
+    if requires_human_approval(config, target_branch) and not pr.approved:
+        return False
     if config.require_checks_on_unprotected:
         return pr.checks_status == CheckStatus.PASSED
     return pr.checks_status != CheckStatus.FAILED
@@ -737,9 +753,78 @@ def is_pr_ready_to_merge(config: ProjectConfig, target_branch: str, pr: PullRequ
 def resolve_merge_strategy(config: ProjectConfig, spec: SpecContract) -> MergeStrategy:
     if spec.merge_strategy is not None:
         return spec.merge_strategy
+    rule = match_branch_policy(config, spec.target_branch)
     if spec.is_promotion:
+        if rule is not None and rule.promotion_merge_strategy is not None:
+            return rule.promotion_merge_strategy
         return config.default_promotion_merge_strategy
+    if rule is not None and rule.merge_strategy is not None:
+        return rule.merge_strategy
     return config.default_merge_strategy
+
+
+def check_merge_after_prerequisites(
+    spec: SpecContract, specs_by_id: Mapping[str, SpecContract]
+) -> tuple[list[str], list[str]]:
+    """Return `(closed_ids, pending_ids)` for `spec.merge_after` using Git Spec contracts."""
+    closed_ids: list[str] = []
+    pending_ids: list[str] = []
+    for ma_id in spec.merge_after:
+        prereq = specs_by_id.get(ma_id)
+        if prereq is None:
+            pending_ids.append(ma_id)
+        elif prereq.status == SpecStatus.CLOSED:
+            closed_ids.append(ma_id)
+        elif prereq.status != SpecStatus.MERGED:
+            pending_ids.append(ma_id)
+    return closed_ids, pending_ids
+
+
+def format_merge_after_hold_reason(
+    spec_id: str,
+    closed_ids: Sequence[str],
+    pending_ids: Sequence[str],
+) -> tuple[str, dict[str, Any]]:
+    """Build deterministic structured hold reason & event payload for `merge_after`."""
+    if closed_ids:
+        joined = ", ".join(closed_ids)
+        return (
+            f"merge_after_blocked_closed: Refusing to merge {spec_id} because merge_after "
+            f"prerequisite(s) {joined} are closed; update merge_after in spec.md or abort "
+            f"{spec_id}.",
+            {"reason_code": "merge_after_blocked_closed", "merge_after_closed": list(closed_ids)},
+        )
+    joined = ", ".join(pending_ids)
+    return (
+        f"merge_after_waiting: Waiting to merge {spec_id} until prerequisite(s) merge: {joined}.",
+        {"reason_code": "merge_after_waiting", "merge_after_waiting": list(pending_ids)},
+    )
+
+
+def pr_approval_policy_error(
+    config: ProjectConfig, spec: SpecContract, cli_flag: str = ""
+) -> str | None:
+    """Check approval eligibility before contacting the Git host."""
+    if spec.kind == SpecKind.SPIKE:
+        return (
+            f"Cannot approve or merge non-mergeable SPIKE {spec.id}. "
+            f"Convert it first with `forgecruise spec convert {spec.id} "
+            f"--to <feat|fix|perf|refactor>{cli_flag}` or abandon it with "
+            f"`forgecruise run abort {spec.id}{cli_flag}`."
+        )
+    return validate_branch_policy_for_spec(config, spec)
+
+
+def format_spike_pause(spec_id: str, cli_flag: str = "") -> tuple[str, str]:
+    """Return `(reason, suggested_cli)` for pausing a non-mergeable `SpecKind.SPIKE`."""
+    reason = (
+        f"Non-mergeable SPIKE {spec_id} passed verification and 0-lessons review. "
+        f"Inspect findings, then either convert (`forgecruise spec convert {spec_id} "
+        f"--to <feat|fix|perf|refactor>{cli_flag}`) or abandon (`forgecruise run abort "
+        f"{spec_id}{cli_flag}` and set status: closed in spec.md)."
+    )
+    suggested_cli = f"forgecruise spec convert {spec_id} --to feat{cli_flag}"
+    return reason, suggested_cli
 
 
 def match_verify_profile(

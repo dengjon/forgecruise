@@ -175,7 +175,7 @@ def build_pr_report_context(
         diff_text=diff_text,
         changed_files=list(changed_files),
         protected_paths=list(runtime.config.protected_paths),
-        protected_target_branch=runtime.config.is_protected_branch(spec.target_branch),
+        protected_target_branch=runtime.requires_human_approval(spec.target_branch),
         path_boundary_passed=path_boundary_passed,
         path_boundary_reason=path_boundary_reason,
         verify_cmd=verify_cmd,

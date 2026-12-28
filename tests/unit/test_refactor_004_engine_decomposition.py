@@ -3675,3 +3675,41 @@ def test_fix_023_disables_cross_stage_reuse_on_stage_branching_or_passthrough_ch
     assert seen_stages == ["dispatch", "converge"]
     assert len(review_runner.review_calls) == 2
     assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+
+def test_engine_requires_human_approval_and_merge_after_in_merge_queue(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Verify monotonic requires_human_approval and merge_after holding in decomposed MergeQueue."""
+    from forgecruise.config import BranchPolicyRule
+
+    _create_branch(temp_repo, "staging/decomp")
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=["main"],
+        branch_policies=[
+            BranchPolicyRule(
+                branches=["staging/*"],
+                require_human_approval=True,
+                merge_strategy=MergeStrategy.MERGE,
+            )
+        ],
+    )
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    assert engine.runtime.requires_human_approval("staging/decomp") is True
+    assert engine.runtime.requires_human_approval("main") is True
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="decomp-policy",
+        title="Test policy wiring in MergeQueue",
+        target_branch="staging/decomp",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id, config=cfg)
+    assert engine.runtime.resolve_merge_strategy(spec) == MergeStrategy.MERGE
+    r = engine.tick(spec_id=spec.id)[0]
+    assert r.phase == RunPhase.NEEDS_HUMAN
+    assert r.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    landed = engine.approve_pr(spec.id, approver="reviewer")
+    assert landed.phase == RunPhase.MERGED
