@@ -1189,3 +1189,57 @@ def test_verify_env_passthrough_rejects_configured_host_auth_credential_env_name
         sb.verify_env_passthrough = ("CORP_BOT_HANDLE",)
         with pytest.raises(WorkspaceError, match="CORP_BOT_HANDLE"):
             sb.run_verify(clean_dir, "true")
+
+
+def test_workspace_sandbox_protocol_accepts_verify_context_and_timeout(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Callers typed against `WorkspaceSandbox` can invoke `run_verify` with context & timeout."""
+    from forgecruise.ports import WorkspaceSandbox
+
+    cfg = ProjectConfig(project_name="proto-check", protected_paths=[])
+    ctx = WorkspaceContext(
+        mode=WorkspaceMode.SINGLE_REPO,
+        workspace_root=temp_repo,
+        control_root=temp_repo,
+        config=cfg,
+        specs_root=temp_repo / "specs",
+        lessons_dir=temp_repo / "specs" / "lessons",
+        state_dir=tmp_path / "state",
+        runtime_db=tmp_path / "state" / "runtime.db",
+        worktrees_dir=tmp_path / "state" / "worktrees",
+        target_repo=temp_repo,
+    )
+    sandbox: WorkspaceSandbox = build_sandbox(ctx)
+    assert isinstance(sandbox, WorkspaceSandbox)
+
+    wt, _ = sandbox.prepare_worktree("FEAT-063", "fc/FEAT-063-proto", "main")
+    try:
+        vctx = VerifyContext(
+            target_branch="main",
+            spec_id="FEAT-063",
+            spec_kind="feat",
+            verify_stage="dispatch",
+            verify_profile="proto",
+        )
+        res = sandbox.run_verify(
+            wt,
+            _env_dump_cmd(
+                [
+                    "FORGECRUISE_TARGET_BRANCH",
+                    "FORGECRUISE_SPEC_ID",
+                    "FORGECRUISE_VERIFY_STAGE",
+                    "FORGECRUISE_VERIFY_PROFILE",
+                ]
+            ),
+            verify_context=vctx,
+            timeout_sec=60,
+        )
+        assert res.succeeded, res.stderr
+        env_map = json.loads(res.stdout)
+        assert env_map["FORGECRUISE_TARGET_BRANCH"] == "main"
+        assert env_map["FORGECRUISE_SPEC_ID"] == "FEAT-063"
+        assert env_map["FORGECRUISE_VERIFY_STAGE"] == "dispatch"
+        assert env_map["FORGECRUISE_VERIFY_PROFILE"] == "proto"
+    finally:
+        sandbox.cleanup_worktree(wt)

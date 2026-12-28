@@ -1606,10 +1606,15 @@ class WorkspaceConfig(BaseModel):
             raw_block = data["defaults"]
             if isinstance(raw_block, ProjectConfig):
                 raw_defaults = raw_block.model_dump(mode="python")
-                _reject_local_only_keys(
-                    {k: v for k, v in raw_defaults.items() if v is not None},
-                    source="workspace.yaml (defaults)",
-                )
+                local_only_set = {
+                    k: v
+                    for k, v in raw_defaults.items()
+                    if k in _LOCAL_ONLY_FIELDS
+                    and (bool(v) or (k in raw_block.model_fields_set and v is not None))
+                }
+                _reject_local_only_keys(local_only_set, source="workspace.yaml (defaults)")
+                for k in _LOCAL_ONLY_FIELDS:
+                    raw_defaults.pop(k, None)
             elif isinstance(raw_block, Mapping):
                 _validate_layer_constraints(raw_block, source="workspace.yaml (defaults)")
                 _reject_local_only_keys(raw_block, source="workspace.yaml (defaults)")

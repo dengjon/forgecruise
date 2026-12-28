@@ -3178,3 +3178,23 @@ def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
     assert "verify_env_passthrough" not in saved_text
     assert "verify_proxy_url" not in saved_text
     assert load_config(single_repo, env={}).verify_env_passthrough == []
+
+    # WorkspaceConfig(defaults=ProjectConfig()) succeeds when local-only fields are unset,
+    # round-trips cleanly, and still rejects explicitly populated/set local-only fields.
+    ws_from_default_model = WorkspaceConfig(defaults=ProjectConfig())
+    assert ws_from_default_model.defaults.verify_env_passthrough == []
+    assert "verify_env_passthrough" not in ws_from_default_model.defaults.model_fields_set
+
+    ws_roundtrip = WorkspaceConfig(defaults=ws_from_default_model.defaults)
+    assert ws_roundtrip.defaults.verify_env_passthrough == []
+
+    ws_custom_timeout = WorkspaceConfig(defaults=ProjectConfig(verify_timeout_sec=180))
+    assert ws_custom_timeout.defaults.verify_timeout_sec == 180
+    assert ws_custom_timeout.defaults.verify_env_passthrough == []
+
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=["ROS_DISTRO"]))
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=[]))
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_proxy_url="http://127.0.0.1:8080"))
