@@ -30,6 +30,7 @@ from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter, _is_cloud_p
 from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter, _is_server_pr_approved
 from forgecruise.hosts.github import (
     _OPEN_PRS_GRAPHQL_QUERY,
+    _PR_BY_NUMBER_GRAPHQL_QUERY,
     GitHubAppTokenProvider,
     GitHubCLIAdapter,
     _parse_gh_pr_payload,
@@ -776,6 +777,44 @@ def test_github_approval_policy_bot_types_truncation_and_native_gates(tmp_path: 
                 "",
             )
         if argv[1:3] == ["api", "graphql"]:
+            query_arg = next((arg for arg in argv if arg.startswith("query=")), "")
+            if "pullRequest(number:" in query_arg:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps(
+                        {
+                            "data": {
+                                "repository": {
+                                    "pullRequest": {
+                                        "number": 77,
+                                        "url": "https://github.com/org/repo/pull/77",
+                                        "headRefName": "fc/FEAT-062",
+                                        "baseRefName": "main",
+                                        "headRefOid": "abcd1234",
+                                        "state": "OPEN",
+                                        "reviewDecision": "APPROVED",
+                                        "mergeStateStatus": "CLEAN",
+                                        "latestReviews": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {
+                                                    "state": "APPROVED",
+                                                    "author": {
+                                                        "__typename": "Bot",
+                                                        "login": "forgecruise-bot",
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                        "commits": {"nodes": []},
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                    "",
+                )
             return subprocess.CompletedProcess(
                 argv,
                 0,
@@ -829,6 +868,137 @@ def test_github_approval_policy_bot_types_truncation_and_native_gates(tmp_path: 
     assert pr_view is not None and pr_view.approved is False
     open_prs = adapter.list_open_pull_requests("fc/")
     assert len(open_prs) == 1 and open_prs[0].approved is False
+
+
+def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Path) -> None:
+    assert "pageInfo" in _PR_BY_NUMBER_GRAPHQL_QUERY
+    assert "hasNextPage" in _PR_BY_NUMBER_GRAPHQL_QUERY
+    assert "__typename" in _PR_BY_NUMBER_GRAPHQL_QUERY
+
+    base: dict[str, Any] = {
+        "number": 88,
+        "url": "https://github.com/org/repo/pull/88",
+        "headRefName": "fc/FEAT-062",
+        "baseRefName": "main",
+        "headRefOid": "abcd1234",
+        "state": "OPEN",
+        "reviewDecision": "APPROVED",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [],
+    }
+
+    # 1. Direct _parse_gh_pr_payload fails closed when author lacks type under ignore_bot_approvers
+    untyped_bot_payload = {
+        **base,
+        "latestReviews": [{"state": "APPROVED", "author": {"login": "dependabot"}}],
+    }
+    assert _parse_gh_pr_payload(untyped_bot_payload).approved is False
+    assert (
+        _parse_gh_pr_payload(
+            untyped_bot_payload,
+            approval_policy=ApprovalPolicyConfig(ignore_bot_approvers=False),
+        ).approved
+        is True
+    )
+
+    # 2. get_pull_request() hydrates untyped gh pr view via GraphQL for Bot, User, and pagination
+    graphql_reviews_state: dict[str, Any] = {
+        "hasNextPage": False,
+        "nodes": [{"state": "APPROVED", "author": {"__typename": "Bot", "login": "dependabot"}}],
+    }
+    recorded_cmds: list[list[str]] = []
+
+    def fake_gh_view_and_list(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        if argv[1:3] == ["pr", "view"]:
+            # Real `gh pr view --json latestReviews` omits __typename, type, and pageInfo
+            return subprocess.CompletedProcess(argv, 0, json.dumps(untyped_bot_payload), "")
+        if argv[1:3] == ["pr", "list"]:
+            # Fewer than 100 open PRs, with untyped latestReviews from `gh pr list`
+            return subprocess.CompletedProcess(argv, 0, json.dumps([untyped_bot_payload]), "")
+        if argv[1:3] == ["api", "graphql"]:
+            query_arg = next((arg for arg in argv if arg.startswith("query=")), "")
+            pr_node = {
+                "number": 88,
+                "url": "https://github.com/org/repo/pull/88",
+                "headRefName": "fc/FEAT-062",
+                "baseRefName": "main",
+                "headRefOid": "abcd1234",
+                "state": "OPEN",
+                "reviewDecision": "APPROVED",
+                "mergeStateStatus": "CLEAN",
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": graphql_reviews_state["hasNextPage"]},
+                    "nodes": list(graphql_reviews_state["nodes"]),
+                },
+                "commits": {"nodes": []},
+            }
+            if "pullRequest(number:" in query_arg:
+                assert "number=88" in argv
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps({"data": {"repository": {"pullRequest": pr_node}}}),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequests": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [pr_node],
+                                }
+                            }
+                        }
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected gh command: {argv}")
+
+    adapter_default = GitHubCLIAdapter(tmp_path, runner_fn=fake_gh_view_and_list)
+
+    # 2a. GitHub App Bot (bare slug "dependabot") rejected on BOTH get_pull_request and <100 list
+    pr_bot = adapter_default.get_pull_request(branch_name="fc/FEAT-062")
+    assert pr_bot is not None and pr_bot.approved is False
+    assert any(cmd[1:3] == ["api", "graphql"] for cmd in recorded_cmds)
+
+    recorded_cmds.clear()
+    listed_bot = adapter_default.list_open_pull_requests("fc/")
+    assert len(listed_bot) == 1 and listed_bot[0].approved is False
+    assert any(cmd[1:3] == ["api", "graphql"] for cmd in recorded_cmds)
+
+    # 2b. Explicit ignore_bot_approvers=False allows Bot and matches canonical <slug>[bot]
+    adapter_allow_bot = GitHubCLIAdapter(
+        tmp_path,
+        runner_fn=fake_gh_view_and_list,
+        approval_policy=ApprovalPolicyConfig(
+            ignore_bot_approvers=False, authorized_approvers=["dependabot[bot]"]
+        ),
+    )
+    pr_bot_allowed = adapter_allow_bot.get_pull_request(branch_name="fc/FEAT-062")
+    assert pr_bot_allowed is not None and pr_bot_allowed.approved is True
+
+    # 2c. Human User (__typename="User") approved when pageInfo.hasNextPage=False
+    graphql_reviews_state["nodes"] = [
+        {"state": "APPROVED", "author": {"__typename": "User", "login": "alice"}}
+    ]
+    graphql_reviews_state["hasNextPage"] = False
+    pr_human = adapter_default.get_pull_request(branch_name="fc/FEAT-062")
+    assert pr_human is not None and pr_human.approved is True
+    listed_human = adapter_default.list_open_pull_requests("fc/")
+    assert len(listed_human) == 1 and listed_human[0].approved is True
+
+    # 2d. Truncated GraphQL latestReviews (hasNextPage=True) fails closed on both paths
+    graphql_reviews_state["hasNextPage"] = True
+    pr_trunc = adapter_default.get_pull_request(branch_name="fc/FEAT-062")
+    assert pr_trunc is not None and pr_trunc.approved is False
+    listed_trunc = adapter_default.list_open_pull_requests("fc/")
+    assert len(listed_trunc) == 1 and listed_trunc[0].approved is False
 
 
 def test_gitlab_approval_policy_bots_and_native_gates() -> None:
