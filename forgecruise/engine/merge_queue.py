@@ -7,7 +7,6 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
 from forgecruise.engine._helpers import (
     check_merge_after_prerequisites,
@@ -130,7 +129,7 @@ class MergeQueue:
                 extra_payload={"reason_code": "spike_non_mergeable"},
             )
 
-        if policy_err := validate_branch_policy_for_spec(self.runtime.config, spec):
+        if policy_err := self.runtime.branch_policy_error(spec):
             return pause(policy_err)
 
         if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
@@ -338,8 +337,10 @@ class MergeQueue:
                     return pause(
                         "Promotion member envelope changed during verification. Retry to re-audit."
                     )
-                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
                 strategy = self.runtime.resolve_merge_strategy(spec)
+                if error := self.runtime.merge_strategy_error(strategy):
+                    return pause(error)
+                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
                 merged_run, merged_summary, merge_err, cancelled_in_merge = (
                     execute_merge_step_in_lock(
                         self.runtime,

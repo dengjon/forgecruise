@@ -16,7 +16,6 @@ from forgecruise.config import (
     HandoffMode,
     ProjectConfig,
     WorkerRole,
-    validate_branch_policy_for_spec,
 )
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._git_ops import PromotionRefMissing
@@ -27,7 +26,6 @@ from forgecruise.engine._helpers import (
     build_handoff_envelope,
     check_merge_after_prerequisites,
     format_merge_after_hold_reason,
-    pr_approval_policy_error,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
@@ -168,6 +166,8 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
+    if policy_err := runtime.branch_policy_error(spec):
+        raise ValueError(policy_err)
     if base_sha:
         resolve_oid = getattr(runtime.sandbox, "resolve_commit_oid", None)
         base = resolve_oid(worktree_path, base_sha) if callable(resolve_oid) else base_sha
@@ -379,7 +379,7 @@ def run_poll_approved_prs(
         elif awaiting:
             if spec.kind == SpecKind.SPIKE:
                 continue
-            if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+            if runtime.branch_policy_error(spec) is not None:
                 continue
             if not runtime.are_dependencies_merged(spec, by_id):
                 continue
@@ -466,6 +466,8 @@ def _validate_boundary_resume_context(
         )
 
     spec = runtime.spec_store.get_spec(spec_id)
+    if policy_err := runtime.branch_policy_error(spec):
+        raise ValueError(policy_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(
             f"Cannot approve boundary for Spec {spec.id} in terminal/draft state "
@@ -1183,7 +1185,7 @@ def run_approve_pr(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
-    if policy_err := pr_approval_policy_error(runtime.config, spec, runtime.cli_flag):
+    if policy_err := runtime.pr_approval_policy_error(spec):
         raise ValueError(policy_err)
     run = runtime.store.get_latest_run_for_spec(spec.id)
     if run is None or run.pr_number is None:

@@ -128,7 +128,7 @@ def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str,
     return out
 
 
-def _resolve_validated_verify_passthrough_env(
+def resolve_verify_passthrough_env(
     source: Mapping[str, str],
     *,
     verify_env_passthrough: Sequence[str] | None,
@@ -4532,7 +4532,7 @@ class GitWorktreeSandbox:
 
         raw_env = os.environ if base_env is None else base_env
         host_env = strip_host_toolchain_env(raw_env)
-        passthrough_env = _resolve_validated_verify_passthrough_env(
+        passthrough_env = resolve_verify_passthrough_env(
             host_env,
             verify_env_passthrough=self.verify_env_passthrough,
             forbidden_keys=self.verify_env_forbidden_keys,

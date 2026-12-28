@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,7 @@ from forgecruise.factory import (
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import RunRecord
-from forgecruise.ports import EventNotifier
+from forgecruise.ports import EventNotifier, NotificationEvent
 from forgecruise.repos import RepoManager
 from forgecruise.scheduler import (
     ConcurrentScheduler,
@@ -122,6 +123,26 @@ def _invoke_engine_factory(
     if accepts_ensure:
         return factory(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)  # type: ignore[no-any-return]
     return factory(ctx, spec_store, lesson_store, store)  # type: ignore[no-any-return]
+
+
+class _WorkspaceNotifier:
+    """Route each event once, respecting explicit per-project disables."""
+
+    def __init__(self, default: EventNotifier | None) -> None:
+        self.default = default
+        self.overrides: dict[str, EventNotifier | None] = {}
+
+    def notify(self, event: NotificationEvent) -> None:
+        notifier = self.overrides.get(event.project_id, self.default)
+        if notifier is not None:
+            notifier.notify(event)
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        for notifier in (self.default, *self.overrides.values()):
+            if notifier is not None:
+                with contextlib.suppress(Exception):
+                    notifier.close(timeout_sec=max(0.0, deadline - time.monotonic()))
 
 
 class WorkspaceDaemon:
@@ -607,17 +628,33 @@ class WorkspaceDaemon:
                 if key not in secret_env_keys:
                     secret_env_keys.append(key)
 
-        notif_cfg = local_cfg.notifications
-        stall_threshold = float(notif_cfg.stall_threshold_sec) if notif_cfg is not None else None
-        resolved_notifier: EventNotifier | None = notifier
+        resolved_notifier = notifier
         if resolved_notifier is None:
-            resolved_notifier = build_event_notifier(
-                notif_cfg,
+            default = build_event_notifier(
+                local_cfg.notifications,
                 cwd=ws_state_dir,
                 orca_config=local_cfg.resolve_orca(ws_cfg.defaults.orca),
                 extra_forbidden_env_keys=secret_env_keys,
                 env=self._env,
             )
+
+            router = _WorkspaceNotifier(default)
+            try:
+                for ctx in contexts:
+                    pid = ctx.project_id or ctx.config.project_name
+                    if "notifications" in (local_cfg.project_override(pid) or {}):
+                        router.overrides[pid] = build_event_notifier(
+                            ctx.config.notifications,
+                            cwd=ctx.state_dir,
+                            orca_config=ctx.config.orca,
+                            extra_forbidden_env_keys=secret_env_keys,
+                            env=self._env,
+                        )
+            except BaseException:
+                router.close()
+                raise
+            if default is not None or any(router.overrides.values()):
+                resolved_notifier = router
 
         lock_set = self._build_lock_set(
             contexts,
@@ -749,7 +786,6 @@ class WorkspaceDaemon:
                 receipt_path=ws_state_dir / "daemon_receipt.json",
                 state_dir=ws_state_dir,
                 notifier=resolved_notifier,
-                stall_threshold_sec=stall_threshold,
                 webhook_server=webhook_server,
             )
             if on_scheduler_ready is not None:

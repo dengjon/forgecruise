@@ -11,7 +11,6 @@ from forgecruise.config import (
     HandoffMode,
     PathOverlapPolicy,
     WorkerRole,
-    validate_branch_policy_for_spec,
 )
 from forgecruise.engine._conflict_resolve import (
     is_conflict_auto_resolve_eligible,
@@ -332,7 +331,7 @@ def plan_ready_phase2(
     make_plan: Callable[..., Any],
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
-    if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+    if runtime.branch_policy_error(spec) is not None:
         return None
     if latest and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN):
         return None
@@ -521,7 +520,7 @@ def plan_awaiting_or_paused_phase1(
                 envelope,
                 pr.head_sha,
             )
-        if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+        if runtime.branch_policy_error(spec) is not None:
             return True, None
         if not deps_merged:
             return True, None
@@ -637,7 +636,7 @@ def plan_awaiting_or_paused_phase1(
             if (
                 not spec.is_promotion
                 and deps_merged
-                and validate_branch_policy_for_spec(runtime.config, spec) is None
+                and runtime.branch_policy_error(spec) is None
                 and pr.state == PullRequestState.OPEN
                 and latest.head_sha
             ):
@@ -681,7 +680,7 @@ def plan_boundary_resume(
     """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
     if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
         return None
-    if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+    if runtime.branch_policy_error(spec) is not None:
         return None
     if (spec.spec_review and not spec.spec_approved) or not deps_merged:
         return None

@@ -1210,7 +1210,7 @@ def cmd_spec_new(
     resolved_target_branch = target_branch or ctx.config.default_branch
     if backport_target:
         resolved_backport_targets = list(backport_target)
-    elif no_default_backports:
+    elif no_default_backports or backport_of:
         resolved_backport_targets = []
     else:
         matched_policy = match_branch_policy(ctx.config, resolved_target_branch)

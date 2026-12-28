@@ -705,7 +705,7 @@ def test_engine_fast_full_promotion_and_merge_trial_thread_verify_context(
 
 
 def test_resolve_verify_profile_digest_sensitivity_and_reuse_guards(
-    temp_repo: Path, runtime_store: RuntimeStore
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec_store = FilesystemSpecStore(
         specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
@@ -752,6 +752,19 @@ def test_resolve_verify_profile_digest_sensitivity_and_reuse_guards(
         stage="converge",
         target_spec=spec.model_copy(update={"target_branch": "release/v1"}),
     )
+
+    pt_cfg = base_cfg.model_copy(update={"verify_env_passthrough": ["ROS_DISTRO"]})
+    monkeypatch.delenv("ROS_DISTRO", raising=False)
+    absent = _profile(pt_cfg, stage="converge")
+    monkeypatch.setenv("ROS_DISTRO", "")
+    assert absent == _profile(pt_cfg, stage="converge")
+    monkeypatch.setenv("ROS_DISTRO", "noetic")
+    original = _profile(pt_cfg, stage="converge")
+    assert original != absent and "noetic" not in original
+    monkeypatch.setenv("ROS_DISTRO", "humble")
+    assert _profile(pt_cfg, stage="converge") != original
+    monkeypatch.setenv("ROS_DISTRO", "noetic")
+    assert _profile(pt_cfg, stage="dispatch") == original
 
     # Referencing FORGECRUISE_VERIFY_STAGE makes dispatch != converge even with identical command
     stage_ref_cfg = ProjectConfig(default_verify_cmd='sh -c "echo $FORGECRUISE_VERIFY_STAGE"')

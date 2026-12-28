@@ -596,6 +596,8 @@ def execute_merge_step_in_lock(
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord | None, str, str | None, bool]:
     """Execute host PR merge + optional origin push while recording measured `StepKind.MERGE`."""
+    if error := runtime.merge_strategy_error(strategy):
+        return None, "", error, False
     merge_step = runtime.record_step(
         run.id,
         step_round,

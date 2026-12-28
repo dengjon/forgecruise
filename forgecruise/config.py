@@ -23,6 +23,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictInt,
     TypeAdapter,
     ValidationError,
@@ -37,6 +38,7 @@ from forgecruise.models import (
     MergeStrategy,
     ReasoningEffort,
     ReviewScopePolicy,
+    SpecContract,
     SpecKind,
     TestIntegrityMode,
     validate_git_branch_name,
@@ -1778,6 +1780,7 @@ class ProjectConfig(BaseModel):
     converge_effort: ReasoningEffort | None = None
     orca: OrcaConfig | None = None
     host: HostKind = Field(default=HostKind.LOCAL)
+    _bitbucket_root: Path | None = PrivateAttr(default=None)
     github_app: GitHubAppConfig | None = None
     worker_role: WorkerRole = Field(default=WorkerRole.ALL)
     handoff_mode: HandoffMode = Field(default=HandoffMode.NONE)
@@ -1989,8 +1992,53 @@ def requires_human_approval(config: ProjectConfig, target_branch: str) -> bool:
     return bool(rule is not None and (rule.require_human_approval or not rule.auto_merge))
 
 
-def validate_branch_policy_for_spec(config: ProjectConfig, spec: Any) -> str | None:
-    """Return an error reason if `spec` violates `allowed_kinds` or `allow_promotion`."""
+def resolve_merge_strategy(config: ProjectConfig, spec: SpecContract) -> MergeStrategy:
+    if spec.merge_strategy is not None:
+        return spec.merge_strategy
+    rule = match_branch_policy(config, spec.target_branch)
+    if spec.is_promotion:
+        if rule is not None and rule.promotion_merge_strategy is not None:
+            return rule.promotion_merge_strategy
+        return config.default_promotion_merge_strategy
+    if rule is not None and rule.merge_strategy is not None:
+        return rule.merge_strategy
+    return config.default_merge_strategy
+
+
+SQUASH_FF_ONLY_ERROR = "Merge strategy squash_ff_only requires Bitbucket Server."
+
+
+def _supports_squash_ff_only(config: ProjectConfig) -> bool:
+    if config.host != HostKind.BITBUCKET:
+        return False
+    from forgecruise.hosts.bitbucket import resolve_bitbucket_flavor
+
+    flavor = resolve_bitbucket_flavor(
+        config._bitbucket_root, host_auth=config.host_auth, repo_url=config.repo_url
+    )
+    return flavor == "server"
+
+
+def _validate_merge_strategies(config: ProjectConfig, target_repo: Path) -> None:
+    """Check the effective host after workspace, local and environment overrides."""
+    if config.host == HostKind.BITBUCKET:
+        # Spec overrides need the same origin lookup as the adapter. Never serialize this path.
+        config._bitbucket_root = target_repo
+    strategies: set[MergeStrategy | None] = {
+        config.default_merge_strategy,
+        config.default_promotion_merge_strategy,
+    }
+    for rule in config.branch_policies:
+        strategies.update((rule.merge_strategy, rule.promotion_merge_strategy))
+    if MergeStrategy.SQUASH_FF_ONLY in strategies and not _supports_squash_ff_only(config):
+        raise ConfigError(SQUASH_FF_ONLY_ERROR)
+
+
+def validate_branch_policy_for_spec(config: ProjectConfig, spec: SpecContract) -> str | None:
+    """Check the effective strategy, allowed kinds and promotion eligibility."""
+    strategy = resolve_merge_strategy(config, spec)
+    if strategy == MergeStrategy.SQUASH_FF_ONLY and not _supports_squash_ff_only(config):
+        return SQUASH_FF_ONLY_ERROR
     rule = config.match_branch_policy(spec.target_branch)
     if rule is None:
         return None
@@ -2893,6 +2941,15 @@ def load_config(
     env: Mapping[str, str] | None = None,
 ) -> ProjectConfig:
     """Load and validate `.forgecruise/config.yaml` from `repo_root` (single-repo mode)."""
+    config, _ = _load_single_config(
+        repo_root, None, apply_overrides, os.environ if env is None else env
+    )
+    return config
+
+
+def _load_single_config(
+    repo_root: Path, repo_override: Path | None, apply_overrides: bool, env: Mapping[str, str]
+) -> tuple[ProjectConfig, Path]:
     cfg_path = config_file_path(repo_root)
     if not cfg_path.is_file():
         raise ConfigError(
@@ -2914,8 +2971,16 @@ def load_config(
         raise ConfigError(f"Invalid configuration in {cfg_path}: {exc}") from exc
 
     effective = apply_env_overrides(loaded, env=env) if apply_overrides else loaded
+    target_repo = repo_override.expanduser().resolve() if repo_override else repo_root
+    if not repo_override:
+        env_repo = env.get(ENV_REPO_PATH, "").strip() if apply_overrides else ""
+        if env_repo:
+            target_repo = Path(env_repo).expanduser().resolve()
+        elif effective.repo_path:
+            target_repo = _resolve_path_entry(effective.repo_path, anchor=repo_root)
+    _validate_merge_strategies(effective, target_repo)
     validate_orca_surface_compatibility(effective, source=str(cfg_path))
-    return effective
+    return effective, target_repo
 
 
 def save_config(repo_root: Path, config: ProjectConfig) -> Path:
@@ -3214,6 +3279,7 @@ def load_workspace_project_context(
             f"Project {clean_id!r} in {proj_cfg_file} must set `repo_url` or `repo_path`."
         )
 
+    _validate_merge_strategies(effective, target_repo)
     specs_root = specs_root_path(proj_dir, effective)
     p_state = project_state_dir(ws_root, clean_id)
     return WorkspaceContext(
@@ -3242,16 +3308,9 @@ def _build_single_repo_context(
     apply_overrides: bool,
     source_env: Mapping[str, str],
 ) -> WorkspaceContext:
-    cfg = load_config(single_root, apply_overrides=apply_overrides, env=source_env)
+    cfg, target_repo = _load_single_config(single_root, repo_override, apply_overrides, source_env)
     specs_root = specs_root_path(single_root, cfg)
     s_dir = state_dir_path(single_root)
-    target_repo = repo_override.expanduser().resolve() if repo_override else single_root
-    if not repo_override:
-        env_repo = source_env.get(ENV_REPO_PATH, "").strip() if apply_overrides else ""
-        if env_repo:
-            target_repo = Path(env_repo).expanduser().resolve()
-        elif cfg.repo_path:
-            target_repo = _resolve_path_entry(cfg.repo_path, anchor=single_root)
     return WorkspaceContext(
         mode=WorkspaceMode.SINGLE_REPO,
         workspace_root=single_root,

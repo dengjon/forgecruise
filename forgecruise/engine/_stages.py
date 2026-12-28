@@ -1136,6 +1136,16 @@ def _finalize_dispatch_handoff(
     return run
 
 
+def _check_coding_policy(
+    runtime: EngineRuntime, spec: SpecContract, claimed_run: RunRecord | None, stage: HandoffStage
+) -> RunRecord | None:
+    if reason := runtime.branch_policy_error(spec):
+        if claimed_run is None:
+            raise ValueError(reason)
+        return runtime.pause_cb(spec, claimed_run, reason, handoff_stage=stage)
+    return None
+
+
 def run_dispatch_stage(
     runtime: EngineRuntime,
     coding_executor: CodingExecutor,
@@ -1147,6 +1157,8 @@ def run_dispatch_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.DISPATCH):
+        return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
@@ -1213,6 +1225,8 @@ def run_full_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Single-host FULL execution: single claim, single ConvergenceLoop, single MergeQueue."""
+    if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.CONVERGE):
+        return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
@@ -1418,6 +1432,8 @@ def run_boundary_resumed_spec(
             "contract changed after claim.",
             handoff_stage=h_stage,
         )
+    if policy_err := runtime.branch_policy_error(live_spec):
+        return runtime.pause_cb(live_spec, run, policy_err, handoff_stage=h_stage)
     try:
         runtime.validate_retained_worktree(run)
     except (ValueError, OSError, RuntimeError) as exc:

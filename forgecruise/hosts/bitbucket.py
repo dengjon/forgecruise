@@ -33,7 +33,7 @@ _rollup_build_statuses = rollup_bitbucket_build_statuses
 
 
 def resolve_bitbucket_flavor(
-    repo_root: Path,
+    repo_root: Path | None,
     *,
     host_auth: HostAuthConfig | None = None,
     repo_url: str | None = None,
@@ -51,7 +51,7 @@ def resolve_bitbucket_flavor(
         ):
             return "cloud"
         return "server"
-    effective_remote = repo_url or detect_git_origin_url(repo_root)
+    effective_remote = repo_url or (detect_git_origin_url(repo_root) if repo_root else None)
     if effective_remote:
         parsed_base, _proj, _slug = parse_bitbucket_remote(effective_remote)
         if parsed_base:

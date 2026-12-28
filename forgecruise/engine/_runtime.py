@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -15,12 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.config import (
+    SQUASH_FF_ONLY_ERROR,
     HandoffMode,
     ProjectConfig,
     RunnerKind,
     SandboxKind,
     VerifyProfileRule,
     compute_boundary_policy_digest,
+    validate_branch_policy_for_spec,
 )
 from forgecruise.council import (
     BoundCouncilTarget,
@@ -104,6 +107,7 @@ from forgecruise.workspace import (
     GitRepoLocks,
     VerifyContext,
     WorkspaceError,
+    resolve_verify_passthrough_env,
 )
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -257,7 +261,7 @@ class EngineRuntime:
                 and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
             ):
                 spec = self.spec_store.get_spec(spec_id)
-                if reason := pr_approval_policy_error(self.config, spec, self.cli_flag):
+                if reason := self.pr_approval_policy_error(spec):
                     from forgecruise.scheduler import _ApprovePrPrecheckError
 
                     raise _ApprovePrPrecheckError(reason)
@@ -317,6 +321,27 @@ class EngineRuntime:
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
 
+    def merge_strategy_error(self, strategy: MergeStrategy) -> str | None:
+        if strategy != MergeStrategy.SQUASH_FF_ONLY:
+            return None
+        from forgecruise.hosts.bitbucket import BitbucketAdapter, BitbucketServerAdapter
+
+        if isinstance(self.host, BitbucketServerAdapter) or (
+            isinstance(self.host, BitbucketAdapter) and self.host.flavor == "server"
+        ):
+            return None
+        return SQUASH_FF_ONLY_ERROR
+
+    def branch_policy_error(self, spec: SpecContract) -> str | None:
+        return validate_branch_policy_for_spec(self.config, spec) or self.merge_strategy_error(
+            self.resolve_merge_strategy(spec)
+        )
+
+    def pr_approval_policy_error(self, spec: SpecContract) -> str | None:
+        return pr_approval_policy_error(
+            self.config, spec, self.cli_flag
+        ) or self.merge_strategy_error(self.resolve_merge_strategy(spec))
+
     def match_verify_profile(self, spec: SpecContract) -> VerifyProfileRule | None:
         return match_verify_profile(self.config, spec.target_branch)
 
@@ -367,7 +392,7 @@ class EngineRuntime:
             or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
             or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
         )
-        payload = {
+        payload: dict[str, object] = {
             "verify_cmd": verify_cmd,
             "fast_verify_cmd": fast_cmd,
             "verify_profile": profile.name if profile is not None else None,
@@ -376,6 +401,14 @@ class EngineRuntime:
             "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
             "stage": stage if stage_sensitive else None,
         }
+        if self.config.verify_env_passthrough:
+            from forgecruise.detect import strip_host_toolchain_env
+
+            payload["passthrough_values"] = resolve_verify_passthrough_env(
+                strip_host_toolchain_env(os.environ),
+                verify_env_passthrough=self.config.verify_env_passthrough,
+                forbidden_keys=self.config.configured_credential_env_keys(),
+            )
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

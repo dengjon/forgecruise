@@ -47,6 +47,9 @@ from forgecruise.engine import WorkflowEngine
 from forgecruise.factory import build_event_notifier, build_webhook_wakeup_server
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     NeedsHumanGate,
     RunPhase,
     SpecKind,
@@ -111,6 +114,56 @@ def test_workspace_notifier_merges_local_orca(
     assert builder.call_args.kwargs["orca_config"] == OrcaConfig(
         cli_bin="/local/orca", environment="local", setup_policy="run"
     )
+
+
+@pytest.mark.parametrize("with_default", [False, True])
+def test_workspace_routes_notifications_and_stall_thresholds(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_default: bool,
+) -> None:
+    ws = tmp_path / "ws"
+    save_workspace_config(ws, WorkspaceConfig(projects_dir="projects"))
+    for pid in ("app", "other", "disabled"):
+        folder = ws / "projects" / pid
+        folder.mkdir(parents=True)
+        project_config_path(folder).write_text(yaml.safe_dump({"repo_path": str(temp_repo)}))
+    sink = {"type": "webhook", "url": "https://example.test/hook"}
+    local: dict[str, Any] = {
+        "projects": {
+            "app": {"notifications": {"stall_threshold_sec": 120, "sinks": [sink]}},
+            "disabled": {"notifications": {"enabled": False}},
+        }
+    }
+    if with_default:
+        local["notifications"] = {"stall_threshold_sec": 360, "sinks": [sink]}
+    local_overrides_path(ws).write_text(yaml.safe_dump(local))
+    app, default = _ListNotifier(), _ListNotifier()
+
+    def build(config: NotificationConfig | None, **kwargs: Any) -> _ListNotifier | None:
+        if config is None or not config.enabled:
+            return None
+        return app if config.stall_threshold_sec == 120 else default
+
+    monkeypatch.setattr("forgecruise.workspace_daemon.build_event_notifier", build)
+
+    def check(scheduler: ConcurrentScheduler) -> None:
+        assert scheduler._notifier is not None
+        thresholds = {
+            p.project_id: scheduler._project_stall_threshold(p) for p in scheduler._projects
+        }
+        assert thresholds["app"] == 120
+        assert thresholds["other"] == (360 if with_default else 600)
+        for pid in ("app", "other", "disabled"):
+            scheduler._notifier.notify(_sample_event(project_id=pid))
+
+    WorkspaceDaemon(ws, env={}, ensure_repos=False).run_forever(
+        max_cycles=1, reconcile=False, on_scheduler_ready=check
+    )
+    assert [ev.project_id for ev in app.events] == ["app"]
+    assert [ev.project_id for ev in default.events] == (["other"] if with_default else [])
+    assert app.closed and default.closed == with_default
 
 
 def test_notifications_and_webhook_trigger_rejected_in_tracked_configs(
@@ -817,12 +870,22 @@ def test_queue_stalled_detection_suppressions_and_reset(
     temp_repo: Path,
     git_repo_factory: Any,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify queue_stalled fires after threshold and suppresses during holds/deps/drain/cap."""
     now = [1000.0]
 
+    def evaluate(scheduler: ConcurrentScheduler) -> None:
+        # Exercise real dispatch filtering while simulating a queue that cannot claim work.
+        dispatched, selected = scheduler._dispatch_round_robin(
+            ordered_projects=scheduler._projects, executor=Mock(), notify_done=Mock()
+        )
+        assert dispatched == 0
+        scheduler._evaluate_queue_stall(selected)
+
     # 1. Spec with unmet depends_on & spec awaiting spec_review -> SUPPRESSED
     engine, spec_store, store = _build_local_engine(temp_repo)
+    monkeypatch.setattr(engine, "claim_spec_run", Mock(return_value=None))
     try:
         s_rev = spec_store.create_spec(
             kind=SpecKind.FEAT,
@@ -846,9 +909,9 @@ def test_queue_stalled_detection_suppressions_and_reset(
             stall_threshold_sec=60.0,
             clock=lambda: now[0],
         )
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         now[0] += 120.0
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         assert notifier.events == []
 
         # 2. Add genuinely dispatchable spec -> timer starts at t0 and fires at t0 + 60
@@ -859,13 +922,32 @@ def test_queue_stalled_detection_suppressions_and_reset(
             spec_review=False,
         )
         spec_store.set_status(ready_spec.id, SpecStatus.READY)
-        sched._evaluate_queue_stall()  # starts timer at now[0]
+        peer = HandoffEnvelope(
+            project_id="demo",
+            spec_id=s_dep.id,
+            spec_sha="a" * 40,
+            executor_host="peer",
+            state=HandoffState.RUNNING,
+            stage=HandoffStage.DISPATCH,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                engine.runtime, "read_handoff_envelopes", Mock(return_value={s_dep.id: peer})
+            )
+            assert engine.inspect_pending_work()
+            evaluate(sched)
+            now[0] += 120.0
+            evaluate(sched)
+            assert sched._stall_since == {}
+            assert notifier.events == []
+
+        evaluate(sched)  # starts timer at now[0]
         assert notifier.events == []
         now[0] += 59.0
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         assert notifier.events == []
         now[0] += 2.0
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         assert len(notifier.events) == 1
         stalled_ev = notifier.events[0]
         assert stalled_ev.event_type == "scheduler.queue_stalled"
@@ -877,7 +959,7 @@ def test_queue_stalled_detection_suppressions_and_reset(
         notifier.events.clear()
         sched.request_drain()
         now[0] += 100.0
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         assert notifier.events == []
         assert sched._stall_since == {}
         sched._drain_requested = False
@@ -906,9 +988,9 @@ def test_queue_stalled_detection_suppressions_and_reset(
                 stall_threshold_sec=60.0,
                 clock=lambda: now[0],
             )
-            multi_sched._evaluate_queue_stall()
+            evaluate(multi_sched)
             now[0] += 200.0
-            multi_sched._evaluate_queue_stall()
+            evaluate(multi_sched)
             assert multi_notifier.events == []
         finally:
             store_b.close()
@@ -916,7 +998,7 @@ def test_queue_stalled_detection_suppressions_and_reset(
         # 5. Timer resets when dispatchable work empties (spec closed)
         spec_store.set_status(ready_spec.id, SpecStatus.CLOSED)
         sched._stall_since["demo"] = now[0] - 100.0
-        sched._evaluate_queue_stall()
+        evaluate(sched)
         assert "demo" not in sched._stall_since
     finally:
         store.close()

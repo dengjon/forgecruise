@@ -31,6 +31,9 @@ from forgecruise.config import (
     requires_human_approval as requires_human_approval,
 )
 from forgecruise.config import (
+    resolve_merge_strategy as resolve_merge_strategy,
+)
+from forgecruise.config import (
     validate_branch_policy_for_spec as validate_branch_policy_for_spec,
 )
 from forgecruise.models import (
@@ -41,7 +44,6 @@ from forgecruise.models import (
     HandoffStage,
     HandoffState,
     Lesson,
-    MergeStrategy,
     NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -748,19 +750,6 @@ def is_pr_ready_to_merge(config: ProjectConfig, target_branch: str, pr: PullRequ
     if config.require_checks_on_unprotected:
         return pr.checks_status == CheckStatus.PASSED
     return pr.checks_status != CheckStatus.FAILED
-
-
-def resolve_merge_strategy(config: ProjectConfig, spec: SpecContract) -> MergeStrategy:
-    if spec.merge_strategy is not None:
-        return spec.merge_strategy
-    rule = match_branch_policy(config, spec.target_branch)
-    if spec.is_promotion:
-        if rule is not None and rule.promotion_merge_strategy is not None:
-            return rule.promotion_merge_strategy
-        return config.default_promotion_merge_strategy
-    if rule is not None and rule.merge_strategy is not None:
-        return rule.merge_strategy
-    return config.default_merge_strategy
 
 
 def check_merge_after_prerequisites(

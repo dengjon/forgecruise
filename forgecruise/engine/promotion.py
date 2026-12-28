@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 import threading
 
-from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._planner_rules import promotion_members_ready
@@ -125,7 +124,7 @@ class PromotionEnvelope:
         source_branch = spec.promote_from
         if (
             not source_branch
-            or validate_branch_policy_for_spec(self.runtime.config, spec) is not None
+            or self.runtime.branch_policy_error(spec) is not None
             or not promotion_members_ready(spec, all_specs)
             or not self.runtime.sandbox.branch_exists(source_branch)
             or not self.runtime.sandbox.branch_exists(spec.target_branch)
@@ -254,6 +253,10 @@ class PromotionCoordinator(PromotionEnvelope):
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
 
         rt = self.runtime
+        if error := rt.merge_strategy_error(rt.resolve_merge_strategy(spec)):
+            if claimed_run is None:
+                raise ValueError(error)
+            return rt.pause_cb(spec, claimed_run, error, handoff_stage=HandoffStage.CONVERGE)
         source_branch, target_branch = spec.promote_from, spec.target_branch
         guard = SpecImmutabilityGuard(rt.spec_store, spec)
         max_rounds = rt.config.max_autofix_rounds if rt.config.promotion_autofix else 0

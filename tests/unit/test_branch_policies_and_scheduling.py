@@ -13,7 +13,10 @@ import yaml
 from forgecruise.cli.main import app as cli_app
 from forgecruise.config import (
     BranchPolicyRule,
+    ConfigError,
     HandoffMode,
+    HostAuthConfig,
+    HostKind,
     MergeFreshnessPolicy,
     ProjectConfig,
     load_config,
@@ -335,6 +338,75 @@ def test_branch_policy_auto_merge_false_hold_and_release_external_and_cli(
     assert polled[0].phase == RunPhase.MERGED
 
 
+@pytest.mark.parametrize("host", list(HostKind))
+def test_squash_ff_only_preflight(
+    temp_repo: Path, runtime_store: RuntimeStore, host: HostKind
+) -> None:
+    strategy = MergeStrategy.SQUASH_FF_ONLY
+    cfg = ProjectConfig(host=host, repo_url="https://bitbucket.org/org/repo.git")
+    for update in (
+        {"default_merge_strategy": strategy},
+        {"default_promotion_merge_strategy": strategy},
+        {"branch_policies": [BranchPolicyRule(branches=["*"], merge_strategy=strategy)]},
+        {"branch_policies": [BranchPolicyRule(branches=["*"], promotion_merge_strategy=strategy)]},
+    ):
+        save_config(temp_repo, cfg.model_copy(update=update))
+        with pytest.raises(ConfigError, match="squash_ff_only"):
+            load_config(temp_repo, env={})
+
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="ff-only", title="FF", merge_strategy=strategy)
+    with pytest.raises(SpecValidationError, match="squash_ff_only"):
+        specs.mark_ready(spec.id, config=cfg)
+    ready = specs.set_status(spec.id, SpecStatus.READY)
+    assert engine.select_dispatchable_specs(max_slots=1)[0] == []
+    for execute in (engine.dispatch_spec, engine.execute_spec):
+        with pytest.raises(ValueError, match="squash_ff_only"):
+            execute(ready)
+    assert runtime_store.get_latest_run_for_spec(spec.id) is None
+
+    server = ProjectConfig(
+        host=HostKind.BITBUCKET,
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="server"),
+        default_merge_strategy=strategy,
+    )
+    save_config(temp_repo, server)
+    assert validate_branch_policy_for_spec(load_config(temp_repo, env={}), ready) is None
+    # A mismatched local adapter must still refuse the strategy before cleanup.
+    engine, _, _, _ = _make_engine(temp_repo, runtime_store, cfg=server)
+    assert engine.select_dispatchable_specs(max_slots=1)[0] == []
+    from forgecruise.engine._merge_trial import execute_merge_step_in_lock
+
+    cleanup = Mock()
+    _, _, error, _ = execute_merge_step_in_lock(
+        engine.runtime,
+        spec=ready,
+        run=Mock(),
+        pr_number=1,
+        step_round=0,
+        cur_target_sha="a" * 40,
+        strategy=strategy,
+        cleanup_worktrees=cleanup,
+    )
+    assert error and "squash_ff_only" in error
+    cleanup.assert_not_called()
+
+
+def test_strategy_checks_follow_target_origin(temp_repo: Path, git_repo_factory: Any) -> None:
+    target = git_repo_factory(temp_repo.parent / "target")
+    _git(temp_repo, "remote", "add", "origin", "https://bitbucket.org/org/control.git")
+    _git(target, "remote", "add", "origin", "ssh://git@server.example.test/team/project.git")
+    cfg = ProjectConfig(host=HostKind.BITBUCKET, repo_path=str(target))
+    save_config(temp_repo, cfg)
+    spec = SpecContract(
+        id="FIX-001", title="FF", kind=SpecKind.FIX, merge_strategy=MergeStrategy.SQUASH_FF_ONLY
+    )
+    assert validate_branch_policy_for_spec(load_config(temp_repo, env={}), spec) is None
+    cloud = load_config(temp_repo, env={"FORGECRUISE_REPO_PATH": str(temp_repo)})
+    assert "squash_ff_only" in (validate_branch_policy_for_spec(cloud, spec) or "")
+    assert "_bitbucket_root" not in cloud.model_dump()
+
+
 def test_branch_policy_allowed_kinds_and_allow_promotion_enforced_everywhere(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -374,6 +446,11 @@ def test_branch_policy_allowed_kinds_and_allow_promotion_enforced_everywhere(
     plans, _ = engine.planner.select_dispatchable_plans(max_slots=4)
     assert all(p.spec.id != feat_ready.id for p in plans)
     assert engine.tick(spec_id=feat_ready.id) == []
+
+    for execute in (engine.dispatch_spec, engine.execute_spec):
+        with pytest.raises(ValueError, match="does not allow kind"):
+            execute(feat_ready)
+    assert runtime_store.get_latest_run_for_spec(feat_ready.id) is None
 
     # Fail-closed inside MergeQueue.land() even if invoked directly
     dummy_run = runtime_store.create_run(
@@ -428,6 +505,8 @@ def test_branch_policy_allowed_kinds_and_allow_promotion_enforced_everywhere(
         )
         is False
     )
+    with pytest.raises(ValueError, match="allow_promotion"):
+        engine.dispatch_spec(promo_ready)
     promo_run = engine.execute_promotion(promo_ready)
     assert promo_run.phase == RunPhase.NEEDS_HUMAN
     assert promo_run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
@@ -1317,6 +1396,36 @@ def test_golden_legacy_spec_sha_stability_and_new_fields_affect_digest() -> None
     assert reparsed.merge_after == ["FIX-002"]
     assert reparsed.backport_targets == ["release/1.0"]
     assert reparsed.backport_of == "FIX-003"
+
+
+@pytest.mark.parametrize("targets", [[], ["release/2.0"]])
+def test_backport_of_skips_reverse_defaults(temp_repo: Path, targets: list[str]) -> None:
+    cfg = load_config(temp_repo)
+    cfg.branch_policies = [
+        BranchPolicyRule(branches=["main"], default_backport_targets=["release/1.0"]),
+        BranchPolicyRule(branches=["release/*"], default_backport_targets=["main"]),
+    ]
+    save_config(temp_repo, cfg)
+    specs = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    source = specs.create_spec(kind=SpecKind.FIX, slug="original", title="Original")
+    args = [
+        "spec",
+        "new",
+        "fix",
+        "bp",
+        "--target-branch",
+        "release/1.0",
+        "--backport-of",
+        source.id,
+        "--path",
+        str(temp_repo),
+        "--json",
+    ]
+    if targets:
+        args.extend(["--backport-target", targets[0]])
+    result = CliRunner().invoke(cli_app, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["backport_targets"] == targets
 
 
 def test_backports_auto_populate_no_default_and_merged_only_tracking(temp_repo: Path) -> None:

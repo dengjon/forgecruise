@@ -10,7 +10,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import elapsed_ms_since
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
@@ -50,7 +49,7 @@ def validate_promotion_preconditions(
     """Enforce branch policy and branch mergeability before preparing a Promotion worktree."""
     from forgecruise.workspace import WorkspaceError
 
-    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+    if policy_err := runtime.branch_policy_error(spec):
         return runtime.pause_cb(spec, run, policy_err, handoff_stage=handoff_stage)
     merge_check_t0 = time.monotonic()
     try:
@@ -446,7 +445,7 @@ def resume_promotion_after_boundary_approval(
     """Resume a Promotion Spec cleanly after a Promotion-level `BoundaryApprovalGrant`."""
     if not spec.promote_from:
         raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
-    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+    if policy_err := runtime.branch_policy_error(spec):
         return runtime.pause_cb(spec, run, policy_err, handoff_stage=HandoffStage.CONVERGE)
     if not run.worktree_path or not run.base_sha:
         return runtime.pause_cb(

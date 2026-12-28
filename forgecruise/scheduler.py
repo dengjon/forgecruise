@@ -939,7 +939,7 @@ class ConcurrentScheduler:
             return float(notif_cfg.stall_threshold_sec)
         return 600.0
 
-    def _evaluate_queue_stall(self) -> None:
+    def _evaluate_queue_stall(self, dispatchable: dict[str, list[str]]) -> None:
         """Advance monotonic per-project stall timers ONLY when idle with dispatchable work."""
         if self._notifier is None:
             return
@@ -956,28 +956,8 @@ class ConcurrentScheduler:
             if live_by_project.get(proj_id, 0) > 0:
                 self._stall_since.pop(proj_id, None)
                 continue
-            inspect_fn = getattr(proj.engine, "inspect_pending_work", None)
-            if inspect_fn is None:
-                self._stall_since.pop(proj_id, None)
-                continue
-            effective_role = _normalize_worker_role(
-                proj.worker_role if proj.worker_role is not None else self._worker_role,
-                proj.engine.config.worker_role,
-            )
-            effective_owner = (
-                proj.owner_filter if proj.owner_filter is not None else self._owner_filter
-            )
-            kwargs: dict[str, Any] = {
-                "worker_role": effective_role,
-                "owner_filter": effective_owner,
-            }
-            if proj.spec_id is not None:
-                kwargs["spec_id"] = proj.spec_id
-            try:
-                pending = inspect_fn(**kwargs)
-            except Exception:
-                continue
-            if not pending:
+            spec_ids = dispatchable.get(proj_id)
+            if not spec_ids:
                 self._stall_since.pop(proj_id, None)
                 continue
             since = self._stall_since.get(proj_id)
@@ -986,11 +966,6 @@ class ConcurrentScheduler:
                 continue
             stalled_sec = now - since
             if stalled_sec >= self._project_stall_threshold(proj):
-                spec_ids = [
-                    str(item.get("spec_id"))
-                    for item in pending
-                    if isinstance(item, dict) and item.get("spec_id")
-                ]
                 event = build_queue_stalled_event(
                     proj_id,
                     dispatchable_spec_ids=spec_ids,
@@ -1708,6 +1683,9 @@ class ConcurrentScheduler:
             return
         if in_flight_entry is not None:
             return
+        if policy_err := proj.engine.runtime.branch_policy_error(spec):
+            self._fail_intent(proj, intent, policy_err)
+            return
         self._admitted_boundary_intents.add((proj.project_id, intent.id))
 
     def _handle_approve_pr_intent(
@@ -2081,17 +2059,18 @@ class ConcurrentScheduler:
         executor: ThreadPoolExecutor,
         notify_done: Callable[[Future[RunRecord | None]], None],
         remaining_budget: int | None = None,
-    ) -> int:
+    ) -> tuple[int, dict[str, list[str]]]:
         """Dispatch ready Specs in fair round-robin honoring global and project caps."""
         if self._is_stop_requested() or self._is_drain_requested():
-            return 0
+            return 0, {}
         dispatched = 0
+        dispatchable: dict[str, list[str]] = {}
         live_by_project, total_live = self._count_live_slots_by_project()
         free_global = max(0, self.global_max_concurrent_runs - total_live)
         if remaining_budget is not None:
             free_global = min(free_global, max(0, remaining_budget))
         if free_global <= 0 or not ordered_projects:
-            return 0
+            return 0, {}
 
         exhausted_projects: set[str] = set()
         unclaimable_by_project: dict[str, set[str]] = {}
@@ -2191,6 +2170,9 @@ class ConcurrentScheduler:
                                 newly_excluded = True
                                 excluded_this_pass = True
                             continue
+                        # Use actual dispatch decisions, including peer claims and promotion
+                        # deferrals, without running a second planning or remote fetch pass.
+                        dispatchable.setdefault(proj.project_id, []).append(candidate.id)
                         claim_stage = proj.engine._resolve_claim_stage(
                             candidate,
                             effective_role=effective_role,
@@ -2262,7 +2244,7 @@ class ConcurrentScheduler:
                     exhausted_projects.add(proj.project_id)
             if dispatched_this_pass == 0 and not excluded_this_pass:
                 break
-        return dispatched
+        return dispatched, dispatchable
 
     def run_forever(
         self,
@@ -2363,6 +2345,7 @@ class ConcurrentScheduler:
 
                 approved_runs: list[RunRecord] = []
                 dispatched_count = 0
+                dispatchable: dict[str, list[str]] = {}
                 ordered_projects = self._ordered_projects_for_cycle(cycles)
 
                 try:
@@ -2415,7 +2398,7 @@ class ConcurrentScheduler:
                             if max_dispatches is not None
                             else None
                         )
-                        spec_dispatched = self._dispatch_round_robin(
+                        spec_dispatched, dispatchable = self._dispatch_round_robin(
                             ordered_projects=ordered_projects,
                             executor=executor,
                             notify_done=_notify_worker_done,
@@ -2429,7 +2412,7 @@ class ConcurrentScheduler:
                     self._report_error(f"Daemon tick error: {exc}")
 
                 self._poll_committed_events()
-                self._evaluate_queue_stall()
+                self._evaluate_queue_stall(dispatchable)
 
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:

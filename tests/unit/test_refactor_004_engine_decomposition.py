@@ -3585,6 +3585,13 @@ def test_fix_023_handoff_and_boundary_resume_never_activate_dispatch_reuse(
         assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
         assert paused.head_sha is not None
 
+        from forgecruise.config import BranchPolicyRule
+
+        cfg2.branch_policies = [BranchPolicyRule(branches=["*"], allowed_kinds=[SpecKind.FEAT])]
+        with pytest.raises(ValueError, match="does not allow kind"):
+            eng2.request_boundary_approval(spec2.id, run_id=paused.id, expected_sha=paused.head_sha)
+        assert store2.list_pending_intents() == []
+        cfg2.branch_policies = []
         eng2.request_boundary_approval(spec2.id, run_id=paused.id, expected_sha=paused.head_sha)
         resumed_runs = eng2.tick(spec_id=spec2.id)
         assert len(resumed_runs) == 1 and resumed_runs[0].phase == RunPhase.MERGED
