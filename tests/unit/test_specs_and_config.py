@@ -30,6 +30,7 @@ from forgecruise.config import (
     ENV_RUNNER,
     ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
+    ApprovalPolicyConfig,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
@@ -2905,3 +2906,170 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
                 "web",
                 env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
             )
+
+
+def test_approval_policy_config_defaults_layered_inheritance_and_validation(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Verify ApprovalPolicyConfig defaults, blank-entry rejection, and multi-layer merging."""
+    from pydantic import ValidationError
+
+    # 1. Defaults and canonical stripping/deduplication
+    cfg = ProjectConfig()
+    assert cfg.approval_policy == ApprovalPolicyConfig()
+    assert cfg.approval_policy.authorized_approvers == []
+    assert cfg.approval_policy.ignore_bot_approvers is True
+    assert cfg.approval_policy.bot_accounts == []
+
+    deduped = ApprovalPolicyConfig(
+        authorized_approvers=[" Alice ", "alice", "BOB"],
+        bot_accounts=[" svc-bot ", "SVC-BOT", "ci[bot]"],
+    )
+    assert deduped.authorized_approvers == ["Alice", "BOB"]
+    assert deduped.bot_accounts == ["svc-bot", "ci[bot]"]
+
+    # 2. Blank / whitespace-only entries rejected before normalization (never collapse to allow-all)
+    for bad_list in ([""], ["   "], ["alice", "  "], ["\t\n"]):
+        with pytest.raises(ValidationError, match="authorized_approvers"):
+            ApprovalPolicyConfig(authorized_approvers=bad_list)
+        with pytest.raises(ValidationError, match="bot_accounts"):
+            ApprovalPolicyConfig(bot_accounts=bad_list)
+
+    # 3. `approval_policy: null` resets to defaults; unknown nested keys and scalars fail closed
+    assert ProjectConfig.model_validate({"approval_policy": None}).approval_policy == (
+        ApprovalPolicyConfig()
+    )
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"approval_policy": {"unknown_key": True}})
+    with pytest.raises(ConfigError, match="approval_policy"):
+        ProjectConfig.model_validate({"approval_policy": True})
+
+    # 4. MergeStrategy.SQUASH_FF_ONLY supported in ProjectConfig and Spec frontmatter
+    ff_cfg = ProjectConfig(default_merge_strategy=MergeStrategy.SQUASH_FF_ONLY)
+    assert ff_cfg.default_merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+    ff_spec = parse_spec_markdown(
+        """---
+id: FEAT-062
+title: Bitbucket squash ff only
+kind: feat
+merge_strategy: squash_ff_only
+---
+
+## Goal
+Use squash_ff_only.
+"""
+    )
+    assert ff_spec.merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+
+    # 5. Workspace flat + defaults -> project -> local global -> local per-project inheritance
+    ws_root = tmp_path / "ws-approval"
+    ws_cfg_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "approval_policy": {
+                        "authorized_approvers": ["ws-default-lead"],
+                        "ignore_bot_approvers": False,
+                        "bot_accounts": ["ws-bot"],
+                    }
+                },
+                # Flat workspace key overrides `defaults` block selectively
+                "approval_policy": {
+                    "ignore_bot_approvers": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj_dir = ws_root / "projects" / "svc"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "approval_policy": {
+                    # List replaces as a unit, while bot_accounts & ignore_bot_approvers inherit
+                    "authorized_approvers": ["alice", "bob"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_proj = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_proj.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_proj.config.approval_policy.ignore_bot_approvers is True
+    assert ctx_proj.config.approval_policy.bot_accounts == ["ws-bot"]
+
+    # Local global + per-project (case-insensitive) partial overrides
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "approval_policy": {
+                    "bot_accounts": ["local-global-bot"],
+                },
+                "projects": {
+                    "SVC": {
+                        "approval_policy": {
+                            "ignore_bot_approvers": False,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_local.config.approval_policy.ignore_bot_approvers is False
+    assert ctx_local.config.approval_policy.bot_accounts == ["local-global-bot"]
+
+    # Explicit empty list clears inherited allowlist; null nested field resets to default
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "projects": {
+                    "svc": {
+                        "approval_policy": {
+                            "authorized_approvers": [],
+                            "bot_accounts": None,
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_cleared = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_cleared.config.approval_policy.authorized_approvers == []
+    assert ctx_cleared.config.approval_policy.bot_accounts == []
+    assert ctx_cleared.config.approval_policy.ignore_bot_approvers is True
+
+    # Top-level `approval_policy: null` in local resets entire section to defaults
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": None}),
+        encoding="utf-8",
+    )
+    ctx_reset = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_reset.config.approval_policy == ApprovalPolicyConfig()
+
+    # Unknown nested key in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"bogus": True}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Blank entry in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"authorized_approvers": ["   "]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="approval_policy"):
+        load_workspace_project_context(ws_root, "svc", env={})

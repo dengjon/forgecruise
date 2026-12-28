@@ -91,6 +91,11 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
                 "headRefOid": "deadbeef1234",
                 "state": "OPEN",
                 "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",
+                "latestReviews": (
+                    [{"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}]
+                    if approved
+                    else []
+                ),
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": checks,
             }
@@ -275,6 +280,9 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
                 "headRefOid": "deadbeef",
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
+                "latestReviews": [
+                    {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
             }
@@ -502,6 +510,9 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
                 "headRefOid": remote_sha,
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
+                "latestReviews": [
+                    {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
             }
@@ -593,22 +604,47 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         "statusCheckRollup": [],
     }
 
-    # 1. Empty reviewDecision + APPROVED in latestReviews -> approved=True
+    # 1. Empty reviewDecision + APPROVED by canonical human actor -> approved=True
     pr_approved = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+            ],
+        }
+    )
+    assert pr_approved.approved is True
+
+    # 1b. Anonymous positive review (missing author) fails closed -> approved=False
+    pr_anonymous = _parse_gh_pr_payload(
         {
             **base_payload,
             "reviewDecision": "",
             "latestReviews": [{"state": "APPROVED"}],
         }
     )
-    assert pr_approved.approved is True
+    assert pr_anonymous.approved is False
+
+    # 1c. Aggregate APPROVED without actor review evidence fails closed -> approved=False
+    pr_aggregate_only = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "APPROVED",
+            "latestReviews": [],
+        }
+    )
+    assert pr_aggregate_only.approved is False
 
     # 2. Empty reviewDecision + APPROVED and CHANGES_REQUESTED -> approved=False
     pr_mixed = _parse_gh_pr_payload(
         {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}],
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+                {"state": "CHANGES_REQUESTED", "author": {"login": "bob", "__typename": "User"}},
+            ],
         }
     )
     assert pr_mixed.approved is False
@@ -632,7 +668,9 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         {
             **base_payload,
             "reviewDecision": "REVIEW_REQUIRED",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+            ],
         }
     )
     assert pr_review_required.approved is False
@@ -642,7 +680,9 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         {
             **base_payload,
             "reviewDecision": "CHANGES_REQUESTED",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+            ],
         }
     )
     assert pr_changes_requested.approved is False
@@ -655,7 +695,10 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         payload = {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "COMMENTED"}, {"state": "APPROVED"}],
+            "latestReviews": [
+                {"state": "COMMENTED", "author": {"login": "bob", "__typename": "User"}},
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+            ],
         }
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
@@ -693,7 +736,9 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "headRefOid": "cccc3333",
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
-                    "latestReviews": [],
+                    "latestReviews": [
+                        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                    ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
                 },
@@ -705,7 +750,9 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "headRefOid": "aaaa1111",
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
-                    "latestReviews": [],
+                    "latestReviews": [
+                        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                    ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
                 },

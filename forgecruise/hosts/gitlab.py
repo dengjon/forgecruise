@@ -10,21 +10,23 @@ import shutil
 import subprocess
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from forgecruise.config import HostAuthConfig, detect_git_origin_url
+from forgecruise.config import ApprovalPolicyConfig, HostAuthConfig, detect_git_origin_url
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_HTTP_RETRY_ATTEMPTS,
     DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
     DEFAULT_HTTP_TIMEOUT_SEC,
+    NormalizedReviewerVerdict,
     SubprocessFn,
     bound_ci_log,
     check_refresh_target,
     default_http_request,
     ensure_remote_branch,
+    evaluate_pr_approval,
     execute_http_with_retry,
     is_non_http_remote,
     push_remote_branch,
@@ -113,6 +115,9 @@ def _normalize_gitlab_api_base(raw_base: str) -> str:
 def _is_gitlab_mr_approved(
     approvals_data: Mapping[str, Any] | None,
     mr_data: Mapping[str, Any] | None = None,
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
 ) -> bool:
     if isinstance(mr_data, Mapping):
         detailed = str(mr_data.get("detailed_merge_status") or "").strip().lower()
@@ -133,8 +138,7 @@ def _is_gitlab_mr_approved(
     if approvals_data.get("changes_requested") is True:
         return False
     approved_by = approvals_data.get("approved_by")
-    has_approver = isinstance(approved_by, list) and len(approved_by) > 0
-    if not has_approver:
+    if not isinstance(approved_by, list) or len(approved_by) == 0:
         return False
     if approvals_data.get("approved") is False:
         return False
@@ -145,7 +149,47 @@ def _is_gitlab_mr_approved(
                 return False
         except (TypeError, ValueError):
             pass
-    return True
+
+    verdicts: list[NormalizedReviewerVerdict] = []
+    for entry in approved_by:
+        if not isinstance(entry, Mapping):
+            verdicts.append(
+                NormalizedReviewerVerdict(actors=(), approved=True, ambiguous_actor=True)
+            )
+            continue
+        user = entry.get("user")
+        if user is None:
+            verdicts.append(NormalizedReviewerVerdict(actors=(), approved=True))
+            continue
+        if not isinstance(user, Mapping):
+            verdicts.append(
+                NormalizedReviewerVerdict(actors=(), approved=True, ambiguous_actor=True)
+            )
+            continue
+        raw_username = user.get("username")
+        if raw_username is not None and not isinstance(raw_username, str):
+            ambiguous = True
+            username = ""
+        else:
+            ambiguous = False
+            username = raw_username.strip() if isinstance(raw_username, str) else ""
+        is_bot = user.get("bot") is True or username.lower().endswith("[bot]")
+        actors = (username,) if username else ()
+        verdicts.append(
+            NormalizedReviewerVerdict(
+                actors=actors,
+                approved=True,
+                blocking_veto=False,
+                is_bot=is_bot,
+                ambiguous_actor=ambiguous,
+            )
+        )
+
+    return evaluate_pr_approval(
+        verdicts,
+        policy=approval_policy,
+        bot_identities=bot_identities,
+    )
 
 
 def _rollup_gitlab_checks(
@@ -269,6 +313,8 @@ class GitLabAdapter:
         rebase_poll_interval_sec: float = 1.0,
         rebase_timeout_sec: float = 60.0,
         sleep_fn: Callable[[float], None] | None = None,
+        approval_policy: ApprovalPolicyConfig | None = None,
+        bot_identities: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -286,6 +332,16 @@ class GitLabAdapter:
         self.rebase_poll_interval_sec = rebase_poll_interval_sec
         self.rebase_timeout_sec = rebase_timeout_sec
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self.approval_policy = (
+            approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+        )
+        self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+
+    def _effective_bot_identities(self) -> tuple[str, ...]:
+        names: list[str] = list(self._extra_bot_identities)
+        if self.host_auth and self.host_auth.bot_name:
+            names.append(self.host_auth.bot_name)
+        return tuple(names)
 
     def _env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
@@ -576,7 +632,12 @@ class GitLabAdapter:
                     approvals_data = parsed
             except json.JSONDecodeError:
                 approvals_data = None
-        approved = _is_gitlab_mr_approved(approvals_data, mr_data)
+        approved = _is_gitlab_mr_approved(
+            approvals_data,
+            mr_data,
+            approval_policy=self.approval_policy,
+            bot_identities=self._effective_bot_identities(),
+        )
 
         head_pipeline = mr_data.get("head_pipeline")
         pipeline_map = head_pipeline if isinstance(head_pipeline, Mapping) else None
@@ -1040,6 +1101,11 @@ class GitLabAdapter:
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge GitLab MR `!pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
+        if merge_strategy not in {MergeStrategy.SQUASH, MergeStrategy.MERGE, MergeStrategy.REBASE}:
+            raise GitHostError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by GitLab; use 'squash', 'merge', or 'rebase'."
+            )
         with self.repo_locks.merge_branch(target_branch):
             if expected_head_sha is not None:
                 current = self._api_json("GET", f"merge_requests/{pr_number}")

@@ -572,7 +572,7 @@ export interface components {
          * @description Git merge strategy used when landing a Pull Request into its target branch.
          * @enum {string}
          */
-        MergeStrategy: "squash" | "merge" | "rebase";
+        MergeStrategy: "squash" | "squash_ff_only" | "merge" | "rebase";
         /**
          * NeedsHumanGate
          * @description The four high-leverage human intervention gates.

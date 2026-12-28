@@ -325,9 +325,26 @@ def test_bitbucket_cloud_lifecycle_checks_approval_and_merge(tmp_path: Path) -> 
     def _cloud_pr() -> dict[str, Any]:
         participants: list[dict[str, Any]] = []
         if state["changes_requested"]:
-            participants.append({"approved": False, "state": "changes_requested"})
+            participants.append(
+                {
+                    "approved": False,
+                    "state": "changes_requested",
+                    "user": {"uuid": "{bob-uuid}", "nickname": "bob"},
+                }
+            )
         elif state["approved"]:
-            participants.append({"approved": True, "state": "approved"})
+            participants.append(
+                {
+                    "approved": True,
+                    "state": "approved",
+                    "user": {
+                        "uuid": "{alice-uuid}",
+                        "account_id": "557058:alice",
+                        "nickname": "alice",
+                        "display_name": "Alice Engineer",
+                    },
+                }
+            )
         return {
             "id": 88,
             "state": "OPEN",

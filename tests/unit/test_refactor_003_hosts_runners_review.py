@@ -385,7 +385,18 @@ def test_github_expected_status_pagination_base_edit_409_and_read_retries(tmp_pa
                                         "state": "OPEN",
                                         "reviewDecision": "APPROVED",
                                         "mergeStateStatus": "CLEAN",
-                                        "latestReviews": {"nodes": [{"state": "APPROVED"}]},
+                                        "latestReviews": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {
+                                                    "state": "APPROVED",
+                                                    "author": {
+                                                        "__typename": "User",
+                                                        "login": "alice",
+                                                    },
+                                                }
+                                            ],
+                                        },
                                         "commits": {"nodes": []},
                                     }
                                 ],
