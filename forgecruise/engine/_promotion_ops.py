@@ -17,24 +17,69 @@ from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
+from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
     BaseSyncStrategy,
+    HandoffEnvelope,
     HandoffStage,
+    HandoffState,
     NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
     ReviewFinding,
+    RunPhase,
     RunRecord,
     SpecContract,
     StepKind,
     StepOutcomeCode,
     StepStatus,
     compute_spec_sha,
+    utc_now_iso,
 )
 from forgecruise.review import build_issue_ledger
+from forgecruise.workspace import WorkspaceError
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
+
+
+def claim_promotion_handoff(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    source_branch: str,
+    host_id: str,
+    handoff_stage: HandoffStage,
+    claimed_run: RunRecord | None,
+) -> None:
+    """Acquire `fc/state` claim for a Promotion Spec, aborting `claimed_run` on conflict."""
+    if not runtime.handoff_enabled():
+        return
+    assert runtime.handoff_channel is not None
+    claim = HandoffEnvelope(
+        project_id=runtime.project_id,
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        owner=spec.owner,
+        executor_host=host_id,
+        stage=handoff_stage,
+        state=HandoffState.CONVERGING,
+        branch_name=source_branch,
+    )
+    try:
+        exec_id = claimed_run.id if claimed_run is not None else None
+        runtime.handoff_channel.claim_spec(
+            claim, allow_same_host_reclaim=True, execution_id=exec_id
+        )
+    except ClaimConflictError:
+        if claimed_run is not None:
+            upd = {
+                "phase": RunPhase.ABORTED,
+                "status_reason": "Skipped promotion due to concurrent fc/state claim.",
+                "finished_at": utc_now_iso(),
+            }
+            runtime.store.update_run(claimed_run.model_copy(update=upd))
+        raise
 
 
 def validate_promotion_preconditions(
@@ -47,8 +92,6 @@ def validate_promotion_preconditions(
     handoff_stage: HandoffStage,
 ) -> RunRecord | None:
     """Enforce branch policy and branch mergeability before preparing a Promotion worktree."""
-    from forgecruise.workspace import WorkspaceError
-
     if policy_err := runtime.branch_policy_error(spec):
         return runtime.pause_cb(spec, run, policy_err, handoff_stage=handoff_stage)
     merge_check_t0 = time.monotonic()
@@ -80,11 +123,12 @@ def record_promotion_conflict_step(
     run_id: str,
     msg: str,
     started_mono: float,
+    round_num: int = 0,
 ) -> None:
     """Record a measured `PR_SYNC` merge-conflict step for a Promotion Spec."""
     runtime.record_step(
         run_id,
-        0,
+        round_num,
         StepKind.PR_SYNC,
         StepStatus.FAILED,
         msg,
@@ -92,6 +136,75 @@ def record_promotion_conflict_step(
         outcome_code=StepOutcomeCode.PR_MERGE_CONFLICT.value,
         duration_measured=True,
     )
+
+
+def _invalidate_promotion_approvals(run: RunRecord) -> RunRecord:
+    return run.model_copy(
+        update={
+            "boundary_approval": None,
+            "pr_approved": False,
+            "pause_revision": run.pause_revision + 1,
+        }
+    )
+
+
+def resolve_promotion_audit_envelope(
+    coordinator: PromotionEnvelope,
+    spec: SpecContract,
+    *,
+    source_branch: str,
+    target_branch: str,
+    merge_base_sha: str,
+    head_sha: str,
+    target_sha: str,
+) -> tuple[str, list[SpecContract], SpecContract, str]:
+    """Resolve `audit_base_sha`, unpromoted members, envelope Spec, and ref-bound digest."""
+    all_specs = coordinator.runtime.spec_store.list_specs(include_archived=True)
+    audit_base_sha = merge_base_sha
+    for p_head in coordinator._prior_promoted_source_heads(
+        source_branch, target_branch, all_specs, target_sha=target_sha
+    ):
+        if (
+            p_head != head_sha
+            and coordinator._is_commit_ancestor(audit_base_sha, p_head)
+            and coordinator._is_commit_ancestor(p_head, head_sha)
+        ):
+            audit_base_sha = p_head
+    unpromoted, envelope_spec, promo_digest = coordinator.compute_promotion_envelope_and_digest(
+        spec, source_sha=head_sha, target_sha=target_sha, audit_base_sha=audit_base_sha
+    )
+    return audit_base_sha, unpromoted, envelope_spec, promo_digest
+
+
+def preflight_promotion_or_pause(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    wt_path: Path,
+    *,
+    target_sha: str,
+    digest: str,
+    envelope: SpecContract,
+    handoff_stage: HandoffStage,
+    round_num: int = 0,
+    head_sha: str | None = None,
+) -> RunRecord | None:
+    """Fail fast on review-sensitive `trial_merge` target drift, recording `PR_SYNC` conflict."""
+    preflight_t0 = time.monotonic()
+    probe_run = run.model_copy(update={"head_sha": head_sha}) if head_sha is not None else run
+    if drift_err := runtime.preflight_promotion_target_drift(
+        spec,
+        probe_run,
+        wt_path,
+        target_sha=target_sha,
+        digest=digest,
+        envelope=envelope,
+    ):
+        record_promotion_conflict_step(
+            runtime, run.id, drift_err, preflight_t0, round_num=round_num
+        )
+        return runtime.pause_cb(spec, run, drift_err, handoff_stage=handoff_stage)
+    return None
 
 
 def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:
@@ -455,6 +568,7 @@ def resume_promotion_after_boundary_approval(
             handoff_stage=HandoffStage.CONVERGE,
         )
     wt_path = Path(run.worktree_path)
+    audit_base_sha = run.base_sha
     if runtime.should_check_remote_publication():
         runtime.fetch_target_origin()
     if runtime.handoff_enabled():
@@ -488,13 +602,69 @@ def resume_promotion_after_boundary_approval(
             ),
             handoff_stage=HandoffStage.CONVERGE,
         )
-    unpromoted, envelope_spec, promo_digest = compute_promotion_envelope_and_digest(
-        coordinator,
+    try:
+        target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
+        # Step 1 (Target history rollback / divergence wins unconditionally over Gate #2).
+        if history_err := runtime._check_promotion_target_history(spec, audit_base_sha, target_sha):
+            return runtime.pause_cb(
+                spec,
+                _invalidate_promotion_approvals(run),
+                history_err,
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+        unpromoted, envelope_spec, promo_digest = compute_promotion_envelope_and_digest(
+            coordinator,
+            spec,
+            source_sha=live_head,
+            target_sha=target_sha,
+            audit_base_sha=audit_base_sha,
+        )
+    except WorkspaceError as exc:
+        return runtime.pause_cb(
+            spec,
+            _invalidate_promotion_approvals(run),
+            str(exc),
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+    # Step 2 (Gate #2 stale-digest precedence over clean forward drift).
+    if run.boundary_approval is not None and promo_digest != run.boundary_approval.spec_sha:
+        invalidated = _invalidate_promotion_approvals(run)
+        source_check = runtime.sandbox.check_path_boundaries(
+            wt_path,
+            audit_base_sha,
+            envelope_spec,
+            grant=None,
+            expected_head_sha=live_head,
+            spec_sha=promo_digest,
+        )
+        if not source_check.passed:
+            return runtime.pause_path(
+                spec,
+                invalidated.model_copy(update={"head_sha": live_head}),
+                (
+                    "Promotion target or member envelope changed. "
+                    "Fresh Gate #2 authorization required."
+                ),
+                handoff_stage=HandoffStage.CONVERGE,
+                boundary_check=source_check,
+                spec_sha=promo_digest,
+            )
+        run = runtime.store.update_run(invalidated)
+
+    # Step 3 (Clean forward review-sensitive target drift fast-fail before holistic review).
+    if paused := preflight_promotion_or_pause(
+        runtime,
         spec,
-        source_sha=live_head,
-        target_sha=runtime.resolve_target_branch_sha(spec.target_branch),
-        audit_base_sha=run.base_sha,
-    )
+        run,
+        wt_path,
+        target_sha=target_sha,
+        digest=promo_digest,
+        envelope=envelope_spec,
+        handoff_stage=HandoffStage.CONVERGE,
+        round_num=run.autofix_round,
+        head_sha=live_head,
+    ):
+        return paused
     existing_pr = (
         runtime.safe_get_pull_request(
             branch_name=run.branch_name,
@@ -540,7 +710,7 @@ def resume_promotion_after_boundary_approval(
         spec=spec,
         run=run,
         wt_path=wt_path,
-        audit_base_sha=run.base_sha,
+        audit_base_sha=audit_base_sha,
         merge_base_sha=runtime.sandbox.resolve_base_sha(wt_path, spec.target_branch),
         unpromoted=unpromoted,
         envelope_spec=envelope_spec,

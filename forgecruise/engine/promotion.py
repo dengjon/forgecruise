@@ -9,27 +9,26 @@ from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._planner_rules import promotion_members_ready
 from forgecruise.engine._promotion_ops import (
+    _invalidate_promotion_approvals,
     build_promotion_merge_base_hook,
+    claim_promotion_handoff,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
+    preflight_promotion_or_pause,
+    resolve_promotion_audit_envelope,
     resume_promotion_after_boundary_approval,
     validate_promotion_preconditions,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
-from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
-    HandoffEnvelope,
     HandoffStage,
-    HandoffState,
     RunPhase,
     RunRecord,
     RunStage,
     SpecContract,
     SpecStatus,
-    compute_spec_sha,
-    utc_now_iso,
 )
 from forgecruise.pr_report import PrReportContext, render_promotion_pr_body_structured
 from forgecruise.specs import _exact_spec_id_in_text
@@ -262,32 +261,14 @@ class PromotionCoordinator(PromotionEnvelope):
         max_rounds = rt.config.max_autofix_rounds if rt.config.promotion_autofix else 0
         host_id, h_stage = rt.config.resolved_host_id(), HandoffStage.CONVERGE
 
-        if rt.handoff_enabled():
-            assert rt.handoff_channel is not None
-            claim = HandoffEnvelope(
-                project_id=rt.project_id,
-                spec_id=spec.id,
-                spec_sha=compute_spec_sha(spec),
-                owner=spec.owner,
-                executor_host=host_id,
-                stage=h_stage,
-                state=HandoffState.CONVERGING,
-                branch_name=source_branch,
-            )
-            try:
-                exec_id = claimed_run.id if claimed_run is not None else None
-                rt.handoff_channel.claim_spec(
-                    claim, allow_same_host_reclaim=True, execution_id=exec_id
-                )
-            except ClaimConflictError:
-                if claimed_run is not None:
-                    upd = {
-                        "phase": RunPhase.ABORTED,
-                        "status_reason": "Skipped promotion due to concurrent fc/state claim.",
-                        "finished_at": utc_now_iso(),
-                    }
-                    rt.store.update_run(claimed_run.model_copy(update=upd))
-                raise
+        claim_promotion_handoff(
+            rt,
+            spec,
+            source_branch=source_branch,
+            host_id=host_id,
+            handoff_stage=h_stage,
+            claimed_run=claimed_run,
+        )
 
         rt.fetch_target_origin()
         if rt.handoff_enabled():
@@ -352,27 +333,36 @@ class PromotionCoordinator(PromotionEnvelope):
             wt_path, status="in_progress", comment=f"Promotion started for {spec.id}."
         )
 
-        all_specs = rt.spec_store.list_specs(include_archived=True)
         target_sha = rt.resolve_target_branch_sha(target_branch)
-        audit_base_sha = merge_base_sha
         try:
-            for p_head in self._prior_promoted_source_heads(
-                source_branch, target_branch, all_specs, target_sha=target_sha
-            ):
-                if (
-                    p_head != head_sha
-                    and self._is_commit_ancestor(audit_base_sha, p_head)
-                    and self._is_commit_ancestor(p_head, head_sha)
-                ):
-                    audit_base_sha = p_head
-            unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
-                spec, source_sha=head_sha, target_sha=target_sha, audit_base_sha=audit_base_sha
+            audit_base_sha, unpromoted, envelope_spec, promo_digest = (
+                resolve_promotion_audit_envelope(
+                    self,
+                    spec,
+                    source_branch=source_branch,
+                    target_branch=target_branch,
+                    merge_base_sha=merge_base_sha,
+                    head_sha=head_sha,
+                    target_sha=target_sha,
+                )
             )
         except WorkspaceError as exc:
             return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
         if audit_base_sha != merge_base_sha:
             run = rt.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
+
+        if paused := preflight_promotion_or_pause(
+            rt,
+            spec,
+            run,
+            wt_path,
+            target_sha=target_sha,
+            digest=promo_digest,
+            envelope=envelope_spec,
+            handoff_stage=h_stage,
+        ):
+            return paused
 
         def _resolve_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
             _, env, digest = self.compute_promotion_envelope_and_digest(
@@ -437,5 +427,8 @@ class PromotionCoordinator(PromotionEnvelope):
         except WorkspaceError as exc:
             latest = self.runtime.store.get_run(run.id) or run
             return self.runtime.pause_cb(
-                spec, latest, str(exc), handoff_stage=HandoffStage.CONVERGE
+                spec,
+                _invalidate_promotion_approvals(latest),
+                str(exc),
+                handoff_stage=HandoffStage.CONVERGE,
             )
