@@ -1862,6 +1862,133 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
             load_workspace_project_context(ws_root, "svc", env=bad_env)
 
 
+def test_orca_terminal_surface_rejected_after_all_config_layers_but_sandbox_allowed(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Reject `runner: orca` and `converge_runner: orca` with `surface: terminal` post-merge."""
+    from forgecruise.config import ENV_RUNNER, OrcaConfig, SandboxKind
+
+    # 1. Single-repo: runner=orca or converge_runner=orca + surface=terminal fails closed
+    for cfg_data, expected_label in (
+        ({"runner": "orca", "orca": {"surface": "terminal"}}, "runner: orca"),
+        (
+            {"runner": "mock", "converge_runner": "orca", "orca": {"surface": "terminal"}},
+            "converge_runner: orca",
+        ),
+    ):
+        repo_bad = tmp_path / f"single-{expected_label.replace(': ', '-')}"
+        (repo_bad / ".forgecruise").mkdir(parents=True)
+        (repo_bad / ".forgecruise" / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": "p", **cfg_data}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.surface: chat") as exc_info:
+            load_config(repo_bad, env={})
+        assert expected_label in str(exc_info.value)
+
+    # 2. Single-repo: valid base (`sandbox: orca` + headless `codex` + `surface: terminal`),
+    #    then `local.yaml` or `FORGECRUISE_RUNNER=orca` activates `runner: orca` -> ConfigError
+    repo_layered = tmp_path / "single-layered"
+    (repo_layered / ".forgecruise").mkdir(parents=True)
+    (repo_layered / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "layered",
+                "sandbox": "orca",
+                "runner": "codex",
+                "orca": {"surface": "terminal"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_headless = load_config(repo_layered, env={})
+    assert loaded_headless.sandbox == SandboxKind.ORCA
+    assert loaded_headless.runner == RunnerKind.CODEX
+    assert loaded_headless.orca is not None and loaded_headless.orca.surface == "terminal"
+
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        load_config(repo_layered, env={ENV_RUNNER: "orca"})
+
+    local_overrides_path(repo_layered).write_text(
+        yaml.safe_dump({"converge_runner": "orca"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="converge_runner: orca"):
+        load_config(repo_layered, env={})
+
+    # 3. Single-repo: invalid base fixed by local.yaml (`surface: chat`) or env (`codex`) passes
+    repo_fixed = tmp_path / "single-fixed"
+    (repo_fixed / ".forgecruise").mkdir(parents=True)
+    (repo_fixed / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "fixed",
+                "runner": "orca",
+                "orca": {"surface": "terminal"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fixed_via_env = load_config(repo_fixed, env={ENV_RUNNER: "codex"})
+    assert fixed_via_env.runner == RunnerKind.CODEX
+
+    local_overrides_path(repo_fixed).write_text(
+        yaml.safe_dump({"orca": {"surface": "chat"}}),
+        encoding="utf-8",
+    )
+    fixed_via_local = load_config(repo_fixed, env={})
+    assert fixed_via_local.runner == RunnerKind.ORCA
+    assert fixed_via_local.orca is not None and fixed_via_local.orca.surface == "chat"
+
+    # 4. Multi-project workspace: validation runs AFTER workspace + project + local + env merge
+    ws_root = tmp_path / "ws-orca-surface"
+    ws_cfg = WorkspaceConfig(
+        sandbox=SandboxKind.ORCA,
+        runner=RunnerKind.ORCA,
+        orca=OrcaConfig(surface="terminal"),
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "svc", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Local project override setting `surface: chat` resolves cleanly
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"projects": {"svc": {"orca": {"surface": "chat"}}}}),
+        encoding="utf-8",
+    )
+    ctx_ok = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_ok.config.orca is not None and ctx_ok.config.orca.surface == "chat"
+
+    # Local project override switching `converge_runner: orca` with terminal surface fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "runner": "antigravity",
+                "projects": {"svc": {"converge_runner": "orca"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="converge_runner: orca"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Headless runner + sandbox: orca + surface: terminal succeeds cleanly
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"runner": "antigravity"}),
+        encoding="utf-8",
+    )
+    ctx_headless = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_headless.config.sandbox == SandboxKind.ORCA
+    assert ctx_headless.config.runner == RunnerKind.ANTIGRAVITY
+    assert ctx_headless.config.orca is not None and ctx_headless.config.orca.surface == "terminal"
+
+
 def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db(
     temp_repo: Path, tmp_path: Path
 ) -> None:

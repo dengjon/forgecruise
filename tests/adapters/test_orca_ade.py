@@ -2132,6 +2132,7 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
     """Reject term handles, chat->terminal fallback, prompt errors, and effort without model."""
     calls: list[list[str]] = []
     launch_payload: dict[str, Any] = {}
+    close_stdout: str = json.dumps({"ok": True, "result": {"close": {"ptyKilled": True}}})
 
     def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
@@ -2140,6 +2141,8 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             return subprocess.CompletedProcess(
                 argv, 0, stdout=json.dumps(launch_payload), stderr=""
             )
+        if sub == ["terminal", "close"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=close_stdout, stderr="")
         raise AssertionError(f"Unexpected Orca command: {argv}")
 
     client = OrcaCLIClient(
@@ -2202,7 +2205,9 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
         )
     assert calls == []
 
-    # 4. `surface: chat` rejects `launch.outcome.kind == "terminal"` fallback
+    # 4. `surface: chat` rejects `launch.outcome.kind == "terminal"` fallback:
+    #    confirmed ptyKilled=True -> RunnerExecutionError; empty `{}` -> unconfirmed
+    calls.clear()
     launch_payload = {
         "ok": True,
         "result": {
@@ -2212,7 +2217,8 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             }
         },
     }
-    with pytest.raises(RunnerExecutionError, match="outcome.kind == 'terminal'"):
+    close_stdout = json.dumps({"ok": True, "result": {"close": {"ptyKilled": True}}})
+    with pytest.raises(RunnerExecutionError, match="outcome.kind == 'terminal'") as fb_exc:
         runner.run_coding(
             CodingRequest(
                 run_id="run-term-fb",
@@ -2222,8 +2228,27 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             ),
             [],
         )
+    assert not isinstance(fb_exc.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [["agent", "launch"], ["terminal", "close"]]
+    assert "term_fallback_1" in calls[1]
 
-    # 5. Terminal-only handle without `outcome.kind == "terminal"` is still rejected as session_ref
+    calls.clear()
+    close_stdout = ""
+    with pytest.raises(OrcaCancellationUnconfirmedError) as fb_unconfirmed:
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-term-fb-empty",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+            ),
+            [],
+        )
+    assert fb_unconfirmed.value.preserve_worktree is True
+
+    # 5. Terminal-only handle without `outcome.kind == "terminal"` closes terminal before raising
+    calls.clear()
+    close_stdout = json.dumps({"ok": True, "result": {"close": {"ptyKilled": True}}})
     launch_payload = {
         "ok": True,
         "result": {
@@ -2231,7 +2256,7 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             "launch": {"outcome": {"kind": "structured", "handle": "term_only_handle"}},
         },
     }
-    with pytest.raises(RunnerExecutionError, match="valid Orca session ID"):
+    with pytest.raises(RunnerExecutionError, match="valid Orca session ID") as term_only_exc:
         runner.run_coding(
             CodingRequest(
                 run_id="run-term-only",
@@ -2241,8 +2266,12 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             ),
             [],
         )
+    assert not isinstance(term_only_exc.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [["agent", "launch"], ["terminal", "close"]]
+    assert "term_only_handle" in calls[1]
 
-    # 6. `launch.prompt` delivery error / refusal fails closed
+    # 6. `launch.prompt` delivery error AFTER chat session creation preserves worktree fail-closed
+    calls.clear()
     launch_payload = {
         "ok": True,
         "result": {
@@ -2252,7 +2281,7 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             }
         },
     }
-    with pytest.raises(RunnerExecutionError, match="prompt"):
+    with pytest.raises(OrcaCancellationUnconfirmedError, match="prompt") as prompt_exc:
         runner.run_coding(
             CodingRequest(
                 run_id="run-prompt-err",
@@ -2262,6 +2291,484 @@ def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: P
             ),
             [],
         )
+    assert prompt_exc.value.preserve_worktree is True
+
+
+def test_orca_14323_top_level_outcome_polling_terminal_close_and_orphan_safety(
+    tmp_path: Path,
+) -> None:
+    """Verify Orca 1.4.323 top-level outcome parsing, polling safety, terminal close, and guards."""
+    calls: list[list[str]] = []
+    mode = "live_14323"
+    read_step = 0
+    now = [0.0]
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal read_step
+        calls.append(list(argv))
+        sub = argv[1:3]
+
+        if sub == ["agent", "wait"]:
+            raise AssertionError(f"messageId must NEVER be passed to agent wait: {argv}")
+
+        if sub == ["agent", "launch"]:
+            if mode == "live_14323":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {
+                                    "kind": "structured",
+                                    "handle": "orca_session_id:live-14323",
+                                },
+                                "receipt": {"mode": "structured"},
+                                "prompt": {
+                                    "delivery": "submit",
+                                    "outcome": "journaled",
+                                    "messageId": "msg-not-a-request-id",
+                                },
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "receipt_mode_structured":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {"handle": "orca_session_id:from-receipt"},
+                                "receipt": {"mode": "structured"},
+                                "prompt": {"delivery": "submit", "outcome": "journaled"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode in {"top_term_ok", "top_term_empty", "top_term_false", "top_term_err"}:
+                # Bad prompt proves terminal handle classification runs BEFORE prompt validation
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {"kind": "terminal", "handle": "term_live_99"},
+                                "receipt": {"mode": "terminal"},
+                                "prompt": {"outcome": "failed", "error": "prompt rejected"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "term_missing_handle":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {"kind": "terminal"},
+                                "receipt": {"mode": "terminal"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode in {"cli_err_term_ok", "cli_err_term_unconfirmed"}:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {"code": "launch_partial", "message": "prompt timed out"},
+                            "result": {
+                                "outcome": {"kind": "terminal", "handle": "term_err_42"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "cli_err_chat":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {"code": "prompt_error", "message": "failed after create"},
+                            "result": {
+                                "outcome": {
+                                    "kind": "structured",
+                                    "handle": "orca_session_id:err-chat-1",
+                                }
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "cli_err_timeout":
+                raise subprocess.TimeoutExpired(argv, timeout=120)
+            if mode == "cli_err_operation_id":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "ipc_lost",
+                                "message": "lost reply",
+                                "operationId": "op-lost-7",
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "prompt_fail_after_chat":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {
+                                    "kind": "structured",
+                                    "handle": "orca_session_id:live-chat-prompt-fail",
+                                },
+                                "prompt": {"delivery": "submit", "outcome": "failed"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "lost_empty_reply":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if mode in {"mid_poll_read_fail", "poll_deadline_unsupported_cancel"}:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "outcome": {
+                                    "kind": "structured",
+                                    "handle": "orca_session_id:poll-guard-1",
+                                },
+                                "prompt": {
+                                    "delivery": "submit",
+                                    "outcome": "journaled",
+                                    "messageId": "msg-poll",
+                                },
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+
+        if sub == ["terminal", "close"]:
+            if mode in {"top_term_ok", "cli_err_term_ok"}:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"close": {"ptyKilled": True}}}),
+                    stderr="",
+                )
+            if mode in {"top_term_empty", "cli_err_term_unconfirmed"}:
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if mode == "top_term_false":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"close": {"ptyKilled": False}}}),
+                    stderr="",
+                )
+            if mode == "top_term_err":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "not_killed", "message": "still alive"}}
+                    ),
+                    stderr="",
+                )
+
+        if sub == ["agent", "read"]:
+            read_step += 1
+            if mode == "receipt_mode_structured":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "idle",
+                                "entries": [{"role": "assistant", "text": "Receipt mode ok"}],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "mid_poll_read_fail":
+                if read_step == 1:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {"ok": True, "result": {"state": "working", "entries": []}}
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "ipc_error", "message": "socket closed"}}
+                    ),
+                    stderr="",
+                )
+            if mode == "poll_deadline_unsupported_cancel":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {"ok": True, "result": {"state": "unknown_in_flight", "entries": []}}
+                    ),
+                    stderr="",
+                )
+            # Live Orca 1.4.323 read sequence: working+tool -> missing state -> unknown -> idle
+            if read_step == 1:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "working",
+                                "limited": True,
+                                "entries": [
+                                    {"kind": "message", "role": "user", "text": "task prompt"},
+                                    {"kind": "tool", "name": "edit_file", "text": "tool trace"},
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if read_step == 2:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "limited": True,
+                                "entries": [
+                                    {"kind": "tool", "name": "run_command", "text": "pytest"},
+                                ],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if read_step == 3:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "streaming_tools",
+                                "limited": True,
+                                "entries": [],
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "state": "idle",
+                            "limited": True,
+                            "entries": [
+                                {"kind": "tool", "name": "edit_file", "text": "tool noise"},
+                                {
+                                    "kind": "message",
+                                    "role": "assistant",
+                                    "text": "Completed FIX-025 cleanly.",
+                                },
+                            ],
+                        },
+                    }
+                ),
+                stderr="",
+            )
+
+        if sub == ["agent", "cancel"]:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="Unknown command: agent cancel"
+            )
+
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+
+    # 0. Defensive `surface: terminal` guard on OrcaAgentRunner.__init__ and run_coding
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        OrcaAgentRunner(orca_config=OrcaConfig(surface="terminal"), client=client)
+    assert calls == []
+
+    # Non-terminal handle refused by client.terminal_close without invoking CLI
+    ok_non_term, detail_non_term = client.terminal_close("orca_session_id:not-terminal")
+    assert ok_non_term is False
+    assert "non-terminal" in detail_non_term
+    assert calls == []
+
+    runner = OrcaAgentRunner(
+        orca_config=OrcaConfig(surface="chat", poll_interval_sec=1.0),
+        client=client,
+        monotonic_fn=lambda: now[0],
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + max(s, 1.0)),
+    )
+
+    req = CodingRequest(
+        run_id="run-14323",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+    )
+
+    # 1. Orca 1.4.323 top-level outcome + journaled messageId polls past working/unknown to idle
+    res = runner.run_coding(req, [])
+    assert res.session_ref == "orca_session_id:live-14323"
+    assert res.output_log == "Completed FIX-025 cleanly."
+    assert "tool noise" not in res.output_log
+    assert [c[1:3] for c in calls] == [
+        ["agent", "launch"],
+        ["agent", "read"],
+        ["agent", "read"],
+        ["agent", "read"],
+        ["agent", "read"],
+    ]
+
+    # 1b. Receipt mode fallback when outcome.kind is absent
+    calls.clear()
+    read_step = 0
+    mode = "receipt_mode_structured"
+    res_receipt = runner.run_coding(req, [])
+    assert res_receipt.session_ref == "orca_session_id:from-receipt"
+    assert res_receipt.output_log == "Receipt mode ok"
+
+    # 2. Top-level terminal fallback runs BEFORE prompt validation:
+    #    confirmed ptyKilled=True -> plain RunnerExecutionError
+    calls.clear()
+    mode = "top_term_ok"
+    with pytest.raises(RunnerExecutionError, match="outcome.kind == 'terminal'") as exc_top_ok:
+        runner.run_coding(req, [])
+    assert not isinstance(exc_top_ok.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [["agent", "launch"], ["terminal", "close"]]
+    assert calls[1][1:] == ["terminal", "close", "--terminal", "term_live_99", "--json"]
+
+    # Unconfirmed closes (empty stdout, ptyKilled=False, error, missing handle) preserve worktree
+    for bad_mode, expect_close_call in (
+        ("top_term_empty", True),
+        ("top_term_false", True),
+        ("top_term_err", True),
+        ("term_missing_handle", False),
+    ):
+        calls.clear()
+        mode = bad_mode
+        with pytest.raises(OrcaCancellationUnconfirmedError) as exc_bad_term:
+            runner.run_coding(req, [])
+        assert exc_bad_term.value.preserve_worktree is True
+        expected_cmds = (
+            [["agent", "launch"], ["terminal", "close"]]
+            if expect_close_call
+            else [["agent", "launch"]]
+        )
+        assert [c[1:3] for c in calls] == expected_cmds
+
+    # 3. CLI error payload with spawned terminal handle: confirmed vs unconfirmed
+    calls.clear()
+    mode = "cli_err_term_ok"
+    with pytest.raises(RunnerExecutionError) as err_term_ok:
+        runner.run_coding(req, [])
+    assert not isinstance(err_term_ok.value, OrcaCancellationUnconfirmedError)
+    assert [c[1:3] for c in calls] == [["agent", "launch"], ["terminal", "close"]]
+    assert "term_err_42" in calls[1]
+
+    calls.clear()
+    mode = "cli_err_term_unconfirmed"
+    with pytest.raises(OrcaCancellationUnconfirmedError) as err_term_unconf:
+        runner.run_coding(req, [])
+    assert err_term_unconf.value.preserve_worktree is True
+
+    # 4. Prompt failure after chat creation, CLI error with chat/timeout/opId, or empty reply
+    for orphan_mode in (
+        "cli_err_chat",
+        "cli_err_timeout",
+        "cli_err_operation_id",
+        "prompt_fail_after_chat",
+        "lost_empty_reply",
+    ):
+        calls.clear()
+        mode = orphan_mode
+        with pytest.raises(OrcaCancellationUnconfirmedError) as exc_orphan:
+            runner.run_coding(req, [])
+        assert exc_orphan.value.preserve_worktree is True
+        assert sum(1 for c in calls if c[1:3] == ["agent", "launch"]) == 1
+
+    # 5. Mid-poll agent_read failure & polling deadline with unsupported cancel -> preserve worktree
+    calls.clear()
+    read_step = 0
+    mode = "mid_poll_read_fail"
+    with pytest.raises(OrcaCancellationUnconfirmedError, match="agent read") as exc_poll_fail:
+        runner.run_coding(req, [])
+    assert exc_poll_fail.value.preserve_worktree is True
+    assert sum(1 for c in calls if c[1:3] == ["agent", "launch"]) == 1
+
+    calls.clear()
+    read_step = 0
+    now[0] = 0.0
+    mode = "poll_deadline_unsupported_cancel"
+    with pytest.raises(OrcaCancellationUnconfirmedError, match="cancellation") as exc_deadline:
+        runner.run_coding(req.model_copy(update={"timeout_sec": 3}), [])
+    assert exc_deadline.value.preserve_worktree is True
+    assert any(c[1:3] == ["agent", "cancel"] for c in calls)
+    assert sum(1 for c in calls if c[1:3] == ["agent", "launch"]) == 1
+
+    # 6. Defensive guard in run_coding if orca_config mutated to terminal post-init
+    calls.clear()
+    runner.orca_config = OrcaConfig(surface="terminal")
+    with pytest.raises(RunnerExecutionError, match="orca.surface: chat"):
+        runner.run_coding(req, [])
+    assert calls == []
 
 
 def test_factory_verify_timeout_sec_parity_and_budget_cap_without_sleeping(

@@ -14,9 +14,9 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from forgecruise.config import BoundaryPolicyConfig, OrcaConfig
+from forgecruise.config import BoundaryPolicyConfig, ConfigError, OrcaConfig
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -116,7 +116,23 @@ _FC_BRANCH_SPEC_RE = re.compile(r"^fc/([A-Za-z]+-\d+)(?:[-_/]|$)")
 _ACTIVE_AGENT_STATES: frozenset[str] = frozenset(
     {"starting", "queued", "working", "running", "pending", "in_progress"}
 )
+_IDLE_AGENT_STATES: frozenset[str] = frozenset(
+    {"idle", "done", "completed", "complete", "finished"}
+)
 _FAILED_AGENT_STATES: frozenset[str] = frozenset({"failed", "error"})
+_UNCERTAIN_LAUNCH_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "cli_timeout",
+        "invalid_json",
+        "timeout",
+        "timed_out",
+        "unproven",
+        "fenced",
+        "broken_pipe",
+        "ipc_timeout",
+        "connection_reset",
+    }
+)
 _ASSISTANT_ROLES: frozenset[str] = frozenset({"assistant", "agent", "model", "reply"})
 _USER_ROLES: frozenset[str] = frozenset({"user", "human", "prompt"})
 
@@ -522,11 +538,105 @@ def _extract_worktree_ref_and_path(payload: dict[str, Any]) -> tuple[str, Path]:
     return raw_id.removeprefix("id:"), Path(raw_path)
 
 
+def _extract_launch_outcome(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract launch `outcome` from `result.launch.outcome` or top-level `result.outcome`."""
+    result = _unwrap_result(payload)
+    launch = _as_dict(result.get("launch"))
+    if launch and (nested := _as_dict(launch.get("outcome"))) is not None:
+        return nested
+    if (top := _as_dict(result.get("outcome"))) is not None:
+        return top
+    if payload is not result and (outer := _as_dict(payload.get("outcome"))) is not None:
+        return outer
+    for parent in (result, payload):
+        if err := _as_dict(parent.get("error")):
+            for src in (
+                err,
+                *(d for k in ("details", "data") if (d := _as_dict(err.get(k))) is not None),
+            ):
+                if (err_outcome := _as_dict(src.get("outcome"))) is not None:
+                    return err_outcome
+    return None
+
+
+def _extract_launch_receipt(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract launch `receipt` from `result.launch.receipt` or top-level `result.receipt`."""
+    result = _unwrap_result(payload)
+    launch = _as_dict(result.get("launch"))
+    if launch and (nested := _as_dict(launch.get("receipt"))) is not None:
+        return nested
+    if (top := _as_dict(result.get("receipt"))) is not None:
+        return top
+    if payload is not result and (outer := _as_dict(payload.get("receipt"))) is not None:
+        return outer
+    for parent in (result, payload):
+        if err := _as_dict(parent.get("error")):
+            for src in (
+                err,
+                *(d for k in ("details", "data") if (d := _as_dict(err.get(k))) is not None),
+            ):
+                if (err_receipt := _as_dict(src.get("receipt"))) is not None:
+                    return err_receipt
+    return None
+
+
 def _extract_launch_outcome_kind(payload: dict[str, Any]) -> str | None:
-    launch = _as_dict(_unwrap_result(payload).get("launch"))
-    outcome = _as_dict(launch.get("outcome")) if launch else None
-    kind = _first_str(outcome.get("kind")) if outcome else None
-    return kind.lower() if kind else None
+    outcome = _extract_launch_outcome(payload)
+    if outcome and (kind := _first_str(outcome.get("kind"))):
+        return kind.lower()
+    receipt = _extract_launch_receipt(payload)
+    if receipt and (mode := _first_str(receipt.get("mode"))):
+        norm_mode = mode.lower()
+        if norm_mode in {"terminal", "structured"}:
+            return norm_mode
+    return None
+
+
+def _extract_terminal_handle(payload: dict[str, Any]) -> str | None:
+    """Extract a spawned Orca terminal handle (`term_...`) from launch outcome or result."""
+    result = _unwrap_result(payload)
+    launch = _as_dict(result.get("launch"))
+    outcome = _extract_launch_outcome(payload)
+    candidates: list[Any] = []
+    if outcome:
+        candidates.extend((outcome.get("handle"), outcome.get("terminalHandle")))
+    if launch:
+        candidates.extend((launch.get("agentTerminalHandle"), launch.get("terminalHandle")))
+    for src in (result, payload):
+        candidates.extend(
+            (src.get("agentTerminalHandle"), src.get("terminalHandle"), src.get("handle"))
+        )
+    for parent in (result, payload):
+        if err := _as_dict(parent.get("error")):
+            for src in (
+                err,
+                *(d for k in ("details", "data") if (d := _as_dict(err.get(k))) is not None),
+            ):
+                candidates.extend(
+                    (
+                        src.get("agentTerminalHandle"),
+                        src.get("terminalHandle"),
+                        src.get("handle"),
+                    )
+                )
+    for item in candidates:
+        if isinstance(item, str) and (cleaned := item.strip()) and _is_terminal_handle(cleaned):
+            return cleaned
+    return None
+
+
+def _extract_operation_id(payload: dict[str, Any]) -> str | None:
+    result = _unwrap_result(payload)
+    launch = _as_dict(result.get("launch"))
+    receipt = _extract_launch_receipt(payload)
+    sources: list[dict[str, Any]] = [d for d in (receipt, launch, result, payload) if d is not None]
+    for parent in (result, payload):
+        if err := _as_dict(parent.get("error")):
+            sources.append(err)
+            sources.extend(
+                d for k in ("details", "data", "receipt") if (d := _as_dict(err.get(k))) is not None
+            )
+    return _first_str(*(src.get(k) for src in sources for k in ("operationId", "operation_id")))
 
 
 def _validate_launch_prompt(payload: dict[str, Any]) -> None:
@@ -568,7 +678,7 @@ def _extract_session_ref(payload: dict[str, Any]) -> str | None:
     """Extract an Orca chat session ID, strictly excluding terminal handles (`term_...`)."""
     result = _unwrap_result(payload)
     launch = _as_dict(result.get("launch"))
-    outcome = _as_dict(launch.get("outcome")) if launch else None
+    outcome = _extract_launch_outcome(payload)
     candidates: list[Any] = []
     if outcome:
         candidates.extend((outcome.get("orcaSessionId"), outcome.get("sessionId")))
@@ -578,6 +688,15 @@ def _extract_session_ref(payload: dict[str, Any]) -> str | None:
         candidates.extend((launch.get("orcaSessionId"), launch.get("sessionId")))
     for src in (result, payload):
         candidates.extend((src.get("orcaSessionId"), src.get("sessionId"), src.get("session_ref")))
+    for parent in (result, payload):
+        if err := _as_dict(parent.get("error")):
+            for src in (
+                err,
+                *(d for k in ("details", "data") if (d := _as_dict(err.get(k))) is not None),
+            ):
+                candidates.extend(
+                    (src.get("orcaSessionId"), src.get("sessionId"), src.get("session_ref"))
+                )
     for item in candidates:
         if isinstance(item, str) and (cleaned := item.strip()) and not _is_terminal_handle(cleaned):
             return cleaned
@@ -592,6 +711,7 @@ def _extract_request_id(payload: dict[str, Any]) -> str | None:
         for d in (
             _as_dict(launch.get("prompt")) if launch else None,
             _as_dict(result.get("prompt")),
+            _extract_launch_receipt(payload),
             *(_as_dict(p.get(k)) for k in ("receipt", "send") for p in (result, payload)),
             result,
             payload,
@@ -1045,6 +1165,44 @@ class OrcaCLIClient:
             "--limit",
             str(limit) if limit is not None else None,
             "_agent_read_limit_unsupported",
+        )
+
+    def terminal_close(self, handle: str) -> tuple[bool, str]:
+        """Close a spawned Orca terminal fail-closed; confirm ONLY on `ptyKilled is True`."""
+        cleaned = handle.strip() if isinstance(handle, str) else ""
+        if not cleaned or not _is_terminal_handle(cleaned):
+            return (
+                False,
+                f"Refusing to invoke `terminal close` on non-terminal handle {handle!r}",
+            )
+        try:
+            payload = self.run_json(
+                ["terminal", "close", "--terminal", cleaned, "--json"],
+                timeout_sec=15,
+            )
+        except OrcaCLIError as exc:
+            return False, str(exc)
+
+        if not payload:
+            return (
+                False,
+                "Orca `terminal close` returned empty stdout `{}`; cannot confirm ptyKilled=true",
+            )
+        if payload.get("ok") is False or payload.get("error"):
+            return False, f"Orca `terminal close` returned error: {payload.get('error')!r}"
+        result = _as_dict(payload.get("result"))
+        if result is None or result.get("ok") is False or result.get("error"):
+            return False, "Orca `terminal close` response missing valid `result` object"
+        close_info = _as_dict(result.get("close"))
+        if close_info is None:
+            return False, "Orca `terminal close` response missing `result.close` metadata"
+        pty_killed = close_info.get("ptyKilled")
+        if pty_killed is True:
+            return True, "ptyKilled"
+        return (
+            False,
+            f"Orca `terminal close` did not confirm result.close.ptyKilled=true "
+            f"(got {pty_killed!r})",
         )
 
     def agent_cancel(self, session_ref: str, *, request_id: str | None = None) -> tuple[bool, str]:
@@ -1799,6 +1957,12 @@ class OrcaAgentRunner:
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.orca_config = orca_config or OrcaConfig()
+        if self.orca_config.surface == "terminal":
+            raise ConfigError(
+                "OrcaAgentRunner requires `orca.surface: chat` (structured chat sessions) and "
+                "cannot run with `orca.surface: terminal`; set `orca.surface: chat` or use "
+                "`sandbox: orca` with a headless coding runner such as `antigravity` or `codex`."
+            )
         self.client = client or OrcaCLIClient(
             cli_bin=self.orca_config.cli_bin, environment=self.orca_config.environment
         )
@@ -1979,24 +2143,44 @@ class OrcaAgentRunner:
         while True:
             if stop_event is not None and stop_event.is_set():
                 self._handle_stop_cancellation(session_ref, request_id=request_id)
-            payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
+            try:
+                payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
+            except OrcaCLIError as exc:
+                raise OrcaCancellationUnconfirmedError(
+                    f"Orca `agent read` failed while polling live session {session_ref}: {exc}; "
+                    "preserving worktree."
+                ) from exc
             result = _unwrap_result(payload)
             state = (_first_str(result.get("state"), payload.get("state")) or "").lower()
             if state in _FAILED_AGENT_STATES:
                 detail = str(result.get("error") or result.get("detail") or state)
                 raise RunnerExecutionError(f"Orca agent session failed ({state}): {detail}")
-            if state and state not in _ACTIVE_AGENT_STATES:
+            if state in _IDLE_AGENT_STATES:
                 return payload
             now = self._monotonic()
             if now >= deadline:
-                self._raise_timeout_with_cancel(
-                    session_ref=session_ref,
-                    request_id=request_id,
-                    timeout_sec=timeout_sec,
-                    start_monotonic=start_monotonic,
+                confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)
+                if not confirmed:
+                    raise OrcaCancellationUnconfirmedError(
+                        f"Orca agent turn timed out after {timeout_sec}s while polling "
+                        f"{session_ref} and turn cancellation could not be confirmed ({detail}); "
+                        "preserving worktree."
+                    )
+                elapsed_ms = int((now - start_monotonic) * 1000)
+                partial = self._best_effort_partial_output(
+                    session_ref,
                     prior_entry_count=prior_entry_count,
+                    request_id=request_id,
                     prompt_text=prompt_text,
                 )
+                err = RunnerTimeoutError(
+                    f"Orca agent turn timed out after {timeout_sec}s",
+                    timeout_sec=timeout_sec,
+                    elapsed_ms=elapsed_ms,
+                    partial_output=partial,
+                )
+                err.cancellation_confirmed = True  # type: ignore[attr-defined]
+                raise err
             self._sleep(min(self.orca_config.poll_interval_sec, max(0.0, deadline - now)))
 
     def _build_coding_result(self, session_ref: str, text: str, elapsed_ms: int) -> CodingResult:
@@ -2089,6 +2273,35 @@ class OrcaAgentRunner:
             session_ref, text, int((self._monotonic() - start_monotonic) * 1000)
         )
 
+    def _close_spawned_terminal_or_escalate(
+        self,
+        *,
+        term_handle: str | None,
+        confirmed_message: str,
+        unconfirmed_context: str,
+        cause: Exception | None = None,
+    ) -> NoReturn:
+        if term_handle:
+            closed, close_detail = self.client.terminal_close(term_handle)
+            if closed:
+                err = RunnerExecutionError(f"{confirmed_message} (closed terminal {term_handle})")
+                if cause is not None:
+                    raise err from cause
+                raise err
+            unconfirmed = OrcaCancellationUnconfirmedError(
+                f"{unconfirmed_context} (terminal {term_handle!r}; close unconfirmed: "
+                f"{close_detail}); preserving worktree."
+            )
+            if cause is not None:
+                raise unconfirmed from cause
+            raise unconfirmed
+        unconfirmed = OrcaCancellationUnconfirmedError(
+            f"{unconfirmed_context} (no closable terminal handle returned); preserving worktree."
+        )
+        if cause is not None:
+            raise unconfirmed from cause
+        raise unconfirmed
+
     def _launch_and_collect(
         self,
         *,
@@ -2113,22 +2326,88 @@ class OrcaAgentRunner:
                 effort=effort,
             )
         except OrcaCLIError as exc:
+            err_payload = exc.payload if isinstance(exc.payload, dict) else {}
+            err_term_handle = _extract_terminal_handle(err_payload)
+            err_outcome_kind = _extract_launch_outcome_kind(err_payload)
+            if err_term_handle is not None or err_outcome_kind == "terminal":
+                self._close_spawned_terminal_or_escalate(
+                    term_handle=err_term_handle,
+                    confirmed_message=f"Orca agent launch failed after spawning terminal: {exc}",
+                    unconfirmed_context=f"Orca agent launch failed after spawning terminal ({exc})",
+                    cause=exc,
+                )
+            err_session_ref = _extract_session_ref(err_payload)
+            if err_session_ref is not None:
+                raise OrcaCancellationUnconfirmedError(
+                    f"Orca agent launch failed after creating chat session {err_session_ref} "
+                    f"({exc}); preserving worktree."
+                ) from exc
+            err_op_id = _extract_operation_id(err_payload)
+            err_req_id = _extract_request_id(err_payload)
+            err_code = (exc.code or "").strip().lower()
+            err_status = (
+                _first_str(
+                    _unwrap_result(err_payload).get("status"),
+                    err_payload.get("status"),
+                )
+                or ""
+            ).lower()
+            if (
+                err_op_id is not None
+                or err_req_id is not None
+                or err_code in _UNCERTAIN_LAUNCH_ERROR_CODES
+                or err_status in {"unproven", "fenced", "timed_out"}
+            ):
+                raise OrcaCancellationUnconfirmedError(
+                    f"Orca agent launch outcome is uncertain/lost ({exc}); preserving worktree."
+                ) from exc
             raise RunnerExecutionError(f"Orca agent launch failed: {exc}") from exc
 
-        _validate_launch_prompt(launch_payload)
-        if (
-            self.orca_config.surface == "chat"
-            and _extract_launch_outcome_kind(launch_payload) == "terminal"
-        ):
-            raise RunnerExecutionError(
-                "Orca `agent launch` fell back to a terminal surface "
-                "(`outcome.kind == 'terminal'`) while `orca.surface='chat'` is configured; "
-                "cannot track or resume a terminal handle as a chat session."
-            )
+        # Classify spawned handles BEFORE prompt validation so no live terminal or chat agent leaks
+        outcome_kind = _extract_launch_outcome_kind(launch_payload)
+        term_handle = _extract_terminal_handle(launch_payload)
         session_ref = _extract_session_ref(launch_payload)
+
+        if outcome_kind == "terminal" or term_handle is not None:
+            if outcome_kind == "terminal":
+                confirmed_msg = (
+                    "Orca `agent launch` fell back to a terminal surface "
+                    "(`outcome.kind == 'terminal'`) while `orca.surface='chat'` is configured; "
+                    "cannot track or resume a terminal handle as a chat session"
+                )
+                unconfirmed_ctx = (
+                    "Orca `agent launch` fell back to a terminal surface "
+                    "(`outcome.kind == 'terminal'`)"
+                )
+            else:
+                confirmed_msg = (
+                    f"Orca `agent launch` returned terminal handle {term_handle!r} instead of a "
+                    "valid Orca session ID"
+                )
+                unconfirmed_ctx = (
+                    f"Orca `agent launch` spawned terminal handle {term_handle!r} instead of a "
+                    "valid Orca session ID"
+                )
+            self._close_spawned_terminal_or_escalate(
+                term_handle=term_handle,
+                confirmed_message=confirmed_msg,
+                unconfirmed_context=unconfirmed_ctx,
+            )
+
+        try:
+            _validate_launch_prompt(launch_payload)
+        except RunnerExecutionError as exc:
+            if session_ref is not None:
+                raise OrcaCancellationUnconfirmedError(
+                    f"Orca `agent launch` created chat session {session_ref} before prompt "
+                    f"delivery failed ({exc}); preserving worktree."
+                ) from exc
+            raise
+
         if not session_ref:
-            raise RunnerExecutionError(
-                f"Orca `agent launch` did not return a valid Orca session ID: {launch_payload!r}"
+            raise OrcaCancellationUnconfirmedError(
+                "Orca `agent launch` returned an ambiguous reply without a valid Orca session ID "
+                f"({launch_payload!r}); preserving worktree."
             )
 
         request_id = _extract_request_id(launch_payload)
@@ -2145,6 +2424,11 @@ class OrcaAgentRunner:
                 )
             except _OrcaSessionUnavailableError as exc:
                 raise RunnerExecutionError(str(exc)) from exc
+            except OrcaCLIError as exc:
+                raise OrcaCancellationUnconfirmedError(
+                    f"Orca `agent wait` failed for launched session {session_ref} "
+                    f"(request {request_id}): {exc}; preserving worktree."
+                ) from exc
             turn_confirmed = True
             try:
                 read_payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
@@ -2178,6 +2462,11 @@ class OrcaAgentRunner:
         stop_event: threading.Event | None = None,
     ) -> CodingResult:
         """Run Coding or Auto-Fix in a visible Orca session, continuing chat sessions safely."""
+        if self.orca_config.surface == "terminal":
+            raise RunnerExecutionError(
+                "OrcaAgentRunner requires `orca.surface: chat` (structured chat sessions) and "
+                "refuses to invoke `agent launch` with `orca.surface: terminal`."
+            )
         if stop_event is not None and stop_event.is_set():
             raise RunnerExecutionError("Orca coding cancelled by stop_event")
         effective_timeout = (

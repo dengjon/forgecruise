@@ -28,6 +28,7 @@ from forgecruise.config import (
     WorkspaceContext,
     is_engine_version_compatible,
     resolve_workspace,
+    validate_orca_surface_compatibility,
 )
 from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.engine._helpers import (
@@ -390,6 +391,7 @@ def run_doctor(
             explicit_path=(path is not None),
         )
         cfg = ctx.config
+        validate_orca_surface_compatibility(cfg, source="effective configuration")
         config_ok = True
     except ConfigError as exc:
         config_error = redact_text(str(exc))
