@@ -165,6 +165,7 @@ class SameRunDispatchProof:
     reviewed_head_sha: str
     review_runner: AgentRunner
     review_profile: str
+    verify_profile: str
     verify_cmd: str
     fast_verify_cmd: str | None
     boundary_check: PathBoundaryCheck
@@ -236,6 +237,7 @@ class SameRunDispatchProof:
             or head_sha != self.reviewed_head_sha
             or cfg.review_runner is not self.review_runner
             or runtime.resolve_review_profile(stage=cfg.stage, spec=spec) != self.review_profile
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
@@ -328,6 +330,7 @@ def build_same_run_dispatch_proof(
     outcome: ConvergenceOutcome,
     worktree_path: Path,
     review_profile: str,
+    verify_profile: str,
     fast_verify_cmd: str | None,
 ) -> SameRunDispatchProof | None:
     """Capture narrow in-memory dispatch proof iff Dispatch completed cleanly at round 0."""
@@ -367,6 +370,7 @@ def build_same_run_dispatch_proof(
         reviewed_head_sha=outcome.reviewed_head_sha,
         review_runner=dispatch_cfg.review_runner,
         review_profile=review_profile,
+        verify_profile=verify_profile,
         verify_cmd=dispatch_cfg.verify_cmd,
         fast_verify_cmd=fast_verify_cmd,
         boundary_check=boundary_check.model_copy(deep=True),
@@ -706,12 +710,15 @@ def run_full_stage(
 
     d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
+    c_ver_prof = runtime.resolve_verify_profile(spec, stage="converge")
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
     d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
     c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
     profiles_match = (
         d_cmd == c_cmd
+        and d_ver_prof == c_ver_prof
         and d_rev_prof == c_rev_prof
         and d_code_prof == c_code_prof
         and runtime.converge_runner is runtime.runner
@@ -781,6 +788,7 @@ def run_full_stage(
             outcome=d_out,
             worktree_path=wt,
             review_profile=d_rev_prof,
+            verify_profile=d_ver_prof,
             fast_verify_cmd=d_fast_cmd,
         )
         conv_cfg = ConvergenceConfig(

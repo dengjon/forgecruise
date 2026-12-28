@@ -214,6 +214,14 @@ def run_converge_stage(
         stage="converge",
         council_plan=council_plan,
     )
+    if verified and resolved_handoff is not None:
+        expected_verify_profile = runtime.resolve_verify_profile(spec, stage="converge")
+        expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
+        if resolved_handoff.verify_profile != expected_verify_profile or (
+            resolved_handoff.review_profile is not None
+            and resolved_handoff.review_profile != expected_review_profile
+        ):
+            verified = False
     if verified:
         prior_runs = [
             candidate
@@ -288,6 +296,21 @@ def run_converge_stage(
                 council_plan=council_plan,
             )
             if not (source_ok and run_ok):
+                verified = False
+            elif source_run is not None or claimed_run is not None:
+                run_self_verified = claimed_run is not None and runtime.store.verification_matches(
+                    run.id, expected_fp
+                )
+                source_verified = (
+                    source_run is not None
+                    and source_run.head_sha == head_sha
+                    and runtime.store.verification_matches(source_run.id, expected_fp)
+                )
+                if not (run_self_verified or source_verified):
+                    verified = False
+            elif runtime.resolve_verify_profile(
+                spec, stage="dispatch"
+            ) != runtime.resolve_verify_profile(spec, stage="converge"):
                 verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")

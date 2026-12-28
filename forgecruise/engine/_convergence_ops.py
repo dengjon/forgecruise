@@ -930,9 +930,22 @@ def execute_verify_and_ci(
             duration_measured=False,
         )
         verify_t0 = time.monotonic()
+        verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
         if trial is not None:
+            verify_ctx = runtime.build_verify_context(
+                spec,
+                base_sha=trial.target_sha,
+                head_sha=trial.head_sha,
+                verify_stage="merge_trial",
+            )
             try:
-                cmd_res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
+                cmd_res = runtime.verify_merge_trial(
+                    trial,
+                    verify_cmd,
+                    stop_event=stop_event,
+                    verify_context=verify_ctx,
+                    timeout_sec=verify_timeout_sec,
+                )
             except (WorkspaceError, OSError, ValueError) as exc:
                 cmd_res = CommandExecutionResult(
                     command=verify_cmd,
@@ -942,19 +955,36 @@ def execute_verify_and_ci(
                     duration_ms=elapsed_ms_since(verify_t0),
                 )
         elif cfg.verify_with_trial_merge:
+            verify_ctx = runtime.build_verify_context(
+                spec,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                verify_stage="merge_trial",
+            )
             cmd_res = call_with_optional_stop_event(
                 runtime.sandbox.run_verify_with_trial_merge,
                 worktree_path,
                 spec.target_branch,
                 verify_cmd,
                 stop_event=stop_event,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
             )
         else:
+            exec_stage = "promotion" if spec.is_promotion else cfg.stage
+            verify_ctx = runtime.build_verify_context(
+                spec,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                verify_stage=exec_stage,
+            )
             cmd_res = call_with_optional_stop_event(
                 runtime.sandbox.run_verify,
                 worktree_path,
                 verify_cmd,
                 stop_event=stop_event,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
             )
         local_exit_code = cmd_res.exit_code
 
@@ -1276,11 +1306,21 @@ def execute_fast_verify(
         duration_measured=False,
     )
     verify_t0 = time.monotonic()
+    exec_stage = "promotion" if spec.is_promotion else cfg.stage
+    verify_ctx = runtime.build_verify_context(
+        spec,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        verify_stage=exec_stage,
+    )
+    verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
     cmd_res = call_with_optional_stop_event(
         runtime.sandbox.run_verify,
         worktree_path,
         fast_verify_cmd,
         stop_event=stop_event,
+        verify_context=verify_ctx,
+        timeout_sec=verify_timeout_sec,
     )
     step_duration_ms = (
         cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)

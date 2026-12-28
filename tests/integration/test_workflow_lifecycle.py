@@ -3218,3 +3218,102 @@ def test_conflict_resolution_allows_import_and_caller_fixes_within_allowed_paths
     assert len(parents) == 2
     assert "import math" in _git(temp_repo, "show", "feat/semantic-merge:app/core.py")
     assert "scale=3" in _git(temp_repo, "show", "feat/semantic-merge:app/caller.py")
+
+
+def test_e2e_branch_verify_profiles_launch_context_and_local_passthrough(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end test for branch-aware verify_profiles, FORGECRUISE_* env, and passthrough."""
+    import json
+
+    import yaml
+    from forgecruise.config import (
+        VerifyProfileRule,
+        local_overrides_path,
+        resolve_workspace,
+        save_config,
+    )
+    from forgecruise.factory import build_sandbox
+
+    _create_branch(temp_repo, "release/v3")
+    monkeypatch.setenv("BUILD_FLAVOR", "ros-noetic")
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_never_leak_to_verify")
+
+    records_path = temp_repo / ".forgecruise" / "state" / "verify-env-records.jsonl"
+    records_path.parent.mkdir(parents=True, exist_ok=True)
+    record_cmd = (
+        "python3 -c 'import json, os; "
+        'keys = ["FORGECRUISE_TARGET_BRANCH", "FORGECRUISE_BASE_SHA", "FORGECRUISE_HEAD_SHA", '
+        '"FORGECRUISE_SPEC_ID", "FORGECRUISE_SPEC_KIND", "FORGECRUISE_VERIFY_STAGE", '
+        '"FORGECRUISE_VERIFY_PROFILE", "BUILD_FLAVOR", "GH_TOKEN"]; '
+        f'open({json.dumps(str(records_path))}, "a", encoding="utf-8").write('
+        'json.dumps({k: os.environ.get(k) for k in keys}, sort_keys=True) + "\\n")\''
+    )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "default_verify_cmd": "false",
+            "verify_profiles": [
+                VerifyProfileRule(
+                    name="release-v3",
+                    branches=["release/*"],
+                    dispatch_verify_cmd=record_cmd,
+                    converge_verify_cmd=record_cmd,
+                    timeout_sec=180,
+                )
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    local_overrides_path(temp_repo).write_text(
+        yaml.safe_dump({"verify_env_passthrough": ["BUILD_FLAVOR"]}),
+        encoding="utf-8",
+    )
+
+    ctx = resolve_workspace(temp_repo, env={})
+    assert ctx.config.verify_env_passthrough == ["BUILD_FLAVOR"]
+    sandbox = build_sandbox(ctx)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="e2e-profile-ctx",
+        title="End-to-end verify profile & passthrough",
+        target_branch="release/v3",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=ctx.config,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner({spec.id: MockScenario(initial_files={"app/ok.py": "OK = 1\n"})}),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+
+    lines = [
+        json.loads(line)
+        for line in records_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    # Because verify_profiles is non-empty, both dispatch and converge ran (no cross-stage reuse)
+    assert [entry["FORGECRUISE_VERIFY_STAGE"] for entry in lines] == ["dispatch", "converge"]
+    for entry in lines:
+        assert entry["FORGECRUISE_TARGET_BRANCH"] == "release/v3"
+        assert entry["FORGECRUISE_SPEC_ID"] == spec.id
+        assert entry["FORGECRUISE_SPEC_KIND"] == "fix"
+        assert entry["FORGECRUISE_VERIFY_PROFILE"] == "release-v3"
+        assert entry["FORGECRUISE_BASE_SHA"] == run.base_sha
+        assert entry["FORGECRUISE_HEAD_SHA"] == run.head_sha
+        assert entry["BUILD_FLAVOR"] == "ros-noetic"
+        assert entry["GH_TOKEN"] is None

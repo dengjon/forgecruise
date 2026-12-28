@@ -240,8 +240,7 @@ class WorkflowEngine:
         stage: str = "dispatch",
         verify_cmd: str | None = None,
     ) -> CommandExecutionResult:
-        cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage=stage)
-        return self.sandbox.run_verify(worktree_path, cmd)
+        return self.runtime.verify_worktree(spec, worktree_path, stage=stage, verify_cmd=verify_cmd)
 
     def review_worktree(
         self, spec: SpecContract, worktree_path: Path, **kwargs: Any

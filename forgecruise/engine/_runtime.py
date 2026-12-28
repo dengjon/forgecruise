@@ -19,6 +19,7 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyProfileRule,
     compute_boundary_policy_digest,
 )
 from forgecruise.council import (
@@ -36,9 +37,11 @@ from forgecruise.engine._helpers import (
     _excerpt,
     _step_id,
     build_handoff_envelope,
+    build_verify_context,
     call_with_optional_stop_event,
     fetch_remote_ci_log,
     is_pr_ready_to_merge,
+    match_verify_profile,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
     resolve_fast_verify_cmd,
@@ -47,6 +50,8 @@ from forgecruise.engine._helpers import (
     resolve_review_profile,
     resolve_stage_runner_config,
     resolve_verify_cmd,
+    resolve_verify_timeout_sec,
+    run_worktree_verify,
     safe_attach_worktree_reference,
     safe_get_pull_request,
     safe_get_worktree_metadata,
@@ -93,6 +98,7 @@ from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
     GitRepoLocks,
+    VerifyContext,
     WorkspaceError,
 )
 
@@ -260,17 +266,67 @@ class EngineRuntime:
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
 
+    def match_verify_profile(self, spec: SpecContract) -> VerifyProfileRule | None:
+        return match_verify_profile(self.config, spec.target_branch)
+
     def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
         return resolve_verify_cmd(self.config, spec, stage=stage)
 
     def resolve_fast_verify_cmd(self, spec: SpecContract) -> str | None:
         return resolve_fast_verify_cmd(self.config, spec)
 
-    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
-        return (
-            "sha256:"
-            + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
+    def resolve_verify_timeout_sec(self, spec: SpecContract) -> int:
+        return resolve_verify_timeout_sec(self.config, spec)
+
+    def build_verify_context(
+        self,
+        spec: SpecContract,
+        *,
+        base_sha: str | None = None,
+        head_sha: str | None = None,
+        verify_stage: str | None = None,
+    ) -> VerifyContext:
+        return build_verify_context(
+            self.config,
+            spec,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            verify_stage=verify_stage,
         )
+
+    def verify_worktree(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        stage: str = "dispatch",
+        verify_cmd: str | None = None,
+    ) -> CommandExecutionResult:
+        return run_worktree_verify(
+            self.sandbox, self.config, spec, worktree_path, stage=stage, verify_cmd=verify_cmd
+        )
+
+    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
+        verify_cmd = self.resolve_verify_cmd(spec, stage=stage)
+        fast_cmd = self.resolve_fast_verify_cmd(spec)
+        profile = self.match_verify_profile(spec)
+        timeout_sec = self.resolve_verify_timeout_sec(spec)
+        stage_sensitive = (
+            bool(self.config.verify_profiles)
+            or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
+            or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
+        )
+        payload = {
+            "verify_cmd": verify_cmd,
+            "fast_verify_cmd": fast_cmd,
+            "verify_profile": profile.name if profile is not None else None,
+            "timeout_sec": timeout_sec,
+            "target_branch": spec.target_branch,
+            "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
+            "stage": stage if stage_sensitive else None,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def boundary_policy_digest(self) -> str:
         """Return deterministic SHA-256 digest over effective boundary policy settings."""
@@ -566,16 +622,40 @@ class EngineRuntime:
         )
 
     def verify_merge_trial(
-        self, trial: MergeTrial, verify_cmd: str, *, stop_event: threading.Event | None
+        self,
+        trial: MergeTrial,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Use a fresh checkout of the audited tree, never a second branch-based merge."""
         from forgecruise.workspace import GitWorktreeSandbox
 
         if not isinstance(self.sandbox, GitWorktreeSandbox):
             raise WorkspaceError("Pinned merge checkout unavailable")
+        pinned_ctx = VerifyContext(
+            target_branch=verify_context.target_branch if verify_context is not None else None,
+            base_sha=trial.target_sha,
+            head_sha=trial.head_sha,
+            spec_id=verify_context.spec_id if verify_context is not None else None,
+            spec_kind=verify_context.spec_kind if verify_context is not None else None,
+            verify_stage=(
+                verify_context.verify_stage
+                if verify_context is not None and verify_context.verify_stage is not None
+                else "merge_trial"
+            ),
+            verify_profile=verify_context.verify_profile if verify_context is not None else None,
+        )
         with self.sandbox._verification_checkout(trial.checkout_sha) as checkout:
             return call_with_optional_stop_event(
-                self.sandbox.run_verify, checkout, verify_cmd, stop_event=stop_event
+                self.sandbox.run_verify,
+                checkout,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=pinned_ctx,
+                timeout_sec=timeout_sec,
             )
 
     def _snapshot_tree_entries(

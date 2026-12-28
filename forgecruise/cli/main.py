@@ -74,7 +74,7 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
-from forgecruise.engine._helpers import resolve_stage_runner_config, resolve_verify_cmd
+from forgecruise.engine._helpers import resolve_stage_runner_config, run_worktree_verify
 from forgecruise.factory import (
     build_engine,
     build_github_token_provider,
@@ -1818,8 +1818,15 @@ def cmd_verify(
 
     try:
         sandbox = build_sandbox(ctx)
-        verify_cmd = cmd or resolve_verify_cmd(ctx.config, spec, stage=stage.value)
-        result = sandbox.run_verify(wt_path, verify_cmd)
+        result = run_worktree_verify(
+            sandbox,
+            ctx.config,
+            spec,
+            wt_path,
+            stage=stage.value,
+            verify_cmd=cmd,
+            verify_stage="cli",
+        )
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return

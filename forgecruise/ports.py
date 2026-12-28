@@ -21,6 +21,7 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+from forgecruise.workspace import VerifyContext as VerifyContext
 
 if TYPE_CHECKING:
     from forgecruise.workspace import (
@@ -230,7 +231,12 @@ class WorkspaceSandbox(Protocol):
         *,
         stop_event: threading.Event | None = None,
     ) -> CommandExecutionResult:
-        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables.
+
+        Concrete sandboxes (`GitWorktreeSandbox`, `OrcaWorktreeSandbox`) also accept optional
+        `verify_context: VerifyContext | None = None` and `timeout_sec: int | None = None`,
+        forwarded by the engine only when supported by the implementation's signature.
+        """
 
     def run_verify_with_trial_merge(
         self,
@@ -239,6 +245,8 @@ class WorkspaceSandbox(Protocol):
         verify_cmd: str,
         *,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 
