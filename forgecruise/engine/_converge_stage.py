@@ -332,7 +332,10 @@ def run_converge_stage(
                     verified = False
             elif runtime.resolve_verify_profile(
                 spec, stage="dispatch"
-            ) != runtime.resolve_verify_profile(spec, stage="converge"):
+            ) != runtime.resolve_verify_profile(spec, stage="converge") or (
+                resolved_handoff is None
+                and not runtime.verify_executor_allows_reuse(source_host=None)
+            ):
                 verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")

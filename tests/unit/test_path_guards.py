@@ -2923,8 +2923,8 @@ def test_cleanup_worktree_refuses_unregistered_and_symlinked_paths_while_cleanin
     symlink_wt = tmp_path / "wt-symlink"
     symlink_wt.symlink_to(wt)
 
-    with pytest.raises(WorkspaceError, match="unregistered"):
-        current_sb.cleanup_worktree(unregistered)
+    # Unregistered directory is preserved untouched without calling shutil.rmtree
+    current_sb.cleanup_worktree(unregistered)
     assert (unregistered / "keep.txt").is_file()
 
     with pytest.raises(WorkspaceError, match="symlinked"):

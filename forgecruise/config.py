@@ -875,17 +875,30 @@ def _validate_worktree_root_overlap(
     target_repo: Path,
     specs_root: Path,
 ) -> None:
-    """Reject any overlap/containment between `worktree_root` and repo/git_common_dir/specs_root."""
+    """Reject symlinks, system roots, non-dirs, and overlaps across root, base, and subdirs."""
     normalized_root = validate_worktree_root(raw_worktree_root, err_cls=ConfigError)
+    normalized_base = validate_worktree_root(str(resolved_base), err_cls=ConfigError)
+    normalized_worktrees = validate_worktree_root(
+        str(Path(normalized_base) / "worktrees"),
+        key_name="worktree_root.worktrees",
+        err_cls=ConfigError,
+    )
+    normalized_scratch = validate_worktree_root(
+        str(Path(normalized_base) / "trial-merge-scratch"),
+        key_name="worktree_root.trial-merge-scratch",
+        err_cls=ConfigError,
+    )
     root_resolved = Path(normalized_root).resolve()
-    base_resolved = resolved_base.resolve()
+    base_resolved = Path(normalized_base).resolve()
+    worktrees_resolved = Path(normalized_worktrees).resolve()
+    scratch_resolved = Path(normalized_scratch).resolve()
     git_common = _resolve_git_common_dir(target_repo)
     forbidden_targets = (
         (target_repo.resolve(), "target_repo"),
         (git_common, "git_common_dir"),
         (specs_root.resolve(), "specs_root"),
     )
-    for candidate in (root_resolved, base_resolved):
+    for candidate in (root_resolved, base_resolved, worktrees_resolved, scratch_resolved):
         for forbidden, label in forbidden_targets:
             if (
                 candidate == forbidden

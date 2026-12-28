@@ -433,10 +433,9 @@ class EngineRuntime:
         """Return True iff verification evidence from `source_host` may be reused on this host."""
         if not self.verify_executor_allows_same_host_reuse():
             return False
-        if source_host is not None:
-            cleaned = source_host.strip()
-            if cleaned and cleaned != self.config.resolved_host_id():
-                return self.verify_executor_allows_cross_host_reuse()
+        cleaned = source_host.strip() if isinstance(source_host, str) else ""
+        if not cleaned or cleaned != self.config.resolved_host_id():
+            return self.verify_executor_allows_cross_host_reuse()
         return True
 
     def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:

@@ -5185,7 +5185,7 @@ class GitWorktreeSandbox:
                 self._run_git(["worktree", "prune"], check=False)
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
-        """Remove a registered linked Git worktree cleanly; refuse primary or unregistered paths."""
+        """Remove a registered worktree cleanly; never destroy primary or unregistered paths."""
         if worktree_path.is_symlink():
             raise WorkspaceError(f"Refusing to remove symlinked worktree path: {worktree_path}")
         resolved_wt = worktree_path.expanduser().resolve()
@@ -5194,10 +5194,9 @@ class GitWorktreeSandbox:
             raise WorkspaceError("Refusing to remove primary checkout")
         with self.repo_locks.git_admin():
             if not self.is_registered_worktree(worktree_path):
-                if worktree_path.exists():
-                    raise WorkspaceError(
-                        f"Refusing to remove unregistered worktree path: {worktree_path}"
-                    )
+                # Never fall back to destructive `shutil.rmtree` on unregistered paths;
+                # preserve non-worktree directories safely without breaking lifecycle
+                # callers (`record_external_merge`, `run_retry_spec`, `run_abort_spec`).
                 self._run_git(["worktree", "prune"], check=False)
                 return
             if worktree_path.exists():

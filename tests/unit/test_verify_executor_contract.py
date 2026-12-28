@@ -492,6 +492,39 @@ def test_worktree_root_validation_and_multi_project_namespacing(tmp_path: Path) 
         with pytest.raises(ConfigError):
             load_workspace_project_context(ws_bad, "app")
 
+    # Reject symlinked or non-directory derived per-project wt_base and subdirs (f3 regression)
+    sym_global = tmp_path / "sym-global-wt"
+    sym_global.mkdir()
+    (sym_global / "alpha").symlink_to("/etc")
+    (ws_root / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump({"worktree_root": str(sym_global)}, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="symlink"):
+        load_workspace_project_context(ws_root, "alpha")
+
+    sym_sub_global = tmp_path / "sym-sub-wt"
+    (sym_sub_global / "alpha").mkdir(parents=True)
+    (sym_sub_global / "alpha" / "worktrees").symlink_to(tmp_path / "external-target")
+    (ws_root / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump({"worktree_root": str(sym_sub_global)}, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="symlink"):
+        load_workspace_project_context(ws_root, "alpha")
+
+    file_scratch_global = tmp_path / "file-scratch-wt"
+    (file_scratch_global / "alpha").mkdir(parents=True)
+    (file_scratch_global / "alpha" / "trial-merge-scratch").write_text(
+        "not-a-dir", encoding="utf-8"
+    )
+    (ws_root / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump({"worktree_root": str(file_scratch_global)}, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="not a directory"):
+        load_workspace_project_context(ws_root, "alpha")
+
     # Reject overlap with target_repo, git_common_dir, and specs_root
     specs_dir = ws_root / "projects" / "alpha" / "specs"
     specs_dir.mkdir(parents=True, exist_ok=True)
@@ -650,13 +683,12 @@ def test_verify_scratch_root_placement_and_orca_separation(temp_repo: Path, tmp_
         assert orca_sb._is_ephemeral_verification_checkout(orca_scratch) is True
         assert orca_sb._is_ephemeral_verification_checkout(orca_wt_dir) is False
 
-    # 3. Orca cleanup_worktree refuses unregistered paths BEFORE calling `orca worktree rm`
+    # 3. Orca cleanup_worktree preserves unregistered paths WITHOUT calling `orca worktree rm`
     unregistered = tmp_path / "unregistered-precious"
     unregistered.mkdir()
     (unregistered / "keep.txt").write_text("safe\n", encoding="utf-8")
     orca_calls.clear()
-    with pytest.raises(WorkspaceError, match="unregistered"):
-        orca_sb.cleanup_worktree(unregistered)
+    orca_sb.cleanup_worktree(unregistered)
     assert (unregistered / "keep.txt").is_file()
     assert orca_calls == []
 
@@ -679,13 +711,12 @@ def test_persisted_worktree_cleanup_across_worktree_root_changes_is_registered_o
     new_sb = GitWorktreeSandbox(temp_repo, protected_paths=[], worktrees_root=new_root)
     assert new_sb.is_registered_worktree(old_wt) is True
 
-    # Unregistered dir must be refused by cleanup_worktree and preserved by reconciler/merge_queue
+    # Unregistered dir is preserved by cleanup_worktree, reconciler, merge_queue, retry, and abort
     unreg_dir = tmp_path / "unregistered-data"
     unreg_dir.mkdir()
     (unreg_dir / "important.txt").write_text("do not delete\n", encoding="utf-8")
     assert new_sb.is_registered_worktree(unreg_dir) is False
-    with pytest.raises(WorkspaceError, match="unregistered"):
-        new_sb.cleanup_worktree(unreg_dir)
+    new_sb.cleanup_worktree(unreg_dir)
     assert (unreg_dir / "important.txt").is_file()
 
     # Reconciler cleans registered prior-root worktree on pre-PR crash recovery
@@ -744,6 +775,86 @@ def test_persisted_worktree_cleanup_across_worktree_root_changes_is_registered_o
     )
     RunReconciler(engine.runtime).reconcile_interrupted_runs()
     MergeQueue(engine.runtime)._cleanup_active_worktrees(spec2.id, unreg_dir)
+    assert (unreg_dir / "important.txt").is_file()
+
+    # Lifecycle callers (record_external_merge, retry_spec, abort_spec) succeed on unregistered
+    # persisted worktree_path without deleting the directory (f2 regression)
+    spec3 = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="unreg-ext-merge", title="Unreg ext merge", allowed_paths=["app/"]
+    )
+    spec_store.mark_ready(spec3.id)
+    ext_run = runtime_store.create_run(
+        RunRecord(
+            id="run-unreg-ext-merge",
+            spec_id=spec3.id,
+            branch_name=f"fc/{spec3.id}-{spec3.slug}",
+            target_branch="main",
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.CONVERGE,
+            worktree_path=str(unreg_dir),
+            base_sha=base_sha,
+            head_sha=base_sha,
+            pr_number=77,
+            started_at=utc_now_iso(),
+            updated_at=utc_now_iso(),
+        )
+    )
+    merged_pr = PullRequestInfo(
+        number=77,
+        url="https://example.invalid/pr/77",
+        state=PullRequestState.MERGED,
+        branch_name=ext_run.branch_name,
+        target_branch="main",
+        head_sha=base_sha,
+        merge_sha=base_sha,
+        approved=True,
+    )
+    merged_rec = MergeQueue(engine.runtime).record_external_merge(spec3, ext_run, merged_pr)
+    assert merged_rec.phase == RunPhase.MERGED
+    assert (unreg_dir / "important.txt").is_file()
+
+    spec4 = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="unreg-retry", title="Unreg retry", allowed_paths=["app/"]
+    )
+    spec_store.mark_ready(spec4.id)
+    runtime_store.create_run(
+        RunRecord(
+            id="run-unreg-retry",
+            spec_id=spec4.id,
+            branch_name=f"fc/{spec4.id}-{spec4.slug}",
+            target_branch="main",
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.FULL,
+            worktree_path=str(unreg_dir),
+            base_sha=base_sha,
+            started_at=utc_now_iso(),
+            updated_at=utc_now_iso(),
+        )
+    )
+    retried = engine.retry_spec(spec4.id)
+    assert retried.status.value == "ready"
+    assert (unreg_dir / "important.txt").is_file()
+
+    spec5 = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="unreg-abort", title="Unreg abort", allowed_paths=["app/"]
+    )
+    spec_store.mark_ready(spec5.id)
+    runtime_store.create_run(
+        RunRecord(
+            id="run-unreg-abort",
+            spec_id=spec5.id,
+            branch_name=f"fc/{spec5.id}-{spec5.slug}",
+            target_branch="main",
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.FULL,
+            worktree_path=str(unreg_dir),
+            base_sha=base_sha,
+            started_at=utc_now_iso(),
+            updated_at=utc_now_iso(),
+        )
+    )
+    aborted = engine.abort_spec(spec5.id)
+    assert aborted.status.value == "closed"
     assert (unreg_dir / "important.txt").is_file()
 
 
@@ -868,14 +979,17 @@ def test_execution_identity_digest_and_reuse_rules_across_modes(
     ) != pinned_eng.runtime.resolve_verify_profile(spec, stage="converge")
 
     # Pinned docker_run without extra_ro_mounts allows BOTH same-host and cross-host reuse
+    assert host_eng.runtime.verify_executor_allows_reuse(source_host=None) is True
+    assert host_eng.runtime.verify_executor_allows_reuse(source_host="   ") is True
     assert pinned_eng.runtime.verify_executor_allows_same_host_reuse() is True
     assert pinned_eng.runtime.verify_executor_allows_cross_host_reuse() is True
     assert pinned_eng.runtime.verify_executor_allows_reuse(source_host="host-b") is True
+    assert pinned_eng.runtime.verify_executor_allows_reuse(source_host=None) is True
     assert pinned_eng.runtime.resolve_verify_profile(
         spec, stage="dispatch"
     ) == pinned_eng.runtime.resolve_verify_profile(spec, stage="converge")
 
-    # Pinned docker_run WITH extra_ro_mounts blocks cross-host reuse but allows same-host reuse
+    # Pinned docker_run + extra_ro_mounts blocks cross-host and unknown-host reuse (f1 regression)
     ro_cfg = VerifyExecutorConfig(
         mode=VerifyExecutorMode.DOCKER_RUN,
         image=PINNED_IMAGE,
@@ -889,6 +1003,8 @@ def test_execution_identity_digest_and_reuse_rules_across_modes(
     assert ro_eng.runtime.verify_executor_allows_cross_host_reuse() is False
     assert ro_eng.runtime.verify_executor_allows_reuse(source_host="host-a") is True
     assert ro_eng.runtime.verify_executor_allows_reuse(source_host="host-b") is False
+    assert ro_eng.runtime.verify_executor_allows_reuse(source_host=None) is False
+    assert ro_eng.runtime.verify_executor_allows_reuse(source_host="   ") is False
 
     # Floating tag: unresolved runtime identity disables same-host AND cross-host reuse
     float_cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=FLOATING_IMAGE)
@@ -916,6 +1032,8 @@ def test_execution_identity_digest_and_reuse_rules_across_modes(
     assert eng_v1.runtime.verify_executor_allows_cross_host_reuse() is False
     assert eng_v1.runtime.verify_executor_allows_reuse(source_host="host-a") is True
     assert eng_v1.runtime.verify_executor_allows_reuse(source_host="host-b") is False
+    assert eng_v1.runtime.verify_executor_allows_reuse(source_host=None) is False
+    assert eng_v1.runtime.verify_executor_allows_reuse(source_host="   ") is False
     assert eng_v1.runtime.resolve_verify_profile(
         spec, stage="converge"
     ) != eng_v2.runtime.resolve_verify_profile(spec, stage="converge")
@@ -972,7 +1090,7 @@ def test_planner_and_converge_enforce_executor_cross_host_and_docker_exec_reuse_
         ve_cfg: VerifyExecutorConfig,
         *,
         runtime_id: str | None,
-        source_host: str,
+        source_host: str | None,
         local_host: str,
     ) -> tuple[bool, int]:
         fake_exec = _FakeContainerVerifyExecutor(ve_cfg, runtime_id=runtime_id)
@@ -1028,20 +1146,24 @@ def test_planner_and_converge_enforce_executor_cross_host_and_docker_exec_reuse_
         fp = eng.runtime.verification_fingerprint(spec, head_sha, stage="converge")
         runtime_store.record_verification(prior.id, fp)
 
-        handoff = HandoffEnvelope(
-            project_id="demo",
-            spec_id=spec.id,
-            spec_sha=compute_spec_sha(spec),
-            executor_host=source_host,
-            stage=HandoffStage.DISPATCH,
-            state=HandoffState.READY_FOR_CONVERGE,
-            branch_name=branch,
-            pr_number=pr.number,
-            pr_url=pr.url,
-            head_sha=head_sha,
-            reviewed_head_sha=head_sha,
-            review_profile=eng.runtime.resolve_review_profile(stage="converge", spec=spec),
-            verify_profile=eng.runtime.resolve_verify_profile(spec, stage="converge"),
+        handoff = (
+            HandoffEnvelope(
+                project_id="demo",
+                spec_id=spec.id,
+                spec_sha=compute_spec_sha(spec),
+                executor_host=source_host,
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.READY_FOR_CONVERGE,
+                branch_name=branch,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                head_sha=head_sha,
+                reviewed_head_sha=head_sha,
+                review_profile=eng.runtime.resolve_review_profile(stage="converge", spec=spec),
+                verify_profile=eng.runtime.resolve_verify_profile(spec, stage="converge"),
+            )
+            if source_host is not None
+            else None
         )
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
         resumed = has_verified_open_pr_for_resume(
@@ -1063,13 +1185,19 @@ def test_planner_and_converge_enforce_executor_cross_host_and_docker_exec_reuse_
         )
         return can_skip, len(fake_exec.requests)
 
-    # 1. Floating-tag docker_run across hosts: cannot skip local checks, converge re-verifies
+    # 1. Floating-tag docker_run across hosts & unknown source_host=None: cannot skip local checks
     float_cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=FLOATING_IMAGE)
     can_skip_float_xhost, float_xhost_runs = _check_resume(
         float_cfg, runtime_id="sha256:" + "3" * 64, source_host="host-a", local_host="host-b"
     )
     assert can_skip_float_xhost is False
     assert float_xhost_runs >= 1
+
+    can_skip_float_unknown, float_unknown_runs = _check_resume(
+        float_cfg, runtime_id="sha256:" + "3" * 64, source_host=None, local_host="host-a"
+    )
+    assert can_skip_float_unknown is False
+    assert float_unknown_runs >= 1
 
     # 2. Pinned docker_run WITH extra_ro_mounts across hosts: cannot skip local checks
     ro_cfg = VerifyExecutorConfig(

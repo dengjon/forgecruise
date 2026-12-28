@@ -2118,10 +2118,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             if resolved == self.repo_root.expanduser().resolve():
                 raise WorkspaceError("Refusing to remove primary Orca checkout")
             if not self.is_registered_worktree(worktree_path):
-                if worktree_path.exists():
-                    raise WorkspaceError(
-                        f"Refusing to remove unregistered worktree path: {worktree_path}"
-                    )
+                # Never invoke `orca worktree rm` or `shutil.rmtree` on unregistered paths;
+                # preserve non-worktree directories safely across all lifecycle callers.
                 self._run_git(["worktree", "prune"], check=False)
                 return
             ref = self._resolve_worktree_ref(
