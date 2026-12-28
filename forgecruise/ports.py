@@ -21,6 +21,7 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+from forgecruise.workspace import VerifyContext as VerifyContext
 
 if TYPE_CHECKING:
     from forgecruise.workspace import (
@@ -223,14 +224,35 @@ class WorkspaceSandbox(Protocol):
     ) -> list[str] | None:
         """Read pinned file lines at Git `ref:file_path`, returning `None` if absent."""
 
-    def run_verify(
-        self,
-        worktree_path: Path,
-        verify_cmd: str,
-        *,
-        stop_event: threading.Event | None = None,
-    ) -> CommandExecutionResult:
-        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+    if TYPE_CHECKING:
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+            verify_context: VerifyContext | None = None,
+            timeout_sec: int | None = None,
+        ) -> CommandExecutionResult:
+            """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+
+    else:
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CommandExecutionResult:
+            """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables.
+
+            Concrete sandboxes (`GitWorktreeSandbox`, `OrcaWorktreeSandbox`) accept optional
+            `verify_context: VerifyContext | None = None` and `timeout_sec: int | None = None`
+            (declared on the static `TYPE_CHECKING` protocol signature above), while preserving
+            the legacy 4-parameter runtime `inspect.signature` surface.
+            """
 
     def run_verify_with_trial_merge(
         self,
@@ -239,6 +261,8 @@ class WorkspaceSandbox(Protocol):
         verify_cmd: str,
         *,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 

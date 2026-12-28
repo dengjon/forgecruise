@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import inspect
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from forgecruise.config import ProjectConfig, PrReportConfig, RunnerKind, WorkerRole
+from forgecruise.config import (
+    ProjectConfig,
+    PrReportConfig,
+    RunnerKind,
+    VerifyProfileRule,
+    WorkerRole,
+)
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
@@ -37,7 +44,7 @@ from forgecruise.pr_report import PrReportContext, render_structured_pr_body
 from forgecruise.projections import redact_text
 from forgecruise.runners._protocol import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
+from forgecruise.workspace import VerifyContext, WorkspaceError, resolve_subprocess_stop_event
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
 
@@ -607,24 +614,59 @@ def build_handoff_envelope(
     )
 
 
+def call_with_supported_kwargs[T](
+    fn: Callable[..., T],
+    *args: Any,
+    optional_kwargs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> T:
+    """Invoke `fn(*args, **kwargs)` forwarding only accepted non-None `optional_kwargs`."""
+    merged = dict(kwargs)
+    if optional_kwargs:
+        candidates = {k: v for k, v in optional_kwargs.items() if v is not None}
+        if candidates:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
+                params = sig.parameters
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                for key, val in candidates.items():
+                    if accepts_var_kw or (
+                        key in params
+                        and params[key].kind
+                        in (
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            inspect.Parameter.KEYWORD_ONLY,
+                        )
+                    ):
+                        merged[key] = val
+    return fn(*args, **merged)
+
+
 def call_with_optional_stop_event[T](
     fn: Callable[..., T],
     *args: Any,
     stop_event: threading.Event | None = None,
+    verify_context: VerifyContext | None = None,
+    timeout_sec: int | None = None,
     **kwargs: Any,
 ) -> T:
-    """Invoke `fn(*args, **kwargs)` forwarding `stop_event` only when `fn` accepts it."""
+    """Invoke `fn(*args, **kwargs)` forwarding only supported optional runtime kwargs."""
     sub_stop = resolve_subprocess_stop_event(stop_event)
-    if sub_stop is not None:
-        try:
-            sig = inspect.signature(fn)
-            if "stop_event" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return fn(*args, stop_event=sub_stop, **kwargs)
-        except (TypeError, ValueError):
-            pass
-    return fn(*args, **kwargs)
+    return call_with_supported_kwargs(
+        fn,
+        *args,
+        optional_kwargs={
+            "stop_event": sub_stop,
+            "verify_context": verify_context,
+            "timeout_sec": timeout_sec,
+        },
+        **kwargs,
+    )
 
 
 def safe_get_worktree_metadata(
@@ -700,19 +742,119 @@ def resolve_merge_strategy(config: ProjectConfig, spec: SpecContract) -> MergeSt
     return config.default_merge_strategy
 
 
-def resolve_verify_cmd(config: ProjectConfig, spec: SpecContract, *, stage: str) -> str:
+def match_verify_profile(
+    config: ProjectConfig, target_branch: str | None
+) -> VerifyProfileRule | None:
+    """Return the first `VerifyProfileRule` matching `target_branch` via `fnmatchcase`."""
+    if not target_branch:
+        return None
+    for rule in config.verify_profiles:
+        if any(fnmatch.fnmatchcase(target_branch, pattern) for pattern in rule.branches):
+            return rule
+    return None
+
+
+def resolve_verify_cmd(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    stage: str,
+    cli_cmd: str | None = None,
+) -> str:
+    """Resolve `verify_cmd` with CLI > spec > matched profile > project precedence."""
+    if cli_cmd is not None and cli_cmd.strip():
+        return cli_cmd.strip()
     if spec.verify_cmd:
         return spec.verify_cmd
+    profile = match_verify_profile(config, spec.target_branch)
+    if profile is not None:
+        profile_stage_cmd = (
+            profile.converge_verify_cmd if stage == "converge" else profile.dispatch_verify_cmd
+        )
+        if profile_stage_cmd:
+            return profile_stage_cmd
+        if profile.default_verify_cmd:
+            return profile.default_verify_cmd
     if stage == "converge":
         return config.converge_verify_cmd or config.default_verify_cmd
     return config.dispatch_verify_cmd or config.default_verify_cmd
 
 
 def resolve_fast_verify_cmd(config: ProjectConfig, spec: SpecContract) -> str | None:
-    """Resolve optional pre-review fast_verify_cmd (`SpecContract` overrides `ProjectConfig`)."""
+    """Resolve optional pre-review `fast_verify_cmd` (spec > matched profile > project)."""
     if spec.fast_verify_cmd:
         return spec.fast_verify_cmd
+    profile = match_verify_profile(config, spec.target_branch)
+    if profile is not None and profile.fast_verify_cmd:
+        return profile.fast_verify_cmd
     return config.fast_verify_cmd
+
+
+def resolve_verify_timeout_sec(config: ProjectConfig, spec: SpecContract) -> int:
+    """Resolve effective per-attempt verify timeout (matched profile > project default)."""
+    profile = match_verify_profile(config, spec.target_branch)
+    if profile is not None and profile.timeout_sec is not None:
+        return profile.timeout_sec
+    return config.verify_timeout_sec
+
+
+def build_verify_context(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    verify_stage: str | None = None,
+) -> VerifyContext:
+    """Build control-plane `VerifyContext` for a `SpecContract` verification execution."""
+    profile = match_verify_profile(config, spec.target_branch)
+    return VerifyContext(
+        target_branch=spec.target_branch,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        spec_id=spec.id,
+        spec_kind=spec.kind.value,
+        verify_stage=verify_stage,
+        verify_profile=profile.name if profile is not None else None,
+    )
+
+
+def run_worktree_verify(
+    sandbox: WorkspaceSandbox,
+    config: ProjectConfig,
+    spec: SpecContract,
+    worktree_path: Path,
+    *,
+    stage: str = "dispatch",
+    verify_cmd: str | None = None,
+    verify_stage: str | None = None,
+) -> CommandExecutionResult:
+    """Resolve verify command/profile/context/timeout and invoke `sandbox.run_verify` once."""
+    cmd = resolve_verify_cmd(config, spec, stage=stage, cli_cmd=verify_cmd)
+    resolved_base: str | None = None
+    resolved_head: str | None = None
+    with contextlib.suppress(WorkspaceError, OSError):
+        resolved_base = sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    with contextlib.suppress(WorkspaceError, OSError):
+        resolved_head = sandbox.get_head_sha(worktree_path)
+    exec_stage = (
+        verify_stage if verify_stage is not None else ("promotion" if spec.is_promotion else stage)
+    )
+    verify_ctx = build_verify_context(
+        config,
+        spec,
+        base_sha=resolved_base,
+        head_sha=resolved_head,
+        verify_stage=exec_stage,
+    )
+    timeout_sec = resolve_verify_timeout_sec(config, spec)
+    return call_with_optional_stop_event(
+        sandbox.run_verify,
+        worktree_path,
+        cmd,
+        verify_context=verify_ctx,
+        timeout_sec=timeout_sec,
+    )
 
 
 def safe_get_pull_request(

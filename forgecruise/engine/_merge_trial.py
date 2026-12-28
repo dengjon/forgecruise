@@ -40,6 +40,7 @@ from forgecruise.projections import redact_text
 from forgecruise.workspace import (
     GitWorktreeSandbox,
     TransientVerifyFailure,
+    VerifyContext,
     WorkspaceError,
     extract_transient_verify_failure,
 )
@@ -163,6 +164,8 @@ def _execute_scratch_trial_merge(
     head_sha: str | None,
     verify_cmd: str,
     *,
+    verify_context: VerifyContext | None = None,
+    timeout_sec: int | None = None,
     stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
     sandbox_sha: str | None = None
@@ -174,12 +177,15 @@ def _execute_scratch_trial_merge(
         and sandbox_sha != cur_target_sha
         and head_sha
     ):
-        return runtime.sandbox.run_detached_trial_merge_verify(
+        return call_with_optional_stop_event(
+            runtime.sandbox.run_detached_trial_merge_verify,
             head_sha,
             cur_target_sha,
             spec.target_branch,
             verify_cmd,
             stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
     temp_wt: Path | None = None
     wt = worktree_path
@@ -210,6 +216,8 @@ def _execute_scratch_trial_merge(
             spec.target_branch,
             verify_cmd,
             stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
     finally:
         if temp_wt is not None:
@@ -242,9 +250,22 @@ def run_trial_merge_verify(
         duration_measured=False,
     )
     trial_t0 = time.monotonic()
+    verify_ctx = runtime.build_verify_context(
+        spec,
+        base_sha=cur_target_sha,
+        head_sha=head_sha or run.head_sha,
+        verify_stage="merge_trial",
+    )
+    verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
     try:
         if trial is not None:
-            res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
+            res = runtime.verify_merge_trial(
+                trial,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
+            )
         else:
             res = _execute_scratch_trial_merge(
                 runtime,
@@ -254,6 +275,8 @@ def run_trial_merge_verify(
                 cur_target_sha,
                 head_sha,
                 verify_cmd,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
                 stop_event=stop_event,
             )
     except (WorkspaceError, OSError, ValueError) as exc:

@@ -3590,3 +3590,88 @@ def test_fix_023_handoff_and_boundary_resume_never_activate_dispatch_reuse(
         assert len(resumed_runs) == 1 and resumed_runs[0].phase == RunPhase.MERGED
         assert len(rev2.review_calls) == 1  # fresh review after boundary resume
         assert not any("reused dispatch evidence" in c.lower() for c in pr_comments2)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["verify_profiles_non_empty", "stage_env_referenced", "passthrough_changed"],
+)
+def test_fix_023_disables_cross_stage_reuse_on_stage_branching_or_passthrough_change(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    mode: str,
+) -> None:
+    """Disable cross-stage reuse on verify_profiles, FORGECRUISE_VERIFY_STAGE, or passthrough."""
+    from forgecruise.config import VerifyProfileRule
+
+    branch_name = f"feat/reuse-guard-{mode[:12]}"
+    _create_branch(temp_repo, branch_name)
+    cfg_updates: dict[str, Any] = {
+        "review_runner": RunnerKind.MOCK,
+        "converge_runner": RunnerKind.MOCK,
+        "coding_model": "dispatch-m",
+        "converge_model": "converge-m",
+        "review_model": "shared-rev",
+        "default_verify_cmd": "true",
+    }
+    if mode == "verify_profiles_non_empty":
+        cfg_updates["verify_profiles"] = [
+            VerifyProfileRule(
+                name="feat-branch",
+                branches=["feat/*"],
+                default_verify_cmd="true",
+            )
+        ]
+    elif mode == "stage_env_referenced":
+        cfg_updates["default_verify_cmd"] = 'sh -c "test -n \\"$FORGECRUISE_VERIFY_STAGE\\""'
+    cfg = _init_fc_repo(temp_repo, **cfg_updates)
+
+    seen_stages: list[str | None] = []
+    pr_comments: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(self, worktree_path: Path, verify_cmd: str, **kwargs: Any) -> Any:
+            ctx = kwargs.get("verify_context")
+            stage = ctx.verify_stage if ctx is not None else None
+            seen_stages.append(stage)
+            res = super().run_verify(worktree_path, verify_cmd, **kwargs)
+            if mode == "passthrough_changed" and stage == "dispatch":
+                engine.runtime.config = engine.runtime.config.model_copy(
+                    update={"verify_env_passthrough": ["ROS_DISTRO"]}
+                )
+            return res
+
+    class _CommentHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    review_runner = MockRunner()
+    sandbox = _TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _CommentHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner(),
+        review_runner=review_runner,
+        converge_runner=MockRunner(),
+        converge_review_runner=review_runner,
+        sandbox=sandbox,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"no-reuse-{mode[:10]}",
+        title="Verify cross-stage reuse disabled",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert seen_stages == ["dispatch", "converge"]
+    assert len(review_runner.review_calls) == 2
+    assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)

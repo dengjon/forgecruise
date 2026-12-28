@@ -3073,3 +3073,128 @@ Use squash_ff_only.
     )
     with pytest.raises(ConfigError, match="approval_policy"):
         load_workspace_project_context(ws_root, "svc", env={})
+
+
+def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `verify_profiles` rules, list replacement, and `verify_env_passthrough` guards."""
+    from forgecruise.config import VerifyProfileRule
+    from pydantic import ValidationError
+
+    # 1. VerifyProfileRule validation (extra=forbid, non-empty name/branches, unique names, bounds)
+    with pytest.raises(ValidationError):
+        VerifyProfileRule.model_validate({"name": "p1", "branches": ["main"], "unknown_key": 1})
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="   ", branches=["main"])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=[])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=["  "])
+    for bad_timeout in (29, 3601, True, False):
+        with pytest.raises(ValidationError):
+            VerifyProfileRule(
+                name="p1",
+                branches=["main"],
+                timeout_sec=bad_timeout,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValidationError, match="Duplicate verify_profiles"):
+        ProjectConfig(
+            verify_profiles=[
+                VerifyProfileRule(name="dup", branches=["main"]),
+                VerifyProfileRule(name="dup", branches=["dev/*"]),
+            ]
+        )
+
+    # 2. Workspace flat/defaults -> project list replacement -> local.yaml override
+    ws_root = tmp_path / "ws-vprof"
+    ws_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "verify_profiles": [
+                        {
+                            "name": "ws-default",
+                            "branches": ["main"],
+                            "default_verify_cmd": "pytest -q",
+                            "timeout_sec": "420",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj_dir = ws_root / "projects" / "app"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "app", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    ctx_inherited = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_inherited.config.verify_profiles] == ["ws-default"]
+    assert ctx_inherited.config.verify_profiles[0].timeout_sec == 420
+
+    # Project list replaces workspace list as a unit
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "app",
+                "repo_path": str(temp_repo),
+                "verify_profiles": [
+                    {
+                        "name": "proj-rel",
+                        "branches": ["release/*"],
+                        "converge_verify_cmd": "pytest -m release",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_env_passthrough": ["ROS_DISTRO"]}),
+        encoding="utf-8",
+    )
+    ctx_replaced = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_replaced.config.verify_profiles] == ["proj-rel"]
+    assert ctx_replaced.config.verify_env_passthrough == ["ROS_DISTRO"]
+
+    # save_config never serializes local-only keys into tracked config.yaml
+    single_repo = tmp_path / "single-save"
+    single_repo.mkdir()
+    save_config(
+        single_repo,
+        ProjectConfig(
+            project_name="saved",
+            verify_env_passthrough=["ROS_DISTRO"],
+            verify_proxy_url="http://127.0.0.1:8080",
+        ),
+    )
+    saved_text = (single_repo / ".forgecruise" / "config.yaml").read_text(encoding="utf-8")
+    assert "verify_env_passthrough" not in saved_text
+    assert "verify_proxy_url" not in saved_text
+    assert load_config(single_repo, env={}).verify_env_passthrough == []
+
+    # WorkspaceConfig(defaults=ProjectConfig()) succeeds when local-only fields are unset,
+    # round-trips cleanly, and still rejects explicitly populated/set local-only fields.
+    ws_from_default_model = WorkspaceConfig(defaults=ProjectConfig())
+    assert ws_from_default_model.defaults.verify_env_passthrough == []
+    assert "verify_env_passthrough" not in ws_from_default_model.defaults.model_fields_set
+
+    ws_roundtrip = WorkspaceConfig(defaults=ws_from_default_model.defaults)
+    assert ws_roundtrip.defaults.verify_env_passthrough == []
+
+    ws_custom_timeout = WorkspaceConfig(defaults=ProjectConfig(verify_timeout_sec=180))
+    assert ws_custom_timeout.defaults.verify_timeout_sec == 180
+    assert ws_custom_timeout.defaults.verify_env_passthrough == []
+
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=["ROS_DISTRO"]))
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=[]))
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_proxy_url="http://127.0.0.1:8080"))

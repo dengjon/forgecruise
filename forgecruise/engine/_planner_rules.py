@@ -218,6 +218,8 @@ def has_verified_open_pr_for_resume(
     spec: SpecContract,
     latest: RunRecord | None,
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
+    *,
+    handoff: HandoffEnvelope | None = None,
 ) -> tuple[PullRequestInfo, str, bool] | None:
     """Return `(pr, live_sha, can_skip_local_checks)` for a retried Spec with a verified open PR."""
     if (
@@ -282,6 +284,15 @@ def has_verified_open_pr_for_resume(
         can_skip_local = last_v > last_pr_sync
     else:
         can_skip_local = True
+    if handoff is not None and (
+        handoff.verify_profile != runtime.resolve_verify_profile(spec, stage="converge")
+        or (
+            handoff.review_profile is not None
+            and handoff.review_profile
+            != runtime.resolve_review_profile(stage="converge", spec=spec)
+        )
+    ):
+        can_skip_local = False
     return (
         pr,
         live_sha,
@@ -346,7 +357,9 @@ def plan_ready_phase2(
         return None
 
     if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
-        verified = has_verified_open_pr_for_resume(runtime, spec, latest, pr_cache)
+        verified = has_verified_open_pr_for_resume(
+            runtime, spec, latest, pr_cache, handoff=envelope
+        )
         if verified is not None:
             resumed_pr, live_sha, can_skip_local = verified
             reason = (

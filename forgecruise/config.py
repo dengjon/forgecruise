@@ -97,7 +97,33 @@ _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-_LOCAL_ONLY_FIELDS: frozenset[str] = frozenset({"verify_proxy_url", "verify_cache_dir"})
+_LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
+    {"verify_proxy_url", "verify_cache_dir", "verify_env_passthrough"}
+)
+
+SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "GIT_ASKPASS",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_SSH_COMMAND",
+        "GIT_WORK_TREE",
+        "OPENAI_API_KEY",
+        "SSH_AGENT_PID",
+        "SSH_AUTH_SOCK",
+    }
+)
 
 VERIFY_ENV_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -110,6 +136,85 @@ VERIFY_ENV_ALLOWED_KEYS: frozenset[str] = frozenset(
         "npm_config_cache",
         "npm_config_prefer_offline",
     }
+)
+
+_VERIFY_ENV_PASSTHROUGH_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+_VERIFY_ENV_PASSTHROUGH_FORBIDDEN_EXACT: frozenset[str] = frozenset(
+    {
+        # Engine-owned and isolated keys
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "TERM",
+        "LANG",
+        "SYSTEMROOT",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "PIP_CACHE_DIR",
+        "GOCACHE",
+        "GOMODCACHE",
+        "CARGO_HOME",
+        # Shell execution controls
+        "BASH_ENV",
+        "BASHOPTS",
+        "ENV",
+        "IFS",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        # Standalone secret/auth names
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        *(key.upper() for key in VERIFY_ENV_ALLOWED_KEYS),
+        *(key.upper() for key in SENSITIVE_ENV_KEYS),
+    }
+)
+
+_VERIFY_ENV_PASSTHROUGH_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    # Engine-owned / isolated prefixes
+    "LC_*",
+    "FORGECRUISE_*",
+    # Secret / auth / provider patterns
+    "*_TOKEN",
+    "*_TOKEN_*",
+    "*_KEY",
+    "*_SECRET",
+    "*_SECRET_*",
+    "*_PASSWORD",
+    "*_PASSWORD_*",
+    "*_PASSWD",
+    "*_PASSWD_*",
+    "*_CREDENTIAL*",
+    "CREDENTIAL*",
+    "*_AUTH*",
+    "AUTH_*",
+    "AWS_*",
+    "GH_*",
+    "GITHUB_*",
+    "GITLAB_*",
+    "BITBUCKET_*",
+    "OPENAI_*",
+    "ANTHROPIC_*",
+    "GEMINI_*",
+    # Execution / loader / shell / git / ssh injection controls
+    "GIT_*",
+    "LD_*",
+    "DYLD_*",
+    "PYTHON*",
+    "NODE_*",
+    "SSH_*",
 )
 
 VERIFY_PROXY_ENV_KEYS: frozenset[str] = frozenset(
@@ -323,6 +428,60 @@ def validate_verify_env_allowlist(
     return seen
 
 
+def validate_verify_env_passthrough(
+    values: Any,
+    *,
+    extra_forbidden_keys: Sequence[str] | None = None,
+    err_cls: type[Exception] = ConfigError,
+) -> list[str]:
+    """Validate machine-local `verify_env_passthrough` keys fail-closed."""
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise err_cls("Invalid verify_env_passthrough: expected a list of environment key names.")
+    extra_forbidden_upper = {
+        key.strip().upper()
+        for key in (extra_forbidden_keys or ())
+        if isinstance(key, str) and key.strip()
+    }
+    seen: list[str] = []
+    for item in values:
+        label = _safe_key_label(item, "<invalid>")
+        if not isinstance(item, str):
+            raise err_cls(f"Invalid key in verify_env_passthrough: {label}")
+        upper = item.upper()
+        if (
+            upper in _VERIFY_ENV_PASSTHROUGH_FORBIDDEN_EXACT
+            or upper in extra_forbidden_upper
+            or any(
+                fnmatch.fnmatchcase(upper, pattern)
+                for pattern in _VERIFY_ENV_PASSTHROUGH_FORBIDDEN_PATTERNS
+            )
+        ):
+            raise err_cls(f"Forbidden key in verify_env_passthrough: {label}")
+        if not _VERIFY_ENV_PASSTHROUGH_KEY_RE.fullmatch(item):
+            raise err_cls(
+                f"Invalid key in verify_env_passthrough: {label} "
+                "(must match ^[A-Z][A-Z0-9_]{0,63}$)."
+            )
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def validate_verify_env_passthrough_value(
+    key: str,
+    value: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a runtime `verify_env_passthrough` value (rejecting NUL and control chars)."""
+    label = _safe_key_label(key, "<invalid>")
+    if not isinstance(value, str) or _has_control_chars(value):
+        raise err_cls(f"Invalid control character in verify_env_passthrough value for {label!r}.")
+    return value
+
+
 def validate_verify_proxy_url(
     value: Any,
     *,
@@ -472,7 +631,7 @@ def _reject_local_only_keys(data: Any, *, source: str) -> None:
         joined = ", ".join(bad)
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
-            "Configure machine-specific proxy/cache overrides in gitignored "
+            "Configure machine-specific proxy/cache/env overrides in gitignored "
             "`.forgecruise/local.yaml` instead."
         )
 
@@ -1062,6 +1221,65 @@ def is_engine_version_compatible(current: str, minimum: str) -> bool:
 _YAML_INT = TypeAdapter(int)
 
 
+class VerifyProfileRule(BaseModel):
+    """Declarative branch-aware verification command and timeout profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    branches: list[str] = Field(min_length=1)
+    default_verify_cmd: str | None = None
+    dispatch_verify_cmd: str | None = None
+    converge_verify_cmd: str | None = None
+    fast_verify_cmd: str | None = None
+    timeout_sec: StrictInt | None = Field(default=None, ge=30, le=3600)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if _has_control_chars(value):
+            raise ValueError("verify profile name cannot contain ASCII control characters")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("verify profile name cannot be empty or whitespace-only")
+        return cleaned
+
+    @field_validator("branches")
+    @classmethod
+    def _validate_branches(cls, values: list[str]) -> list[str]:
+        if not values:
+            raise ValueError("verify profile branches cannot be empty")
+        cleaned: list[str] = []
+        for item in values:
+            if _has_control_chars(item):
+                raise ValueError(
+                    "verify profile branch pattern cannot contain ASCII control characters"
+                )
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("verify profile branch pattern cannot be empty or whitespace-only")
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator(
+        "default_verify_cmd",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "fast_verify_cmd",
+    )
+    @classmethod
+    def _strip_optional_cmd(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("timeout_sec", mode="before")
+    @classmethod
+    def _normalize_timeout_sec(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -1078,8 +1296,10 @@ class ProjectConfig(BaseModel):
     setup_cmd: str | None = None
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
     fast_verify_cmd: str | None = None
+    verify_profiles: list[VerifyProfileRule] = Field(default_factory=list)
     prepend_worktree_pythonpath: bool = Field(default=False)
     verify_env_allowlist: list[str] = Field(default_factory=list)
+    verify_env_passthrough: list[str] = Field(default_factory=list)
     verify_timeout_sec: StrictInt = Field(default=300, ge=30, le=3600)
     verify_transient_retries: StrictInt = Field(default=0, ge=0, le=3)
     verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=7200)
@@ -1151,15 +1371,55 @@ class ProjectConfig(BaseModel):
             copied.pop("approval_policy")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
             copied.pop("verify_env_allowlist")
+        if "verify_env_passthrough" in copied and copied["verify_env_passthrough"] is None:
+            copied.pop("verify_env_passthrough")
+        if "verify_profiles" in copied and copied["verify_profiles"] is None:
+            copied.pop("verify_profiles")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
         return copied
 
+    @field_validator("verify_profiles")
+    @classmethod
+    def _validate_verify_profiles_unique(
+        cls, values: list[VerifyProfileRule]
+    ) -> list[VerifyProfileRule]:
+        seen: set[str] = set()
+        for rule in values:
+            if rule.name in seen:
+                raise ValueError(f"Duplicate verify_profiles rule name: {rule.name!r}")
+            seen.add(rule.name)
+        return values
+
     @field_validator("verify_env_allowlist", mode="before")
     @classmethod
     def _validate_verify_env_allowlist(cls, value: Any) -> list[str]:
         return validate_verify_env_allowlist(value, err_cls=ConfigError)
+
+    @field_validator("verify_env_passthrough", mode="before")
+    @classmethod
+    def _validate_verify_env_passthrough(cls, value: Any) -> list[str]:
+        return validate_verify_env_passthrough(value, err_cls=ConfigError)
+
+    def configured_credential_env_keys(self) -> tuple[str, ...]:
+        """Return configured host/app credential environment variable names."""
+        keys: list[str] = []
+        if self.host_auth is not None:
+            for raw in (self.host_auth.token_env, self.host_auth.human_token_env):
+                if raw and raw not in keys:
+                    keys.append(raw)
+        return tuple(keys)
+
+    @model_validator(mode="after")
+    def _validate_verify_env_passthrough_credentials(self) -> ProjectConfig:
+        if self.verify_env_passthrough:
+            validate_verify_env_passthrough(
+                self.verify_env_passthrough,
+                extra_forbidden_keys=self.configured_credential_env_keys(),
+                err_cls=ConfigError,
+            )
+        return self
 
     @field_validator("verify_proxy_url", mode="before")
     @classmethod
@@ -1346,10 +1606,15 @@ class WorkspaceConfig(BaseModel):
             raw_block = data["defaults"]
             if isinstance(raw_block, ProjectConfig):
                 raw_defaults = raw_block.model_dump(mode="python")
-                _reject_local_only_keys(
-                    {k: v for k, v in raw_defaults.items() if v is not None},
-                    source="workspace.yaml (defaults)",
-                )
+                local_only_set = {
+                    k: v
+                    for k, v in raw_defaults.items()
+                    if k in _LOCAL_ONLY_FIELDS
+                    and (bool(v) or (k in raw_block.model_fields_set and v is not None))
+                }
+                _reject_local_only_keys(local_only_set, source="workspace.yaml (defaults)")
+                for k in _LOCAL_ONLY_FIELDS:
+                    raw_defaults.pop(k, None)
             elif isinstance(raw_block, Mapping):
                 _validate_layer_constraints(raw_block, source="workspace.yaml (defaults)")
                 _reject_local_only_keys(raw_block, source="workspace.yaml (defaults)")
@@ -1540,6 +1805,21 @@ def _validate_overlay_mapping(
             ProjectConfig.model_validate(probe_top)
         except ValidationError as exc:
             raise ConfigError(f"Invalid override value in {source}: {exc}") from exc
+
+    raw_passthrough = cleaned.get("verify_env_passthrough")
+    raw_host_auth = cleaned.get("host_auth")
+    if raw_passthrough is not None and isinstance(raw_host_auth, Mapping):
+        cred_keys = [
+            raw_host_auth[field]
+            for field in ("token_env", "human_token_env")
+            if isinstance(raw_host_auth.get(field), str) and raw_host_auth[field].strip()
+        ]
+        if cred_keys:
+            validate_verify_env_passthrough(
+                raw_passthrough,
+                extra_forbidden_keys=cred_keys,
+                err_cls=ConfigError,
+            )
 
     return cleaned
 
@@ -1958,7 +2238,7 @@ def save_config(repo_root: Path, config: ProjectConfig) -> Path:
     cfg_path = config_file_path(repo_root)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     state_dir_path(repo_root).mkdir(parents=True, exist_ok=True)
-    payload = config.model_dump(mode="json", exclude_none=True)
+    payload = config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path
@@ -2006,10 +2286,10 @@ def load_local_overrides(workspace_root: Path) -> LocalOverridesConfig:
 
 
 def save_project_config(project_dir: Path, config: ProjectConfig) -> Path:
-    """Write a project's `config.yaml` inside `project_dir` (omitting `None` fields)."""
+    """Write a project's `config.yaml` inside `project_dir` (omitting `None` & local-only keys)."""
     project_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = project_config_path(project_dir)
-    payload = config.model_dump(mode="json", exclude_none=True)
+    payload = config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path
