@@ -637,7 +637,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     r"|PRIVATE-TOKEN:\s*\S+"
-    r"|Authorization:\s*\S+(?:\s+\S+)?"
+    r"|(?<!\bwithout\s)Authorization:\s*\S+(?:\s+\S+)?"
     r"|(?-i:Bearer)\s+[A-Za-z0-9._\-+/=]{6,}"
     r"|\bBasic\s+(?-i:(?=[A-Za-z0-9+/]*[0-9A-Z+/=]))(?-i:[a-zA-Z0-9+/]{6,}={0,2})"
     r"|gh[pousr]_[A-Za-z0-9_]{10,}"
@@ -1104,10 +1104,14 @@ def query_project_spec_views(
     return views
 
 
+LEGACY_RETRY_SUPERSEDED_REASON = "Superseded by human retry."
+RETRY_SUPERSEDED_SUFFIX = " (superseded by human retry)"
+
 _HARNESS_EVENT_TYPES: tuple[str, ...] = (
     "review.skeptic_verified",
     "review.skeptic_skipped",
     "review.coverage_truncated",
+    "run.needs_human",
 )
 
 

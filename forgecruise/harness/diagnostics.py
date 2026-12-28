@@ -36,7 +36,13 @@ from forgecruise.models import (
     TelemetryReport,
     TimelineStep,
 )
-from forgecruise.projections import _sanitize_cli_project_flag, parse_iso_utc, redact_text
+from forgecruise.projections import (
+    LEGACY_RETRY_SUPERSEDED_REASON,
+    RETRY_SUPERSEDED_SUFFIX,
+    _sanitize_cli_project_flag,
+    parse_iso_utc,
+    redact_text,
+)
 
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 
@@ -140,9 +146,117 @@ class _ClusterBucket:
     )
 
 
+def _strip_retry_superseded_suffix(raw: str) -> str:
+    """Strip only a single trailing `' (superseded by human retry)'` suffix."""
+    cleaned = raw.strip()
+    if cleaned.endswith(RETRY_SUPERSEDED_SUFFIX):
+        return cleaned[: -len(RETRY_SUPERSEDED_SUFFIX)].rstrip()
+    return cleaned
+
+
+def _is_placeholder_gate_reason(raw: str | None) -> bool:
+    """Return True for empty/whitespace or bare legacy `'Superseded by human retry.'` reasons."""
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned == LEGACY_RETRY_SUPERSEDED_REASON:
+        return True
+    stripped = _strip_retry_superseded_suffix(cleaned)
+    return not stripped or stripped == LEGACY_RETRY_SUPERSEDED_REASON
+
+
+def _is_compatible_needs_human_event(
+    run: RunRecord,
+    event: RuntimeEvent,
+    *,
+    project_id: str | None = None,
+) -> bool:
+    """Check whether `event` is a compatible `run.needs_human` event for `run`."""
+    if event.event_type != "run.needs_human" or run.needs_human_gate is None:
+        return False
+    ev_run_id = (event.run_id or "").strip()
+    if not ev_run_id or ev_run_id != run.id.strip():
+        return False
+
+    run_proj = (run.project_id or project_id or "").strip()
+    ev_proj = (event.project_id or "").strip()
+    if ev_proj and ev_proj != run_proj:
+        return False
+
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    raw_gate = payload.get("gate")
+    if raw_gate is not None:
+        if not isinstance(raw_gate, str):
+            return False
+        norm_gate = raw_gate.strip().lower()
+        if norm_gate and norm_gate != run.needs_human_gate.value:
+            return False
+
+    raw_rev = payload.get("pause_revision")
+    if raw_rev is not None:
+        if isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+            return False
+        if run.pause_revision > 0 and raw_rev != run.pause_revision:
+            return False
+
+    return True
+
+
+def resolve_gate_failure_reason(
+    run: RunRecord,
+    *,
+    events: Sequence[RuntimeEvent] | None = None,
+    failed_steps: Sequence[TimelineStep] | None = None,
+    default: str | None = None,
+    project_id: str | None = None,
+) -> str:
+    """Resolve and redact a run's gate failure reason, recovering legacy retry placeholders.
+
+    Redacts the entire raw source string before stripping the trailing retry suffix so callers
+    can safely extract titles or bounded excerpts without splitting multiline secrets.
+    """
+    if not _is_placeholder_gate_reason(run.status_reason):
+        return _strip_retry_superseded_suffix(redact_text(run.status_reason))
+
+    # 1. Latest compatible non-placeholder `run.needs_human` event `message` by event ID.
+    if events and run.needs_human_gate is not None:
+        best_event: RuntimeEvent | None = None
+        for event in events:
+            if not _is_compatible_needs_human_event(run, event, project_id=project_id):
+                continue
+            if _is_placeholder_gate_reason(event.message):
+                continue
+            if best_event is None or event.id >= best_event.id:
+                best_event = event
+        if best_event is not None:
+            return _strip_retry_superseded_suffix(redact_text(best_event.message))
+
+    # 2. Relevant failed TimelineStep.summary ordered by `seq`.
+    if failed_steps:
+        failed = [step for step in failed_steps if step.status == StepStatus.FAILED]
+        if len(failed) > 1 and any(step.seq > 0 for step in failed):
+            failed.sort(key=lambda step: (step.seq, step.started_at, step.id))
+        candidate_step: TimelineStep | None = None
+        if run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
+            path_steps = [step for step in failed if step.kind == StepKind.PATH_CHECK]
+            candidate_step = path_steps[-1] if path_steps else None
+        elif failed:
+            candidate_step = failed[-1]
+        if candidate_step is not None and not _is_placeholder_gate_reason(candidate_step.summary):
+            return _strip_retry_superseded_suffix(redact_text(candidate_step.summary))
+
+    # 3. Default fallback.
+    if default is not None:
+        return redact_text(default)
+    if run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
+        return "Unauthorized path modification"
+    if run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
+        return "Autofix rounds exhausted"
+    return f"Run ended in {run.phase.value}"
+
+
 def _summarize_gate_title(reason: str, fallback: str, *, max_len: int = 120) -> str:
     """Return a concise single-line title from the first non-empty sentence/line of `reason`."""
-    first_line = next((line.strip() for line in reason.splitlines() if line.strip()), "")
+    safe_reason = redact_text(reason)
+    first_line = next((line.strip() for line in safe_reason.splitlines() if line.strip()), "")
     if not first_line:
         first_line = fallback
     first_sentence = _SENTENCE_BREAK_RE.split(first_line, maxsplit=1)[0].strip()
@@ -150,6 +264,46 @@ def _summarize_gate_title(reason: str, fallback: str, *, max_len: int = 120) -> 
     if len(cleaned) <= max_len:
         return cleaned
     return f"{cleaned[: max_len - 3].rstrip()}..."
+
+
+def _index_needs_human_events_by_run(
+    runs: Sequence[RunRecord],
+    events: Sequence[RuntimeEvent] | None,
+    *,
+    project_id: str | None = None,
+) -> dict[tuple[str, str], list[RuntimeEvent]]:
+    """Index `run.needs_human` events by normalized `(project_id, run_id)` without cross-leak."""
+    if not runs or not events:
+        return {}
+    indexed: dict[tuple[str, str], list[RuntimeEvent]] = defaultdict(list)
+    eff_key_to_rkey: dict[tuple[str, str], tuple[str, str]] = {}
+    distinct_eff_projects: set[str] = set()
+    for run in runs:
+        rkey = _run_key(run.project_id, run.id)
+        eff_proj = (run.project_id or project_id or "").strip()
+        distinct_eff_projects.add(eff_proj)
+        eff_key_to_rkey[(eff_proj, run.id.strip())] = rkey
+
+    single_eff_project = (
+        next(iter(distinct_eff_projects)) if len(distinct_eff_projects) == 1 else None
+    )
+
+    for event in events:
+        if event.event_type != "run.needs_human":
+            continue
+        ev_run_id = (event.run_id or "").strip()
+        if not ev_run_id:
+            continue
+        ev_proj = (event.project_id or "").strip()
+        if ev_proj:
+            target = eff_key_to_rkey.get((ev_proj, ev_run_id))
+        elif single_eff_project is not None:
+            target = eff_key_to_rkey.get((single_eff_project, ev_run_id))
+        else:
+            target = eff_key_to_rkey.get(("", ev_run_id))
+        if target is not None:
+            indexed[target].append(event)
+    return indexed
 
 
 def _run_key(project_id: str | None, run_id: str) -> tuple[str, str]:
@@ -211,6 +365,7 @@ def cluster_failures(
     *,
     steps: Sequence[TimelineStep] | None = None,
     steps_by_run: Mapping[tuple[str, str] | str, Sequence[TimelineStep]] | None = None,
+    events: Sequence[RuntimeEvent] | None = None,
     project_id: str | None = None,
     merged_spec_ids: set[str] | None = None,
     max_evidence: int = MAX_CLUSTER_EVIDENCE,
@@ -221,6 +376,11 @@ def cluster_failures(
         runs,
         steps=steps,
         steps_by_run=steps_by_run,
+    )
+    needs_human_events_by_run = _index_needs_human_events_by_run(
+        runs,
+        events,
+        project_id=project_id,
     )
 
     merged_deliveries_from_runs: set[tuple[str, str]] = set()
@@ -260,10 +420,17 @@ def cluster_failures(
             bucket.specs.add(run.spec_id)
             if eff_proj:
                 bucket.projects.add(eff_proj)
-            reason = run.status_reason or "Unauthorized path modification"
+            reason = resolve_gate_failure_reason(
+                run,
+                events=needs_human_events_by_run.get(rkey, ()),
+                failed_steps=failed_steps,
+                default="Unauthorized path modification",
+                project_id=eff_proj or None,
+            )
             title = _summarize_gate_title(reason, "Unauthorized path modification")
+            bounded_reason = _bound_redacted_excerpt(reason)
             if not bucket.sample_reason:
-                bucket.sample_reason = reason
+                bucket.sample_reason = bounded_reason
                 bucket.sample_title = title
             path_steps = [s for s in failed_steps if s.kind == StepKind.PATH_CHECK]
             path_step = path_steps[-1] if path_steps else None
@@ -277,10 +444,10 @@ def cluster_failures(
                 outcome_code=path_step.outcome_code if path_step is not None else None,
                 round_num=path_step.round_num if path_step is not None else run.autofix_round,
                 summary=title,
-                excerpt=_bound_redacted_excerpt(
-                    path_step.output_excerpt
-                    if (path_step is not None and path_step.output_excerpt)
-                    else reason
+                excerpt=(
+                    _bound_redacted_excerpt(path_step.output_excerpt)
+                    if (path_step is not None and path_step.output_excerpt.strip())
+                    else bounded_reason
                 ),
                 duration_ms=None,
                 duration_measured=False,
@@ -320,10 +487,17 @@ def cluster_failures(
             bucket.specs.add(run.spec_id)
             if eff_proj:
                 bucket.projects.add(eff_proj)
-            reason = run.status_reason or "Autofix rounds exhausted"
+            reason = resolve_gate_failure_reason(
+                run,
+                events=needs_human_events_by_run.get(rkey, ()),
+                failed_steps=failed_steps,
+                default="Autofix rounds exhausted",
+                project_id=eff_proj or None,
+            )
             title = _summarize_gate_title(reason, "Autofix rounds exhausted")
+            bounded_reason = _bound_redacted_excerpt(reason)
             if not bucket.sample_reason:
-                bucket.sample_reason = reason
+                bucket.sample_reason = bounded_reason
                 bucket.sample_title = title
             ev_seq = last_failed.seq if last_failed is not None else -1
             ev = ClusterEvidence(
@@ -335,10 +509,10 @@ def cluster_failures(
                 outcome_code=last_failed.outcome_code if last_failed is not None else None,
                 round_num=last_failed.round_num if last_failed is not None else run.autofix_round,
                 summary=title,
-                excerpt=_bound_redacted_excerpt(
-                    last_failed.output_excerpt
-                    if (last_failed is not None and last_failed.output_excerpt)
-                    else reason
+                excerpt=(
+                    _bound_redacted_excerpt(last_failed.output_excerpt)
+                    if (last_failed is not None and last_failed.output_excerpt.strip())
+                    else bounded_reason
                 ),
                 duration_ms=None,
                 duration_measured=False,
@@ -1150,6 +1324,7 @@ def build_harness_snapshot(
         findings,
         steps=steps,
         steps_by_run=steps_by_run,
+        events=events,
         project_id=project_id,
         merged_spec_ids=merged_spec_ids,
     )

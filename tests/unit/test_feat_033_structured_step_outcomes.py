@@ -1258,3 +1258,99 @@ def test_boundary_violation_and_merge_cancelled_or_error_outcomes(
             engine.sandbox.cleanup_worktree(wt)
     finally:
         engine.store.close()
+
+
+def test_retry_preserves_reason_with_step_reconciliation_and_no_fabricated_gates(
+    temp_repo: Path,
+) -> None:
+    """FIX-031: retry preserves non-placeholder status_reason without inventing gates."""
+    from forgecruise.models import NeedsHumanGate
+
+    engine = _setup_engine(temp_repo)
+    try:
+        # 1. NEEDS_HUMAN with lingering RUNNING step: reconciles step & preserves original reason.
+        s1 = _make_spec("FEAT-351", slug="retry-needs-human")
+        engine.spec_store.save_spec(s1)
+        r1 = engine.store.create_run(
+            RunRecord(
+                id="run-351",
+                spec_id=s1.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                stage=RunStage.FULL,
+                branch_name=f"fc/{s1.id}-sample",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason="pytest exited with code 1 after 2 autofix rounds",
+            )
+        )
+        engine.store.add_step(
+            TimelineStep(
+                id="step-351-running",
+                run_id=r1.id,
+                round_num=1,
+                kind=StepKind.VERIFY,
+                status=StepStatus.RUNNING,
+                summary="Running pytest",
+            )
+        )
+        run_retry_spec(engine.runtime, s1.id)
+        r1_after = engine.store.get_run(r1.id)
+        assert r1_after is not None
+        assert r1_after.phase == RunPhase.ABORTED
+        assert r1_after.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert (
+            r1_after.status_reason
+            == "pytest exited with code 1 after 2 autofix rounds (superseded by human retry)"
+        )
+        step_after = engine.store.list_steps(r1.id)[0]
+        assert step_after.status == StepStatus.FAILED
+        assert step_after.summary.endswith(" (superseded by retry)")
+
+        # 2. Ungated HANDED_OFF retry: preserves reason and does NOT invent a gate.
+        s2 = _make_spec("FEAT-352", slug="retry-handed-off")
+        engine.spec_store.save_spec(s2)
+        r2 = engine.store.create_run(
+            RunRecord(
+                id="run-352",
+                spec_id=s2.id,
+                phase=RunPhase.HANDED_OFF,
+                stage=RunStage.DISPATCH,
+                branch_name=f"fc/{s2.id}-sample",
+                target_branch="main",
+                needs_human_gate=None,
+                status_reason="Dispatched PR to converge worker.",
+            )
+        )
+        run_retry_spec(engine.runtime, s2.id)
+        r2_after = engine.store.get_run(r2.id)
+        assert r2_after is not None
+        assert r2_after.phase == RunPhase.ABORTED
+        assert r2_after.needs_human_gate is None
+        assert (
+            r2_after.status_reason
+            == "Dispatched PR to converge worker. (superseded by human retry)"
+        )
+
+        # 3. Manual abort on ungated CODING run: keeps needs_human_gate=None.
+        s3 = _make_spec("FEAT-353", slug="manual-abort")
+        engine.spec_store.save_spec(s3)
+        r3 = engine.store.create_run(
+            RunRecord(
+                id="run-353",
+                spec_id=s3.id,
+                phase=RunPhase.CODING,
+                stage=RunStage.FULL,
+                branch_name=f"fc/{s3.id}-sample",
+                target_branch="main",
+                needs_human_gate=None,
+                status_reason="",
+            )
+        )
+        run_abort_spec(engine.runtime, s3.id)
+        r3_after = engine.store.get_run(r3.id)
+        assert r3_after is not None
+        assert r3_after.phase == RunPhase.ABORTED
+        assert r3_after.needs_human_gate is None
+        assert r3_after.status_reason == "Aborted by engineer."
+    finally:
+        engine.store.close()

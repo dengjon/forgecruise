@@ -3084,3 +3084,206 @@ def test_harness_multi_project_merge_preserves_additive_cluster_fields(tmp_path:
         )
         assert cli_alpha.exit_code == 0, cli_alpha.stdout
         assert json.loads(cli_alpha.stdout) == alpha_api
+
+
+def test_harness_api_recovers_superseded_gate_reasons_single_and_multi_project(
+    tmp_path: Path,
+) -> None:
+    """FIX-031: read-only /api/harness (single & multi-project) surfaces recovered gate reasons."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.models import StepKind, StepOutcomeCode, StepStatus, TimelineStep
+    from typer.testing import CliRunner
+
+    # 1. Single-project read-only /api/harness + CLI parity
+    single_repo = create_demo_workspace(tmp_path / "single")
+    cfg = load_config(single_repo, apply_overrides=False)
+    sp_store = FilesystemSpecStore(specs_root_path(single_repo, cfg), repo_root=single_repo)
+    sp_cb = sp_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-cb-recovery",
+        title="Legacy CB recovery",
+        target_branch="main",
+        owner="alice",
+    )
+    sp_pb = sp_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-pb-recovery",
+        title="Legacy PB recovery",
+        target_branch="main",
+        owner="alice",
+    )
+    with RuntimeStore(runtime_db_path(single_repo)) as st:
+        st.create_run(
+            RunRecord(
+                id="run-leg-cb",
+                spec_id=sp_cb.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{sp_cb.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T09:00:00Z",
+                updated_at="2026-12-28T09:05:00Z",
+                finished_at="2026-12-28T09:05:00Z",
+            )
+        )
+        st.add_step(
+            TimelineStep(
+                id="st-leg-cb-v",
+                run_id="run-leg-cb",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest failed",
+                output_excerpt="",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                local_exit_code=1,
+                duration_measured=True,
+            )
+        )
+        st.append_event(
+            "run.needs_human",
+            "pytest failed with exit code 1 in test_orders.py",
+            spec_id=sp_cb.id,
+            run_id="run-leg-cb",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        )
+
+        st.create_run(
+            RunRecord(
+                id="run-leg-pb",
+                spec_id=sp_pb.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{sp_pb.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T09:10:00Z",
+                updated_at="2026-12-28T09:15:00Z",
+                finished_at="2026-12-28T09:15:00Z",
+            )
+        )
+        st.append_event(
+            "run.needs_human",
+            "Touched protected_paths without authorization: .github/workflows/ci.yml",
+            spec_id=sp_pb.id,
+            run_id="run-leg-pb",
+            payload={"gate": "path_boundary_violation", "pause_revision": 1},
+        )
+
+    with TestClient(create_app(single_repo, web_dist_dir=tmp_path / "no-dist")) as client:
+        resp = client.get("/api/harness", params={"owner": "alice"})
+        assert resp.status_code == 200
+        single_data = resp.json()
+        clusters_by_key = {c["cluster_key"]: c for c in single_data["clusters"]}
+        cb_c = clusters_by_key["gate:circuit_breaker:verify"]
+        pb_c = clusters_by_key["gate:path_boundary_violation"]
+        assert cb_c["sample_title"] == "pytest failed with exit code 1 in test_orders.py"
+        assert cb_c["latest_evidence"][0]["summary"] == (
+            "pytest failed with exit code 1 in test_orders.py"
+        )
+        assert cb_c["latest_evidence"][0]["excerpt"] == (
+            "pytest failed with exit code 1 in test_orders.py"
+        )
+        assert (
+            pb_c["sample_title"]
+            == "Touched protected_paths without authorization: .github/workflows/ci.yml"
+        )
+        assert "Superseded by human retry." not in json.dumps(single_data)
+        assert any(
+            "pytest failed with exit code 1 in test_orders.py" in s["evidence"]
+            for s in single_data["suggestions"]
+        )
+        assert any(".github/workflows/ci.yml" in s["evidence"] for s in single_data["suggestions"])
+
+        cli_res = CliRunner().invoke(
+            cli_app,
+            ["harness", "diagnose", "--path", str(single_repo), "--owner", "alice", "--json"],
+        )
+        assert cli_res.exit_code == 0, cli_res.stdout
+        assert json.loads(cli_res.stdout) == single_data
+
+    # 2. Multi-project /api/harness parity with identical run_id (`run-001`) across projects
+    ws = tmp_path / "multi-superseded-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid, msg in (
+        ("alpha", "Alpha verify failure in test_alpha.py"),
+        ("beta", "Beta boundary failure on .github/workflows/beta.yml"),
+    ):
+        repo_dir = tmp_path / f"{pid}-superseded-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        p_spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        p_spec_store.ensure_dirs()
+        p_spec = p_spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-legacy",
+            title=f"{pid} legacy",
+            target_branch="main",
+            owner="alice",
+        )
+        gate = (
+            NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            if pid == "alpha"
+            else NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        )
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.create_run(
+                RunRecord(
+                    id="run-001",
+                    spec_id=p_spec.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{p_spec.id}",
+                    target_branch="main",
+                    needs_human_gate=gate,
+                    pause_revision=1,
+                    status_reason="Superseded by human retry.",
+                )
+            )
+            st.append_event(
+                "run.needs_human",
+                msg,
+                spec_id=p_spec.id,
+                run_id="run-001",
+                payload={"gate": gate.value, "pause_revision": 1},
+            )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged = client.get("/api/harness").json()
+        assert "Superseded by human retry." not in json.dumps(merged)
+        m_clusters = {c["cluster_key"]: c for c in merged["clusters"]}
+        assert m_clusters["gate:circuit_breaker:unknown"]["sample_title"] == (
+            "Alpha verify failure in test_alpha.py"
+        )
+        assert m_clusters["gate:path_boundary_violation"]["sample_title"] == (
+            "Beta boundary failure on .github/workflows/beta.yml"
+        )
+        assert any(
+            "Alpha verify failure in test_alpha.py" in s["evidence"] for s in merged["suggestions"]
+        )
+        assert any(
+            "Beta boundary failure on .github/workflows/beta.yml" in s["evidence"]
+            for s in merged["suggestions"]
+        )
+
+        alpha_only = client.get("/api/harness", params={"project": "alpha"}).json()
+        beta_only = client.get("/api/harness", params={"project": "beta"}).json()
+        assert alpha_only["clusters"][0]["sample_title"] == (
+            "Alpha verify failure in test_alpha.py"
+        )
+        assert beta_only["clusters"][0]["sample_title"] == (
+            "Beta boundary failure on .github/workflows/beta.yml"
+        )

@@ -1059,3 +1059,445 @@ def test_harness_step_failure_clustering_advisories_and_deterministic_tiebreak()
     )
     assert "raw_secret_token_999999" not in redacted_snap.clusters[0].latest_evidence[0].excerpt
     assert "[REDACTED]" in redacted_snap.clusters[0].latest_evidence[0].excerpt
+
+
+def test_harness_recovers_superseded_gate_reasons_events_steps_and_whole_payload_redaction() -> (
+    None
+):
+    """FIX-031: recover gate reasons, match gate/revision/project, and redact whole payloads."""
+    from forgecruise.harness.diagnostics import (
+        cluster_failures,
+        resolve_gate_failure_reason,
+    )
+    from forgecruise.models import RuntimeEvent, StepStatus, TimelineStep
+
+    # 1. Same-gate different-revision matching (like run-142), project isolation, placeholder skip,
+    #    and latest compatible event ID selection.
+    run_142 = RunRecord(
+        id="run-142",
+        project_id="proj-a",
+        spec_id="FEAT-042",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FEAT-042",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=2,
+        status_reason="Superseded by human retry.",
+    )
+    # Legacy PATH_BOUNDARY_VIOLATION with missing payload keys (`payload={}`).
+    run_boundary = RunRecord(
+        id="run-143",
+        project_id="proj-a",
+        spec_id="FIX-043",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-043",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        pause_revision=1,
+        status_reason="Superseded by human retry.",
+    )
+    # Fallback to failed TimelineStep.summary ordered by seq when only mismatched events exist.
+    run_step_fallback = RunRecord(
+        id="run-144",
+        project_id="proj-a",
+        spec_id="FIX-044",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-044",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=2,
+        status_reason="Superseded by human retry.",
+    )
+    # Run with preserved suffix-appended status_reason containing an internal occurrence too.
+    run_suffix = RunRecord(
+        id="run-145",
+        project_id="proj-a",
+        spec_id="FIX-045",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-045",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=1,
+        status_reason=(
+            "Review found (superseded by human retry) note in diff (superseded by human retry)"
+        ),
+    )
+
+    events = [
+        # Earlier revision (rev=1 != run.pause_revision=2) -> MUST be rejected.
+        RuntimeEvent(
+            id=10,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Stale pause revision 1 failure",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        ),
+        # Compatible lower event ID (id=15)
+        RuntimeEvent(
+            id=15,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Earlier rev-2 message",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Compatible highest non-placeholder event ID (id=20) with padded project_id -> WINNER!
+        RuntimeEvent(
+            id=20,
+            project_id=" proj-a ",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Verify command exited 1 on test_billing.py",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Higher ID but bare placeholder message -> MUST be skipped.
+        RuntimeEvent(
+            id=25,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Superseded by human retry.",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Higher ID but explicit gate mismatch -> MUST be rejected.
+        RuntimeEvent(
+            id=30,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Mismatched gate message",
+            payload={"gate": "path_boundary_violation", "pause_revision": 2},
+        ),
+        # Higher ID but explicit different project -> MUST be rejected.
+        RuntimeEvent(
+            id=40,
+            project_id="proj-other",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Wrong project message",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Legacy event with missing payload metadata (`payload={}`) -> MUST be tolerated.
+        RuntimeEvent(
+            id=50,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FIX-043",
+            run_id="run-143",
+            message="Touched protected_paths without authorization: .github/workflows/ci.yml",
+            payload={},
+        ),
+        # Only mismatched revision for run-144 -> falls back to failed TimelineStep.summary by seq.
+        RuntimeEvent(
+            id=60,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FIX-044",
+            run_id="run-144",
+            message="Wrong rev for run-144",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        ),
+    ]
+
+    steps = [
+        # Hydrated output_excerpt on run-142 VERIFY step MUST stay in ClusterEvidence.excerpt
+        TimelineStep(
+            id="st-142-v",
+            run_id="run-142",
+            seq=2,
+            round_num=2,
+            kind=StepKind.VERIFY,
+            status=StepStatus.FAILED,
+            summary="pytest failed",
+            output_excerpt="HYDRATED_TRACEBACK: AssertionError in test_billing.py:88",
+        ),
+        # Unsorted failed steps for run-144: seq=3 MUST win over seq=1.
+        TimelineStep(
+            id="st-144-late",
+            run_id="run-144",
+            seq=3,
+            round_num=2,
+            kind=StepKind.MERGE,
+            status=StepStatus.FAILED,
+            summary="Merge conflict on forgecruise/engine/merge_queue.py",
+            output_excerpt="",
+        ),
+        TimelineStep(
+            id="st-144-early",
+            run_id="run-144",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Earlier coding failure",
+            output_excerpt="",
+        ),
+        TimelineStep(
+            id="st-145-r",
+            run_id="run-145",
+            seq=1,
+            round_num=1,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            summary="Blocking review finding remained",
+            output_excerpt="",
+        ),
+    ]
+
+    snap = build_harness_snapshot(
+        runs=[run_142, run_boundary, run_step_fallback, run_suffix],
+        findings=[],
+        lessons=[],
+        steps=steps,
+        events=events,
+    )
+    by_key = {c.cluster_key: c for c in snap.clusters}
+
+    # run-142 recovered from event id=20 & preserved hydrated step output_excerpt
+    v_cluster = by_key["gate:circuit_breaker:verify"]
+    assert v_cluster.sample_title == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.sample_reason == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.latest_evidence[0].summary == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.latest_evidence[0].excerpt == (
+        "HYDRATED_TRACEBACK: AssertionError in test_billing.py:88"
+    )
+
+    # run-143 recovered from missing-payload event without corrupting "without authorization:"
+    b_cluster = by_key["gate:path_boundary_violation"]
+    assert (
+        b_cluster.sample_title
+        == "Touched protected_paths without authorization: .github/workflows/ci.yml"
+    )
+    assert ".github/workflows/ci.yml" in b_cluster.sample_reason
+    assert ".github/workflows/ci.yml" in b_cluster.latest_evidence[0].excerpt
+
+    # run-144 fell back to seq=3 failed step summary
+    m_cluster = by_key["gate:circuit_breaker:merge"]
+    assert m_cluster.sample_title == "Merge conflict on forgecruise/engine/merge_queue.py"
+    assert m_cluster.latest_evidence[0].excerpt == (
+        "Merge conflict on forgecruise/engine/merge_queue.py"
+    )
+
+    # run-145 stripped ONLY the trailing retry suffix (preserving internal occurrence)
+    r_cluster = by_key["gate:circuit_breaker:review"]
+    assert r_cluster.sample_title == "Review found (superseded by human retry) note in diff"
+
+    # Suggestions evidence reflects recovered root causes, never bare legacy placeholder
+    for sug in snap.suggestions:
+        assert "Superseded by human retry." not in sug.evidence
+    assert any("Verify command exited 1 on test_billing.py" in s.evidence for s in snap.suggestions)
+    assert any(".github/workflows/ci.yml" in s.evidence for s in snap.suggestions)
+
+    # 2. PATH_BOUNDARY_VIOLATION step fallback picks PATH_CHECK (ignoring non-PATH_CHECK later seq)
+    run_path_fallback = RunRecord(
+        id="run-146",
+        spec_id="FIX-046",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-046",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason="Superseded by human retry.",
+    )
+    path_reason = resolve_gate_failure_reason(
+        run_path_fallback,
+        events=[],
+        failed_steps=[
+            TimelineStep(
+                id="st-p2",
+                run_id="run-146",
+                seq=2,
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="Unrelated verify step",
+            ),
+            TimelineStep(
+                id="st-p1",
+                run_id="run-146",
+                seq=1,
+                round_num=0,
+                kind=StepKind.PATH_CHECK,
+                status=StepStatus.FAILED,
+                summary="Blocked unauthorized edit to .forgecruise/config.yaml",
+            ),
+        ],
+    )
+    assert path_reason == "Blocked unauthorized edit to .forgecruise/config.yaml"
+
+    # 3. Multi-project same-run-ID isolation (untagged events must NOT bleed into tagged projects)
+    mp_runs = [
+        RunRecord(
+            id="run-001",
+            project_id="alpha",
+            spec_id="FIX-001",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="Superseded by human retry.",
+        ),
+        RunRecord(
+            id="run-001",
+            project_id="beta",
+            spec_id="FIX-002",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-002",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            status_reason="Superseded by human retry.",
+        ),
+    ]
+    mp_events = [
+        RuntimeEvent(
+            id=1,
+            project_id="alpha",
+            event_type="run.needs_human",
+            spec_id="FIX-001",
+            run_id="run-001",
+            message="Alpha isolated failure",
+            payload={"gate": "circuit_breaker_tripped"},
+        ),
+        RuntimeEvent(
+            id=99,
+            project_id=None,
+            event_type="run.needs_human",
+            spec_id="FIX-002",
+            run_id="run-001",
+            message="Untagged event must not leak",
+            payload={},
+        ),
+    ]
+    mp_clusters = {c.cluster_key: c for c in cluster_failures(mp_runs, [], events=mp_events)}
+    assert mp_clusters["gate:circuit_breaker:unknown"].sample_title == "Alpha isolated failure"
+    assert mp_clusters["gate:path_boundary_violation"].sample_title == (
+        "Unauthorized path modification"
+    )
+
+    # 4. Whole-payload redaction before title/excerpt truncation on oversized (45k+ char) message
+    #    with multiline PEM keys crossing both 120-char and 400-char boundaries.
+    pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_footer = "-----END " + "RSA PRIVATE KEY-----"
+    pem_block = (
+        f"{pem_header}\n"
+        "MIIEowIBAAKCAQEA_SUPER_SECRET_PEM_LINE_1\n"
+        "MIIEowIBAAKCAQEA_SUPER_SECRET_PEM_LINE_2\n"
+        f"{pem_footer}"
+    )
+    oversized_msg = (
+        "Key leak near title boundary "
+        + ("a" * 60)
+        + f" {pem_block} "
+        + ("b" * 240)
+        + f" {pem_block} "
+        + ("c" * 45000)
+    )
+    run_secret = RunRecord(
+        id="run-secret",
+        spec_id="FIX-099",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-099",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=1,
+        status_reason="Superseded by human retry.",
+    )
+    secret_event = RuntimeEvent(
+        id=70,
+        event_type="run.needs_human",
+        spec_id="FIX-099",
+        run_id="run-secret",
+        message=oversized_msg,
+        payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+    )
+    secret_snap = build_harness_snapshot(
+        runs=[run_secret],
+        findings=[],
+        lessons=[],
+        events=[secret_event],
+    )
+    sec_cluster = next(
+        c for c in secret_snap.clusters if c.cluster_key == "gate:circuit_breaker:unknown"
+    )
+    assert len(sec_cluster.sample_title) <= 120
+    assert len(sec_cluster.sample_reason) <= 400
+    assert len(sec_cluster.latest_evidence[0].excerpt) <= 400
+    for text in (
+        sec_cluster.sample_title,
+        sec_cluster.sample_reason,
+        sec_cluster.latest_evidence[0].summary,
+        sec_cluster.latest_evidence[0].excerpt,
+        *[s.evidence for s in secret_snap.suggestions],
+    ):
+        assert "BEGIN RSA PRIVATE KEY" not in text
+        assert "SUPER_SECRET_PEM_LINE" not in text
+        assert "END RSA PRIVATE KEY" not in text
+    assert "[REDACTED]" in sec_cluster.sample_title
+    assert "[REDACTED]" in sec_cluster.latest_evidence[0].excerpt
+
+
+def test_projections_load_project_harness_data_recovers_missing_payload_needs_human_events(
+    temp_repo: Path,
+) -> None:
+    """FIX-031: projections.py loads scoped run.needs_human events with missing payload keys."""
+    from forgecruise.config import resolve_workspace
+    from forgecruise.projections import (
+        load_project_harness_data,
+        open_readonly_runtime_store,
+        query_project_harness_snapshot,
+    )
+
+    ctx = resolve_workspace(temp_repo)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-event-payload",
+        title="Legacy event recovery",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-legacy-1",
+                spec_id=spec.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{spec.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+            )
+        )
+        # Persist legacy run.needs_human event with empty `{}` payload (missing metadata).
+        store.append_event(
+            "run.needs_human",
+            "Recovered legacy verify failure without payload keys",
+            spec_id=spec.id,
+            run_id="run-legacy-1",
+            payload={},
+        )
+
+    ro_res = open_readonly_runtime_store(ctx.runtime_db)
+    assert ro_res.status == "ok" and ro_res.store is not None
+    try:
+        data = load_project_harness_data(ctx, store=ro_res.store)
+        assert any(
+            ev.event_type == "run.needs_human" and ev.run_id == "run-legacy-1" for ev in data.events
+        )
+        snap = query_project_harness_snapshot(ctx, store=ro_res.store, redact=True)
+        cluster = next(c for c in snap.clusters if c.cluster_key == "gate:circuit_breaker:unknown")
+        assert cluster.sample_title == "Recovered legacy verify failure without payload keys"
+        assert any(
+            "Recovered legacy verify failure without payload keys" in s.evidence
+            for s in snap.suggestions
+        )
+    finally:
+        ro_res.store.close()

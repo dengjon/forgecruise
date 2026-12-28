@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
+from forgecruise.harness.diagnostics import resolve_gate_failure_reason
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
     FailureCluster,
@@ -26,6 +27,7 @@ from forgecruise.models import (
     ReviewFinding,
     RunPhase,
     RunRecord,
+    RuntimeEvent,
     SpecContract,
     SpecKind,
     SpecStatus,
@@ -918,6 +920,12 @@ def build_harness_evaluation_brief(
             runs = store.list_runs()
             steps = store.list_all_steps()
             findings = store.list_all_findings()
+            scoped_run_ids = [run.id for run in runs]
+            needs_human_events = (
+                store.list_events_by_types(["run.needs_human"], run_ids=scoped_run_ids)
+                if scoped_run_ids
+                else []
+            )
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise BriefInputError(
                 f"Failed querying runtime database {ctx.runtime_db}: {redact_text(str(exc))}"
@@ -968,6 +976,11 @@ def build_harness_evaluation_brief(
     steps_by_run: dict[str, list[TimelineStep]] = defaultdict(list)
     for step in steps:
         steps_by_run[step.run_id].append(step)
+
+    needs_human_events_by_run: dict[str, list[RuntimeEvent]] = defaultdict(list)
+    for ev in needs_human_events:
+        if ev.run_id and ev.run_id.strip():
+            needs_human_events_by_run[ev.run_id.strip()].append(ev)
 
     active_runs: list[ActiveRunSummary] = []
     transient_interruptions: list[TransientInterruptionSummary] = []
@@ -1029,10 +1042,11 @@ def build_harness_evaluation_brief(
             NeedsHumanGate.SPEC_REVIEW_REQUIRED,
         }
         if is_failure_gate or run.phase == RunPhase.ABORTED:
-            raw_reason = (
-                run.status_reason
-                or (last_failed.summary if last_failed is not None else "")
-                or f"Run ended in {run.phase.value}"
+            raw_reason = resolve_gate_failure_reason(
+                run,
+                events=needs_human_events_by_run.get(run.id.strip(), ()),
+                failed_steps=failed_steps,
+                project_id=run.project_id,
             )
             convergence_failures.append(
                 ConvergenceFailureSummary(

@@ -1118,3 +1118,95 @@ def test_retry_preserves_offline_no_pr_retry_for_gate2_and_pre_pr_promotion(
         assert fx.channel.get_envelope(None, fx.spec.id, pull_first=False) is None
         assert fx.spec_store.get_spec(fx.spec.id).status == SpecStatus.READY
         assert any(ev.event_type == "spec.retried" for ev in fx.store.list_events())
+
+
+# ---------------------------------------------------------------------------
+# 13. FIX-031: Preserve original status_reason on NEEDS_HUMAN & HANDED_OFF retry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("run_phase", "run_gate", "initial_reason", "expected_reason"),
+    [
+        (
+            RunPhase.NEEDS_HUMAN,
+            NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            "Verification failed after 2 autofix rounds.",
+            "Verification failed after 2 autofix rounds. (superseded by human retry)",
+        ),
+        (
+            RunPhase.NEEDS_HUMAN,
+            NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            "Touched protected_paths without authorization: .github/workflows/ci.yml "
+            "(superseded by human retry)",
+            "Touched protected_paths without authorization: .github/workflows/ci.yml "
+            "(superseded by human retry)",
+        ),
+        (
+            RunPhase.NEEDS_HUMAN,
+            NeedsHumanGate.AWAITING_PR_APPROVAL,
+            "   \n\t  ",
+            "Superseded by human retry.",
+        ),
+        (
+            RunPhase.NEEDS_HUMAN,
+            NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            "Superseded by human retry.",
+            "Superseded by human retry.",
+        ),
+        (
+            RunPhase.HANDED_OFF,
+            None,
+            "Handed off to remote converge worker.",
+            "Handed off to remote converge worker. (superseded by human retry)",
+        ),
+        (
+            RunPhase.HANDED_OFF,
+            None,
+            "Handed off to remote converge worker. (superseded by human retry)",
+            "Handed off to remote converge worker. (superseded by human retry)",
+        ),
+        (
+            RunPhase.HANDED_OFF,
+            None,
+            "Superseded by human retry.",
+            "Superseded by human retry.",
+        ),
+    ],
+)
+def test_retry_preserves_original_reason_idempotently_without_fabricating_gates(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    run_phase: RunPhase,
+    run_gate: NeedsHumanGate | None,
+    initial_reason: str,
+    expected_reason: str,
+) -> None:
+    handoff_state = (
+        HandoffState.READY_FOR_CONVERGE
+        if run_phase == RunPhase.HANDED_OFF
+        else HandoffState.NEEDS_HUMAN
+    )
+    with _build_fixture(
+        tmp_path,
+        git_repo_factory,
+        run_phase=run_phase,
+        run_gate=run_gate,
+        handoff_state=handoff_state,
+    ) as fx:
+        assert fx.run is not None and fx.worktree_path is not None and fx.channel is not None
+        fx.run = fx.store.update_run(fx.run.model_copy(update={"status_reason": initial_reason}))
+        open_pr = _make_pr(fx, state=PullRequestState.OPEN)
+        fx.host.pr_fn = lambda _branch, _num: open_pr
+
+        updated = run_retry_spec(fx.engine.runtime, fx.spec.id)
+        assert updated.status == SpecStatus.READY
+
+        after_run = fx.store.get_run(fx.run.id)
+        assert after_run is not None
+        assert after_run.phase == RunPhase.ABORTED
+        assert after_run.status_reason == expected_reason
+        assert after_run.needs_human_gate == run_gate
+        assert not fx.worktree_path.exists()
+        assert fx.channel.get_envelope(None, fx.spec.id, pull_first=False) is None
+        assert any(ev.event_type == "spec.retried" for ev in fx.store.list_events())
