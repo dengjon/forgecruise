@@ -1766,7 +1766,7 @@ class ProjectConfig(BaseModel):
     auto_resolve_conflicts: bool = Field(default=True)
     max_conflict_resolve_rounds: StrictInt = Field(default=2, ge=0, le=3)
     coding_timeout_sec: int = Field(default=3600, ge=30, le=7200)
-    review_timeout_sec: int = Field(default=900, ge=30, le=7200)
+    review_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
     spec_dir: str = Field(default="specs", min_length=1)
     sandbox: SandboxKind = Field(default=SandboxKind.GIT)

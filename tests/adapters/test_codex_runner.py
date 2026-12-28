@@ -576,7 +576,7 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
 
     default_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
     assert default_runner.coding_timeout_sec == 3600
-    assert default_runner.review_timeout_sec == 900
+    assert default_runner.review_timeout_sec == 1800
 
     coding_req = CodingRequest(
         run_id="run-t",
@@ -594,7 +594,7 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
     )
     default_runner.run_coding(coding_req, [])
     default_runner.run_review(review_req)
-    assert observed_timeouts == [3600, 900]
+    assert observed_timeouts == [3600, 1800]
 
     # Real subprocess process-group killpg test via run_subprocess_bounded (no runner_fn)
     child_pid_file = tmp_path / "grandchild.pid"
