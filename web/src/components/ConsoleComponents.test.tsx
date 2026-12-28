@@ -12,6 +12,7 @@ import { RunsView } from "../views/RunsView";
 import { SpecsView } from "../views/SpecsView";
 import { classifyBoundaryApproval, isRemoteBoundaryPause } from "./BoundarySignals";
 import { SpecDrawer } from "./SpecDrawer";
+import { SpecTable } from "./SpecTable";
 import { StacksDagView } from "./StacksDagView";
 
 function makeSpec(overrides: Partial<SpecView>): SpecView {
@@ -1307,5 +1308,134 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     });
     fireEvent.click(olderBtn);
     expect(onOpenRun).toHaveBeenCalledWith("run-older-50", "explicit-proj");
+  });
+});
+
+describe("SpecTable: balanced column width budget, cell containment, and two-row Spec layout", () => {
+  it("reserves width for Status and Spec columns, clips cells with overflow-hidden, wraps gate pills, and separates metadata badges from spec title", () => {
+    const longProjectId = "very-long-monorepo-control-plane-project-identifier";
+    const longDepId = "FEAT-999-very-long-upstream-dependency-identifier";
+    const longFeatTitle =
+      "Prevent wide status badges and multi-project metadata pills from overlapping the adjacent Branch column";
+    const longPromoteTitle =
+      "Promote accumulated integration branch changes into the protected default release branch";
+
+    const specs: SpecView[] = [
+      makeSpec({
+        id: "FEAT-401",
+        project_id: longProjectId,
+        kind: "feat",
+        status: "needs_human",
+        active_gate: "circuit_breaker_tripped",
+        needs_you: true,
+        title: longFeatTitle,
+        target_branch: "feat/very-long-integration-target-branch-name",
+        depends_on: [longDepId],
+        unmet_dependencies: [longDepId],
+        owner: "engineer-alice",
+      }),
+      makeSpec({
+        id: "PROMOTE-402",
+        project_id: longProjectId,
+        kind: "feat",
+        status: "ready",
+        promote_from: "feat/very-long-integration-target-branch-name",
+        target_branch: "release/2026-q4-production-branch",
+        branch_merged_count: 1,
+        branch_total_count: 2,
+        title: longPromoteTitle,
+        owner: "release-bot",
+      }),
+    ];
+
+    render(
+      <SpecTable
+        specs={specs}
+        partition="active"
+        groupBy="flat"
+        nowMs={Date.now()}
+        showProjectBadge
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    const container = screen.getByTestId("spec-table");
+    const table = container.querySelector("table") as HTMLTableElement;
+    expect(table).toBeTruthy();
+    expect(table.className).toContain("min-w-[1190px]");
+
+    const headers = Array.from(table.querySelectorAll("thead th"));
+    expect(headers).toHaveLength(6);
+    expect(headers[0].textContent).toBe("Status");
+    expect(headers[0].className).toContain("w-[220px]");
+
+    const fixedWidthSum = [headers[0], headers[2], headers[3], headers[4], headers[5]].reduce(
+      (sum, th) => {
+        const match = th.className.match(/w-\[(\d+)px\]/);
+        return sum + (match ? Number(match[1]) : 0);
+      },
+      0,
+    );
+    expect(fixedWidthSum).toBe(860);
+    expect(1190 - fixedWidthSum).toBeGreaterThanOrEqual(330);
+
+    const rows = Array.from(table.querySelectorAll("tbody tr"));
+    expect(rows).toHaveLength(2);
+
+    // Row 1: needs_human + circuit_breaker_tripped FEAT spec
+    const featCells = Array.from(rows[0].querySelectorAll("td"));
+    expect(featCells).toHaveLength(6);
+    for (const cell of featCells) {
+      expect(cell.className).toContain("overflow-hidden");
+    }
+
+    const [statusTd, specTd, branchTd, depsTd] = featCells;
+    expect(statusTd.className).toContain("[&_.fc-pill]:max-w-full");
+    expect(statusTd.className).toContain("[&_.fc-pill]:whitespace-normal!");
+    expect(within(statusTd).getByText("Circuit Breaker Tripped")).toBeInTheDocument();
+
+    const projectText = within(specTd).getByText(longProjectId);
+    expect(projectText.tagName).toBe("SPAN");
+    expect(projectText.className).toContain("truncate");
+    const projectPill = projectText.closest("span.fc-pill") as HTMLElement;
+    expect(projectPill).toBeTruthy();
+    expect(projectPill.className).toContain("max-w-[140px]");
+    expect(projectPill.className).toContain("overflow-hidden");
+
+    const titleEl = within(specTd).getByText(longFeatTitle);
+    expect(titleEl.className).toContain("truncate");
+    expect(titleEl).toHaveAttribute("title", longFeatTitle);
+    const badgeRow = within(specTd).getByText("FEAT-401").parentElement as HTMLElement;
+    expect(badgeRow).not.toContainElement(titleEl);
+    expect(badgeRow.className).toContain("flex-wrap");
+
+    expect(branchTd.className).toContain("overflow-hidden");
+    const depButton = within(depsTd).getByRole("button", {
+      name: `Open upstream dependency ${longDepId}`,
+    });
+    expect(depButton.className).toContain("max-w-full");
+    expect(depButton.className).toContain("truncate");
+    expect(depButton.className).toContain("focus-visible:outline");
+
+    // Row 2: PROMOTE spec preserves Branch promotion pill containment
+    const promoteCells = Array.from(rows[1].querySelectorAll("td"));
+    const promoteSpecTd = promoteCells[1];
+    const promoteBranchTd = promoteCells[2];
+    expect(within(promoteSpecTd).getByText("PROMOTE")).toBeInTheDocument();
+    const promoteTitleEl = within(promoteSpecTd).getByText(longPromoteTitle);
+    expect(promoteTitleEl.className).toContain("truncate");
+    expect(
+      within(promoteSpecTd).getByText("PROMOTE-402").parentElement,
+    ).not.toContainElement(promoteTitleEl);
+
+    const promoBranchPill = within(promoteBranchTd)
+      .getByText(
+        "feat/very-long-integration-target-branch-name -> release/2026-q4-production-branch",
+      )
+      .closest("span.fc-pill") as HTMLElement;
+    expect(promoBranchPill).toBeTruthy();
+    expect(promoBranchPill.className).toContain("max-w-full");
+    expect(promoBranchPill.className).toContain("overflow-hidden");
   });
 });
