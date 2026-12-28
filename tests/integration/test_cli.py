@@ -3729,3 +3729,256 @@ def test_cli_doctor_council_readiness_matrix(
     res_fc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
     assert res_fc_table.exit_code == 1
     assert "FAIL" in res_fc_table.stdout
+
+
+def test_cli_daemon_webhook_listen_fail_closed_and_notifier_scope(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run daemon` enforces fail-closed `--webhook-listen` and only dispatches in daemon mode."""
+    import yaml
+    from forgecruise.config import local_overrides_path
+    from forgecruise.models import SpecKind, SpecStatus
+    from forgecruise.specs import FilesystemSpecStore
+
+    repo = git_repo_factory(tmp_path / "daemon-wh-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="wh-demo",
+            default_branch="main",
+            protected_branches=["main"],
+            protected_paths=[".github/", ".forgecruise/"],
+            default_verify_cmd=f"{sys.executable} -c 'print(1)'",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    events_log = tmp_path / "notif_events.jsonl"
+    sink_script = tmp_path / "record_notif.py"
+    sink_script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "line = sys.stdin.read().strip()\n"
+        "if line:\n"
+        f"    with open({str(events_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(line + '\\n')\n",
+        encoding="utf-8",
+    )
+    sink_script.chmod(0o755)
+
+    # 1. `--webhook-listen` without local.yaml webhook_trigger fails closed (exit 2)
+    no_cfg = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert no_cfg.exit_code == 2
+    assert "webhook_trigger" in json.loads(no_cfg.stdout)["error"]
+
+    # 2. Configure local.yaml notifications + webhook_trigger; missing env secret fails closed
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "enabled": True,
+                    "sinks": [{"type": "command", "argv": [str(sink_script)]}],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "FC_CLI_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("FC_CLI_WH_SECRET", raising=False)
+    no_secret = cli_runner.invoke(
+        app,
+        ["run", "daemon", "--path", str(repo), "--max-cycles", "1", "--json"],
+    )
+    assert no_secret.exit_code == 2
+    assert "FC_CLI_WH_SECRET" in json.loads(no_secret.stdout)["error"]
+
+    # 3. Standalone `run once` rejects `--webhook-listen` and does NOT dispatch notifications
+    bad_once = cli_runner.invoke(
+        app,
+        ["run", "once", "--path", str(repo), "--webhook-listen", "127.0.0.1:0"],
+    )
+    assert bad_once.exit_code != 0
+
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="oneshot-no-notify",
+        title="One-shot spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(s1.id, SpecStatus.READY)
+    once_res = cli_runner.invoke(app, ["run", "once", "--path", str(repo), "--json"])
+    assert once_res.exit_code == 0, once_res.stdout
+    assert not events_log.exists()
+
+    # 4. Daemon with secret env set starts webhook listener, executes spec, dispatches notification
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-notified",
+        title="Daemon spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(s2.id, SpecStatus.READY)
+    monkeypatch.setenv("FC_CLI_WH_SECRET", "cli-test-secret")
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    assert json.loads(daemon_res.stdout)["ok"] is True
+    assert events_log.is_file()
+    recorded = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines()]
+    assert any(ev["spec_id"] == s2.id and ev["event_type"] == "run.needs_human" for ev in recorded)
+
+    # 5. Multi-project `--all-projects` daemon enforces fail-closed `--webhook-listen` and
+    # dispatches workspace-scoped notifications without disturbing per-project scope
+    ws = tmp_path / "ws-wh-all"
+    ws_init = cli_runner.invoke(app, ["workspace", "init", "--path", str(ws), "--json"])
+    assert ws_init.exit_code == 0, ws_init.stdout
+    proj_repo = git_repo_factory(tmp_path / "ws-proj-repo")
+    proj_add = cli_runner.invoke(
+        app,
+        [
+            "project",
+            "add",
+            "svc",
+            "--repo-path",
+            str(proj_repo),
+            "--verify-cmd",
+            f"{sys.executable} -c 'print(1)'",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert proj_add.exit_code == 0, proj_add.stdout
+
+    ws_no_cfg = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--path",
+            str(ws),
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert ws_no_cfg.exit_code == 2
+    assert "webhook_trigger" in json.loads(ws_no_cfg.stdout)["error"]
+
+    ws_events_log = tmp_path / "ws_notif_events.jsonl"
+    ws_sink = tmp_path / "ws_record_notif.py"
+    ws_sink.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "line = sys.stdin.read().strip()\n"
+        "if line:\n"
+        f"    with open({str(ws_events_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(line + '\\n')\n",
+        encoding="utf-8",
+    )
+    ws_sink.chmod(0o755)
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "enabled": True,
+                    "sinks": [{"type": "command", "argv": [str(ws_sink)]}],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "gitlab",
+                    "secret_env": "FC_CLI_WS_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("FC_CLI_WS_WH_SECRET", raising=False)
+    ws_no_sec = cli_runner.invoke(
+        app,
+        ["run", "daemon", "--all-projects", "--path", str(ws), "--max-cycles", "1", "--json"],
+    )
+    assert ws_no_sec.exit_code == 2
+    assert "FC_CLI_WS_WH_SECRET" in json.loads(ws_no_sec.stdout)["error"]
+
+    ws_spec_store = FilesystemSpecStore(ws / "projects" / "svc" / "specs", repo_root=ws)
+    ws_spec = ws_spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="ws-daemon-notified",
+        title="Workspace daemon spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    ws_spec_store.set_status(ws_spec.id, SpecStatus.READY)
+    monkeypatch.setenv("FC_CLI_WS_WH_SECRET", "ws-secret")
+    ws_ok = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--path",
+            str(ws),
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--json",
+        ],
+    )
+    assert ws_ok.exit_code == 0, ws_ok.stdout
+    assert ws_events_log.is_file()
+    ws_recorded = [
+        json.loads(line) for line in ws_events_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        ev["project_id"] == "svc"
+        and ev["spec_id"] == ws_spec.id
+        and ev["event_type"] == "run.needs_human"
+        for ev in ws_recorded
+    )

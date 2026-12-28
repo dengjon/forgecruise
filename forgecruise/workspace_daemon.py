@@ -30,10 +30,16 @@ from forgecruise.config import (
     state_dir_path,
 )
 from forgecruise.engine import WorkflowEngine
-from forgecruise.factory import build_engine, build_github_token_provider
+from forgecruise.factory import (
+    build_engine,
+    build_event_notifier,
+    build_github_token_provider,
+    build_webhook_wakeup_server,
+)
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import RunRecord
+from forgecruise.ports import EventNotifier
 from forgecruise.repos import RepoManager
 from forgecruise.scheduler import (
     ConcurrentScheduler,
@@ -564,6 +570,8 @@ class WorkspaceDaemon:
         on_scheduler_ready: Callable[[ConcurrentScheduler], None] | None = None,
         stop_event: threading.Event | None = None,
         force_stop_event: threading.Event | None = None,
+        webhook_listen: str | None = None,
+        notifier: EventNotifier | None = None,
     ) -> tuple[SchedulerSummary, bool, str]:
         """Run persistent multi-project orchestration on ONE unified `ConcurrentScheduler`.
 
@@ -576,20 +584,57 @@ class WorkspaceDaemon:
 
         daemon_nonce = secrets.token_hex(16)
         ws_state_dir = state_dir_path(self.workspace_root)
+        ws_state_dir.mkdir(parents=True, exist_ok=True)
+
+        # Validate webhook_trigger config & runtime secret fail-closed BEFORE acquiring locks.
+        webhook_server = build_webhook_wakeup_server(
+            local_cfg.resolve_webhook_trigger(),
+            listen_override=webhook_listen,
+            env=self._env,
+        )
+
+        secret_env_keys: list[str] = list(local_cfg.configured_secret_env_keys())
+        for ctx in contexts:
+            for key in ctx.config.configured_credential_env_keys():
+                if key not in secret_env_keys:
+                    secret_env_keys.append(key)
+
+        notif_cfg = local_cfg.notifications
+        stall_threshold = float(notif_cfg.stall_threshold_sec) if notif_cfg is not None else None
+        resolved_notifier: EventNotifier | None = notifier
+        if resolved_notifier is None:
+            resolved_notifier = build_event_notifier(
+                notif_cfg,
+                cwd=ws_state_dir,
+                orca_config=ws_cfg.defaults.orca,
+                extra_forbidden_env_keys=secret_env_keys,
+                env=self._env,
+            )
+
         lock_set = self._build_lock_set(
             contexts,
             mode="workspace_daemon",
             skip_if_locked=skip_if_locked,
             daemon_nonce=daemon_nonce,
         )
-        lock_set.acquire()
+        try:
+            lock_set.acquire()
+        except BaseException:
+            if resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
+            raise
         if lock_set.skipped:
+            if resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
             reason = f"Skipped workspace daemon because {lock_set.blocked_scope} is locked" + (
                 f" ({lock_set.holder_details})" if lock_set.holder_details else ""
             )
             return SchedulerSummary(), True, reason
 
         opened_stores: list[RuntimeStore] = []
+        scheduler_started = False
         try:
             scheduled, opened_stores = self._open_scheduled_projects(
                 contexts,
@@ -695,9 +740,13 @@ class WorkspaceDaemon:
                 state_path=ws_state_dir / "daemon_state.json",
                 receipt_path=ws_state_dir / "daemon_receipt.json",
                 state_dir=ws_state_dir,
+                notifier=resolved_notifier,
+                stall_threshold_sec=stall_threshold,
+                webhook_server=webhook_server,
             )
             if on_scheduler_ready is not None:
                 on_scheduler_ready(scheduler)
+            scheduler_started = True
             summary = scheduler.run_forever(
                 max_cycles=max_cycles,
                 drain=False,
@@ -707,6 +756,9 @@ class WorkspaceDaemon:
                 summary.project_errors.setdefault(proj_id, err_msg)
             return summary, False, ""
         except BaseException:
+            if not scheduler_started and resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
             for store in opened_stores:
                 with contextlib.suppress(Exception):
                     store.close()

@@ -7,6 +7,7 @@ import errno
 import fcntl
 import inspect
 import json
+import logging
 import os
 import secrets
 import selectors
@@ -53,11 +54,19 @@ from forgecruise.models import (
     SpecStatus,
     utc_now_iso,
 )
+from forgecruise.notifications import (
+    build_queue_stalled_event,
+    map_runtime_event_to_notification,
+)
+from forgecruise.ports import EventNotifier
 from forgecruise.projections import parse_iso_utc
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, RuntimeStore
 
 if TYPE_CHECKING:
     from forgecruise.engine.workflow import WorkflowEngine
+    from forgecruise.webhook import WebhookWakeupServer
+
+logger = logging.getLogger(__name__)
 
 
 class OrchestratorLockError(RuntimeError):
@@ -692,6 +701,12 @@ class ConcurrentScheduler:
         state_path: Path | None = None,
         receipt_path: Path | None = None,
         state_dir: Path | None = None,
+        notifier: EventNotifier | None = None,
+        stall_threshold_sec: float | None = None,
+        webhook_server: WebhookWakeupServer | None = None,
+        webhook_server_factory: Callable[[Callable[[], None]], WebhookWakeupServer | None]
+        | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if projects is not None:
             self._projects = list(projects)
@@ -805,6 +820,15 @@ class ConcurrentScheduler:
         self._intents_applied = 0
         self._intents_failed = 0
         self._project_errors: dict[str, str] = {}
+        self._notifier: EventNotifier | None = notifier
+        self._stall_threshold_sec: float | None = (
+            float(stall_threshold_sec) if stall_threshold_sec is not None else None
+        )
+        self._webhook_server: WebhookWakeupServer | None = webhook_server
+        self._webhook_server_factory = webhook_server_factory
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._event_cursors: dict[str, int] = {}
+        self._stall_since: dict[str, float] = {}
 
     @property
     def completed_runs(self) -> list[RunRecord]:
@@ -847,6 +871,142 @@ class ConcurrentScheduler:
         pipe = self._wakeup_pipe
         if pipe is not None:
             pipe.notify_from_signal()
+
+    def notify_wakeup(self) -> None:
+        """Wake the scheduling loop safely from a background thread (e.g. webhook listener)."""
+        pipe = self._wakeup_pipe
+        if pipe is not None:
+            pipe.notify_from_thread()
+
+    def _init_event_cursor(self, project: ScheduledProject) -> None:
+        if self._notifier is None:
+            return
+        try:
+            self._event_cursors[project.project_id] = project.engine.store.latest_event_id()
+        except Exception as exc:
+            logger.warning(
+                "Failed initializing event cursor for %s: %s",
+                project.project_id,
+                exc,
+            )
+            self._event_cursors.setdefault(project.project_id, 0)
+
+    def _poll_committed_events(self) -> None:
+        """Consume committed SQLite events per project strictly outside DB transactions."""
+        if self._notifier is None:
+            return
+        for proj in list(self._projects):
+            proj_id = proj.project_id
+            if proj_id not in self._event_cursors:
+                self._init_event_cursor(proj)
+            cursor = self._event_cursors.get(proj_id, 0)
+            while True:
+                try:
+                    events = proj.engine.store.list_events(since_id=cursor, limit=100)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed polling committed events for %s: %s",
+                        proj_id,
+                        exc,
+                    )
+                    break
+                if not events:
+                    break
+                for ev in events:
+                    if ev.id > cursor:
+                        cursor = ev.id
+                    if ev.event_type not in {"run.needs_human", "run.merged", "run.aborted"}:
+                        continue
+                    run_rec: RunRecord | None = None
+                    if ev.run_id:
+                        with contextlib.suppress(Exception):
+                            run_rec = proj.engine.store.get_run(ev.run_id)
+                    notif = map_runtime_event_to_notification(proj_id, ev, run=run_rec)
+                    if notif is not None:
+                        with contextlib.suppress(Exception):
+                            self._notifier.notify(notif)
+                self._event_cursors[proj_id] = cursor
+                if len(events) < 100:
+                    break
+
+    def _project_stall_threshold(self, project: ScheduledProject) -> float:
+        if self._stall_threshold_sec is not None:
+            return max(1.0, self._stall_threshold_sec)
+        notif_cfg = getattr(project.engine.config, "notifications", None)
+        if notif_cfg is not None:
+            return float(notif_cfg.stall_threshold_sec)
+        return 600.0
+
+    def _evaluate_queue_stall(self) -> None:
+        """Advance monotonic per-project stall timers ONLY when idle with dispatchable work."""
+        if self._notifier is None:
+            return
+        if self._is_drain_requested() or self._is_stop_requested():
+            self._stall_since.clear()
+            return
+        now = self._clock()
+        live_by_project, total_live = self._count_live_slots_by_project()
+        if total_live >= self.global_max_concurrent_runs:
+            self._stall_since.clear()
+            return
+        for proj in self._projects:
+            proj_id = proj.project_id
+            if live_by_project.get(proj_id, 0) > 0:
+                self._stall_since.pop(proj_id, None)
+                continue
+            inspect_fn = getattr(proj.engine, "inspect_pending_work", None)
+            if inspect_fn is None:
+                self._stall_since.pop(proj_id, None)
+                continue
+            effective_role = _normalize_worker_role(
+                proj.worker_role if proj.worker_role is not None else self._worker_role,
+                proj.engine.config.worker_role,
+            )
+            effective_owner = (
+                proj.owner_filter if proj.owner_filter is not None else self._owner_filter
+            )
+            kwargs: dict[str, Any] = {
+                "worker_role": effective_role,
+                "owner_filter": effective_owner,
+            }
+            if proj.spec_id is not None:
+                kwargs["spec_id"] = proj.spec_id
+            try:
+                pending = inspect_fn(**kwargs)
+            except Exception:
+                continue
+            if not pending:
+                self._stall_since.pop(proj_id, None)
+                continue
+            since = self._stall_since.get(proj_id)
+            if since is None:
+                self._stall_since[proj_id] = now
+                continue
+            stalled_sec = now - since
+            if stalled_sec >= self._project_stall_threshold(proj):
+                spec_ids = [
+                    str(item.get("spec_id"))
+                    for item in pending
+                    if isinstance(item, dict) and item.get("spec_id")
+                ]
+                event = build_queue_stalled_event(
+                    proj_id,
+                    dispatchable_spec_ids=spec_ids,
+                    stalled_sec=stalled_sec,
+                )
+                with contextlib.suppress(Exception):
+                    self._notifier.notify(event)
+
+    def _close_notifier(self, timeout_sec: float = 5.0) -> None:
+        if self._notifier is None:
+            return
+        try:
+            self._notifier.close(timeout_sec=timeout_sec)
+        except Exception as exc:
+            logger.warning("EventNotifier close error: %s", exc)
+        dropped = getattr(self._notifier, "dropped_count", 0)
+        if isinstance(dropped, int) and dropped > 0:
+            logger.warning("Daemon exiting with %d dropped notification(s).", dropped)
 
     def _format_in_flight_specs(self) -> list[str]:
         specs: set[str] = set()
@@ -980,6 +1140,7 @@ class ConcurrentScheduler:
             raise ValueError(f"Duplicate project {project.project_id}")
         self._projects.append(project)
         self._managed_stores.append(project.engine.store)
+        self._init_event_cursor(project)
         self._write_heartbeat()
 
     def _maybe_fetch(self) -> None:
@@ -1810,6 +1971,7 @@ class ConcurrentScheduler:
         pending_exc: BaseException | None = None
         try:
             self._reap_completed()
+            self._poll_committed_events()
             if self._is_drain_requested():
                 self._write_heartbeat(state="draining")
 
@@ -1823,6 +1985,7 @@ class ConcurrentScheduler:
                 while self._in_flight and not self._is_stop_requested():
                     wakeup_pipe.drain()
                     self._reap_completed()
+                    self._poll_committed_events()
                     if self._is_drain_requested() and self._last_heartbeat_state != "draining":
                         self._write_heartbeat(state="draining")
                     if not self._in_flight or self._is_stop_requested():
@@ -1835,6 +1998,7 @@ class ConcurrentScheduler:
                     wakeup_pipe.wait(timeout=0.05)
 
             self._reap_completed()
+            self._poll_committed_events()
             clean_drained = (
                 self._is_drain_requested()
                 and not self._is_stop_requested()
@@ -1846,6 +2010,7 @@ class ConcurrentScheduler:
             self._stop_requested = True
             self._sync_stop_events()
             self._reap_completed()
+            self._poll_committed_events()
 
             if self._in_flight:
                 grace_sec = self._shutdown_grace_sec()
@@ -1856,6 +2021,7 @@ class ConcurrentScheduler:
                 while self._in_flight and not self._is_force_stop_requested():
                     wakeup_pipe.drain()
                     self._reap_completed()
+                    self._poll_committed_events()
                     if not self._in_flight or self._is_force_stop_requested():
                         break
                     self._renew_in_flight_leases()
@@ -1865,6 +2031,7 @@ class ConcurrentScheduler:
                     wakeup_pipe.wait(timeout=min(0.05, remaining))
 
             self._reap_completed()
+            self._poll_committed_events()
         except BaseException as exc:
             pending_exc = exc
         finally:
@@ -1897,6 +2064,9 @@ class ConcurrentScheduler:
                     if pending_exc is None:
                         pending_exc = reap_exc
                     clean_drained = False
+
+            with contextlib.suppress(Exception):
+                self._poll_committed_events()
 
         if pending_exc is not None:
             raise pending_exc
@@ -2065,6 +2235,7 @@ class ConcurrentScheduler:
                             abort_event=spec_abort,
                             kind="spec",
                         )
+                        self._stall_since.pop(proj.project_id, None)
                         fut.add_done_callback(notify_done)
                         self._write_heartbeat()
                         in_flight_spec_ids.add(candidate.id)
@@ -2109,6 +2280,8 @@ class ConcurrentScheduler:
         self._last_fetch_monotonic = None
         self._pending_aborts = {}
         self._clean_drained = False
+        self._event_cursors = {}
+        self._stall_since = {}
 
         # Validate state/receipt targets upfront (reject symlinks / parent traversal) and emit
         # initial heartbeat before entering the scheduling loop. Release managed resources on error.
@@ -2118,6 +2291,7 @@ class ConcurrentScheduler:
             self._write_heartbeat(state="starting", strict=True)
         except BaseException:
             self._remove_heartbeat()
+            self._close_notifier(timeout_sec=5.0)
             for store in self._managed_stores:
                 with contextlib.suppress(Exception):
                     store.close()
@@ -2125,6 +2299,10 @@ class ConcurrentScheduler:
                 with contextlib.suppress(Exception):
                     self._managed_lock.release()
             raise
+
+        # Watermark per-project committed event cursors on daemon startup (never replay history).
+        for proj in self._projects:
+            self._init_event_cursor(proj)
 
         # Reserve +1 worker thread for async approve_pr control intents so MergeQueue.land()
         # never starves behind full spec slots or stalls sibling lease renewals.
@@ -2135,6 +2313,7 @@ class ConcurrentScheduler:
         )
         wakeup_pipe = _WakeupPipe()
         self._wakeup_pipe = wakeup_pipe
+        active_webhook_server: WebhookWakeupServer | None = None
         cycles = 0
         total_spec_dispatches = 0
         interrupted = 0
@@ -2146,6 +2325,18 @@ class ConcurrentScheduler:
             wakeup_pipe.notify_from_thread()
 
         try:
+            # Start WebhookWakeupServer ONLY after _WakeupPipe is created.
+            if self._webhook_server is not None:
+                active_webhook_server = self._webhook_server
+                active_webhook_server.bind_wakeup(self.notify_wakeup)
+                active_webhook_server.start()
+            elif self._webhook_server_factory is not None:
+                built_server = self._webhook_server_factory(self.notify_wakeup)
+                if built_server is not None:
+                    active_webhook_server = built_server
+                    active_webhook_server.bind_wakeup(self.notify_wakeup)
+                    active_webhook_server.start()
+
             self._write_heartbeat(
                 state="draining" if self._is_drain_requested() else "running",
                 strict=True,
@@ -2156,6 +2347,7 @@ class ConcurrentScheduler:
                     break
 
                 self._reap_completed()
+                self._poll_committed_events()
                 self._renew_in_flight_leases()
                 self._write_heartbeat()
                 if (
@@ -2234,6 +2426,9 @@ class ConcurrentScheduler:
                         raise
                     self._report_error(f"Daemon tick error: {exc}")
 
+                self._poll_committed_events()
+                self._evaluate_queue_stall()
+
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     natural_max_cycles = wait_in_flight_on_max_cycles
@@ -2249,7 +2444,12 @@ class ConcurrentScheduler:
             had_exception = True
             raise
         finally:
+            # 1. Stop accepting webhook connections and join active handlers BEFORE closing pipe.
+            if active_webhook_server is not None:
+                with contextlib.suppress(Exception):
+                    active_webhook_server.stop(timeout_sec=5.0)
             try:
+                # 2. Drain/join workers while keeping committed-event polling active through reap.
                 interrupted, clean_drained = self._drain_teardown(
                     executor,
                     wakeup_pipe,
@@ -2259,9 +2459,11 @@ class ConcurrentScheduler:
                 try:
                     self._wakeup_pipe = None
                     wakeup_pipe.close()
+                    # 3. Flush notifier with bounded timeout before closing stores/releasing locks.
+                    self._close_notifier(timeout_sec=5.0)
                     self._sync_stop_events()
-                    # Strict teardown: workers joined -> pipe closed -> stores closed ->
-                    # state removed & drain receipt written -> lock released
+                    # Strict teardown: webhook stopped -> workers joined & events polled ->
+                    # pipe closed -> notifier closed -> stores closed -> heartbeat/receipt -> lock
                     for store in self._managed_stores:
                         with contextlib.suppress(Exception):
                             store.close()
