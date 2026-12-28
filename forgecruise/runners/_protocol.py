@@ -36,7 +36,7 @@ from forgecruise.projections import redact_text
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
-DEFAULT_CODING_TIMEOUT_SEC = 1800
+DEFAULT_CODING_TIMEOUT_SEC = 3600
 DEFAULT_REVIEW_TIMEOUT_SEC = 900
 MAX_RUNNER_DIAGNOSTIC_CHARS = 512
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
