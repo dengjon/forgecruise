@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import socket
@@ -27,6 +28,7 @@ from pydantic import (
     StrictInt,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -86,6 +88,7 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "approval_policy",
         "notifications",
         "webhook_trigger",
+        "verify_executor",
     }
 )
 
@@ -107,11 +110,45 @@ _LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
         "verify_proxy_url",
         "verify_cache_dir",
         "verify_env_passthrough",
+        "worktree_root",
         "notifications",
         "webhook_trigger",
     }
 )
 _LOCAL_ONLY_KEYS: frozenset[str] = _LOCAL_ONLY_FIELDS
+
+_VERIFY_EXECUTOR_LOCAL_ONLY_KEYS: frozenset[str] = frozenset(
+    {
+        "container",
+        "mount_mappings",
+        "extra_ro_mounts",
+        "docker_bin",
+        "user",
+    }
+)
+
+_FORBIDDEN_CONTAINER_SYSTEM_PREFIXES: tuple[str, ...] = (
+    "/bin/",
+    "/boot/",
+    "/dev/",
+    "/etc/",
+    "/lib/",
+    "/lib64/",
+    "/proc/",
+    "/run/",
+    "/sbin/",
+    "/sys/",
+)
+
+_VERIFY_CACHE_MOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_CONTAINER_USER_RE = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")
+_OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+_OCI_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_OCI_REGISTRY_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+_OCI_REPO_COMP_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
+_POSIX_SHELL_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+:-]+$")
+_DOCKER_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -333,6 +370,14 @@ class PathOverlapPolicy(StrEnum):
 
     DEFER = "defer"
     ALLOW = "allow"
+
+
+class VerifyExecutorMode(StrEnum):
+    """Supported verification execution backends (`host`, `docker_run`, `docker_exec`)."""
+
+    HOST = "host"
+    DOCKER_RUN = "docker_run"
+    DOCKER_EXEC = "docker_exec"
 
 
 class MergeFreshnessPolicy(StrEnum):
@@ -634,18 +679,305 @@ def validate_verify_env_value(
     raise err_cls(f"Unsupported verify environment key: {label}")
 
 
-def _reject_local_only_keys(data: Any, *, source: str) -> None:
-    """Reject machine-specific local-only verify keys from shared config files."""
+def _posix_paths_overlap(path_a: str, path_b: str) -> bool:
+    """Return True if canonical POSIX absolute paths `path_a` and `path_b` equal or nest."""
+    return path_a == path_b or path_a.startswith(f"{path_b}/") or path_b.startswith(f"{path_a}/")
+
+
+def _validate_canonical_posix_abs_path(
+    value: Any,
+    *,
+    key_name: str,
+    forbid_system_roots: bool = True,
+    forbid_work_prefix: bool = False,
+    forbid_docker_sock: bool = True,
+    err_cls: type[Exception] = ValueError,
+) -> str:
+    """Validate a canonical POSIX absolute path without traversal, control chars, or sockets."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(f"Invalid {key_name!r}: must be a canonical absolute POSIX path.")
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid {key_name!r}: must be a canonical absolute POSIX path without "
+            "control characters, backslashes, or surrounding whitespace."
+        )
+    if not value.startswith("/") or value.startswith("//") or value == "/":
+        raise err_cls(f"Invalid {key_name!r}: must be a canonical absolute POSIX path.")
+    if value.endswith("/"):
+        raise err_cls(f"Invalid {key_name!r}: trailing slash is not allowed in canonical path.")
+    raw_segments = value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments) or posixpath.normpath(value) != value:
+        raise err_cls(
+            f"Invalid {key_name!r}: path must be canonical without '.', '..', or '//' segments."
+        )
+    lowered = value.lower()
+    if forbid_docker_sock and (
+        "docker.sock" in lowered
+        or value in {"/var/run", "/run"}
+        or lowered.startswith(("/var/run/docker", "/run/docker"))
+    ):
+        raise err_cls(f"Invalid {key_name!r}: Docker socket or runtime root paths are forbidden.")
+    if forbid_system_roots and (
+        value in _NON_DEDICATED_CACHE_ROOTS
+        or any(value.startswith(prefix) for prefix in _FORBIDDEN_CONTAINER_SYSTEM_PREFIXES)
+    ):
+        raise err_cls(f"Invalid {key_name!r}: system root paths are forbidden.")
+    if forbid_work_prefix and (value == "/work" or value.startswith("/work/")):
+        raise err_cls(f"Invalid {key_name!r}: path must be outside '/work'.")
+    return value
+
+
+def validate_oci_image_ref(
+    value: Any,
+    *,
+    key_name: str = "image",
+    err_cls: type[Exception] = ValueError,
+) -> str:
+    """Validate a strict OCI image reference (`[registry[:port]/]repo[:tag][@sha256:<64hex>]`)."""
+    invalid_msg = (
+        f"Invalid OCI image reference for {key_name!r}: must be a valid image reference "
+        "without whitespace, control characters, or leading '-'."
+    )
+    if not isinstance(value, str) or not value or len(value) > 512:
+        raise err_cls(invalid_msg)
+    if (
+        _has_control_chars(value)
+        or any(ch.isspace() for ch in value)
+        or value.startswith("-")
+        or ".." in value
+        or "//" in value
+    ):
+        raise err_cls(invalid_msg)
+    name_part = value
+    if "@" in value:
+        parts = value.split("@")
+        if len(parts) != 2 or not parts[0] or not _OCI_DIGEST_RE.fullmatch(parts[1]):
+            raise err_cls(invalid_msg)
+        name_part = parts[0]
+
+    last_slash = name_part.rfind("/")
+    colon_idx = name_part.rfind(":")
+    repo_part = name_part
+    if colon_idx > last_slash:
+        repo_part = name_part[:colon_idx]
+        tag = name_part[colon_idx + 1 :]
+        if not _OCI_TAG_RE.fullmatch(tag):
+            raise err_cls(invalid_msg)
+
+    if not repo_part or repo_part.startswith("/") or repo_part.endswith("/"):
+        raise err_cls(invalid_msg)
+    comps = repo_part.split("/")
+    if any(not comp for comp in comps):
+        raise err_cls(invalid_msg)
+
+    if len(comps) >= 2 and ("." in comps[0] or ":" in comps[0] or comps[0] == "localhost"):
+        reg = comps[0]
+        if not _OCI_REGISTRY_RE.fullmatch(reg):
+            raise err_cls(invalid_msg)
+        if ":" in reg:
+            port_str = reg.rsplit(":", 1)[1]
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                raise err_cls(invalid_msg)
+        path_comps = comps[1:]
+    else:
+        path_comps = comps
+
+    if not path_comps:
+        raise err_cls(invalid_msg)
+    for comp in path_comps:
+        if not _OCI_REPO_COMP_RE.fullmatch(comp):
+            raise err_cls(invalid_msg)
+    return value
+
+
+def validate_worktree_root(
+    value: Any,
+    *,
+    key_name: str = "worktree_root",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate machine-local `worktree_root` rejecting relative, traversal, symlinks, and roots."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid {key_name!r}: must be an absolute local dedicated directory path "
+            "without relative traversal, symlinks, or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid {key_name!r}: must be an absolute local dedicated directory path "
+            "without relative traversal, symlinks, or control characters."
+        )
+    if not value.startswith("/") or value.startswith("//"):
+        raise err_cls(
+            f"Invalid {key_name!r}: must be an absolute local dedicated directory path "
+            "without relative traversal, symlinks, or control characters."
+        )
+    raw_segments = value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        raise err_cls(
+            f"Invalid {key_name!r}: must be an absolute local dedicated directory path "
+            "without relative traversal, symlinks, or control characters."
+        )
+    normalized = "/" + "/".join(seg for seg in raw_segments if seg)
+    lowered = normalized.lower()
+    if (
+        normalized in _NON_DEDICATED_CACHE_ROOTS
+        or any(normalized.startswith(prefix) for prefix in _FORBIDDEN_CONTAINER_SYSTEM_PREFIXES)
+        or "docker.sock" in lowered
+        or normalized in {"/var/run", "/run"}
+    ):
+        raise err_cls(f"Invalid {key_name!r}: system root paths are forbidden ({normalized}).")
+
+    candidate = Path(normalized)
+    cur = Path("/")
+    for part in candidate.parts[1:]:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise err_cls(
+                    f"Invalid {key_name!r}: symlinked path component is forbidden ({cur})."
+                )
+        except OSError as exc:
+            raise err_cls(f"Invalid {key_name!r}: unable to inspect path {cur}: {exc}") from exc
+    if candidate.exists() and not candidate.is_dir():
+        raise err_cls(f"Invalid {key_name!r}: path exists and is not a directory ({candidate}).")
+    return normalized
+
+
+def _resolve_git_common_dir(target_repo: Path) -> Path:
+    """Resolve `git --git-common-dir` with hooks disabled, falling back to `<target_repo>/.git`."""
+    git_bin = shutil.which("git")
+    if git_bin and target_repo.is_dir():
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+            cwd=target_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    return (target_repo / ".git").resolve()
+
+
+def _validate_worktree_root_overlap(
+    raw_worktree_root: str,
+    *,
+    resolved_base: Path,
+    target_repo: Path,
+    specs_root: Path,
+) -> None:
+    """Reject any overlap/containment between `worktree_root` and repo/git_common_dir/specs_root."""
+    normalized_root = validate_worktree_root(raw_worktree_root, err_cls=ConfigError)
+    root_resolved = Path(normalized_root).resolve()
+    base_resolved = resolved_base.resolve()
+    git_common = _resolve_git_common_dir(target_repo)
+    forbidden_targets = (
+        (target_repo.resolve(), "target_repo"),
+        (git_common, "git_common_dir"),
+        (specs_root.resolve(), "specs_root"),
+    )
+    for candidate in (root_resolved, base_resolved):
+        for forbidden, label in forbidden_targets:
+            if (
+                candidate == forbidden
+                or candidate.is_relative_to(forbidden)
+                or forbidden.is_relative_to(candidate)
+            ):
+                raise ConfigError(
+                    f"Invalid 'worktree_root': {candidate} overlaps or contains "
+                    f"{label} ({forbidden}). Choose a dedicated directory outside "
+                    "target_repo, git_common_dir, and specs_root."
+                )
+
+
+def _collect_local_only_violations(data: Any, *, prefix: str = "") -> list[str]:
+    """Recursively collect machine-local keys/values disallowed in tracked config files."""
+    violations: list[str] = []
     if not isinstance(data, Mapping):
-        return
-    bad = sorted(_LOCAL_ONLY_FIELDS.intersection(str(k) for k in data))
+        return violations
+
+    for key in sorted(_LOCAL_ONLY_FIELDS.intersection(str(k) for k in data)):
+        violations.append(f"{prefix}{key}")
+
+    ve = data.get("verify_executor")
+    if ve is not None:
+        ve_prefix = f"{prefix}verify_executor."
+        if isinstance(ve, Mapping):
+            raw_mode = ve.get("mode")
+            if isinstance(raw_mode, VerifyExecutorMode):
+                mode_str = raw_mode.value
+            elif isinstance(raw_mode, str):
+                mode_str = raw_mode.strip().lower()
+            else:
+                mode_str = ""
+            if mode_str == VerifyExecutorMode.DOCKER_EXEC.value:
+                violations.append(f"{ve_prefix}mode=docker_exec")
+            for nested_key in sorted(
+                _VERIFY_EXECUTOR_LOCAL_ONLY_KEYS.intersection(str(k) for k in ve)
+            ):
+                violations.append(f"{ve_prefix}{nested_key}")
+        elif isinstance(ve, VerifyExecutorConfig):
+            if ve.mode == VerifyExecutorMode.DOCKER_EXEC:
+                violations.append(f"{ve_prefix}mode=docker_exec")
+            for nested_key in sorted(_VERIFY_EXECUTOR_LOCAL_ONLY_KEYS):
+                val = getattr(ve, nested_key, None)
+                if val is not None and val != []:
+                    violations.append(f"{ve_prefix}{nested_key}")
+
+    defaults_block = data.get("defaults")
+    if isinstance(defaults_block, Mapping):
+        violations.extend(
+            _collect_local_only_violations(defaults_block, prefix=f"{prefix}defaults.")
+        )
+    elif isinstance(defaults_block, ProjectConfig):
+        dumped = defaults_block.model_dump(mode="python")
+        local_subset: dict[str, Any] = {
+            k: v
+            for k, v in dumped.items()
+            if k in _LOCAL_ONLY_FIELDS
+            and (bool(v) or (k in defaults_block.model_fields_set and v is not None))
+        }
+        if "verify_executor" in defaults_block.model_fields_set:
+            local_subset["verify_executor"] = defaults_block.verify_executor
+        violations.extend(_collect_local_only_violations(local_subset, prefix=f"{prefix}defaults."))
+
+    return sorted(dict.fromkeys(violations))
+
+
+def _reject_local_only_keys(data: Any, *, source: str) -> None:
+    """Reject machine-local keys and nested verify_executor settings from tracked configs."""
+    bad = _collect_local_only_violations(data)
     if bad:
         joined = ", ".join(bad)
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
-            "Configure machine-specific proxy/cache/env overrides in gitignored "
-            "`.forgecruise/local.yaml` instead."
+            "Configure machine-specific proxy/cache/env/worktree_root/verify_executor overrides "
+            "in gitignored `.forgecruise/local.yaml` instead."
         )
+
+
+def _strip_local_only_tracked_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Remove top-level and nested `verify_executor` local-only keys before writing tracked YAML."""
+    cleaned = dict(payload)
+    for key in _LOCAL_ONLY_FIELDS:
+        cleaned.pop(key, None)
+    ve = cleaned.get("verify_executor")
+    if isinstance(ve, dict):
+        if str(ve.get("mode", "")).strip().lower() == VerifyExecutorMode.DOCKER_EXEC.value:
+            cleaned.pop("verify_executor", None)
+        else:
+            ve_copy = {k: v for k, v in ve.items() if k not in _VERIFY_EXECUTOR_LOCAL_ONLY_KEYS}
+            cleaned["verify_executor"] = ve_copy
+    return cleaned
 
 
 def _normalize_optional_effort(value: Any) -> Any:
@@ -1728,6 +2060,449 @@ class WebhookTriggerConfig(BaseModel):
         return secret
 
 
+class VerifyCacheMount(BaseModel):
+    """Logical controller-managed cache mount for container verification (`docker_run`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    target: str
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if not isinstance(value, str) or not _VERIFY_CACHE_MOUNT_NAME_RE.fullmatch(value):
+            raise ValueError(
+                "Invalid verify cache mount name: must match ^[a-z0-9][a-z0-9_-]{0,63}$."
+            )
+        return value
+
+    @field_validator("target")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="cache_mounts.target",
+            forbid_system_roots=True,
+            forbid_work_prefix=True,
+            forbid_docker_sock=True,
+        )
+
+
+class ContainerMountMapping(BaseModel):
+    """Machine-local host-to-container prefix mapping for `docker_exec` verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_prefix: str
+    container_prefix: str
+
+    @field_validator("host_prefix")
+    @classmethod
+    def _validate_host_prefix(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="mount_mappings.host_prefix",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+        )
+
+    @field_validator("container_prefix")
+    @classmethod
+    def _validate_container_prefix(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="mount_mappings.container_prefix",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+        )
+
+
+class HostReadOnlyMount(BaseModel):
+    """Machine-local read-only bind mount for `docker_run` verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_path: str
+    container_path: str
+
+    @field_validator("host_path")
+    @classmethod
+    def _validate_host_path(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="extra_ro_mounts.host_path",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+        )
+
+    @field_validator("container_path")
+    @classmethod
+    def _validate_container_path(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="extra_ro_mounts.container_path",
+            forbid_system_roots=True,
+            forbid_work_prefix=True,
+            forbid_docker_sock=True,
+        )
+
+
+class VerifyExecutorConfig(BaseModel):
+    """Trust-split config for verify execution (`host` | `docker_run` | `docker_exec`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Tracked-allowed fields
+    mode: VerifyExecutorMode = VerifyExecutorMode.HOST
+    image: str | None = None
+    workdir: str = "/work"
+    network: Literal["none", "bridge"] = "none"
+    read_only_rootfs: bool = True
+    cache_mounts: list[VerifyCacheMount] = Field(default_factory=list)
+    tmpfs_size_mb: StrictInt = Field(default=512, ge=64, le=16384)
+    shm_size_mb: StrictInt | None = Field(default=None, ge=64, le=16384)
+    shell: str = "/bin/sh"
+    entrypoint_prefix: list[str] = Field(default_factory=list)
+
+    # Strictly machine-local fields (`local.yaml`-only)
+    container: str | None = None
+    mount_mappings: list[ContainerMountMapping] = Field(default_factory=list)
+    extra_ro_mounts: list[HostReadOnlyMount] = Field(default_factory=list)
+    docker_bin: str | None = None
+    user: str | None = None
+    _partial_layer: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        copied = dict(data)
+        for key in (
+            "mode",
+            "workdir",
+            "network",
+            "read_only_rootfs",
+            "cache_mounts",
+            "tmpfs_size_mb",
+            "shell",
+            "entrypoint_prefix",
+            "mount_mappings",
+            "extra_ro_mounts",
+        ):
+            if key in copied and copied[key] is None:
+                copied.pop(key)
+        return copied
+
+    @field_validator("tmpfs_size_mb", "shm_size_mb", mode="before")
+    @classmethod
+    def _normalize_yaml_int(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+    @field_validator("image")
+    @classmethod
+    def _validate_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_oci_image_ref(value, key_name="verify_executor.image")
+
+    @field_validator("workdir")
+    @classmethod
+    def _validate_workdir(cls, value: str) -> str:
+        return _validate_canonical_posix_abs_path(
+            value,
+            key_name="verify_executor.workdir",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+        )
+
+    @field_validator("shell")
+    @classmethod
+    def _validate_shell(cls, value: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise ValueError("Invalid verify_executor.shell: must be an absolute POSIX shell path.")
+        if (
+            _has_control_chars(value)
+            or any(ch.isspace() for ch in value)
+            or "\\" in value
+            or value == "/"
+            or value.endswith("/")
+            or not _POSIX_SHELL_PATH_RE.fullmatch(value)
+            or any(seg in {".", ".."} for seg in value.split("/"))
+            or posixpath.normpath(value) != value
+        ):
+            raise ValueError(
+                f"Invalid verify_executor.shell ({value!r}): "
+                "must be a canonical absolute POSIX path."
+            )
+        return value
+
+    @field_validator("entrypoint_prefix")
+    @classmethod
+    def _validate_entrypoint_prefix(cls, values: list[str]) -> list[str]:
+        if not values:
+            return []
+        for idx, item in enumerate(values):
+            if not isinstance(item, str) or _has_control_chars(item):
+                raise ValueError(
+                    f"Invalid verify_executor.entrypoint_prefix[{idx}]: "
+                    "entries must be strings without control characters."
+                )
+        argv0 = values[0]
+        if (
+            not argv0
+            or any(ch.isspace() for ch in argv0)
+            or "\\" in argv0
+            or not argv0.startswith("/")
+            or argv0.startswith("//")
+            or argv0 == "/"
+            or argv0.endswith("/")
+            or any(seg in {".", ".."} for seg in argv0.split("/"))
+            or posixpath.normpath(argv0) != argv0
+        ):
+            raise ValueError(
+                f"Invalid verify_executor.entrypoint_prefix[0] ({argv0!r}): "
+                "argv[0] must be a canonical absolute POSIX path."
+            )
+        return list(values)
+
+    @field_validator("container")
+    @classmethod
+    def _validate_container(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _CONTAINER_NAME_RE.fullmatch(value):
+            raise ValueError(
+                "Invalid verify_executor.container: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$."
+            )
+        return value
+
+    @field_validator("docker_bin")
+    @classmethod
+    def _validate_docker_bin(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or not value
+            or _has_control_chars(value)
+            or any(ch.isspace() for ch in value)
+            or value.startswith("-")
+            or "\\" in value
+        ):
+            raise ValueError(
+                "Invalid verify_executor.docker_bin: must be an executable name or absolute path."
+            )
+        if value.startswith("/"):
+            if (
+                value.startswith("//")
+                or value == "/"
+                or value.endswith("/")
+                or any(seg in {".", ".."} for seg in value.split("/"))
+                or posixpath.normpath(value) != value
+            ):
+                raise ValueError(
+                    f"Invalid verify_executor.docker_bin ({value!r}): "
+                    "must be a canonical absolute path."
+                )
+        elif not _DOCKER_BIN_NAME_RE.fullmatch(value):
+            raise ValueError(
+                f"Invalid verify_executor.docker_bin ({value!r}): invalid executable name."
+            )
+        return value
+
+    @field_validator("user")
+    @classmethod
+    def _validate_user(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or _has_control_chars(value):
+            raise ValueError("Invalid verify_executor.user: expected '<uid>:<gid>'.")
+        match = _CONTAINER_USER_RE.fullmatch(value)
+        if not match:
+            raise ValueError("Invalid verify_executor.user: expected numeric '<uid>:<gid>'.")
+        uid, gid = int(match.group(1)), int(match.group(2))
+        if uid > 4294967294 or gid > 4294967294:
+            raise ValueError("Invalid verify_executor.user: uid/gid out of valid POSIX range.")
+        return value
+
+    @field_validator("cache_mounts")
+    @classmethod
+    def _validate_cache_mounts_unique(
+        cls, values: list[VerifyCacheMount]
+    ) -> list[VerifyCacheMount]:
+        seen_names: set[str] = set()
+        seen_targets: list[str] = []
+        for item in values:
+            if item.name in seen_names:
+                raise ValueError(f"Duplicate verify_executor.cache_mounts name: {item.name!r}")
+            seen_names.add(item.name)
+            for existing in seen_targets:
+                if _posix_paths_overlap(item.target, existing):
+                    raise ValueError(
+                        f"Overlapping verify_executor.cache_mounts targets: "
+                        f"{item.target!r} and {existing!r}."
+                    )
+            seen_targets.append(item.target)
+        return values
+
+    @field_validator("mount_mappings")
+    @classmethod
+    def _validate_mount_mappings_unique(
+        cls, values: list[ContainerMountMapping]
+    ) -> list[ContainerMountMapping]:
+        seen_hosts: set[str] = set()
+        seen_containers: set[str] = set()
+        for item in values:
+            if item.host_prefix in seen_hosts:
+                raise ValueError(
+                    f"Duplicate verify_executor.mount_mappings host_prefix: {item.host_prefix!r}"
+                )
+            if item.container_prefix in seen_containers:
+                raise ValueError(
+                    "Duplicate verify_executor.mount_mappings container_prefix: "
+                    f"{item.container_prefix!r}"
+                )
+            seen_hosts.add(item.host_prefix)
+            seen_containers.add(item.container_prefix)
+        return values
+
+    @field_validator("extra_ro_mounts")
+    @classmethod
+    def _validate_extra_ro_mounts_unique(
+        cls, values: list[HostReadOnlyMount]
+    ) -> list[HostReadOnlyMount]:
+        seen_targets: list[str] = []
+        for item in values:
+            for existing in seen_targets:
+                if _posix_paths_overlap(item.container_path, existing):
+                    raise ValueError(
+                        f"Overlapping verify_executor.extra_ro_mounts container_path: "
+                        f"{item.container_path!r} and {existing!r}."
+                    )
+            seen_targets.append(item.container_path)
+        return values
+
+    @model_validator(mode="after")
+    def _validate_mode_completeness(self, info: ValidationInfo) -> VerifyExecutorConfig:
+        # Cross-field checks against sibling layers are deferred for partial overlays
+        # (`_validate_overlay_mapping`, `WorkspaceConfig._fold_workspace_defaults`),
+        # and enforced unconditionally on the final merged `ProjectConfig`.
+        if self._partial_layer or (
+            isinstance(info.context, Mapping) and info.context.get("partial_verify_executor")
+        ):
+            self._partial_layer = True
+            return self
+
+        if self.mode == VerifyExecutorMode.HOST:
+            bad_host: list[str] = []
+            if self.image is not None:
+                bad_host.append("image")
+            if self.container is not None:
+                bad_host.append("container")
+            if self.mount_mappings:
+                bad_host.append("mount_mappings")
+            if self.extra_ro_mounts:
+                bad_host.append("extra_ro_mounts")
+            if self.cache_mounts:
+                bad_host.append("cache_mounts")
+            if self.shm_size_mb is not None:
+                bad_host.append("shm_size_mb")
+            if self.docker_bin is not None:
+                bad_host.append("docker_bin")
+            if self.user is not None:
+                bad_host.append("user")
+            if self.entrypoint_prefix:
+                bad_host.append("entrypoint_prefix")
+            if self.workdir != "/work":
+                bad_host.append("workdir")
+            if self.network != "none":
+                bad_host.append("network")
+            if self.read_only_rootfs is not True:
+                bad_host.append("read_only_rootfs")
+            if self.tmpfs_size_mb != 512:
+                bad_host.append("tmpfs_size_mb")
+            if self.shell != "/bin/sh":
+                bad_host.append("shell")
+            if bad_host:
+                raise ValueError(
+                    "verify_executor mode 'host' does not allow container setting(s): "
+                    f"{', '.join(bad_host)}."
+                )
+            return self
+
+        if self.mode == VerifyExecutorMode.DOCKER_RUN:
+            if not self.image:
+                raise ValueError("verify_executor mode 'docker_run' requires `image`.")
+            bad_run: list[str] = []
+            if self.container is not None:
+                bad_run.append("container")
+            if self.mount_mappings:
+                bad_run.append("mount_mappings")
+            if bad_run:
+                raise ValueError(
+                    "verify_executor mode 'docker_run' forbids `docker_exec`-only key(s): "
+                    f"{', '.join(bad_run)}."
+                )
+            for cm in self.cache_mounts:
+                if _posix_paths_overlap(cm.target, self.workdir):
+                    raise ValueError(
+                        f"verify_executor.cache_mounts target {cm.target!r} overlaps "
+                        f"workdir {self.workdir!r}."
+                    )
+            for ro in self.extra_ro_mounts:
+                if _posix_paths_overlap(ro.container_path, self.workdir):
+                    raise ValueError(
+                        f"verify_executor.extra_ro_mounts container_path {ro.container_path!r} "
+                        f"overlaps workdir {self.workdir!r}."
+                    )
+                for cm in self.cache_mounts:
+                    if _posix_paths_overlap(ro.container_path, cm.target):
+                        raise ValueError(
+                            f"verify_executor.extra_ro_mounts container_path {ro.container_path!r} "
+                            f"overlaps cache_mount target {cm.target!r}."
+                        )
+            return self
+
+        if self.mode == VerifyExecutorMode.DOCKER_EXEC:
+            if not self.container:
+                raise ValueError("verify_executor mode 'docker_exec' requires `container`.")
+            if not self.mount_mappings:
+                raise ValueError(
+                    "verify_executor mode 'docker_exec' requires non-empty `mount_mappings`."
+                )
+            bad_exec: list[str] = []
+            if self.image is not None:
+                bad_exec.append("image")
+            if self.cache_mounts:
+                bad_exec.append("cache_mounts")
+            if self.extra_ro_mounts:
+                bad_exec.append("extra_ro_mounts")
+            if self.shm_size_mb is not None:
+                bad_exec.append("shm_size_mb")
+            for dr_key, default_val in (
+                ("workdir", "/work"),
+                ("network", "none"),
+                ("read_only_rootfs", True),
+                ("tmpfs_size_mb", 512),
+            ):
+                if dr_key in self.model_fields_set or getattr(self, dr_key) != default_val:
+                    bad_exec.append(dr_key)
+            if bad_exec:
+                raise ValueError(
+                    "verify_executor mode 'docker_exec' forbids `docker_run`-only key(s): "
+                    f"{', '.join(bad_exec)}."
+                )
+            return self
+
+        return self
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -1754,6 +2529,8 @@ class ProjectConfig(BaseModel):
     verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=7200)
     verify_proxy_url: str | None = None
     verify_cache_dir: str | None = None
+    worktree_root: str | None = None
+    verify_executor: VerifyExecutorConfig = Field(default_factory=VerifyExecutorConfig)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
     max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
@@ -1821,6 +2598,8 @@ class ProjectConfig(BaseModel):
             copied.pop("boundary_policy")
         if "approval_policy" in copied and copied["approval_policy"] is None:
             copied.pop("approval_policy")
+        if "verify_executor" in copied and copied["verify_executor"] is None:
+            copied.pop("verify_executor")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
             copied.pop("verify_env_allowlist")
         if "verify_env_passthrough" in copied and copied["verify_env_passthrough"] is None:
@@ -1902,6 +2681,13 @@ class ProjectConfig(BaseModel):
         if value is None:
             return None
         return validate_verify_cache_dir(value, key_name="verify_cache_dir", err_cls=ConfigError)
+
+    @field_validator("worktree_root", mode="before")
+    @classmethod
+    def _validate_worktree_root(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return validate_worktree_root(value, key_name="worktree_root", err_cls=ConfigError)
 
     @field_validator(
         "verify_timeout_sec",
@@ -2097,12 +2883,26 @@ def deep_merge_config_dicts(
                 )
             base_val = merged.get(key)
             if isinstance(base_val, BaseModel):
-                base_val = base_val.model_dump(mode="python")
+                base_val = (
+                    base_val.model_dump(mode="python", exclude_unset=True)
+                    if key == "verify_executor"
+                    else base_val.model_dump(mode="python")
+                )
             if isinstance(base_val, Mapping):
                 if key == "host_auth":
                     over_provider = val.get("provider")
                     base_provider = base_val.get("provider")
                     if over_provider and base_provider and str(over_provider) != str(base_provider):
+                        merged[key] = dict(val)
+                        continue
+                if key == "verify_executor":
+                    over_mode = val.get("mode")
+                    base_mode = base_val.get("mode")
+                    if (
+                        over_mode is not None
+                        and base_mode is not None
+                        and str(over_mode).strip().lower() != str(base_mode).strip().lower()
+                    ):
                         merged[key] = dict(val)
                         continue
                 merged[key] = deep_merge_config_dicts(base_val, val, source=f"{source}.{key}")
@@ -2205,6 +3005,14 @@ class WorkspaceConfig(BaseModel):
             raw_defaults = deep_merge_config_dicts(
                 raw_defaults, flat_defaults, source="workspace.yaml"
             )
+        if "verify_executor" in raw_defaults:
+            raw_ve = raw_defaults["verify_executor"]
+            if raw_ve is None:
+                raw_defaults.pop("verify_executor")
+            elif isinstance(raw_ve, Mapping):
+                raw_defaults["verify_executor"] = VerifyExecutorConfig.model_validate(
+                    raw_ve, context={"partial_verify_executor": True}
+                )
         if raw_defaults:
             wrapper["defaults"] = raw_defaults
         return wrapper
@@ -2266,7 +3074,9 @@ class WorkspaceConfig(BaseModel):
         payload: dict[str, Any] = {"projects_dir": self.projects_dir}
         if self.min_engine_version is not None:
             payload["min_engine_version"] = self.min_engine_version
-        dumped_defaults = self.defaults.model_dump(mode="json", exclude_none=True)
+        dumped_defaults = _strip_local_only_tracked_fields(
+            self.defaults.model_dump(mode="json", exclude_none=True)
+        )
         for key, val in dumped_defaults.items():
             if key in _WORKSPACE_DEFAULT_FIELDS:
                 payload[key] = val
@@ -2283,6 +3093,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "github_app": GitHubAppConfig,
     "notifications": NotificationConfig,
     "webhook_trigger": WebhookTriggerConfig,
+    "verify_executor": VerifyExecutorConfig,
 }
 
 
@@ -2355,7 +3166,12 @@ def _validate_overlay_mapping(
             probe.setdefault("installation_id", 1)
 
         try:
-            submodel.model_validate(stored_val if key == "notifications" else probe)
+            if key == "verify_executor":
+                VerifyExecutorConfig.model_validate(
+                    probe, context={"partial_verify_executor": True}
+                )
+            else:
+                submodel.model_validate(stored_val if key == "notifications" else probe)
         except ValidationError as exc:
             raise ConfigError(f"Invalid `{key}` override in {source}: {exc}") from exc
         cleaned[key] = stored_val
@@ -2670,9 +3486,18 @@ class WorkspaceContext(BaseModel):
     state_dir: Path
     runtime_db: Path
     worktrees_dir: Path
+    verify_scratch_root: Path | None = None
     managed_repo_dir: Path | None = None
     target_repo: Path
     is_managed_checkout: bool = False
+
+    @property
+    def resolved_verify_scratch_root(self) -> Path:
+        """Return explicit `verify_scratch_root` or default `trial-merge-scratch` path."""
+        if self.verify_scratch_root is not None:
+            return self.verify_scratch_root
+        base_dir = self.state_dir or self.worktrees_dir.parent
+        return base_dir / "trial-merge-scratch"
 
     @property
     def cli_project_flag(self) -> str:
@@ -2980,6 +3805,13 @@ def _load_single_config(
             target_repo = _resolve_path_entry(effective.repo_path, anchor=repo_root)
     _validate_merge_strategies(effective, target_repo)
     validate_orca_surface_compatibility(effective, source=str(cfg_path))
+    if effective.worktree_root:
+        _validate_worktree_root_overlap(
+            effective.worktree_root,
+            resolved_base=Path(effective.worktree_root),
+            target_repo=target_repo,
+            specs_root=specs_root_path(repo_root, effective),
+        )
     return effective, target_repo
 
 
@@ -2988,7 +3820,9 @@ def save_config(repo_root: Path, config: ProjectConfig) -> Path:
     cfg_path = config_file_path(repo_root)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     state_dir_path(repo_root).mkdir(parents=True, exist_ok=True)
-    payload = config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
+    payload = _strip_local_only_tracked_fields(
+        config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
+    )
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path
@@ -3039,7 +3873,9 @@ def save_project_config(project_dir: Path, config: ProjectConfig) -> Path:
     """Write a project's `config.yaml` inside `project_dir` (omitting `None` & local-only keys)."""
     project_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = project_config_path(project_dir)
-    payload = config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
+    payload = _strip_local_only_tracked_fields(
+        config.model_dump(mode="json", exclude_none=True, exclude=set(_LOCAL_ONLY_FIELDS))
+    )
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path
@@ -3226,6 +4062,7 @@ def load_workspace_project_context(
     repo_path_anchor = proj_dir
 
     # Layer 3: optional gitignored .forgecruise/local.yaml (global -> project[case-insensitive])
+    project_local_set_worktree_root = False
     if apply_overrides:
         local_cfg = load_local_overrides(ws_root)
         local_path_str = str(local_overrides_path(ws_root))
@@ -3242,6 +4079,8 @@ def load_workspace_project_context(
             )
             if "repo_path" in proj_local and proj_local["repo_path"] is not None:
                 repo_path_anchor = ws_root
+            if "worktree_root" in proj_local and proj_local["worktree_root"] is not None:
+                project_local_set_worktree_root = True
 
     try:
         effective = ProjectConfig.model_validate(merged)
@@ -3292,6 +4131,23 @@ def load_workspace_project_context(
     _validate_merge_strategies(effective, target_repo)
     specs_root = specs_root_path(proj_dir, effective)
     p_state = project_state_dir(ws_root, clean_id)
+    if effective.worktree_root:
+        wt_base = (
+            Path(effective.worktree_root)
+            if project_local_set_worktree_root
+            else Path(effective.worktree_root) / clean_id
+        )
+        _validate_worktree_root_overlap(
+            effective.worktree_root,
+            resolved_base=wt_base,
+            target_repo=target_repo,
+            specs_root=specs_root,
+        )
+        resolved_worktrees_dir = wt_base / "worktrees"
+        resolved_verify_scratch_root = wt_base / "trial-merge-scratch"
+    else:
+        resolved_worktrees_dir = p_state / "worktrees"
+        resolved_verify_scratch_root = p_state / "trial-merge-scratch"
     return WorkspaceContext(
         mode=WorkspaceMode.MULTI_PROJECT,
         workspace_root=ws_root,
@@ -3304,7 +4160,8 @@ def load_workspace_project_context(
         lessons_dir=specs_root / "lessons",
         state_dir=p_state,
         runtime_db=p_state / "runtime.db",
-        worktrees_dir=p_state / "worktrees",
+        worktrees_dir=resolved_worktrees_dir,
+        verify_scratch_root=resolved_verify_scratch_root,
         managed_repo_dir=m_repo_dir,
         target_repo=target_repo,
         is_managed_checkout=is_managed,
@@ -3321,6 +4178,19 @@ def _build_single_repo_context(
     cfg, target_repo = _load_single_config(single_root, repo_override, apply_overrides, source_env)
     specs_root = specs_root_path(single_root, cfg)
     s_dir = state_dir_path(single_root)
+    if cfg.worktree_root:
+        wt_base = Path(cfg.worktree_root)
+        _validate_worktree_root_overlap(
+            cfg.worktree_root,
+            resolved_base=wt_base,
+            target_repo=target_repo,
+            specs_root=specs_root,
+        )
+        resolved_worktrees_dir = wt_base / "worktrees"
+        resolved_verify_scratch_root = wt_base / "trial-merge-scratch"
+    else:
+        resolved_worktrees_dir = worktrees_dir_path(single_root)
+        resolved_verify_scratch_root = s_dir / "trial-merge-scratch"
     return WorkspaceContext(
         mode=WorkspaceMode.SINGLE_REPO,
         workspace_root=single_root,
@@ -3332,7 +4202,8 @@ def _build_single_repo_context(
         lessons_dir=specs_root / "lessons",
         state_dir=s_dir,
         runtime_db=runtime_db_path(single_root),
-        worktrees_dir=worktrees_dir_path(single_root),
+        worktrees_dir=resolved_worktrees_dir,
+        verify_scratch_root=resolved_verify_scratch_root,
         managed_repo_dir=None,
         target_repo=target_repo,
         is_managed_checkout=False,

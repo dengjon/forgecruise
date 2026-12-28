@@ -216,11 +216,14 @@ def run_converge_stage(
         stage="converge",
         council_plan=council_plan,
     )
+    if verified and not runtime.verify_executor_allows_same_host_reuse():
+        verified = False
     if verified and resolved_handoff is not None:
         expected_verify_profile = runtime.resolve_verify_profile(spec, stage="converge")
         expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
         if (
-            (resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha)
+            not runtime.verify_executor_allows_reuse(source_host=resolved_handoff.executor_host)
+            or (resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha)
             or resolved_handoff.verify_profile != expected_verify_profile
             or (
                 resolved_handoff.review_profile is not None
@@ -265,6 +268,7 @@ def run_converge_stage(
             source_verified = (
                 source_run is not None
                 and source_run.head_sha == head_sha
+                and runtime.verify_executor_allows_reuse(source_host=source_run.executor_host)
                 and runtime.store.verification_matches(source_run.id, expected_fp)
                 and can_skip_initial_local_checks(
                     runtime,
@@ -321,6 +325,7 @@ def run_converge_stage(
                 source_verified = (
                     source_run is not None
                     and source_run.head_sha == head_sha
+                    and runtime.verify_executor_allows_reuse(source_host=source_run.executor_host)
                     and runtime.store.verification_matches(source_run.id, expected_fp)
                 )
                 if not (run_self_verified or source_verified):

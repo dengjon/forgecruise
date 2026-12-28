@@ -297,8 +297,11 @@ def has_verified_open_pr_for_resume(
         can_skip_local = last_v > last_pr_sync
     else:
         can_skip_local = True
+    if not runtime.verify_executor_allows_reuse(source_host=latest.executor_host):
+        can_skip_local = False
     if handoff is not None and (
-        handoff.verify_profile != runtime.resolve_verify_profile(spec, stage="converge")
+        not runtime.verify_executor_allows_reuse(source_host=handoff.executor_host)
+        or handoff.verify_profile != runtime.resolve_verify_profile(spec, stage="converge")
         or (
             handoff.review_profile is not None
             and handoff.review_profile

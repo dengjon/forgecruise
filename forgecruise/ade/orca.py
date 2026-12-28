@@ -32,6 +32,7 @@ from forgecruise.runners._protocol import (
     RunnerTimeoutError,
     build_coding_prompt,
 )
+from forgecruise.verify_executors import VerifyExecutor
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, build_sanitized_env
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -1506,6 +1507,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         client: OrcaCLIClient | None = None,
         worktrees_root: Path | None = None,
         state_dir: Path | None = None,
+        verify_scratch_root: Path | None = None,
+        verify_executor: VerifyExecutor | None = None,
         project_id: str | None = None,
         include_engine_python: bool = True,
         prepend_worktree_pythonpath: bool = False,
@@ -1528,6 +1531,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             boundary_policy=boundary_policy,
             worktrees_root=worktrees_root,
             state_dir=state_dir,
+            verify_scratch_root=verify_scratch_root,
+            verify_executor=verify_executor,
             project_id=project_id,
             include_engine_python=include_engine_python,
             prepend_worktree_pythonpath=prepend_worktree_pythonpath,
@@ -2105,11 +2110,20 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             return wt_path, merge_base_sha, head_sha
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
-        """Remove an Orca worktree fail-closed without bypassing Orca refusal via `rmtree`."""
+        """Remove a registered Orca worktree fail-closed without bypassing refusal via `rmtree`."""
+        if worktree_path.is_symlink():
+            raise WorkspaceError(f"Refusing to remove symlinked worktree path: {worktree_path}")
         with self.repo_locks.git_admin():
             resolved = worktree_path.expanduser().resolve()
             if resolved == self.repo_root.expanduser().resolve():
                 raise WorkspaceError("Refusing to remove primary Orca checkout")
+            if not self.is_registered_worktree(worktree_path):
+                if worktree_path.exists():
+                    raise WorkspaceError(
+                        f"Refusing to remove unregistered worktree path: {worktree_path}"
+                    )
+                self._run_git(["worktree", "prune"], check=False)
+                return
             ref = self._resolve_worktree_ref(
                 worktree_path, allow_lookup=True, raise_on_lookup_error=True
             )
