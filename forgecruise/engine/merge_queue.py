@@ -393,8 +393,13 @@ class MergeQueue:
         return record_external_merge(self.runtime, spec, run, pr)
 
     def _cleanup_active_worktrees(self, spec_id: str, active_wt: Path | None) -> None:
-        if active_wt is not None:
+        checker = getattr(self.runtime.sandbox, "is_registered_worktree", None)
+        if active_wt is not None and (not callable(checker) or checker(active_wt)):
             self.runtime.sandbox.cleanup_worktree(active_wt)
         canonical = self.runtime.sandbox.worktree_path_for(spec_id)
-        if canonical != active_wt and canonical.exists():
+        if (
+            canonical != active_wt
+            and canonical.exists()
+            and (not callable(checker) or checker(canonical))
+        ):
             self.runtime.sandbox.cleanup_worktree(canonical)

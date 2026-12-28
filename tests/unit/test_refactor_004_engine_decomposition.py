@@ -5194,3 +5194,90 @@ def test_fix_032_pinned_step_tamper_and_entry_trial_merge_invalidate_verify_only
     assert verify_cmds == ["true", "true", "pytest -q", "true", "pytest -q"]
     if pin_case == "converge_entry_trial_merge":
         assert trial_cmds == ["pytest -q"]
+
+
+def test_feat_066_docker_exec_disables_two_pass_same_run_dispatch_reuse(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Non-reusable `verify_executor` disables two-pass FULL Dispatch verify reuse."""
+    from forgecruise.config import (
+        ContainerMountMapping,
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+    )
+    from forgecruise.verify_executors import (
+        VerifyExecutionRequest,
+        verify_executor_config_fingerprint,
+    )
+    from forgecruise.workspace import BoundedSubprocessResult
+
+    exec_cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_EXEC,
+        container="stateful-dev",
+        mount_mappings=[ContainerMountMapping(host_prefix="/opt/wt", container_prefix="/ws")],
+    )
+    executed: list[str] = []
+
+    class _DockerExecStub:
+        @property
+        def mode(self) -> VerifyExecutorMode:
+            return VerifyExecutorMode.DOCKER_EXEC
+
+        @property
+        def requires_clean_detached_checkout(self) -> bool:
+            return True
+
+        def execute(self, request: VerifyExecutionRequest) -> BoundedSubprocessResult:
+            executed.append(request.verify_cmd)
+            return BoundedSubprocessResult(returncode=0, stdout="ok\n", stderr="", duration_ms=1)
+
+        def config_fingerprint(self) -> str:
+            return verify_executor_config_fingerprint(exec_cfg)
+
+        def runtime_identity(self) -> str | None:
+            return "cid-stateful"
+
+        def allows_same_host_reuse(self) -> bool:
+            return False
+
+        def allows_cross_host_reuse(self) -> bool:
+            return False
+
+    cfg = ProjectConfig(
+        default_verify_cmd="pytest -q",
+        coding_model="model-dispatch",
+        converge_model="model-converge",
+        protected_branches=[],
+        verify_executor=exec_cfg,
+    )
+    coder = MockRunner({"FIX-001": MockScenario(initial_files={"app/m.py": "X = 1\n"})})
+    reviewer = MockRunner({"FIX-001": MockScenario()})
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        verify_executor=_DockerExecStub(),
+    )
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=coder,
+        review_runner=reviewer,
+        converge_runner=MockRunner(),
+        converge_review_runner=reviewer,
+        sandbox=sandbox,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="no-reuse-exec",
+        title="No reuse exec",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED, runs[0].status_reason
+    # Both Dispatch and Converge executed verify_cmd independently (zero reuse).
+    assert executed == ["pytest -q", "pytest -q"]

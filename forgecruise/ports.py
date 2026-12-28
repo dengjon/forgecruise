@@ -22,6 +22,12 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+from forgecruise.verify_executors import (
+    VerifyExecutionRequest as VerifyExecutionRequest,
+)
+from forgecruise.verify_executors import (
+    VerifyExecutor as VerifyExecutor,
+)
 from forgecruise.workspace import VerifyContext as VerifyContext
 
 if TYPE_CHECKING:

@@ -22,6 +22,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 from uuid import uuid4
 
@@ -59,6 +60,11 @@ from forgecruise.models import (
     SpecContract,
     TestIntegrityMode,
     compute_spec_sha,
+)
+from forgecruise.verify_executors import (
+    HostVerifyExecutor,
+    VerifyExecutionRequest,
+    VerifyExecutor,
 )
 
 SAFE_ENV_WHITELIST: frozenset[str] = frozenset(
@@ -1523,6 +1529,8 @@ class GitWorktreeSandbox:
         boundary_policy: BoundaryPolicyConfig | None = None,
         worktrees_root: Path | None = None,
         state_dir: Path | None = None,
+        verify_scratch_root: Path | None = None,
+        verify_executor: VerifyExecutor | None = None,
         project_id: str | None = None,
         include_engine_python: bool = True,
         prepend_worktree_pythonpath: bool = False,
@@ -1582,6 +1590,15 @@ class GitWorktreeSandbox:
         self.boundary_policy = boundary_policy or BoundaryPolicyConfig()
         self.worktrees_root = worktrees_root or worktrees_dir_path(repo_root)
         self.state_dir = state_dir
+        base_scratch_parent = state_dir or self.worktrees_root.parent
+        self.verify_scratch_root = (
+            verify_scratch_root
+            if verify_scratch_root is not None
+            else (base_scratch_parent / "trial-merge-scratch")
+        )
+        self.verify_executor: VerifyExecutor = (
+            verify_executor if verify_executor is not None else HostVerifyExecutor()
+        )
         self.project_id = project_id
         self.include_engine_python = include_engine_python
         self.prepend_worktree_pythonpath = prepend_worktree_pythonpath
@@ -4270,13 +4287,32 @@ class GitWorktreeSandbox:
 
     def _is_ephemeral_verification_checkout(self, worktree_path: Path) -> bool:
         """Return True iff `worktree_path` is already an ephemeral scratch verification dir."""
-        base_state_dir = self.state_dir or self.worktrees_root.parent
-        scratch_root = (base_state_dir / "trial-merge-scratch").resolve()
+        scratch_root = self.verify_scratch_root.resolve()
         try:
             resolved = worktree_path.resolve(strict=True)
         except OSError:
             return False
         return resolved.parent == scratch_root
+
+    def is_registered_worktree(self, worktree_path: Path) -> bool:
+        """Return True iff `worktree_path` is a registered linked worktree of `self.repo_root`."""
+        if worktree_path.is_symlink():
+            return False
+        try:
+            resolved_wt = worktree_path.expanduser().resolve()
+            resolved_repo = self.repo_root.expanduser().resolve()
+        except OSError:
+            return False
+        if resolved_wt == resolved_repo:
+            return False
+        for entry_path, _branch_ref in self._list_git_worktrees(check=False):
+            try:
+                resolved_entry = entry_path.expanduser().resolve()
+            except OSError:
+                continue
+            if resolved_entry == resolved_wt and resolved_entry != resolved_repo:
+                return True
+        return False
 
     def _assert_checkout_symlinks_contained(self, checkout_path: Path) -> None:
         """Fail closed if any tracked, typechanged, or untracked symlink escapes `checkout_path`."""
@@ -4399,61 +4435,78 @@ class GitWorktreeSandbox:
             raise WorkspaceError(
                 "Refusing verification in a Git subdirectory. Use the worktree root."
             )
-        if (root / ".git").exists():
-            is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
-            ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
-            has_ignored = bool(ignored_paths)
-            if is_dirty:
-                if self._has_non_benign_dirty_ignored_paths(worktree_path, ignored_paths):
-                    return CommandExecutionResult(
-                        command=verify_cmd,
-                        exit_code=1,
-                        stdout="",
-                        stderr=(
-                            "Refusing to run verify_cmd on dirty worktree containing ignored "
-                            "inputs; commit or clean changes before verification."
-                        ),
-                        duration_ms=0,
-                    )
-                self._assert_checkout_symlinks_contained(worktree_path)
-                return self._run_verify_command(
-                    worktree_path,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    cache_dir=cache_dir,
-                    verify_context=verify_context,
-                    timeout_sec=timeout_sec,
+        if not (root / ".git").exists():
+            if self.verify_executor.requires_clean_detached_checkout:
+                raise WorkspaceError(
+                    f"Container verification ({self.verify_executor.mode.value}) requires a "
+                    "clean committed Git checkout; refusing to verify non-Git directory "
+                    f"{root}."
                 )
-            head_sha = self.get_head_sha(worktree_path)
-            if not has_ignored and self._is_ephemeral_verification_checkout(worktree_path):
-                self._assert_checkout_symlinks_contained(worktree_path)
-                return self._verify_checkout(
-                    worktree_path,
-                    head_sha,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    cache_dir=cache_dir,
-                    verify_context=verify_context,
-                    timeout_sec=timeout_sec,
+            return self._run_verify_command(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                verify_context=verify_context,
+                timeout_sec=timeout_sec,
+            )
+
+        is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
+        ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
+        has_ignored = bool(ignored_paths)
+        if is_dirty:
+            if self.verify_executor.requires_clean_detached_checkout:
+                raise WorkspaceError(
+                    f"Container verification ({self.verify_executor.mode.value}) requires a "
+                    "clean committed Git checkout; commit or clean working tree changes before "
+                    "running container verification."
                 )
-            with self._verification_checkout(head_sha) as clean:
-                return self._verify_checkout(
-                    clean,
-                    head_sha,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    cache_dir=cache_dir,
-                    verify_context=verify_context,
-                    timeout_sec=timeout_sec,
+            if self._has_non_benign_dirty_ignored_paths(worktree_path, ignored_paths):
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=1,
+                    stdout="",
+                    stderr=(
+                        "Refusing to run verify_cmd on dirty worktree containing ignored "
+                        "inputs; commit or clean changes before verification."
+                    ),
+                    duration_ms=0,
                 )
-        return self._run_verify_command(
-            worktree_path,
-            verify_cmd,
-            stop_event=stop_event,
-            cache_dir=cache_dir,
-            verify_context=verify_context,
-            timeout_sec=timeout_sec,
-        )
+            self._assert_checkout_symlinks_contained(worktree_path)
+            return self._run_verify_command(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                verify_context=verify_context,
+                timeout_sec=timeout_sec,
+            )
+        head_sha = self.get_head_sha(worktree_path)
+        if (
+            not has_ignored
+            and self._is_ephemeral_verification_checkout(worktree_path)
+            and self.get_symbolic_head_ref(worktree_path) is None
+        ):
+            self._assert_checkout_symlinks_contained(worktree_path)
+            return self._verify_checkout(
+                worktree_path,
+                head_sha,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                verify_context=verify_context,
+                timeout_sec=timeout_sec,
+            )
+        with self._verification_checkout(head_sha) as clean:
+            return self._verify_checkout(
+                clean,
+                head_sha,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                verify_context=verify_context,
+                timeout_sec=timeout_sec,
+            )
 
     def _verify_checkout(
         self,
@@ -4606,6 +4659,9 @@ class GitWorktreeSandbox:
             "boundary_policy_digest": compute_boundary_policy_digest(
                 self.protected_paths, self.boundary_policy
             ),
+            "verify_executor_mode": self.verify_executor.mode.value,
+            "verify_executor_config_fingerprint": self.verify_executor.config_fingerprint(),
+            "verify_executor_runtime_identity": self.verify_executor.runtime_identity(),
             "sys_executable": sys.executable,
             "env": stable_env,
         }
@@ -4778,13 +4834,20 @@ class GitWorktreeSandbox:
                         cache_overrides=cache_overrides,
                         verify_context=verify_context,
                     )
-                    res = run_subprocess_bounded(
-                        ["/bin/sh", "-c", verify_cmd],
-                        cwd=worktree_path,
-                        env=env,
+                    request = VerifyExecutionRequest(
+                        checkout_path=worktree_path,
+                        verify_cmd=verify_cmd,
+                        env=MappingProxyType(dict(env)),
                         timeout_sec=attempt_timeout,
                         stop_event=stop_event,
+                        verify_context=verify_context,
+                        cache_dir=cache_dir,
+                        isolated_home=Path(isolated_home),
+                        repo_root=self.repo_root,
+                        state_dir=self.state_dir,
+                        project_id=self.project_id,
                     )
+                    res = self.verify_executor.execute(request)
             finally:
                 if self.verify_semaphore is not None:
                     self.verify_semaphore.release()
@@ -5098,8 +5161,7 @@ class GitWorktreeSandbox:
     @contextmanager
     def _verification_checkout(self, head_sha: str) -> Iterator[Path]:
         """Check out only committed inputs, never copying ignored dependencies from Coding."""
-        base_state_dir = self.state_dir or self.worktrees_root.parent
-        scratch_root = base_state_dir / "trial-merge-scratch"
+        scratch_root = self.verify_scratch_root
         scratch_root.mkdir(parents=True, exist_ok=True)
         scratch_dir = scratch_root / uuid4().hex
 
@@ -5123,17 +5185,27 @@ class GitWorktreeSandbox:
                 self._run_git(["worktree", "prune"], check=False)
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
-        """Remove an isolated worktree directory cleanly."""
-        if worktree_path.resolve() == self.repo_root.resolve():
+        """Remove a registered worktree cleanly; never destroy primary or unregistered paths."""
+        if worktree_path.is_symlink():
+            raise WorkspaceError(f"Refusing to remove symlinked worktree path: {worktree_path}")
+        resolved_wt = worktree_path.expanduser().resolve()
+        resolved_repo = self.repo_root.expanduser().resolve()
+        if resolved_wt == resolved_repo:
             raise WorkspaceError("Refusing to remove primary checkout")
         with self.repo_locks.git_admin():
+            if not self.is_registered_worktree(worktree_path):
+                # Never fall back to destructive `shutil.rmtree` on unregistered paths;
+                # preserve non-worktree directories safely without breaking lifecycle
+                # callers (`record_external_merge`, `run_retry_spec`, `run_abort_spec`).
+                self._run_git(["worktree", "prune"], check=False)
+                return
             if worktree_path.exists():
                 proc = self._run_git(
-                    ["worktree", "remove", "--force", str(worktree_path)],
+                    ["worktree", "remove", "--force", "--", str(resolved_wt)],
                     check=False,
                 )
-                if proc.returncode != 0 and worktree_path.exists():
-                    shutil.rmtree(worktree_path, ignore_errors=True)
+                if proc.returncode != 0 and resolved_wt.exists():
+                    shutil.rmtree(resolved_wt, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
 
     def safe_cleanup_worktree(
