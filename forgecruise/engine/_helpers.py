@@ -48,6 +48,7 @@ from forgecruise.models import (
     ReasoningEffort,
     RunRecord,
     SpecContract,
+    SpecKind,
     SpecStatus,
     StepOutcomeCode,
     compute_spec_sha,
@@ -798,6 +799,20 @@ def format_merge_after_hold_reason(
         f"merge_after_waiting: Waiting to merge {spec_id} until prerequisite(s) merge: {joined}.",
         {"reason_code": "merge_after_waiting", "merge_after_waiting": list(pending_ids)},
     )
+
+
+def pr_approval_policy_error(
+    config: ProjectConfig, spec: SpecContract, cli_flag: str = ""
+) -> str | None:
+    """Check approval eligibility before contacting the Git host."""
+    if spec.kind == SpecKind.SPIKE:
+        return (
+            f"Cannot approve or merge non-mergeable SPIKE {spec.id}. "
+            f"Convert it first with `forgecruise spec convert {spec.id} "
+            f"--to <feat|fix|perf|refactor>{cli_flag}` or abandon it with "
+            f"`forgecruise run abort {spec.id}{cli_flag}`."
+        )
+    return validate_branch_policy_for_spec(config, spec)
 
 
 def format_spike_pause(spec_id: str, cli_flag: str = "") -> tuple[str, str]:

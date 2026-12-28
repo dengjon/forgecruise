@@ -208,7 +208,11 @@ def cached_get_pr(
     key = (branch_name, pr_number)
     if key not in pr_cache:
         pr_cache[key] = runtime.safe_get_pull_request(
-            branch_name=branch_name, pr_number=pr_number, spec_id=spec_id, run_id=run_id
+            branch_name=branch_name,
+            pr_number=pr_number,
+            spec_id=spec_id,
+            run_id=run_id,
+            observe_only=True,
         )
     return pr_cache[key]
 

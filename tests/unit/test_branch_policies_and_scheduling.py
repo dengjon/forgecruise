@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -25,8 +26,10 @@ from forgecruise.config import (
     validate_branch_policy_for_spec,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.engine._controls import run_convert_spec
 from forgecruise.engine._helpers import resolve_merge_strategy
 from forgecruise.engine._merge_trial import is_pr_checks_and_approval_ready
+from forgecruise.engine._pr_guard import pre_merge_error
 from forgecruise.handoff import ClaimConflictError, GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -796,6 +799,7 @@ def test_spike_model_invariants_and_unconditional_merge_block(
     assert settled.status == ControlIntentStatus.FAILED
     assert settled.error is not None and "non-mergeable SPIKE" in settled.error
     assert host_calls == []
+    assert not runtime_store.list_events_by_types(["daemon.error"])
 
     # Even if externally approved on host, poll_approved_prs & MergeQueue.land() still block
     assert r.pr_number is not None
@@ -806,6 +810,51 @@ def test_spike_model_invariants_and_unconditional_merge_block(
     out = engine.merge_queue.land(spike, r, pr)
     assert out.merged is False
     assert "merge_pull_request" not in host_calls
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [(SpecKind.SPIKE, "non-mergeable SPIKE"), (SpecKind.PERF, "does not allow kind")],
+)
+def test_rejected_approval_never_fetches_pr(
+    temp_repo: Path, runtime_store: RuntimeStore, kind: SpecKind, error: str
+) -> None:
+    cfg = ProjectConfig(
+        branch_policies=[BranchPolicyRule(branches=["main"], allowed_kinds=[SpecKind.FIX])]
+    )
+    host = Mock(spec=LocalGitAdapter)
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, host=host)
+    spec = specs.create_spec(kind=kind, slug="blocked", title="Blocked", target_branch="main")
+    specs.save_spec(spec.model_copy(update={"status": SpecStatus.READY}))
+    run = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=f"fc/{spec.id}",
+            target_branch=spec.target_branch,
+            head_sha="a" * 40,
+            pr_number=42,
+        )
+    )
+    with pytest.raises(ValueError, match=error):
+        engine.approve_pr(spec.id)
+    intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_PR,
+        spec_id=spec.id,
+        expected_run_id=run.id,
+        head_sha=run.head_sha,
+    )
+    # Isolate approval from the daemon's independent external-merge reconciliation.
+    scheduler = ConcurrentScheduler(engine, worker_role="dispatch", interval=0.05)
+    summary = scheduler.run_forever(drain=True, max_dispatches=0)
+    assert summary.intents_failed == 1
+    settled = runtime_store.get_intent(intent.id)
+    assert settled is not None and settled.status == ControlIntentStatus.FAILED
+    assert settled.error and error in settled.error
+    assert host.method_calls == []
+    assert not runtime_store.list_events_by_types(["daemon.error"])
 
 
 def test_spike_external_merge_records_incident_audit_event(
@@ -851,6 +900,79 @@ def test_spike_external_merge_records_incident_audit_event(
     detail = runtime_store.get_run_detail(r.id)
     assert detail is not None
     assert any(step.outcome_code == "spike_external_merge_violation" for step in detail.steps)
+
+
+def test_conversion_disallows_retained_approval_after_head_change(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    cfg = ProjectConfig(
+        protected_branches=[],
+        branch_policies=[BranchPolicyRule(branches=["main"], auto_merge=False)],
+    )
+    engine, specs, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spike = specs.create_spec(
+        kind=SpecKind.SPIKE, slug="retained", title="Retained approval", target_branch="main"
+    )
+    specs.mark_ready(spike.id, config=cfg)
+    branch = f"fc/{spike.id}"
+    _create_branch(temp_repo, branch)
+    head = _git(temp_repo, "rev-parse", branch)
+    pr = host.ensure_pull_request(
+        spec=spike, branch_name=branch, target_branch="main", head_sha=head, body="test"
+    )
+    pr = host.approve_pull_request(pr_number=pr.number, approver="before")
+    prior = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spike.id,
+            phase=RunPhase.ABORTED,
+            branch_name=branch,
+            target_branch="main",
+            head_sha="a" * 40,
+            pr_number=pr.number,
+        )
+    )
+    # The last SPIKE retry aborted before publishing anything.
+    runtime_store.create_run(
+        prior.model_copy(
+            update={"id": runtime_store.next_run_id(), "pr_number": None, "head_sha": None}
+        )
+    )
+    converted, payload = run_convert_spec(
+        spec_store=specs, store=runtime_store, config=cfg, spec_id=spike.id, to_kind=SpecKind.FIX
+    )
+    assert payload["invalidated_pr_number"] == pr.number
+    assert payload["invalidated_head_sha"] == prior.head_sha
+    # The host still reports APPROVED on the same PR after the converted run pushes H2.
+    run = runtime_store.create_run(
+        prior.model_copy(
+            update={
+                "id": runtime_store.next_run_id(),
+                "head_sha": head,
+                "phase": RunPhase.VERIFYING,
+            }
+        )
+    )
+    assert pr.approved and pr.head_sha == run.head_sha
+    held = engine.merge_queue.land(converted, run, pr)
+    assert not held.merged and "invalidated" in held.run.status_reason
+    assert engine.poll_approved_prs(spec_id=spike.id) == []
+    assert "predates" in (pre_merge_error(engine.runtime, converted, run, pr.number, pr) or "")
+    for number, sha in [(pr.number, prior.head_sha), (pr.number, None), (pr.number + 1, head)]:
+        runtime_store.append_event(
+            "pr.approved",
+            "Unrelated approval",
+            spec_id=spike.id,
+            payload={"pr_number": number, "head_sha": sha},
+        )
+        assert engine.runtime.has_stale_spike_approval(converted, run, pr)
+    runtime_store.append_event(
+        "pr.approved",
+        "Fresh approval",
+        spec_id=spike.id,
+        payload={"pr_number": pr.number, "head_sha": head},
+    )
+    assert pre_merge_error(engine.runtime, converted, run, pr.number, pr) is None
 
 
 def test_spike_convert_locking_policy_handoff_and_evidence_invalidation(

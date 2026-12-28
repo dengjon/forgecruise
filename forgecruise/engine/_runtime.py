@@ -43,6 +43,7 @@ from forgecruise.engine._helpers import (
     format_spike_pause,
     is_pr_ready_to_merge,
     match_verify_profile,
+    pr_approval_policy_error,
     requires_human_approval,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
@@ -243,7 +244,18 @@ class EngineRuntime:
         pr_number: int | None = None,
         spec_id: str | None = None,
         run_id: str | None = None,
+        observe_only: bool = False,
     ) -> PullRequestInfo | None:
+        # The queued approval worker fetches the live PR before calling run_approve_pr.
+        # Polling and recovery must still observe external merges on blocked Specs.
+        if not observe_only and spec_id and run_id and pr_number is not None:
+            run = self.store.get_run(run_id)
+            if run and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                spec = self.spec_store.get_spec(spec_id)
+                if reason := pr_approval_policy_error(self.config, spec, self.cli_flag):
+                    from forgecruise.scheduler import _ApprovePrPrecheckError
+
+                    raise _ApprovePrPrecheckError(reason)
         return safe_get_pull_request(
             self.host,
             self.store,
@@ -275,37 +287,27 @@ class EngineRuntime:
         run: RunRecord,
         pr: PullRequestInfo | None = None,
     ) -> bool:
-        """Return True when a converted SPIKE's only PR approval predates conversion."""
+        """Require fresh approval of the current PR and head after SPIKE conversion."""
         if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
             return False
+        number = pr.number if pr is not None else run.pr_number
         events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
-        spec_events = [ev for ev in events if ev.spec_id == spec.id]
-        if not spec_events:
-            return False
-        latest_conv = None
-        for ev in reversed(spec_events):
-            if ev.event_type != "spec.converted":
+        for event in reversed(events):
+            if event.spec_id != spec.id:
                 continue
-            payload = ev.payload if isinstance(ev.payload, dict) else {}
-            inv_head = payload.get("invalidated_head_sha")
-            inv_pr = payload.get("invalidated_pr_number")
+            if event.event_type == "spec.converted":
+                # Hosts can retain reviews across pushes to the same PR.
+                return event.payload.get("invalidated_head_sha") == run.head_sha or (
+                    number is not None and event.payload.get("invalidated_pr_number") == number
+                )
             if (
-                inv_head
-                and inv_head == run.head_sha
-                and (pr is None or inv_pr is None or inv_pr == pr.number)
+                event.event_type == "pr.approved"
+                and number is not None
+                and event.payload.get("pr_number") == number
+                and event.payload.get("head_sha") == run.head_sha
             ):
-                latest_conv = ev
-            break
-        if latest_conv is None:
-            return False
-        for ev in spec_events:
-            if ev.event_type != "pr.approved" or ev.id <= latest_conv.id:
-                continue
-            payload = ev.payload if isinstance(ev.payload, dict) else {}
-            ev_head = payload.get("head_sha")
-            if ev_head is None or ev_head == run.head_sha:
                 return False
-        return True
+        return False
 
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)

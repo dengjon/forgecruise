@@ -76,7 +76,11 @@ from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
 from forgecruise.engine._controls import run_convert_spec
-from forgecruise.engine._helpers import resolve_stage_runner_config, run_worktree_verify
+from forgecruise.engine._helpers import (
+    pr_approval_policy_error,
+    resolve_stage_runner_config,
+    run_worktree_verify,
+)
 from forgecruise.factory import (
     build_engine,
     build_github_token_provider,
@@ -3890,13 +3894,8 @@ def cmd_pr_approve(
 
     def _payload(resolved_spec_id: str) -> dict[str, Any]:
         spec_obj = spec_store.get_spec(resolved_spec_id)
-        if spec_obj.kind == SpecKind.SPIKE:
-            raise ValueError(
-                f"Cannot approve or merge non-mergeable SPIKE {spec_obj.id}. "
-                f"Convert it first with `forgecruise spec convert {spec_obj.id} "
-                f"--to <feat|fix|perf|refactor>{ctx.cli_project_flag}` or abandon it with "
-                f"`forgecruise run abort {spec_obj.id}{ctx.cli_project_flag}`."
-            )
+        if reason := pr_approval_policy_error(ctx.config, spec_obj, ctx.cli_project_flag):
+            raise ValueError(reason)
         with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
             run_id, head_sha = _approval_target(reader, resolved_spec_id)
         return {"approver": approver, "expected_run_id": run_id, "head_sha": head_sha}

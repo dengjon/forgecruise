@@ -27,6 +27,7 @@ from forgecruise.engine._helpers import (
     build_handoff_envelope,
     check_merge_after_prerequisites,
     format_merge_after_hold_reason,
+    pr_approval_policy_error,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
@@ -346,6 +347,7 @@ def run_poll_approved_prs(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is None:
             continue
@@ -412,6 +414,7 @@ def _allow_resumable_needs_human(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is not None and validate_pr_branch_identity(spec, latest.branch_name, pr):
             return False
@@ -1161,14 +1164,7 @@ def run_approve_pr(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
-    if spec.kind == SpecKind.SPIKE:
-        raise ValueError(
-            f"Cannot approve or merge non-mergeable SPIKE {spec.id}. "
-            f"Convert it first with `forgecruise spec convert {spec.id} "
-            f"--to <feat|fix|perf|refactor>{runtime.cli_flag}` or abandon it with "
-            f"`forgecruise run abort {spec.id}{runtime.cli_flag}`."
-        )
-    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+    if policy_err := pr_approval_policy_error(runtime.config, spec, runtime.cli_flag):
         raise ValueError(policy_err)
     run = runtime.store.get_latest_run_for_spec(spec.id)
     if run is None or run.pr_number is None:
@@ -1331,7 +1327,10 @@ def run_convert_spec(
         new_spec_sha = compute_spec_sha(converted)
 
         now = utc_now_iso()
-        latest = store.get_latest_run_for_spec(current.id)
+        # Runs are newest first. A retry can abort before recording a head or PR.
+        latest = runs[0] if runs else None
+        invalidated_head = next((r.head_sha for r in runs if r.head_sha), None)
+        invalidated_pr = next((r.pr_number for r in runs if r.pr_number is not None), None)
         invalidated_run_ids: list[str] = []
         for existing_run in runs:
             if existing_run.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
@@ -1380,8 +1379,8 @@ def run_convert_spec(
             "new_spec_sha": new_spec_sha,
             "invalidated_run_ids": invalidated_run_ids,
             "invalidated_run_id": latest.id if latest is not None else None,
-            "invalidated_head_sha": latest.head_sha if latest is not None else None,
-            "invalidated_pr_number": latest.pr_number if latest is not None else None,
+            "invalidated_head_sha": invalidated_head,
+            "invalidated_pr_number": invalidated_pr,
             "handoff_cleared": handoff_cleared,
         }
         store.append_event(
@@ -1409,6 +1408,7 @@ def _guard_retry_pr_state(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is None:
             raise ValueError(
