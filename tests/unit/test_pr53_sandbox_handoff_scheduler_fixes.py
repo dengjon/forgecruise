@@ -217,6 +217,65 @@ def test_orca_send_rejection_vs_ambiguity(tmp_path: Path, code: str) -> None:
             launch.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("launch_exc", "close_result", "expect_unconfirmed"),
+    [
+        (OrcaCLIError("timeout", code="cli_timeout"), None, True),
+        (
+            OrcaCLIError("lost", code="ipc_err", payload={"operationId": "op-1"}),
+            None,
+            True,
+        ),
+        (
+            OrcaCLIError(
+                "term",
+                code="partial",
+                payload={"result": {"outcome": {"kind": "terminal", "handle": "term_1"}}},
+            ),
+            (False, "empty stdout"),
+            True,
+        ),
+        (
+            OrcaCLIError(
+                "term",
+                code="partial",
+                payload={"result": {"outcome": {"kind": "terminal", "handle": "term_1"}}},
+            ),
+            (True, "ptyKilled"),
+            False,
+        ),
+        (OrcaCLIError("offline", code="runtime_unavailable"), None, False),
+    ],
+)
+def test_orca_launch_error_orphan_and_terminal_close_classification(
+    tmp_path: Path,
+    launch_exc: OrcaCLIError,
+    close_result: tuple[bool, str] | None,
+    expect_unconfirmed: bool,
+) -> None:
+    from forgecruise.runners._protocol import RunnerExecutionError
+
+    spec = FilesystemSpecStore(tmp_path / "specs").create_spec(kind=SpecKind.FIX, slug="launch")
+    request = CodingRequest(run_id="run", spec=spec, worktree_path=tmp_path, base_sha="abc")
+    client = Mock()
+    client.agent_launch.side_effect = launch_exc
+    if close_result is not None:
+        client.terminal_close.return_value = close_result
+    runner = OrcaAgentRunner(client=client)
+    if expect_unconfirmed:
+        with pytest.raises(OrcaCancellationUnconfirmedError) as exc_info:
+            runner.run_coding(request, [])
+        assert exc_info.value.preserve_worktree is True
+    else:
+        with pytest.raises(RunnerExecutionError) as exc_info_plain:
+            runner.run_coding(request, [])
+        assert not isinstance(exc_info_plain.value, OrcaCancellationUnconfirmedError)
+    if close_result is not None:
+        client.terminal_close.assert_called_once_with("term_1")
+    else:
+        client.terminal_close.assert_not_called()
+
+
 @pytest.mark.parametrize("name", [" ", " app/evil.py", "app\\evil.py", os.fsdecode(b"app/odd\xff")])
 def test_ambiguous_git_names_are_rejected_and_serializable(temp_repo, name):
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=[])
