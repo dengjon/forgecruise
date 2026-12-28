@@ -572,7 +572,7 @@ export interface components {
          * @description Git merge strategy used when landing a Pull Request into its target branch.
          * @enum {string}
          */
-        MergeStrategy: "squash" | "merge" | "rebase";
+        MergeStrategy: "squash" | "squash_ff_only" | "merge" | "rebase";
         /**
          * NeedsHumanGate
          * @description The four high-leverage human intervention gates.
@@ -1028,7 +1028,7 @@ export interface components {
          * @description Semantic classification of a unified Spec contract.
          * @enum {string}
          */
-        SpecKind: "feat" | "fix" | "refactor" | "perf";
+        SpecKind: "feat" | "fix" | "refactor" | "perf" | "spike";
         /**
          * SpecStatus
          * @description Lifecycle status persisted in `spec.md` frontmatter.
@@ -1055,6 +1055,10 @@ export interface components {
              * @default 0
              */
             autofix_round: number;
+            /** Backport Of */
+            backport_of?: string | null;
+            /** Backport Targets */
+            backport_targets?: string[];
             /** Base Branch */
             base_branch?: string | null;
             /** @default trial_merge */
@@ -1130,6 +1134,8 @@ export interface components {
             latest_run_started_at?: string | null;
             /** Max Coding Continuations */
             max_coding_continuations?: number | null;
+            /** Merge After */
+            merge_after?: string[];
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
             /** Needs You */
             needs_you?: boolean;
@@ -1137,6 +1143,8 @@ export interface components {
             owner?: string | null;
             /** Pending Branch Specs */
             pending_branch_specs?: string[];
+            /** Pending Merge After */
+            pending_merge_after?: string[];
             /** Pr Number */
             pr_number?: number | null;
             /** Pr Url */

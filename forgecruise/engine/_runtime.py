@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -15,11 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.config import (
+    SQUASH_FF_ONLY_ERROR,
     HandoffMode,
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyProfileRule,
     compute_boundary_policy_digest,
+    validate_branch_policy_for_spec,
 )
 from forgecruise.council import (
     BoundCouncilTarget,
@@ -36,9 +40,14 @@ from forgecruise.engine._helpers import (
     _excerpt,
     _step_id,
     build_handoff_envelope,
+    build_verify_context,
     call_with_optional_stop_event,
     fetch_remote_ci_log,
+    format_spike_pause,
     is_pr_ready_to_merge,
+    match_verify_profile,
+    pr_approval_policy_error,
+    requires_human_approval,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
     resolve_fast_verify_cmd,
@@ -47,6 +56,8 @@ from forgecruise.engine._helpers import (
     resolve_review_profile,
     resolve_stage_runner_config,
     resolve_verify_cmd,
+    resolve_verify_timeout_sec,
+    run_worktree_verify,
     safe_attach_worktree_reference,
     safe_get_pull_request,
     safe_get_worktree_metadata,
@@ -78,6 +89,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecKind,
     SpecStatus,
     StepKind,
     StepOutcomeCode,
@@ -93,7 +105,9 @@ from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
     GitRepoLocks,
+    VerifyContext,
     WorkspaceError,
+    resolve_verify_passthrough_env,
 )
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -234,7 +248,23 @@ class EngineRuntime:
         pr_number: int | None = None,
         spec_id: str | None = None,
         run_id: str | None = None,
+        observe_only: bool = False,
     ) -> PullRequestInfo | None:
+        # The queued approval worker fetches the live PR before calling run_approve_pr.
+        # Polling and recovery must still observe external merges on blocked Specs.
+        if not observe_only and spec_id and run_id and pr_number is not None:
+            run = self.store.get_run(run_id)
+            # An interrupted MERGING run can still carry its previous approval gate.
+            if (
+                run
+                and run.phase == RunPhase.NEEDS_HUMAN
+                and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+            ):
+                spec = self.spec_store.get_spec(spec_id)
+                if reason := self.pr_approval_policy_error(spec):
+                    from forgecruise.scheduler import _ApprovePrPrecheckError
+
+                    raise _ApprovePrPrecheckError(reason)
         return safe_get_pull_request(
             self.host,
             self.store,
@@ -257,8 +287,63 @@ class EngineRuntime:
     def is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
         return is_pr_ready_to_merge(self.config, target_branch, pr)
 
+    def requires_human_approval(self, target_branch: str) -> bool:
+        return requires_human_approval(self.config, target_branch)
+
+    def has_stale_spike_approval(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        pr: PullRequestInfo | None = None,
+    ) -> bool:
+        """Require fresh approval of the current PR and head after SPIKE conversion."""
+        if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
+            return False
+        number = pr.number if pr is not None else run.pr_number
+        events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
+        for event in reversed(events):
+            if event.spec_id != spec.id:
+                continue
+            if event.event_type == "spec.converted":
+                # Hosts can retain reviews across pushes to the same PR.
+                return event.payload.get("invalidated_head_sha") == run.head_sha or (
+                    number is not None and event.payload.get("invalidated_pr_number") == number
+                )
+            if (
+                event.event_type == "pr.approved"
+                and number is not None
+                and event.payload.get("pr_number") == number
+                and event.payload.get("head_sha") == run.head_sha
+            ):
+                return False
+        return False
+
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
+
+    def merge_strategy_error(self, strategy: MergeStrategy) -> str | None:
+        if strategy != MergeStrategy.SQUASH_FF_ONLY:
+            return None
+        from forgecruise.hosts.bitbucket import BitbucketAdapter, BitbucketServerAdapter
+
+        if isinstance(self.host, BitbucketServerAdapter) or (
+            isinstance(self.host, BitbucketAdapter) and self.host.flavor == "server"
+        ):
+            return None
+        return SQUASH_FF_ONLY_ERROR
+
+    def branch_policy_error(self, spec: SpecContract) -> str | None:
+        return validate_branch_policy_for_spec(self.config, spec) or self.merge_strategy_error(
+            self.resolve_merge_strategy(spec)
+        )
+
+    def pr_approval_policy_error(self, spec: SpecContract) -> str | None:
+        return pr_approval_policy_error(
+            self.config, spec, self.cli_flag
+        ) or self.merge_strategy_error(self.resolve_merge_strategy(spec))
+
+    def match_verify_profile(self, spec: SpecContract) -> VerifyProfileRule | None:
+        return match_verify_profile(self.config, spec.target_branch)
 
     def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
         return resolve_verify_cmd(self.config, spec, stage=stage)
@@ -266,11 +351,66 @@ class EngineRuntime:
     def resolve_fast_verify_cmd(self, spec: SpecContract) -> str | None:
         return resolve_fast_verify_cmd(self.config, spec)
 
-    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
-        return (
-            "sha256:"
-            + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
+    def resolve_verify_timeout_sec(self, spec: SpecContract) -> int:
+        return resolve_verify_timeout_sec(self.config, spec)
+
+    def build_verify_context(
+        self,
+        spec: SpecContract,
+        *,
+        base_sha: str | None = None,
+        head_sha: str | None = None,
+        verify_stage: str | None = None,
+    ) -> VerifyContext:
+        return build_verify_context(
+            self.config,
+            spec,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            verify_stage=verify_stage,
         )
+
+    def verify_worktree(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        stage: str = "dispatch",
+        verify_cmd: str | None = None,
+    ) -> CommandExecutionResult:
+        return run_worktree_verify(
+            self.sandbox, self.config, spec, worktree_path, stage=stage, verify_cmd=verify_cmd
+        )
+
+    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
+        verify_cmd = self.resolve_verify_cmd(spec, stage=stage)
+        fast_cmd = self.resolve_fast_verify_cmd(spec)
+        profile = self.match_verify_profile(spec)
+        timeout_sec = self.resolve_verify_timeout_sec(spec)
+        stage_sensitive = (
+            bool(self.config.verify_profiles)
+            or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
+            or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
+        )
+        payload: dict[str, object] = {
+            "verify_cmd": verify_cmd,
+            "fast_verify_cmd": fast_cmd,
+            "verify_profile": profile.name if profile is not None else None,
+            "timeout_sec": timeout_sec,
+            "target_branch": spec.target_branch,
+            "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
+            "stage": stage if stage_sensitive else None,
+        }
+        if self.config.verify_env_passthrough:
+            from forgecruise.detect import strip_host_toolchain_env
+
+            payload["passthrough_values"] = resolve_verify_passthrough_env(
+                strip_host_toolchain_env(os.environ),
+                verify_env_passthrough=self.config.verify_env_passthrough,
+                forbidden_keys=self.config.configured_credential_env_keys(),
+            )
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def boundary_policy_digest(self) -> str:
         """Return deterministic SHA-256 digest over effective boundary policy settings."""
@@ -566,16 +706,40 @@ class EngineRuntime:
         )
 
     def verify_merge_trial(
-        self, trial: MergeTrial, verify_cmd: str, *, stop_event: threading.Event | None
+        self,
+        trial: MergeTrial,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Use a fresh checkout of the audited tree, never a second branch-based merge."""
         from forgecruise.workspace import GitWorktreeSandbox
 
         if not isinstance(self.sandbox, GitWorktreeSandbox):
             raise WorkspaceError("Pinned merge checkout unavailable")
+        pinned_ctx = VerifyContext(
+            target_branch=verify_context.target_branch if verify_context is not None else None,
+            base_sha=trial.target_sha,
+            head_sha=trial.head_sha,
+            spec_id=verify_context.spec_id if verify_context is not None else None,
+            spec_kind=verify_context.spec_kind if verify_context is not None else None,
+            verify_stage=(
+                verify_context.verify_stage
+                if verify_context is not None and verify_context.verify_stage is not None
+                else "merge_trial"
+            ),
+            verify_profile=verify_context.verify_profile if verify_context is not None else None,
+        )
         with self.sandbox._verification_checkout(trial.checkout_sha) as checkout:
             return call_with_optional_stop_event(
-                self.sandbox.run_verify, checkout, verify_cmd, stop_event=stop_event
+                self.sandbox.run_verify,
+                checkout,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=pinned_ctx,
+                timeout_sec=timeout_sec,
             )
 
     def _snapshot_tree_entries(
@@ -1369,6 +1533,21 @@ class EngineRuntime:
             finished_at=finished_at,
         )
 
+    def branch_approval_prompt(
+        self, spec: SpecContract, pr_number: int | None, *, checks_passed: bool
+    ) -> tuple[str, str]:
+        prefix = (
+            "All checks and AI review passed"
+            if checks_passed
+            else "Local verification and AI review passed"
+        )
+        suffix = f" (PR #{pr_number})" if pr_number is not None else ""
+        return (
+            f"{prefix}; awaiting human PR approval per branch policy on "
+            f"{spec.target_branch!r}{suffix}.",
+            f"forgecruise pr approve {spec.id}{self.cli_flag}",
+        )
+
     def pause_needs_human(
         self,
         *,
@@ -1382,6 +1561,29 @@ class EngineRuntime:
         boundary_check: PathBoundaryCheck | None = None,
         extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
+        if gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+            if spec.kind == SpecKind.SPIKE:
+                reason, suggested_cli = format_spike_pause(spec.id, self.cli_flag)
+            elif (
+                not self.config.is_protected_branch(spec.target_branch)
+                and self.requires_human_approval(spec.target_branch)
+                and not run.pr_approved
+                and reason.startswith("Waiting for CI checks to pass on ")
+                and "checks=failed)" not in reason
+            ):
+                pr_num = run.pr_number
+                if pr_num is None:
+                    pr_match = re.search(r"\(PR #(\d+),", reason)
+                    if pr_match:
+                        pr_num = int(pr_match.group(1))
+                checks_passed = "checks=passed)" in reason
+                prompt, approve_cli = self.branch_approval_prompt(
+                    spec, pr_num, checks_passed=checks_passed
+                )
+                if self.config.require_checks_on_unprotected and not checks_passed:
+                    reason = f"{reason} Branch policy also requires approval via {approve_cli}."
+                else:
+                    reason, suggested_cli = prompt, approve_cli
         updates: dict[str, Any] = {
             "phase": RunPhase.NEEDS_HUMAN,
             "needs_human_gate": gate,

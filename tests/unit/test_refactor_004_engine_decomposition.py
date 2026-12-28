@@ -3585,11 +3585,141 @@ def test_fix_023_handoff_and_boundary_resume_never_activate_dispatch_reuse(
         assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
         assert paused.head_sha is not None
 
+        from forgecruise.config import BranchPolicyRule
+
+        cfg2.branch_policies = [BranchPolicyRule(branches=["*"], allowed_kinds=[SpecKind.FEAT])]
+        with pytest.raises(ValueError, match="does not allow kind"):
+            eng2.request_boundary_approval(spec2.id, run_id=paused.id, expected_sha=paused.head_sha)
+        assert store2.list_pending_intents() == []
+        cfg2.branch_policies = []
         eng2.request_boundary_approval(spec2.id, run_id=paused.id, expected_sha=paused.head_sha)
         resumed_runs = eng2.tick(spec_id=spec2.id)
         assert len(resumed_runs) == 1 and resumed_runs[0].phase == RunPhase.MERGED
         assert len(rev2.review_calls) == 1  # fresh review after boundary resume
         assert not any("reused dispatch evidence" in c.lower() for c in pr_comments2)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["verify_profiles_non_empty", "stage_env_referenced", "passthrough_changed"],
+)
+def test_fix_023_disables_cross_stage_reuse_on_stage_branching_or_passthrough_change(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    mode: str,
+) -> None:
+    """Disable cross-stage reuse on verify_profiles, FORGECRUISE_VERIFY_STAGE, or passthrough."""
+    from forgecruise.config import VerifyProfileRule
+
+    branch_name = f"feat/reuse-guard-{mode[:12]}"
+    _create_branch(temp_repo, branch_name)
+    cfg_updates: dict[str, Any] = {
+        "review_runner": RunnerKind.MOCK,
+        "converge_runner": RunnerKind.MOCK,
+        "coding_model": "dispatch-m",
+        "converge_model": "converge-m",
+        "review_model": "shared-rev",
+        "default_verify_cmd": "true",
+    }
+    if mode == "verify_profiles_non_empty":
+        cfg_updates["verify_profiles"] = [
+            VerifyProfileRule(
+                name="feat-branch",
+                branches=["feat/*"],
+                default_verify_cmd="true",
+            )
+        ]
+    elif mode == "stage_env_referenced":
+        cfg_updates["default_verify_cmd"] = 'sh -c "test -n \\"$FORGECRUISE_VERIFY_STAGE\\""'
+    cfg = _init_fc_repo(temp_repo, **cfg_updates)
+
+    seen_stages: list[str | None] = []
+    pr_comments: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(self, worktree_path: Path, verify_cmd: str, **kwargs: Any) -> Any:
+            ctx = kwargs.get("verify_context")
+            stage = ctx.verify_stage if ctx is not None else None
+            seen_stages.append(stage)
+            res = super().run_verify(worktree_path, verify_cmd, **kwargs)
+            if mode == "passthrough_changed" and stage == "dispatch":
+                engine.runtime.config = engine.runtime.config.model_copy(
+                    update={"verify_env_passthrough": ["ROS_DISTRO"]}
+                )
+            return res
+
+    class _CommentHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    review_runner = MockRunner()
+    sandbox = _TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _CommentHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner(),
+        review_runner=review_runner,
+        converge_runner=MockRunner(),
+        converge_review_runner=review_runner,
+        sandbox=sandbox,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"no-reuse-{mode[:10]}",
+        title="Verify cross-stage reuse disabled",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert seen_stages == ["dispatch", "converge"]
+    assert len(review_runner.review_calls) == 2
+    assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+
+def test_engine_requires_human_approval_and_merge_after_in_merge_queue(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Verify monotonic requires_human_approval and merge_after holding in decomposed MergeQueue."""
+    from forgecruise.config import BranchPolicyRule
+
+    _create_branch(temp_repo, "staging/decomp")
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=["main"],
+        branch_policies=[
+            BranchPolicyRule(
+                branches=["staging/*"],
+                require_human_approval=True,
+                merge_strategy=MergeStrategy.MERGE,
+            )
+        ],
+    )
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    assert engine.runtime.requires_human_approval("staging/decomp") is True
+    assert engine.runtime.requires_human_approval("main") is True
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="decomp-policy",
+        title="Test policy wiring in MergeQueue",
+        target_branch="staging/decomp",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id, config=cfg)
+    assert engine.runtime.resolve_merge_strategy(spec) == MergeStrategy.MERGE
+    r = engine.tick(spec_id=spec.id)[0]
+    assert r.phase == RunPhase.NEEDS_HUMAN
+    assert r.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    landed = engine.approve_pr(spec.id, approver="reviewer")
+    assert landed.phase == RunPhase.MERGED
 
 
 # ---------------------------------------------------------------------------

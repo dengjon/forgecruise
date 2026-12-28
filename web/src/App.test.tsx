@@ -3595,4 +3595,86 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       screen.queryByText("Loading run details..."),
     ).not.toBeInTheDocument();
   });
+
+  it("renders spike badge styling and filters spike specs in SpecsView", async () => {
+    const spikeSpec = {
+      id: "SPIKE-001",
+      slug: "explore-branch-policies",
+      title: "Timeboxed spike for branch policy evaluation",
+      kind: "spike",
+      status: "needs_human",
+      target_branch: "main",
+      depends_on: [],
+      merge_after: [],
+      pending_merge_after: [],
+      backport_targets: [],
+      backport_of: null,
+      owner: "alice",
+      reviewers: [],
+      dispatch_mode: "any",
+      spec_review: false,
+      spec_approved: false,
+      allowed_paths: ["forgecruise/"],
+      authorized_protected_paths: [],
+      verify_cmd: null,
+      body_markdown: "",
+      file_path: "specs/active/SPIKE-001-explore-branch-policies/spec.md",
+      archived: false,
+      dependents: [],
+      unmet_dependencies: [],
+      active_gate: "awaiting_pr_approval",
+      gate_reason:
+        "Non-mergeable SPIKE SPIKE-001 passed verification and 0-lessons review.",
+      suggested_cli: "forgecruise spec convert SPIKE-001 --to feat",
+      latest_run_id: "run-spike-1",
+      latest_run_phase: "needs_human",
+      latest_run_started_at: "2026-12-28T08:00:00Z",
+      runs_count: 1,
+      autofix_round: 0,
+      pr_number: 42,
+      pr_url: "https://github.com/org/repo/pull/42",
+      landed_on_default_branch: false,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), window.location.origin);
+        let payload: unknown = [];
+        if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, needs_you_count: 1 };
+        } else if (url.pathname === "/api/specs") {
+          payload = [...MOCK_SPECS_SUMMARY, spikeSpec];
+        } else if (url.pathname === "/api/runs") {
+          payload = MOCK_RUNS;
+        } else if (url.pathname === "/api/harness") {
+          payload = MOCK_HARNESS;
+        }
+        return { ok: true, status: 200, json: async () => payload } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=specs");
+    render(<App />);
+
+    const kindGroup = await screen.findByRole("group", {
+      name: "Filter by kind",
+    });
+    const spikeFilterBtn = within(kindGroup).getByRole("button", {
+      name: "spike",
+    });
+    fireEvent.click(spikeFilterBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getAllByText("Timeboxed spike for branch policy evaluation")
+          .length,
+      ).toBeGreaterThan(0);
+    });
+    const table = screen.getByRole("table");
+    expect(within(table).getByText("SPIKE-001")).toBeInTheDocument();
+    expect(within(table).queryByText("FEAT-002")).not.toBeInTheDocument();
+    const spikeBadge = within(table).getByText("spike");
+    expect(spikeBadge.className).toContain("fc-pill-blue");
+  });
 });

@@ -16,6 +16,7 @@ from forgecruise.engine._helpers import (
     call_with_optional_stop_event,
     elapsed_ms_since,
     is_interrupted_exception,
+    requires_human_approval,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime, MergeTrial
@@ -40,6 +41,7 @@ from forgecruise.projections import redact_text
 from forgecruise.workspace import (
     GitWorktreeSandbox,
     TransientVerifyFailure,
+    VerifyContext,
     WorkspaceError,
     extract_transient_verify_failure,
 )
@@ -59,9 +61,11 @@ class MergeConflictInfo:
 def is_pr_checks_and_approval_ready(
     runtime: EngineRuntime, target_branch: str, pr: PullRequestInfo
 ) -> bool:
-    """Return True when non-mergeability PR gates (CI checks + protected approval) pass."""
+    """Return True when non-mergeability PR gates (CI checks + approval) pass."""
     if runtime.config.is_protected_branch(target_branch):
         return pr.approved and pr.checks_status == CheckStatus.PASSED
+    if requires_human_approval(runtime.config, target_branch) and not pr.approved:
+        return False
     if runtime.config.require_checks_on_unprotected:
         return pr.checks_status == CheckStatus.PASSED
     return pr.checks_status != CheckStatus.FAILED
@@ -163,6 +167,8 @@ def _execute_scratch_trial_merge(
     head_sha: str | None,
     verify_cmd: str,
     *,
+    verify_context: VerifyContext | None = None,
+    timeout_sec: int | None = None,
     stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
     sandbox_sha: str | None = None
@@ -174,12 +180,15 @@ def _execute_scratch_trial_merge(
         and sandbox_sha != cur_target_sha
         and head_sha
     ):
-        return runtime.sandbox.run_detached_trial_merge_verify(
+        return call_with_optional_stop_event(
+            runtime.sandbox.run_detached_trial_merge_verify,
             head_sha,
             cur_target_sha,
             spec.target_branch,
             verify_cmd,
             stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
     temp_wt: Path | None = None
     wt = worktree_path
@@ -210,6 +219,8 @@ def _execute_scratch_trial_merge(
             spec.target_branch,
             verify_cmd,
             stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
     finally:
         if temp_wt is not None:
@@ -242,9 +253,22 @@ def run_trial_merge_verify(
         duration_measured=False,
     )
     trial_t0 = time.monotonic()
+    verify_ctx = runtime.build_verify_context(
+        spec,
+        base_sha=cur_target_sha,
+        head_sha=head_sha or run.head_sha,
+        verify_stage="merge_trial",
+    )
+    verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
     try:
         if trial is not None:
-            res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
+            res = runtime.verify_merge_trial(
+                trial,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
+            )
         else:
             res = _execute_scratch_trial_merge(
                 runtime,
@@ -254,6 +278,8 @@ def run_trial_merge_verify(
                 cur_target_sha,
                 head_sha,
                 verify_cmd,
+                verify_context=verify_ctx,
+                timeout_sec=verify_timeout_sec,
                 stop_event=stop_event,
             )
     except (WorkspaceError, OSError, ValueError) as exc:
@@ -570,6 +596,8 @@ def execute_merge_step_in_lock(
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord | None, str, str | None, bool]:
     """Execute host PR merge + optional origin push while recording measured `StepKind.MERGE`."""
+    if error := runtime.merge_strategy_error(strategy):
+        return None, "", error, False
     merge_step = runtime.record_step(
         run.id,
         step_round,

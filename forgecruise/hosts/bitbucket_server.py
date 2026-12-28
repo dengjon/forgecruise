@@ -11,11 +11,11 @@ import shutil
 import subprocess
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from forgecruise.config import HostAuthConfig, detect_git_origin_url
+from forgecruise.config import ApprovalPolicyConfig, HostAuthConfig, detect_git_origin_url
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_HTTP_RETRY_ATTEMPTS,
@@ -24,11 +24,13 @@ from forgecruise.hosts._common import (
     GitHostError,
     HttpRequestFn,
     HttpResponse,
+    NormalizedReviewerVerdict,
     SubprocessFn,
     bound_ci_log,
     check_refresh_target,
     default_http_request,
     ensure_remote_branch,
+    evaluate_pr_approval,
     execute_http_with_retry,
     is_non_http_remote,
     push_remote_branch,
@@ -214,21 +216,130 @@ def _normalize_server_base(raw_base: str) -> str:
     return stripped
 
 
-def _is_server_pr_approved(pr_data: Mapping[str, Any]) -> bool:
+def _normalize_desired_reviewers(reviewers: Iterable[str] | None) -> list[str]:
+    if not reviewers:
+        return []
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in reviewers:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(cleaned)
+    return normalized
+
+
+def _reconcile_server_reviewers(
+    existing_raw: Mapping[str, Any],
+    desired_reviewers: Iterable[str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Union latest server reviewers with desired handles without copying verdict fields."""
+    raw_existing = existing_raw.get("reviewers")
+    has_existing_list = isinstance(raw_existing, list)
+    reconciled: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    if isinstance(raw_existing, list):
+        for entry in raw_existing:
+            if not isinstance(entry, Mapping):
+                continue
+            user = entry.get("user")
+            if not isinstance(user, Mapping):
+                continue
+            raw_name = user.get("name")
+            raw_slug = user.get("slug")
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            slug = raw_slug.strip() if isinstance(raw_slug, str) else ""
+            keys = {k.lower() for k in (name, slug) if k}
+            if not keys:
+                continue
+            if keys & seen_keys:
+                seen_keys |= keys
+                continue
+            seen_keys |= keys
+            # Strip `approved`/`status` fields so PUT never manufactures or restores verdicts
+            reconciled.append({"user": {"name": name or slug}})
+
+    for handle in _normalize_desired_reviewers(desired_reviewers):
+        key = handle.lower()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        reconciled.append({"user": {"name": handle}})
+
+    if reconciled or has_existing_list:
+        return reconciled
+    return None
+
+
+def _is_server_pr_approved(
+    pr_data: Mapping[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> bool:
     entries: list[Mapping[str, Any]] = []
     for list_key in ("reviewers", "participants"):
         raw = pr_data.get(list_key)
-        if isinstance(raw, list):
-            entries.extend(item for item in raw if isinstance(item, Mapping))
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            return False
+        for item in raw:
+            if not isinstance(item, Mapping):
+                return False
+            entries.append(item)
 
-    has_approval = False
+    verdicts: list[NormalizedReviewerVerdict] = []
     for entry in entries:
         status = str(entry.get("status") or "").strip().upper()
-        if status == "NEEDS_WORK":
-            return False
-        if entry.get("approved") is True or status == "APPROVED":
-            has_approval = True
-    return has_approval
+        blocking_veto = status == "NEEDS_WORK"
+        is_approved = (entry.get("approved") is True or status == "APPROVED") and not blocking_veto
+
+        user = entry.get("user")
+        actors_list: list[str] = []
+        is_bot = False
+        ambiguous = False
+        if user is not None:
+            if not isinstance(user, Mapping):
+                ambiguous = True
+            else:
+                for key in ("name", "slug"):
+                    raw_val = user.get(key)
+                    if raw_val is None:
+                        continue
+                    if not isinstance(raw_val, str):
+                        ambiguous = True
+                        continue
+                    cleaned = raw_val.strip()
+                    if cleaned:
+                        actors_list.append(cleaned)
+                user_type = str(user.get("type") or "").strip().upper()
+                if user_type == "SERVICE":
+                    is_bot = True
+                if any(a.lower().endswith("[bot]") for a in actors_list):
+                    is_bot = True
+
+        verdicts.append(
+            NormalizedReviewerVerdict(
+                actors=tuple(actors_list),
+                approved=is_approved,
+                blocking_veto=blocking_veto,
+                is_bot=is_bot,
+                ambiguous_actor=ambiguous,
+            )
+        )
+
+    return evaluate_pr_approval(
+        verdicts,
+        policy=approval_policy,
+        bot_identities=bot_identities,
+    )
 
 
 class BitbucketBaseAdapter:
@@ -251,6 +362,8 @@ class BitbucketBaseAdapter:
         http_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
         http_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
         sleep_fn: Callable[[float], None] | None = None,
+        approval_policy: ApprovalPolicyConfig | None = None,
+        bot_identities: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -266,6 +379,19 @@ class BitbucketBaseAdapter:
         self.http_retry_attempts = max(1, int(http_retry_attempts))
         self.http_retry_base_delay_sec = max(0.0, float(http_retry_base_delay_sec))
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self.approval_policy = (
+            approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+        )
+        self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+
+    def _effective_bot_identities(self) -> tuple[str, ...]:
+        names: list[str] = list(self._extra_bot_identities)
+        if self.host_auth and self.host_auth.bot_name:
+            names.append(self.host_auth.bot_name)
+        return tuple(names)
+
+    def _format_http_error(self, message: str) -> str:
+        return self._scrub(message)
 
     def _env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
@@ -369,9 +495,11 @@ class BitbucketBaseAdapter:
                 max_bytes=max_bytes,
             )
         except GitHostError as exc:
-            raise GitHostError(self._scrub(str(exc))) from exc
+            raise GitHostError(self._format_http_error(str(exc))) from exc
         except Exception as exc:
-            raise GitHostError(self._scrub(f"Bitbucket API {method} failed: {exc}")) from exc
+            raise GitHostError(
+                self._format_http_error(f"Bitbucket API {method} failed: {exc}")
+            ) from exc
 
     def _api_json(
         self,
@@ -387,7 +515,11 @@ class BitbucketBaseAdapter:
             return None
         if not (200 <= resp.status < 300):
             detail = self._scrub(resp.text.strip() or f"HTTP {resp.status}")
-            raise GitHostError(f"Bitbucket API {method} failed (HTTP {resp.status}): {detail}")
+            raise GitHostError(
+                self._format_http_error(
+                    f"Bitbucket API {method} failed (HTTP {resp.status}): {detail}"
+                )
+            )
         if not resp.body:
             return {}
         try:
@@ -445,6 +577,23 @@ class BitbucketBaseAdapter:
 
 class BitbucketServerAdapter(BitbucketBaseAdapter):
     """`GitHostAdapter` for Bitbucket Server / Data Center (REST API 1.0)."""
+
+    def _needs_ssh_api_base_url_hint(self) -> bool:
+        if self.host_auth and self.host_auth.api_base_url:
+            return False
+        remote = (self._effective_remote_url() or "").strip().lower()
+        return remote.startswith("ssh://")
+
+    def _format_http_error(self, message: str) -> str:
+        scrubbed = self._scrub(message)
+        if self._needs_ssh_api_base_url_hint() and "host_auth.api_base_url" not in scrubbed:
+            return (
+                f"{scrubbed}. Hint: remote uses ssh:// without explicit "
+                "`host_auth.api_base_url`; configure `host_auth.api_base_url` "
+                "(e.g. https://<host> or http://<host>:<port>/<context>) for "
+                "Bitbucket Server REST API requests."
+            )
+        return scrubbed
 
     def _resolve_target(self) -> tuple[str, str, str]:
         remote = self._effective_remote_url()
@@ -597,7 +746,11 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             )
 
         state = map_bitbucket_pr_state(pr_data.get("state"))
-        approved = _is_server_pr_approved(pr_data)
+        approved = _is_server_pr_approved(
+            pr_data,
+            approval_policy=self.approval_policy,
+            bot_identities=self._effective_bot_identities(),
+        )
         statuses, status_error = self._fetch_build_statuses(base_url, head_sha)
         checks_status, checks_summary = rollup_bitbucket_build_statuses(
             statuses, status_error=status_error
@@ -737,6 +890,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         target_branch: str,
         title: str,
         body: str,
+        reviewers: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "id": pr_id,
@@ -752,9 +906,9 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                 "repository": {"slug": repo_slug, "project": {"key": project_key}},
             },
         }
-        reviewers = existing_raw.get("reviewers")
-        if isinstance(reviewers, list):
-            payload["reviewers"] = reviewers
+        reconciled_reviewers = _reconcile_server_reviewers(existing_raw, reviewers)
+        if reconciled_reviewers is not None:
+            payload["reviewers"] = reconciled_reviewers
         return payload
 
     def _update_existing_pr(
@@ -768,6 +922,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         target_branch: str,
         title: str,
         body: str,
+        reviewers: Iterable[str] | None = None,
     ) -> PullRequestInfo:
         pr_id = int(existing["id"])
         update_payload = self._build_update_payload(
@@ -779,6 +934,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             target_branch=target_branch,
             title=title,
             body=body,
+            reviewers=reviewers,
         )
         resp = self._api_request("PUT", f"{repo_api}/pull-requests/{pr_id}", payload=update_payload)
         if resp.status == 409:
@@ -793,6 +949,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     target_branch=target_branch,
                     title=title,
                     body=body,
+                    reviewers=reviewers,
                 )
                 resp = self._api_request(
                     "PUT", f"{repo_api}/pull-requests/{pr_id}", payload=retry_payload
@@ -800,7 +957,9 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         if not (200 <= resp.status < 300):
             detail = self._scrub(resp.text.strip() or f"HTTP {resp.status}")
             raise GitHostError(
-                f"Bitbucket Server PR #{pr_id} update failed (HTTP {resp.status}): {detail}"
+                self._format_http_error(
+                    f"Bitbucket Server PR #{pr_id} update failed (HTTP {resp.status}): {detail}"
+                )
             )
         try:
             updated_raw = resp.json() if resp.body else {}
@@ -837,6 +996,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         )
 
         title = f"{spec.id}: {spec.title}"
+        desired_reviewers = _normalize_desired_reviewers(spec.reviewers)
         _base, project_key, repo_slug, repo_api = self._repo_prefix()
         existing = self._find_raw_pr(branch_name=branch_name)
         if refresh_number is not None:
@@ -859,6 +1019,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                 target_branch=target_branch,
                 title=title,
                 body=body,
+                reviewers=desired_reviewers,
             )
 
         create_payload: dict[str, Any] = {
@@ -873,6 +1034,8 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                 "repository": {"slug": repo_slug, "project": {"key": project_key}},
             },
         }
+        if desired_reviewers:
+            create_payload["reviewers"] = [{"user": {"name": h}} for h in desired_reviewers]
         create_resp = self._api_request("POST", f"{repo_api}/pull-requests", payload=create_payload)
         if create_resp.status == 409:
             race_existing = self._find_raw_pr(branch_name=branch_name)
@@ -888,12 +1051,15 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     target_branch=target_branch,
                     title=title,
                     body=body,
+                    reviewers=desired_reviewers,
                 )
 
         if not (200 <= create_resp.status < 300):
             detail = self._scrub(create_resp.text.strip() or f"HTTP {create_resp.status}")
             raise GitHostError(
-                f"Bitbucket Server PR creation failed (HTTP {create_resp.status}): {detail}"
+                self._format_http_error(
+                    f"Bitbucket Server PR creation failed (HTTP {create_resp.status}): {detail}"
+                )
             )
         try:
             created = create_resp.json() if create_resp.body else {}
@@ -1026,6 +1192,18 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge Bitbucket Server PR `#pr_number`, optionally delete source branch, and refresh."""
+        strategy_map = {
+            MergeStrategy.SQUASH: "squash",
+            MergeStrategy.SQUASH_FF_ONLY: "squash-ff-only",
+            MergeStrategy.MERGE: "merge-commit",
+            MergeStrategy.REBASE: "rebase-ff-only",
+        }
+        strategy_id = strategy_map.get(merge_strategy)
+        if strategy_id is None:
+            raise GitHostError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by Bitbucket Server."
+            )
         with self.repo_locks.merge_branch(target_branch):
             base_url, project_key, repo_slug, repo_api = self._repo_prefix()
             raw_pr = self._find_raw_pr(branch_name="", pr_number=pr_number)
@@ -1056,13 +1234,6 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     or str(from_ref.get("id") or "").removeprefix("refs/heads/")
                 ).strip()
 
-            strategy_map = {
-                MergeStrategy.SQUASH: "squash",
-                MergeStrategy.MERGE: "merge-commit",
-                MergeStrategy.REBASE: "rebase-ff-only",
-            }
-            strategy_id = strategy_map[merge_strategy]
-
             version = int(raw_pr.get("version", 0))
             resp = self._api_request(
                 "POST",
@@ -1091,7 +1262,10 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             if not (200 <= resp.status < 300):
                 detail = self._scrub(resp.text.strip() or f"HTTP {resp.status}")
                 raise GitHostError(
-                    f"Bitbucket Server PR #{pr_number} merge failed (HTTP {resp.status}): {detail}"
+                    self._format_http_error(
+                        f"Bitbucket Server PR #{pr_number} merge failed "
+                        f"(HTTP {resp.status}): {detail}"
+                    )
                 )
             try:
                 merged = resp.json() if resp.body else {}

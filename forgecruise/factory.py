@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import os
 import threading
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
-from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeObserver, OrcaWorktreeSandbox
+from pydantic import ValidationError
+
+from forgecruise.ade.orca import (
+    OrcaAgentRunner,
+    OrcaCLIClient,
+    OrcaWorktreeObserver,
+    OrcaWorktreeSandbox,
+)
 from forgecruise.config import (
+    NOTIFICATION_EVENT_TYPES,
+    CommandSinkConfig,
     ConfigError,
     HandoffMode,
     HostKind,
+    NotificationConfig,
+    OrcaBotSinkConfig,
     OrcaConfig,
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    WebhookSinkConfig,
+    WebhookTriggerConfig,
     WorkspaceContext,
     WorkspaceMode,
     validate_orca_surface_compatibility,
@@ -30,6 +46,14 @@ from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHu
 from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import ReasoningEffort
+from forgecruise.notifications import (
+    CommandSink,
+    CompositeEventNotifier,
+    NotificationSink,
+    OrcaBotSink,
+    SinkRegistration,
+    WebhookSink,
+)
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
@@ -37,6 +61,7 @@ from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
 
@@ -57,6 +82,9 @@ def build_sandbox(
 ) -> WorkspaceSandbox:
     """Construct configured `WorkspaceSandbox` (`git` or `orca`) with locks & semaphores."""
     cfg = ctx.config
+    verify_forbidden_keys = tuple(
+        dict.fromkeys((*cfg.configured_credential_env_keys(), *ctx.workspace_secret_env_keys))
+    )
     resolved_author_name = (
         author_name
         or (cfg.github_app.bot_name if cfg.github_app else None)
@@ -82,6 +110,8 @@ def build_sandbox(
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
             verify_timeout_sec=cfg.verify_timeout_sec,
             verify_env_allowlist=cfg.verify_env_allowlist,
+            verify_env_passthrough=cfg.verify_env_passthrough,
+            verify_env_forbidden_keys=verify_forbidden_keys,
             verify_proxy_url=cfg.verify_proxy_url,
             verify_cache_dir=cfg.verify_cache_dir,
             verify_transient_retries=cfg.verify_transient_retries,
@@ -106,6 +136,8 @@ def build_sandbox(
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
         verify_timeout_sec=cfg.verify_timeout_sec,
         verify_env_allowlist=cfg.verify_env_allowlist,
+        verify_env_passthrough=cfg.verify_env_passthrough,
+        verify_env_forbidden_keys=verify_forbidden_keys,
         verify_proxy_url=cfg.verify_proxy_url,
         verify_cache_dir=cfg.verify_cache_dir,
         verify_transient_retries=cfg.verify_transient_retries,
@@ -214,6 +246,16 @@ def build_runner(
     )
 
 
+def _configured_bot_identities(cfg: ProjectConfig) -> tuple[str, ...]:
+    """Collect configured bot names from `host_auth` and `github_app`."""
+    names: list[str] = []
+    if cfg.host_auth and cfg.host_auth.bot_name:
+        names.append(cfg.host_auth.bot_name)
+    if cfg.github_app and cfg.github_app.bot_name:
+        names.append(cfg.github_app.bot_name)
+    return tuple(names)
+
+
 def build_host(
     ctx: WorkspaceContext,
     store: RuntimeStore,
@@ -223,6 +265,7 @@ def build_host(
 ) -> GitHostAdapter:
     """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
     cfg = ctx.config
+    bot_identities = _configured_bot_identities(cfg)
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else build_github_token_provider(cfg)
@@ -231,6 +274,8 @@ def build_host(
             ctx.target_repo,
             token_provider=resolved_provider,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
@@ -238,6 +283,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
@@ -245,6 +292,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.LOCAL:
         return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
@@ -483,6 +532,115 @@ def build_engine(
     )
 
 
+def build_event_notifier(
+    config: NotificationConfig | None,
+    *,
+    cwd: Path,
+    orca_config: OrcaConfig | None = None,
+    extra_forbidden_env_keys: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> CompositeEventNotifier | None:
+    """Construct a daemon-owned `CompositeEventNotifier` from machine-local `NotificationConfig`."""
+    if config is None or not config.enabled or not config.sinks:
+        return None
+
+    source_env = os.environ if env is None else env
+    forbidden_keys: list[str] = [
+        k.strip() for k in extra_forbidden_env_keys if isinstance(k, str) and k.strip()
+    ]
+    for sink_cfg in config.sinks:
+        if (
+            isinstance(sink_cfg, WebhookSinkConfig)
+            and sink_cfg.secret_env
+            and sink_cfg.secret_env not in forbidden_keys
+        ):
+            forbidden_keys.append(sink_cfg.secret_env)
+
+    secret_values: list[str] = []
+    for key in forbidden_keys:
+        raw_val = source_env.get(key, "").strip()
+        if raw_val and raw_val not in secret_values:
+            secret_values.append(raw_val)
+
+    default_events = (
+        frozenset(config.events) if config.events is not None else NOTIFICATION_EVENT_TYPES
+    )
+    registrations: list[SinkRegistration] = []
+    for sink_cfg in config.sinks:
+        allowed = frozenset(sink_cfg.events) if sink_cfg.events is not None else default_events
+        dedupe_window = (
+            int(sink_cfg.dedupe_window_sec)
+            if sink_cfg.dedupe_window_sec is not None
+            else int(config.dedupe_window_sec)
+        )
+        sink: NotificationSink
+        if isinstance(sink_cfg, WebhookSinkConfig):
+            sink = WebhookSink(sink_cfg, env=env)
+        elif isinstance(sink_cfg, CommandSinkConfig):
+            sink = CommandSink(
+                sink_cfg,
+                cwd=cwd,
+                extra_forbidden_env_keys=forbidden_keys,
+                base_env=env,
+            )
+        elif isinstance(sink_cfg, OrcaBotSinkConfig):
+            resolved_cli_bin = sink_cfg.cli_bin or (orca_config.cli_bin if orca_config else None)
+            resolved_env = sink_cfg.environment or (
+                orca_config.environment if orca_config else None
+            )
+            client = OrcaCLIClient(
+                cli_bin=resolved_cli_bin,
+                environment=resolved_env,
+                base_env=env,
+                command_timeout_sec=max(5, int(sink_cfg.timeout_sec)),
+            )
+            sink = OrcaBotSink(sink_cfg, client=client)
+        else:  # pragma: no cover - exhaustive discriminated union
+            raise ConfigError(f"Unsupported notification sink config: {type(sink_cfg).__name__}")
+        registrations.append(
+            SinkRegistration(
+                sink=sink,
+                allowed_events=allowed,
+                dedupe_window_sec=dedupe_window,
+            )
+        )
+
+    return CompositeEventNotifier(registrations, secret_values=secret_values)
+
+
+def build_webhook_wakeup_server(
+    config: WebhookTriggerConfig | None,
+    *,
+    on_wakeup: Callable[[], None] | None = None,
+    listen_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> WebhookWakeupServer | None:
+    """Validate runtime secret fail-closed and construct an unstarted `WebhookWakeupServer`."""
+    effective: WebhookTriggerConfig | None = config
+    if listen_override is not None:
+        host, port = parse_webhook_listen(listen_override)
+        if config is None:
+            raise ConfigError(
+                "`--webhook-listen` requires `webhook_trigger` (`provider` and `secret_env`) "
+                "configured in `.forgecruise/local.yaml`."
+            )
+        merged = {
+            **config.model_dump(mode="python"),
+            "enabled": True,
+            "bind_host": host,
+            "bind_port": port,
+        }
+        try:
+            effective = WebhookTriggerConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid `webhook_trigger` configuration: {exc}") from exc
+
+    if effective is None or not effective.enabled:
+        return None
+    secret = effective.resolve_secret(env=env)
+    return WebhookWakeupServer(effective, secret=secret, on_wakeup=on_wakeup)
+
+
 class EngineFactory:
     """Namespace facade exposing ForgeCruise DI builder functions."""
 
@@ -493,3 +651,5 @@ class EngineFactory:
     build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)
+    build_event_notifier = staticmethod(build_event_notifier)
+    build_webhook_wakeup_server = staticmethod(build_webhook_wakeup_server)

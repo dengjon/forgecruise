@@ -1065,7 +1065,13 @@ class TestSpecCheckDriftCli:
         res_plain = cli.invoke(app, ["spec", "check", "FEAT-001", "--path", str(repo), "--json"])
         assert res_plain.exit_code == 0, res_plain.output
         plain_data = json.loads(res_plain.output)
-        assert plain_data == {"ok": True, "spec_id": "FEAT-001", "issues": []}
+        assert plain_data == {
+            "ok": True,
+            "spec_id": "FEAT-001",
+            "issues": [],
+            "pending_merge_after": [],
+        }
+        assert "drift" not in plain_data
         assert not db_path.exists()
 
         # 2. With --drift --json: valid contract + drift still exits 0 and never creates runtime.db

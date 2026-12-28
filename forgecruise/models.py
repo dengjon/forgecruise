@@ -79,6 +79,7 @@ class SpecKind(StrEnum):
     FIX = "fix"
     REFACTOR = "refactor"
     PERF = "perf"
+    SPIKE = "spike"
 
 
 class DispatchMode(StrEnum):
@@ -93,6 +94,7 @@ class MergeStrategy(StrEnum):
     """Git merge strategy used when landing a Pull Request into its target branch."""
 
     SQUASH = "squash"
+    SQUASH_FF_ONLY = "squash_ff_only"
     MERGE = "merge"
     REBASE = "rebase"
 
@@ -459,6 +461,9 @@ class SpecFrontmatter(BaseModel):
     integration_review: bool = Field(default=True)
     base_sync_strategy: BaseSyncStrategy = Field(default=BaseSyncStrategy.TRIAL_MERGE)
     depends_on: list[str] = Field(default_factory=list)
+    merge_after: list[str] = Field(default_factory=list)
+    backport_targets: list[str] = Field(default_factory=list)
+    backport_of: str | None = Field(default=None)
     spec_review: bool = Field(default=True)
     spec_approved: bool = Field(default=False)
     allowed_paths: list[str] = Field(default_factory=list)
@@ -496,6 +501,8 @@ class SpecFrontmatter(BaseModel):
                     copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
             for list_field in (
                 "depends_on",
+                "merge_after",
+                "backport_targets",
                 "allowed_paths",
                 "authorized_protected_paths",
                 "reviewers",
@@ -566,6 +573,44 @@ class SpecFrontmatter(BaseModel):
                 normalized.append(cleaned)
         return normalized
 
+    @field_validator("merge_after")
+    @classmethod
+    def _validate_merge_after(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().upper()
+            if not SPEC_ID_PATTERN.match(cleaned):
+                raise ValueError(f"Invalid merge_after Spec ID: {item!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("backport_targets")
+    @classmethod
+    def _validate_backport_targets(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = validate_git_branch_name(item, field_name="backport_targets")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("backport_of")
+    @classmethod
+    def _validate_backport_of(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if not SPEC_ID_PATTERN.match(cleaned):
+            raise ValueError(f"Invalid backport_of Spec ID: {value!r}")
+        return cleaned
+
     @field_validator("allowed_paths", "authorized_protected_paths")
     @classmethod
     def _validate_paths(cls, values: list[str]) -> list[str]:
@@ -598,7 +643,16 @@ class SpecFrontmatter(BaseModel):
     def _check_no_self_dependency(self) -> SpecFrontmatter:
         if self.id in self.depends_on:
             raise ValueError(f"Spec {self.id} cannot depend on itself")
+        if self.id in self.merge_after:
+            raise ValueError(f"Spec {self.id} cannot include itself in merge_after")
+        if self.backport_of is not None and self.backport_of == self.id:
+            raise ValueError(f"Spec {self.id} cannot set backport_of to itself")
         if self.promote_from is not None:
+            if self.kind == SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: kind 'spike' cannot be combined with "
+                    f"promote_from ({self.promote_from!r})"
+                )
             if self.promote_from == self.target_branch:
                 raise ValueError(
                     f"Spec {self.id}: promote_from ({self.promote_from!r}) "
@@ -614,6 +668,18 @@ class SpecFrontmatter(BaseModel):
                 f"cannot equal target_branch ({self.target_branch!r})"
             )
         return self
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Omit unset optional ordering/backport keys on pure `SpecFrontmatter` dumps."""
+        dumped: dict[str, Any] = super().model_dump(*args, **kwargs)
+        if type(self) is SpecFrontmatter:
+            if not self.merge_after:
+                dumped.pop("merge_after", None)
+            if not self.backport_targets:
+                dumped.pop("backport_targets", None)
+            if self.backport_of is None:
+                dumped.pop("backport_of", None)
+        return dumped
 
 
 class SpecContract(SpecFrontmatter):
@@ -639,6 +705,9 @@ class SpecContract(SpecFrontmatter):
             integration_review=self.integration_review,
             base_sync_strategy=self.base_sync_strategy,
             depends_on=list(self.depends_on),
+            merge_after=list(self.merge_after),
+            backport_targets=list(self.backport_targets),
+            backport_of=self.backport_of,
             spec_review=self.spec_review,
             spec_approved=self.spec_approved,
             allowed_paths=list(self.allowed_paths),
@@ -660,20 +729,25 @@ class SpecContract(SpecFrontmatter):
 
 def compute_spec_sha(spec: SpecContract) -> str:
     """Return a deterministic SHA-256 hex digest over normalized contract frontmatter + body."""
+    exclude_keys = {
+        key
+        for key in (
+            "fast_verify_cmd",
+            "coding_model",
+            "coding_effort",
+            "review_model",
+            "review_effort",
+            "backport_of",
+        )
+        if getattr(spec, key) is None
+    }
+    for list_key in ("merge_after", "backport_targets"):
+        if not getattr(spec, list_key):
+            exclude_keys.add(list_key)
     payload = {
         "frontmatter": spec.to_frontmatter().model_dump(
             mode="json",
-            exclude={
-                key
-                for key in (
-                    "fast_verify_cmd",
-                    "coding_model",
-                    "coding_effort",
-                    "review_model",
-                    "review_effort",
-                )
-                if getattr(spec, key) is None
-            },
+            exclude=exclude_keys,
         ),
         "body": spec.body_markdown.replace("\r\n", "\n").strip(),
     }
@@ -826,6 +900,7 @@ class SpecView(SpecContract):
     project_id: str | None = None
     dependents: list[str] = Field(default_factory=list)
     unmet_dependencies: list[str] = Field(default_factory=list)
+    pending_merge_after: list[str] = Field(default_factory=list)
     active_gate: NeedsHumanGate | None = None
     gate_reason: str = ""
     suggested_cli: str | None = None
@@ -852,6 +927,19 @@ class SpecView(SpecContract):
     needs_you: bool = Field(default_factory=lambda: False)
     project_default_branch: str | None = None
     boundary_pause: BoundaryPauseSummary | None = None
+
+
+class PendingBackport(BaseModel):
+    """Read-only pending backport record computed from merged Git Spec contracts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_spec_id: str
+    source_title: str
+    source_kind: SpecKind
+    source_branch: str
+    target_branch: str
+    in_progress_spec_ids: list[str] = Field(default_factory=list)
 
 
 class PathBoundaryCheck(BaseModel):

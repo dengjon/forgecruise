@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import threading
-import time
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
@@ -13,8 +12,8 @@ from forgecruise.engine._promotion_ops import (
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
-    record_promotion_conflict_step,
     resume_promotion_after_boundary_approval,
+    validate_promotion_preconditions,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
@@ -125,6 +124,7 @@ class PromotionEnvelope:
         source_branch = spec.promote_from
         if (
             not source_branch
+            or self.runtime.branch_policy_error(spec) is not None
             or not promotion_members_ready(spec, all_specs)
             or not self.runtime.sandbox.branch_exists(source_branch)
             or not self.runtime.sandbox.branch_exists(spec.target_branch)
@@ -253,6 +253,10 @@ class PromotionCoordinator(PromotionEnvelope):
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
 
         rt = self.runtime
+        if error := rt.merge_strategy_error(rt.resolve_merge_strategy(spec)):
+            if claimed_run is None:
+                raise ValueError(error)
+            return rt.pause_cb(spec, claimed_run, error, handoff_stage=HandoffStage.CONVERGE)
         source_branch, target_branch = spec.promote_from, spec.target_branch
         guard = SpecImmutabilityGuard(rt.spec_store, spec)
         max_rounds = rt.config.max_autofix_rounds if rt.config.promotion_autofix else 0
@@ -314,28 +318,15 @@ class PromotionCoordinator(PromotionEnvelope):
                 "run.started", msg, spec_id=spec.id, run_id=run.id, payload=payload
             )
 
-        merge_check_t0 = time.monotonic()
-        try:
-            mergeable, conflicts, ahead = rt.sandbox.check_branch_mergeability(
-                source_branch, target_branch
-            )
-        except WorkspaceError as exc:
-            return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
-
-        if ahead == 0:
-            zero_msg = (
-                f"Promotion branch {source_branch!r} has 0 commits ahead of "
-                f"{target_branch!r}; nothing to promote."
-            )
-            return rt.pause_cb(spec, run, zero_msg, handoff_stage=h_stage)
-        if not mergeable:
-            files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
-            msg = (
-                f"Promotion branch {source_branch!r} has merge conflicts with "
-                f"{target_branch!r} in: {files}"
-            )
-            record_promotion_conflict_step(rt, run.id, msg, merge_check_t0)
-            return rt.pause_cb(spec, run, msg, handoff_stage=h_stage)
+        if paused := validate_promotion_preconditions(
+            rt,
+            spec,
+            run,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            handoff_stage=h_stage,
+        ):
+            return paused
 
         try:
             wt_path, merge_base_sha, head_sha = rt.sandbox.prepare_promotion_worktree(

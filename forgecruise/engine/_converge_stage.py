@@ -85,6 +85,8 @@ def run_converge_stage(
 
     if pr is not None and (error := validate_pr_branch_identity(spec, run.branch_name, pr)):
         return runtime.pause_cb(spec, run, error, handoff_stage=HandoffStage.CONVERGE)
+    if policy_err := runtime.branch_policy_error(spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=HandoffStage.CONVERGE)
     if resolved_handoff and resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha:
         reason = (
             f"Spec contract drift detected before converge for {spec.id}: "
@@ -214,6 +216,29 @@ def run_converge_stage(
         stage="converge",
         council_plan=council_plan,
     )
+    if verified and resolved_handoff is not None:
+        expected_verify_profile = runtime.resolve_verify_profile(spec, stage="converge")
+        expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
+        if (
+            (resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha)
+            or resolved_handoff.verify_profile != expected_verify_profile
+            or (
+                resolved_handoff.review_profile is not None
+                and resolved_handoff.review_profile != expected_review_profile
+            )
+        ):
+            verified = False
+    if verified:
+        conv_events = [
+            ev
+            for ev in runtime.store.list_events_by_types(["spec.converted"])
+            if ev.spec_id == spec.id
+        ]
+        if any(
+            isinstance(ev.payload, dict) and ev.payload.get("invalidated_head_sha") == head_sha
+            for ev in conv_events
+        ):
+            verified = False
     if verified:
         prior_runs = [
             candidate
@@ -288,6 +313,21 @@ def run_converge_stage(
                 council_plan=council_plan,
             )
             if not (source_ok and run_ok):
+                verified = False
+            elif source_run is not None or claimed_run is not None:
+                run_self_verified = claimed_run is not None and runtime.store.verification_matches(
+                    run.id, expected_fp
+                )
+                source_verified = (
+                    source_run is not None
+                    and source_run.head_sha == head_sha
+                    and runtime.store.verification_matches(source_run.id, expected_fp)
+                )
+                if not (run_self_verified or source_verified):
+                    verified = False
+            elif runtime.resolve_verify_profile(
+                spec, stage="dispatch"
+            ) != runtime.resolve_verify_profile(spec, stage="converge"):
                 verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")

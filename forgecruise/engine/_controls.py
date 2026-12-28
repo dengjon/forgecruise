@@ -12,7 +12,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from forgecruise.config import HandoffMode, WorkerRole
+from forgecruise.config import (
+    HandoffMode,
+    ProjectConfig,
+    WorkerRole,
+)
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._git_ops import PromotionRefMissing
 from forgecruise.engine._helpers import (
@@ -20,10 +24,12 @@ from forgecruise.engine._helpers import (
     _matches_owner,
     _normalize_worker_role,
     build_handoff_envelope,
+    check_merge_after_prerequisites,
+    format_merge_after_hold_reason,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
-from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._pr_guard import record_external_merge, validate_pr_branch_identity
 from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
     lookup_paused_promote_from_remote_sha,
@@ -36,7 +42,8 @@ from forgecruise.engine.planner import (
     WorkPlan,
     WorkPlanner,
 )
-from forgecruise.handoff import HandoffError
+from forgecruise.engine.reconciler import RunReconciler
+from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryApprovalGrant,
@@ -50,6 +57,7 @@ from forgecruise.models import (
     Lesson,
     NeedsHumanGate,
     PathBoundaryCheck,
+    PullRequestInfo,
     PullRequestState,
     ReviewFinding,
     ReviewMode,
@@ -59,16 +67,20 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecKind,
     SpecStatus,
+    StepOutcomeCode,
     compute_spec_sha,
     utc_now_iso,
 )
-from forgecruise.ports import AgentRunner
+from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.projections import (
     LEGACY_RETRY_SUPERSEDED_REASON,
     RETRY_SUPERSEDED_SUFFIX,
     redact_text,
 )
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
 if TYPE_CHECKING:
@@ -76,6 +88,17 @@ if TYPE_CHECKING:
 
 _TERMINAL_OR_DRAFT = frozenset({SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT})
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+class SpikeAwareRunReconciler(RunReconciler):
+    """Route externally merged SPIKEs through the same incident audit as live polling."""
+
+    def _recover_external_merge(
+        self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
+    ) -> RunRecord:
+        if existing_spec is not None and existing_spec.kind == SpecKind.SPIKE:
+            return record_external_merge(self.runtime, existing_spec, run, pr)
+        return super()._recover_external_merge(run, existing_spec, pr)
 
 
 def run_review_worktree(
@@ -144,6 +167,8 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
+    if policy_err := runtime.branch_policy_error(spec):
+        raise ValueError(policy_err)
     if base_sha:
         resolve_oid = getattr(runtime.sandbox, "resolve_commit_oid", None)
         base = resolve_oid(worktree_path, base_sha) if callable(resolve_oid) else base_sha
@@ -342,6 +367,7 @@ def run_poll_approved_prs(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is None:
             continue
@@ -351,18 +377,51 @@ def run_poll_approved_prs(
                 processed.append(runtime.pause_cb(spec, latest, reason))
         elif pr.state == PullRequestState.MERGED:
             processed.append(merge_queue.record_external_merge(spec, latest, pr))
-        elif (
-            awaiting
-            and runtime.are_dependencies_merged(spec, by_id)
-            and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
-        ):
-            out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)
+        elif awaiting:
+            if spec.kind == SpecKind.SPIKE:
+                continue
+            if runtime.branch_policy_error(spec) is not None:
+                continue
+            if not runtime.are_dependencies_merged(spec, by_id):
+                continue
+            closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
+            if closed_ma or pending_ma:
+                ma_reason, _ma_payload = format_merge_after_hold_reason(
+                    spec.id, closed_ma, pending_ma
+                )
+                if (closed_ma and latest.status_reason != ma_reason) or (
+                    pending_ma
+                    and latest.status_reason.startswith("merge_after_waiting:")
+                    and latest.status_reason != ma_reason
+                ):
+                    runtime.store.update_run(latest.model_copy(update={"status_reason": ma_reason}))
+                continue
+            if runtime.has_stale_spike_approval(spec, latest, pr):
+                continue
+            # Once required CI clears, replace the polling hint with the outstanding
+            # approval action without re-pausing the run or changing its evidence.
             if (
-                out.merged
-                or out.run.phase != latest.phase
-                or out.run.needs_human_gate != latest.needs_human_gate
+                latest.status_reason.startswith("Waiting for CI checks to pass on ")
+                and pr.state == PullRequestState.OPEN
+                and pr.head_sha
+                and pr.head_sha == latest.head_sha
+                and pr.checks_status == CheckStatus.PASSED
+                and not pr.approved
+                and runtime.requires_human_approval(spec.target_branch)
             ):
-                processed.append(out.run)
+                prompt, cli = runtime.branch_approval_prompt(spec, pr.number, checks_passed=True)
+                runtime.store.update_run(
+                    latest.model_copy(update={"status_reason": prompt, "suggested_cli": cli})
+                )
+                continue
+            if runtime.is_pr_ready_to_merge(spec.target_branch, pr):
+                out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)
+                if (
+                    out.merged
+                    or out.run.phase != latest.phase
+                    or out.run.needs_human_gate != latest.needs_human_gate
+                ):
+                    processed.append(out.run)
     return processed
 
 
@@ -391,6 +450,7 @@ def _allow_resumable_needs_human(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is not None and validate_pr_branch_identity(spec, latest.branch_name, pr):
             return False
@@ -423,6 +483,8 @@ def _validate_boundary_resume_context(
         )
 
     spec = runtime.spec_store.get_spec(spec_id)
+    if policy_err := runtime.branch_policy_error(spec):
+        raise ValueError(policy_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(
             f"Cannot approve boundary for Spec {spec.id} in terminal/draft state "
@@ -1140,6 +1202,8 @@ def run_approve_pr(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
+    if policy_err := runtime.pr_approval_policy_error(spec):
+        raise ValueError(policy_err)
     run = runtime.store.get_latest_run_for_spec(spec.id)
     if run is None or run.pr_number is None:
         raise ValueError(f"Spec {spec.id} does not have an open Pull Request to approve")
@@ -1226,13 +1290,13 @@ def run_approve_pr(
         f"PR #{pr.number} for {spec.id} approved by {approver}.",
         spec_id=spec.id,
         run_id=run.id,
+        payload={"pr_number": pr.number, "head_sha": run.head_sha, "approver": approver},
     )
     if (
         run.phase == RunPhase.NEEDS_HUMAN
         and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         and pr.approved
-        and pr.checks_status == CheckStatus.PASSED
-        and pr.mergeable
+        and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
     ):
         return merge_queue.land(
             spec,
@@ -1243,6 +1307,111 @@ def run_approve_pr(
             stop_event=stop_event,
         ).run
     return run
+
+
+def run_convert_spec(
+    *,
+    spec_store: FilesystemSpecStore,
+    store: RuntimeStore,
+    config: ProjectConfig,
+    spec_id: str,
+    to_kind: SpecKind,
+    handoff_channel: GitStateChannel | None = None,
+    channel_project_id: str | None = None,
+    sandbox: WorkspaceSandbox | None = None,
+) -> tuple[SpecContract, dict[str, object]]:
+    """Safely convert a `SPIKE` Spec under lock, invalidating prior evidence & `fc/state`."""
+    with spec_store.locked():
+        candidate, old_spec_sha = spec_store.prepare_conversion(
+            spec_id, to_kind=to_kind, config=config
+        )
+        runs = store.list_runs(spec_id=candidate.id)
+        for existing_run in runs:
+            if existing_run.phase.is_transient:
+                raise ValueError(
+                    f"Cannot convert {candidate.id}: active in-flight run {existing_run.id} "
+                    f"is in phase {existing_run.phase.value!r}."
+                )
+
+        handoff_cleared = False
+        if config.handoff_mode == HandoffMode.GIT_STATE and handoff_channel is not None:
+            handoff_cleared = handoff_channel.invalidate_envelope_for_conversion(
+                channel_project_id,
+                candidate.id,
+                expected_spec_sha=old_spec_sha,
+            )
+
+        converted = spec_store.save_spec(candidate)
+        new_spec_sha = compute_spec_sha(converted)
+
+        now = utc_now_iso()
+        # Runs are newest first. A retry can abort before recording a head or PR.
+        latest = runs[0] if runs else None
+        invalidated_head = next((r.head_sha for r in runs if r.head_sha), None)
+        invalidated_pr = next((r.pr_number for r in runs if r.pr_number is not None), None)
+        invalidated_run_ids: list[str] = []
+        for existing_run in runs:
+            if existing_run.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
+                if sandbox is not None and existing_run.worktree_path:
+                    with contextlib.suppress(Exception):
+                        sandbox.cleanup_worktree(Path(existing_run.worktree_path))
+                store.fail_running_steps(
+                    existing_run.id,
+                    summary_suffix=f" (invalidated by spike -> {to_kind.value} conversion)",
+                    outcome_code=StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+                    finished_at=now,
+                )
+                store.update_run(
+                    existing_run.model_copy(
+                        update={
+                            "phase": RunPhase.ABORTED,
+                            "pr_approved": False,
+                            "needs_human_gate": None,
+                            "boundary_approval": None,
+                            "status_reason": (
+                                f"Invalidated by spec conversion ({candidate.id}: spike -> "
+                                f"{to_kind.value}); fresh verification and 0-lessons review "
+                                "required."
+                            ),
+                            "suggested_cli": None,
+                            "finished_at": now,
+                        }
+                    )
+                )
+                invalidated_run_ids.append(existing_run.id)
+            elif existing_run.phase == RunPhase.ABORTED and (
+                existing_run.pr_approved or existing_run.boundary_approval is not None
+            ):
+                store.update_run(
+                    existing_run.model_copy(
+                        update={"pr_approved": False, "boundary_approval": None}
+                    )
+                )
+                invalidated_run_ids.append(existing_run.id)
+
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        event_payload: dict[str, object] = {
+            "from_kind": SpecKind.SPIKE.value,
+            "to_kind": to_kind.value,
+            "old_spec_sha": old_spec_sha,
+            "new_spec_sha": new_spec_sha,
+            "invalidated_run_ids": invalidated_run_ids,
+            "invalidated_run_id": latest.id if latest is not None else None,
+            "invalidated_head_sha": invalidated_head,
+            "invalidated_pr_number": invalidated_pr,
+            "handoff_cleared": handoff_cleared,
+        }
+        store.append_event(
+            "spec.converted",
+            (
+                f"Converted {converted.id} from spike to {to_kind.value}; invalidated prior "
+                "verification/approval evidence."
+            ),
+            spec_id=converted.id,
+            run_id=latest.id if latest is not None else None,
+            payload=event_payload,
+        )
+        return converted, event_payload
 
 
 def _guard_retry_pr_state(
@@ -1257,6 +1426,7 @@ def _guard_retry_pr_state(
             pr_number=latest.pr_number,
             spec_id=spec.id,
             run_id=latest.id,
+            observe_only=True,
         )
         if pr is None:
             raise ValueError(

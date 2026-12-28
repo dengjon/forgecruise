@@ -28,13 +28,19 @@ from uuid import uuid4
 from pydantic import PrivateAttr
 
 from forgecruise.config import (
+    SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
+)
+from forgecruise.config import (
     VERIFY_ENV_ALLOWED_KEYS,
     VERIFY_ENV_CASE_PAIRS,
     VERIFY_PROXY_ENV_KEYS,
     BoundaryPolicyConfig,
+    _has_control_chars,
     compute_boundary_policy_digest,
     validate_verify_cache_dir,
     validate_verify_env_allowlist,
+    validate_verify_env_passthrough,
+    validate_verify_env_passthrough_value,
     validate_verify_env_value,
     validate_verify_proxy_url,
     worktrees_dir_path,
@@ -74,33 +80,75 @@ SAFE_ENV_WHITELIST: frozenset[str] = frozenset(
     }
 )
 
-SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "ANTHROPIC_API_KEY",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY",
-        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64",
-        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH",
-        "GH_ENTERPRISE_TOKEN",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GITLAB_TOKEN",
-        "GIT_ASKPASS",
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_SSH_COMMAND",
-        "GIT_WORK_TREE",
-        "OPENAI_API_KEY",
-        "SSH_AGENT_PID",
-        "SSH_AUTH_SOCK",
-    }
-)
-
 
 class WorkspaceError(RuntimeError):
     """Raised when Git worktree management or verification setup fails."""
+
+
+@dataclass(frozen=True)
+class VerifyContext:
+    """Control-plane launch context injected into `verify_cmd` subprocesses."""
+
+    target_branch: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    spec_id: str | None = None
+    spec_kind: str | None = None
+    verify_stage: str | None = None
+    verify_profile: str | None = None
+
+
+def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str, str]:
+    """Validate and serialize populated `VerifyContext` fields into `FORGECRUISE_*` env vars."""
+    if verify_context is None:
+        return {}
+    out: dict[str, str] = {}
+    fields = (
+        ("FORGECRUISE_TARGET_BRANCH", verify_context.target_branch),
+        ("FORGECRUISE_BASE_SHA", verify_context.base_sha),
+        ("FORGECRUISE_HEAD_SHA", verify_context.head_sha),
+        ("FORGECRUISE_SPEC_ID", verify_context.spec_id),
+        ("FORGECRUISE_SPEC_KIND", verify_context.spec_kind),
+        ("FORGECRUISE_VERIFY_STAGE", verify_context.verify_stage),
+        ("FORGECRUISE_VERIFY_PROFILE", verify_context.verify_profile),
+    )
+    for env_key, raw_val in fields:
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str):
+            raise WorkspaceError(f"Invalid verify context value type for {env_key!r}.")
+        if _has_control_chars(raw_val):
+            raise WorkspaceError(
+                f"Invalid control character in verify context value for {env_key!r}."
+            )
+        cleaned = raw_val.strip()
+        if not cleaned:
+            continue
+        out[env_key] = cleaned
+    return out
+
+
+def resolve_verify_passthrough_env(
+    source: Mapping[str, str],
+    *,
+    verify_env_passthrough: Sequence[str] | None,
+    forbidden_keys: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Validate and resolve machine-local `verify_env_passthrough` strictly for `verify_cmd`."""
+    validated_keys = validate_verify_env_passthrough(
+        verify_env_passthrough,
+        extra_forbidden_keys=forbidden_keys,
+        err_cls=WorkspaceError,
+    )
+    resolved: dict[str, str] = {}
+    for key in validated_keys:
+        if key not in source:
+            continue
+        raw_val = source[key]
+        if raw_val == "":
+            continue
+        resolved[key] = validate_verify_env_passthrough_value(key, raw_val, err_cls=WorkspaceError)
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -1482,6 +1530,8 @@ class GitWorktreeSandbox:
         git_timeout_sec: int = 120,
         verify_timeout_sec: int = 300,
         verify_env_allowlist: Sequence[str] | None = None,
+        verify_env_passthrough: Sequence[str] | None = None,
+        verify_env_forbidden_keys: Sequence[str] | None = None,
         verify_proxy_url: str | None = None,
         verify_cache_dir: str | None = None,
         verify_transient_retries: int = 0,
@@ -1500,6 +1550,18 @@ class GitWorktreeSandbox:
             raise WorkspaceError("Invalid verify_total_budget_sec: expected positive integer.")
         validated_allowlist = validate_verify_env_allowlist(
             verify_env_allowlist, err_cls=WorkspaceError
+        )
+        normalized_forbidden = tuple(
+            dict.fromkeys(
+                key.strip()
+                for key in (verify_env_forbidden_keys or ())
+                if isinstance(key, str) and key.strip()
+            )
+        )
+        validated_passthrough = validate_verify_env_passthrough(
+            verify_env_passthrough,
+            extra_forbidden_keys=normalized_forbidden,
+            err_cls=WorkspaceError,
         )
         validated_proxy = (
             validate_verify_proxy_url(
@@ -1527,6 +1589,8 @@ class GitWorktreeSandbox:
         self.git_timeout_sec = git_timeout_sec
         self.verify_timeout_sec = verify_timeout_sec
         self.verify_env_allowlist: tuple[str, ...] = tuple(validated_allowlist)
+        self.verify_env_passthrough: tuple[str, ...] = tuple(validated_passthrough)
+        self.verify_env_forbidden_keys: tuple[str, ...] = normalized_forbidden
         self.verify_proxy_url = validated_proxy
         self.verify_cache_dir = validated_cache
         self.verify_transient_retries = verify_transient_retries
@@ -4321,6 +4385,8 @@ class GitWorktreeSandbox:
         *,
         stop_event: threading.Event | None = None,
         cache_dir: Path | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Execute `verify_cmd` in `worktree_path` with sanitized env, cache isolation & retry."""
         # Isolate committed verification in a detached checkout so ignored coding inputs
@@ -4351,20 +4417,42 @@ class GitWorktreeSandbox:
                     )
                 self._assert_checkout_symlinks_contained(worktree_path)
                 return self._run_verify_command(
-                    worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                    worktree_path,
+                    verify_cmd,
+                    stop_event=stop_event,
+                    cache_dir=cache_dir,
+                    verify_context=verify_context,
+                    timeout_sec=timeout_sec,
                 )
             head_sha = self.get_head_sha(worktree_path)
             if not has_ignored and self._is_ephemeral_verification_checkout(worktree_path):
                 self._assert_checkout_symlinks_contained(worktree_path)
                 return self._verify_checkout(
-                    worktree_path, head_sha, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                    worktree_path,
+                    head_sha,
+                    verify_cmd,
+                    stop_event=stop_event,
+                    cache_dir=cache_dir,
+                    verify_context=verify_context,
+                    timeout_sec=timeout_sec,
                 )
             with self._verification_checkout(head_sha) as clean:
                 return self._verify_checkout(
-                    clean, head_sha, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                    clean,
+                    head_sha,
+                    verify_cmd,
+                    stop_event=stop_event,
+                    cache_dir=cache_dir,
+                    verify_context=verify_context,
+                    timeout_sec=timeout_sec,
                 )
         return self._run_verify_command(
-            worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+            worktree_path,
+            verify_cmd,
+            stop_event=stop_event,
+            cache_dir=cache_dir,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
 
     def _verify_checkout(
@@ -4375,6 +4463,8 @@ class GitWorktreeSandbox:
         *,
         stop_event: threading.Event | None,
         cache_dir: Path | None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Check the actual tested tree before the disposable checkout is removed."""
         result = self._run_verify_command(
@@ -4383,6 +4473,8 @@ class GitWorktreeSandbox:
             stop_event=stop_event,
             cache_dir=cache_dir,
             reset_checkout_sha=head_sha,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
         if not result.succeeded:
             return result
@@ -4408,10 +4500,16 @@ class GitWorktreeSandbox:
 
     _EPHEMERAL_VERIFY_HOME_SENTINEL = Path("/__forgecruise_ephemeral_verify_home__")
 
-    def _build_verify_extra_env(self, worktree_path: Path) -> dict[str, str]:
+    def _build_verify_extra_env(
+        self,
+        worktree_path: Path,
+        *,
+        verify_context: VerifyContext | None = None,
+    ) -> dict[str, str]:
         extra_env: dict[str, str] = {
             "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
             "FORGECRUISE_REPO_DIR": str(self.repo_root),
+            **_build_verify_context_env(verify_context),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
         }
@@ -4428,21 +4526,33 @@ class GitWorktreeSandbox:
         isolated_home: Path | str,
         cache_overrides: Mapping[str, str] | None = None,
         base_env: Mapping[str, str] | None = None,
+        verify_context: VerifyContext | None = None,
     ) -> dict[str, str]:
         from forgecruise.detect import strip_host_toolchain_env
 
         raw_env = os.environ if base_env is None else base_env
+        host_env = strip_host_toolchain_env(raw_env)
+        passthrough_env = resolve_verify_passthrough_env(
+            host_env,
+            verify_env_passthrough=self.verify_env_passthrough,
+            forbidden_keys=self.verify_env_forbidden_keys,
+        )
         env = strip_host_toolchain_env(
             build_sanitized_env(
-                base_env=strip_host_toolchain_env(raw_env),
+                base_env=host_env,
                 include_engine_python=self.include_engine_python,
-                extra_env=self._build_verify_extra_env(worktree_path),
+                extra_env=self._build_verify_extra_env(
+                    worktree_path, verify_context=verify_context
+                ),
                 isolated_home=isolated_home,
                 verify_env_allowlist=self.verify_env_allowlist,
                 verify_proxy_url=self.verify_proxy_url,
                 verify_cache_dir=self.verify_cache_dir,
             )
         )
+        if passthrough_env:
+            for pt_key, pt_val in passthrough_env.items():
+                env.setdefault(pt_key, pt_val)
         if cache_overrides:
             env.update(cache_overrides)
         if self.prepend_worktree_pythonpath:
@@ -4488,6 +4598,7 @@ class GitWorktreeSandbox:
             "include_engine_python": bool(self.include_engine_python),
             "prepend_worktree_pythonpath": bool(self.prepend_worktree_pythonpath),
             "verify_env_allowlist": list(self.verify_env_allowlist),
+            "verify_env_passthrough": list(self.verify_env_passthrough),
             "verify_proxy_url": self.verify_proxy_url,
             "verify_cache_dir": self.verify_cache_dir,
             "verify_timeout_sec": self.verify_timeout_sec,
@@ -4509,7 +4620,14 @@ class GitWorktreeSandbox:
         stop_event: threading.Event | None,
         cache_dir: Path | None,
         reset_checkout_sha: str | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
+        if timeout_sec is not None and (
+            isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1
+        ):
+            raise WorkspaceError("Invalid timeout_sec: expected positive integer.")
+        effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
         cache_overrides: dict[str, str] = {}
         if cache_dir is not None:
             if cache_dir.is_symlink():
@@ -4618,7 +4736,7 @@ class GitWorktreeSandbox:
                 )
 
             try:
-                attempt_timeout: float = float(self.verify_timeout_sec)
+                attempt_timeout: float = float(effective_timeout_sec)
                 budget_capped = False
                 if budget_deadline is not None:
                     remaining_budget = budget_deadline - time.monotonic()
@@ -4658,6 +4776,7 @@ class GitWorktreeSandbox:
                         worktree_path,
                         isolated_home=isolated_home,
                         cache_overrides=cache_overrides,
+                        verify_context=verify_context,
                     )
                     res = run_subprocess_bounded(
                         ["/bin/sh", "-c", verify_cmd],
@@ -4686,7 +4805,7 @@ class GitWorktreeSandbox:
                 timeout_msg = (
                     f"Verification timed out after total budget ({self.verify_total_budget_sec}s)"
                     if budget_capped
-                    else f"Verification timed out after {self.verify_timeout_sec}s"
+                    else f"Verification timed out after {effective_timeout_sec}s"
                 )
                 return _VerifyExecutionResult.create(
                     command=verify_cmd,
@@ -4819,13 +4938,17 @@ class GitWorktreeSandbox:
         *,
         cache_dir: Path | None = None,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Execute `verify_cmd` in `worktree_path` with an isolated per-task `cache_dir`."""
-        return self.run_verify(
+        return self._invoke_run_verify(
             worktree_path,
             verify_cmd,
-            stop_event=stop_event,
             cache_dir=cache_dir,
+            stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
 
     def _invoke_run_verify(
@@ -4833,19 +4956,43 @@ class GitWorktreeSandbox:
         worktree_path: Path,
         verify_cmd: str,
         *,
+        cache_dir: Path | None = None,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
-        """Call `self.run_verify` forwarding `stop_event` only when subclasses accept it."""
+        """Call `self.run_verify` forwarding only keyword arguments accepted by subclasses."""
+        candidates: dict[str, object] = {}
+        if cache_dir is not None:
+            candidates["cache_dir"] = cache_dir
         if stop_event is not None:
-            try:
-                sig = inspect.signature(self.run_verify)
-                if "stop_event" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            candidates["stop_event"] = stop_event
+        if verify_context is not None:
+            candidates["verify_context"] = verify_context
+        if timeout_sec is not None:
+            candidates["timeout_sec"] = timeout_sec
+        if not candidates:
+            return self.run_verify(worktree_path, verify_cmd)
+
+        supported: dict[str, object] = {}
+        try:
+            sig = inspect.signature(self.run_verify)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for key, val in candidates.items():
+                if accepts_var_kw or (
+                    key in params
+                    and params[key].kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
                 ):
-                    return self.run_verify(worktree_path, verify_cmd, stop_event=stop_event)
-            except (TypeError, ValueError):
-                pass
-        return self.run_verify(worktree_path, verify_cmd)
+                    supported[key] = val
+        return self.run_verify(worktree_path, verify_cmd, **supported)  # type: ignore[arg-type]
 
     def run_detached_trial_merge_verify(
         self,
@@ -4856,10 +5003,25 @@ class GitWorktreeSandbox:
         *,
         worktree_path: Path | None = None,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against a detached trial-merge of `head_sha` + `target_sha`."""
         clean_head = self._validate_pinned_rev(head_sha, label="head_sha")
         clean_target = self._validate_pinned_rev(target_sha, label="target_sha")
+        pinned_ctx = VerifyContext(
+            target_branch=target_branch,
+            base_sha=clean_target,
+            head_sha=clean_head,
+            spec_id=verify_context.spec_id if verify_context is not None else None,
+            spec_kind=verify_context.spec_kind if verify_context is not None else None,
+            verify_stage=(
+                verify_context.verify_stage
+                if verify_context is not None and verify_context.verify_stage is not None
+                else "merge_trial"
+            ),
+            verify_profile=verify_context.verify_profile if verify_context is not None else None,
+        )
         if worktree_path is not None:
             anc = self._run_git(
                 ["merge-base", "--is-ancestor", clean_target, clean_head],
@@ -4867,7 +5029,13 @@ class GitWorktreeSandbox:
                 check=False,
             )
             if anc.returncode == 0:
-                return self._invoke_run_verify(worktree_path, verify_cmd, stop_event=stop_event)
+                return self._invoke_run_verify(
+                    worktree_path,
+                    verify_cmd,
+                    stop_event=stop_event,
+                    verify_context=pinned_ctx,
+                    timeout_sec=timeout_sec,
+                )
 
         with self._verification_checkout(clean_head) as scratch_dir:
             merge_proc = self._run_git(
@@ -4895,7 +5063,13 @@ class GitWorktreeSandbox:
                     duration_ms=0,
                 )
             self._assert_checkout_symlinks_contained(scratch_dir)
-            return self._invoke_run_verify(scratch_dir, verify_cmd, stop_event=stop_event)
+            return self._invoke_run_verify(
+                scratch_dir,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=pinned_ctx,
+                timeout_sec=timeout_sec,
+            )
 
     def run_verify_with_trial_merge(
         self,
@@ -4904,6 +5078,8 @@ class GitWorktreeSandbox:
         verify_cmd: str,
         *,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge scratch worktree."""
         target_sha = self._resolve_target_sha(target_branch)
@@ -4915,6 +5091,8 @@ class GitWorktreeSandbox:
             verify_cmd,
             worktree_path=worktree_path,
             stop_event=stop_event,
+            verify_context=verify_context,
+            timeout_sec=timeout_sec,
         )
 
     @contextmanager

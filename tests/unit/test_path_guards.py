@@ -2832,3 +2832,68 @@ def test_conflict_staged_out_of_scope_index_and_unmerged_edits_route_to_path_bou
         assert _git_cmd(wt, "status", "--porcelain") == ""
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_verify_env_passthrough_and_context_parity_between_git_and_orca_sandboxes(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both Git and Orca sandboxes enforce verify_env_passthrough and VerifyContext parity."""
+    import json
+
+    from forgecruise.ade.orca import OrcaWorktreeSandbox
+    from forgecruise.workspace import VerifyContext
+
+    _ = tmp_path
+    monkeypatch.setenv("BUILD_TAG", "arm64-release")
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret_must_strip")
+    ctx = VerifyContext(
+        target_branch="main",
+        spec_id="FEAT-063",
+        spec_kind="feat",
+        verify_stage="dispatch",
+        verify_profile="arm64",
+    )
+    git_sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_env_passthrough=["BUILD_TAG"],
+        verify_env_forbidden_keys=["CUSTOM_HOST_CRED"],
+    )
+    orca_sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_env_passthrough=["BUILD_TAG"],
+        verify_env_forbidden_keys=["CUSTOM_HOST_CRED"],
+    )
+    assert git_sb.verify_env_passthrough == orca_sb.verify_env_passthrough == ("BUILD_TAG",)
+    assert (
+        git_sb.verify_env_forbidden_keys
+        == orca_sb.verify_env_forbidden_keys
+        == ("CUSTOM_HOST_CRED",)
+    )
+
+    probe = (
+        "python3 -c 'import json, os; "
+        'keys = ["BUILD_TAG", "GH_TOKEN", "FORGECRUISE_SPEC_ID", "FORGECRUISE_VERIFY_STAGE", '
+        '"FORGECRUISE_VERIFY_PROFILE", "FORGECRUISE_BASE_SHA"]; '
+        "print(json.dumps({k: os.environ.get(k) for k in keys}, sort_keys=True))'"
+    )
+    wt, _ = git_sb.prepare_worktree("FEAT-063", "fc/FEAT-063-parity", "main")
+    try:
+        r_git = git_sb.run_verify(wt, probe, verify_context=ctx)
+        r_orca = orca_sb.run_verify(wt, probe, verify_context=ctx)
+        assert r_git.succeeded and r_orca.succeeded
+        assert (
+            json.loads(r_git.stdout)
+            == json.loads(r_orca.stdout)
+            == {
+                "BUILD_TAG": "arm64-release",
+                "GH_TOKEN": None,
+                "FORGECRUISE_SPEC_ID": "FEAT-063",
+                "FORGECRUISE_VERIFY_STAGE": "dispatch",
+                "FORGECRUISE_VERIFY_PROFILE": "arm64",
+                "FORGECRUISE_BASE_SHA": None,
+            }
+        )
+    finally:
+        git_sb.cleanup_worktree(wt)

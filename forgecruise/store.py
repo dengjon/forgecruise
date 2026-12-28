@@ -1394,6 +1394,11 @@ class RuntimeStore:
         owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
         lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
 
+        reclaimed_event: RuntimeEvent | None = None
+        reclaimed_subscribers: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]
+        ] = []
+
         with self._write_tx():
             latest_row = self._conn.execute(
                 """
@@ -1417,6 +1422,8 @@ class RuntimeStore:
                     if expiry_dt is None or expiry_dt >= now_dt:
                         return None
                     # Lease expired: reclaim by aborting the stale run & lingering steps atomically.
+                    reclaimed_id = str(latest_row["id"])
+                    reclaim_msg = "Run lease expired before completion; reclaimed."
                     self._conn.execute(
                         """
                         UPDATE runs
@@ -1425,17 +1432,25 @@ class RuntimeStore:
                         """,
                         (
                             RunPhase.ABORTED.value,
-                            "Run lease expired before completion; reclaimed.",
+                            reclaim_msg,
                             now,
                             now,
-                            latest_row["id"],
+                            reclaimed_id,
                         ),
                     )
                     self._fail_running_steps_in_tx(
-                        str(latest_row["id"]),
+                        reclaimed_id,
                         summary_suffix=" (lease expired; reclaimed)",
                         finished_at=now,
                     )
+                    reclaimed_event = self._insert_event(
+                        "run.aborted",
+                        reclaim_msg,
+                        normalized_spec_id,
+                        reclaimed_id,
+                        {"reason": "lease_expired"},
+                    )
+                    reclaimed_subscribers = list(self._subscribers)
                 elif latest_phase == RunPhase.NEEDS_HUMAN:
                     if not allow_resumable_needs_human and resumable_gates is None:
                         return None
@@ -1462,7 +1477,10 @@ class RuntimeStore:
                 updated_at=now,
             )
             self._insert_run_row(run)
-            return run
+
+        if reclaimed_event is not None:
+            self._broadcast_event(reclaimed_subscribers, reclaimed_event)
+        return run
 
     def _broadcast_event(
         self,

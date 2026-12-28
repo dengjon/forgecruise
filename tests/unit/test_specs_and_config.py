@@ -30,6 +30,7 @@ from forgecruise.config import (
     ENV_RUNNER,
     ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
+    ApprovalPolicyConfig,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
@@ -3032,6 +3033,408 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
                 "web",
                 env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
             )
+
+
+def test_approval_policy_config_defaults_layered_inheritance_and_validation(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Verify ApprovalPolicyConfig defaults, blank-entry rejection, and multi-layer merging."""
+    from pydantic import ValidationError
+
+    # 1. Defaults and canonical stripping/deduplication
+    cfg = ProjectConfig()
+    assert cfg.approval_policy == ApprovalPolicyConfig()
+    assert cfg.approval_policy.authorized_approvers == []
+    assert cfg.approval_policy.ignore_bot_approvers is True
+    assert cfg.approval_policy.bot_accounts == []
+
+    deduped = ApprovalPolicyConfig(
+        authorized_approvers=[" Alice ", "alice", "BOB"],
+        bot_accounts=[" svc-bot ", "SVC-BOT", "ci[bot]"],
+    )
+    assert deduped.authorized_approvers == ["Alice", "BOB"]
+    assert deduped.bot_accounts == ["svc-bot", "ci[bot]"]
+
+    # 2. Blank / whitespace-only entries rejected before normalization (never collapse to allow-all)
+    for bad_list in ([""], ["   "], ["alice", "  "], ["\t\n"]):
+        with pytest.raises(ValidationError, match="authorized_approvers"):
+            ApprovalPolicyConfig(authorized_approvers=bad_list)
+        with pytest.raises(ValidationError, match="bot_accounts"):
+            ApprovalPolicyConfig(bot_accounts=bad_list)
+
+    # 3. `approval_policy: null` resets to defaults; unknown nested keys and scalars fail closed
+    assert ProjectConfig.model_validate({"approval_policy": None}).approval_policy == (
+        ApprovalPolicyConfig()
+    )
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"approval_policy": {"unknown_key": True}})
+    with pytest.raises(ConfigError, match="approval_policy"):
+        ProjectConfig.model_validate({"approval_policy": True})
+
+    # 4. MergeStrategy.SQUASH_FF_ONLY supported in ProjectConfig and Spec frontmatter
+    ff_cfg = ProjectConfig(default_merge_strategy=MergeStrategy.SQUASH_FF_ONLY)
+    assert ff_cfg.default_merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+    ff_spec = parse_spec_markdown(
+        """---
+id: FEAT-062
+title: Bitbucket squash ff only
+kind: feat
+merge_strategy: squash_ff_only
+---
+
+## Goal
+Use squash_ff_only.
+"""
+    )
+    assert ff_spec.merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+
+    # 5. Workspace flat + defaults -> project -> local global -> local per-project inheritance
+    ws_root = tmp_path / "ws-approval"
+    ws_cfg_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "approval_policy": {
+                        "authorized_approvers": ["ws-default-lead"],
+                        "ignore_bot_approvers": False,
+                        "bot_accounts": ["ws-bot"],
+                    }
+                },
+                # Flat workspace key overrides `defaults` block selectively
+                "approval_policy": {
+                    "ignore_bot_approvers": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj_dir = ws_root / "projects" / "svc"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "approval_policy": {
+                    # List replaces as a unit, while bot_accounts & ignore_bot_approvers inherit
+                    "authorized_approvers": ["alice", "bob"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_proj = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_proj.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_proj.config.approval_policy.ignore_bot_approvers is True
+    assert ctx_proj.config.approval_policy.bot_accounts == ["ws-bot"]
+
+    # Local global + per-project (case-insensitive) partial overrides
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "approval_policy": {
+                    "bot_accounts": ["local-global-bot"],
+                },
+                "projects": {
+                    "SVC": {
+                        "approval_policy": {
+                            "ignore_bot_approvers": False,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_local.config.approval_policy.ignore_bot_approvers is False
+    assert ctx_local.config.approval_policy.bot_accounts == ["local-global-bot"]
+
+    # Explicit empty list clears inherited allowlist; null nested field resets to default
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "projects": {
+                    "svc": {
+                        "approval_policy": {
+                            "authorized_approvers": [],
+                            "bot_accounts": None,
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_cleared = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_cleared.config.approval_policy.authorized_approvers == []
+    assert ctx_cleared.config.approval_policy.bot_accounts == []
+    assert ctx_cleared.config.approval_policy.ignore_bot_approvers is True
+
+    # Top-level `approval_policy: null` in local resets entire section to defaults
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": None}),
+        encoding="utf-8",
+    )
+    ctx_reset = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_reset.config.approval_policy == ApprovalPolicyConfig()
+
+    # Unknown nested key in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"bogus": True}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Blank entry in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"authorized_approvers": ["   "]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="approval_policy"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+
+def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `verify_profiles` rules, list replacement, and `verify_env_passthrough` guards."""
+    from forgecruise.config import VerifyProfileRule
+    from pydantic import ValidationError
+
+    # 1. VerifyProfileRule validation (extra=forbid, non-empty name/branches, unique names, bounds)
+    with pytest.raises(ValidationError):
+        VerifyProfileRule.model_validate({"name": "p1", "branches": ["main"], "unknown_key": 1})
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="   ", branches=["main"])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=[])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=["  "])
+    for bad_timeout in (29, 3601, True, False):
+        with pytest.raises(ValidationError):
+            VerifyProfileRule(
+                name="p1",
+                branches=["main"],
+                timeout_sec=bad_timeout,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValidationError, match="Duplicate verify_profiles"):
+        ProjectConfig(
+            verify_profiles=[
+                VerifyProfileRule(name="dup", branches=["main"]),
+                VerifyProfileRule(name="dup", branches=["dev/*"]),
+            ]
+        )
+
+    # 2. Workspace flat/defaults -> project list replacement -> local.yaml override
+    ws_root = tmp_path / "ws-vprof"
+    ws_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "verify_profiles": [
+                        {
+                            "name": "ws-default",
+                            "branches": ["main"],
+                            "default_verify_cmd": "pytest -q",
+                            "timeout_sec": "420",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj_dir = ws_root / "projects" / "app"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "app", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    ctx_inherited = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_inherited.config.verify_profiles] == ["ws-default"]
+    assert ctx_inherited.config.verify_profiles[0].timeout_sec == 420
+
+    # Project list replaces workspace list as a unit
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "app",
+                "repo_path": str(temp_repo),
+                "verify_profiles": [
+                    {
+                        "name": "proj-rel",
+                        "branches": ["release/*"],
+                        "converge_verify_cmd": "pytest -m release",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_env_passthrough": ["ROS_DISTRO"]}),
+        encoding="utf-8",
+    )
+    ctx_replaced = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_replaced.config.verify_profiles] == ["proj-rel"]
+    assert ctx_replaced.config.verify_env_passthrough == ["ROS_DISTRO"]
+
+    # save_config never serializes local-only keys into tracked config.yaml
+    single_repo = tmp_path / "single-save"
+    single_repo.mkdir()
+    save_config(
+        single_repo,
+        ProjectConfig(
+            project_name="saved",
+            verify_env_passthrough=["ROS_DISTRO"],
+            verify_proxy_url="http://127.0.0.1:8080",
+        ),
+    )
+    saved_text = (single_repo / ".forgecruise" / "config.yaml").read_text(encoding="utf-8")
+    assert "verify_env_passthrough" not in saved_text
+    assert "verify_proxy_url" not in saved_text
+    assert load_config(single_repo, env={}).verify_env_passthrough == []
+
+    # WorkspaceConfig(defaults=ProjectConfig()) succeeds when local-only fields are unset,
+    # round-trips cleanly, and still rejects explicitly populated/set local-only fields.
+    ws_from_default_model = WorkspaceConfig(defaults=ProjectConfig())
+    assert ws_from_default_model.defaults.verify_env_passthrough == []
+    assert "verify_env_passthrough" not in ws_from_default_model.defaults.model_fields_set
+
+    ws_roundtrip = WorkspaceConfig(defaults=ws_from_default_model.defaults)
+    assert ws_roundtrip.defaults.verify_env_passthrough == []
+
+    ws_custom_timeout = WorkspaceConfig(defaults=ProjectConfig(verify_timeout_sec=180))
+    assert ws_custom_timeout.defaults.verify_timeout_sec == 180
+    assert ws_custom_timeout.defaults.verify_env_passthrough == []
+
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=["ROS_DISTRO"]))
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=[]))
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_proxy_url="http://127.0.0.1:8080"))
+
+
+def test_branch_policy_and_new_spec_fields_validation(temp_repo: Path) -> None:
+    """Validate BranchPolicyRule, SpecKind.SPIKE, merge_after, and backport_targets/of."""
+    from forgecruise.config import BranchPolicyRule
+
+    cfg = ProjectConfig(
+        branch_policies=[
+            BranchPolicyRule(
+                branches=["release/*"],
+                allowed_kinds=[SpecKind.FIX],
+                allow_promotion=False,
+                require_human_approval=True,
+                auto_merge=False,
+                merge_strategy=MergeStrategy.REBASE,
+                promotion_merge_strategy=MergeStrategy.MERGE,
+                default_backport_targets=["main"],
+            )
+        ]
+    )
+    save_config(temp_repo, cfg)
+    reloaded = load_config(temp_repo)
+    assert len(reloaded.branch_policies) == 1
+    assert reloaded.branch_policies[0].allowed_kinds == [SpecKind.FIX]
+    assert reloaded.branch_policies[0].default_backport_targets == ["main"]
+
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, reloaded), repo_root=temp_repo)
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="spike-validation",
+        title="Spike defaults and validation",
+        target_branch="main",
+        backport_targets=["release/1.0"],
+    )
+    assert spike.kind == SpecKind.SPIKE
+    assert spike.spec_review is False
+
+    # backport_of unknown spec fails check_spec
+    bad_bp = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bad-bp",
+        title="Bad backport ref",
+        backport_of="FIX-999",
+    )
+    assert any("backport_of" in err for err in spec_store.check_spec(bad_bp.id))
+
+
+def test_local_only_notifications_and_webhook_trigger_layering(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """`notifications` and `webhook_trigger` merge from local.yaml and reject tracked configs."""
+    ws_root = tmp_path / "ws-notif-layer"
+    save_workspace_config(ws_root, WorkspaceConfig(projects_dir="projects"))
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(projects_dir="projects"), "api")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "api", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "stall_threshold_sec": 90,
+                    "dedupe_window_sec": 45,
+                    "sinks": [
+                        {
+                            "type": "webhook",
+                            "url": "https://hooks.example.com/events",
+                            "secret_env": "HOOK_SECRET",
+                        }
+                    ],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "GH_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 8799,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx = load_workspace_project_context(ws_root, "api", env={})
+    assert ctx.config.notifications is not None
+    assert ctx.config.notifications.stall_threshold_sec == 90
+    assert ctx.config.webhook_trigger is not None
+    assert ctx.config.webhook_trigger.bind_port == 8799
+    assert "HOOK_SECRET" in ctx.config.configured_credential_env_keys()
+    assert "GH_WH_SECRET" in ctx.config.configured_credential_env_keys()
+
+    # Forbid webhook/notifier secret env keys in verify_env_passthrough
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_env_passthrough": ["CUSTOM_SIGNING_ENV"],
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "CUSTOM_SIGNING_ENV",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="CUSTOM_SIGNING_ENV"):
+        load_workspace_project_context(ws_root, "api", env={})
 
 
 def test_guarded_spec_registry_deep_copy_stacked_idempotent_and_exact_path_isolation(

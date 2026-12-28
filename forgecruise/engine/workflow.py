@@ -11,6 +11,7 @@ from forgecruise.config import ProjectConfig, WorkerRole
 from forgecruise.council import validate_council_member_runners
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._controls import (
+    SpikeAwareRunReconciler,
     run_abort_spec,
     run_approve_pr,
     run_claim_spec,
@@ -33,7 +34,6 @@ from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import WorkPlan, WorkPlanner
 from forgecruise.engine.promotion import PromotionCoordinator
-from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.models import (
     CommandExecutionResult,
@@ -173,7 +173,7 @@ class WorkflowEngine:
         self.planner = WorkPlanner(
             self.runtime, is_promotion_drained=self.promotion.is_promotion_drained
         )
-        self.reconciler = RunReconciler(self.runtime)
+        self.reconciler = SpikeAwareRunReconciler(self.runtime)
 
     def sync_specs(self) -> list[SpecContract]:
         return self.runtime.sync_specs()
@@ -240,8 +240,7 @@ class WorkflowEngine:
         stage: str = "dispatch",
         verify_cmd: str | None = None,
     ) -> CommandExecutionResult:
-        cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage=stage)
-        return self.sandbox.run_verify(worktree_path, cmd)
+        return self.runtime.verify_worktree(spec, worktree_path, stage=stage, verify_cmd=verify_cmd)
 
     def review_worktree(
         self, spec: SpecContract, worktree_path: Path, **kwargs: Any

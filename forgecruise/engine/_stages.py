@@ -88,6 +88,7 @@ def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
     payload = {
         "prepend_worktree_pythonpath": bool(runtime.config.prepend_worktree_pythonpath),
         "verify_env_allowlist": list(runtime.config.verify_env_allowlist),
+        "verify_env_passthrough": list(runtime.config.verify_env_passthrough),
         "verify_proxy_url": runtime.config.verify_proxy_url,
         "verify_cache_dir": runtime.config.verify_cache_dir,
         "verify_timeout_sec": runtime.config.verify_timeout_sec,
@@ -374,6 +375,7 @@ class SameRunDispatchProof:
     reviewed_head_sha: str
     review_runner: AgentRunner
     review_profile: str
+    verify_profile: str
     verify_cmd: str
     fast_verify_cmd: str | None
     boundary_check: PathBoundaryCheck
@@ -464,6 +466,7 @@ class SameRunDispatchProof:
             or runtime.resolve_review_profile(stage=cfg.stage, spec=spec) != self.review_profile
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or council_plan.is_active
             or live_council_plan.is_active
@@ -593,6 +596,7 @@ class SameRunDispatchProof:
             or head_sha != self.reviewed_head_sha
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
@@ -718,6 +722,7 @@ class SameRunDispatchProof:
             or live_head_sha != self.reviewed_head_sha
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
@@ -787,6 +792,7 @@ def build_same_run_dispatch_proof(
     outcome: ConvergenceOutcome,
     worktree_path: Path,
     review_profile: str,
+    verify_profile: str,
     fast_verify_cmd: str | None,
     pre_dispatch_snapshot: VerifyExecutionSnapshot | None = None,
 ) -> SameRunDispatchProof | None:
@@ -829,6 +835,7 @@ def build_same_run_dispatch_proof(
             reviewed_head_sha=outcome.reviewed_head_sha,
             review_runner=dispatch_cfg.review_runner,
             review_profile=review_profile,
+            verify_profile=verify_profile,
             verify_cmd=dispatch_cfg.verify_cmd,
             fast_verify_cmd=fast_verify_cmd,
             boundary_check=boundary_check.model_copy(deep=True),
@@ -873,6 +880,7 @@ def build_same_run_dispatch_proof(
         reviewed_head_sha=outcome.reviewed_head_sha,
         review_runner=dispatch_cfg.review_runner,
         review_profile=review_profile,
+        verify_profile=verify_profile,
         verify_cmd=dispatch_cfg.verify_cmd,
         fast_verify_cmd=fast_verify_cmd,
         boundary_check=boundary_check.model_copy(deep=True),
@@ -1127,6 +1135,16 @@ def _finalize_dispatch_handoff(
     return run
 
 
+def _check_coding_policy(
+    runtime: EngineRuntime, spec: SpecContract, claimed_run: RunRecord | None, stage: HandoffStage
+) -> RunRecord | None:
+    if reason := runtime.branch_policy_error(spec):
+        if claimed_run is None:
+            raise ValueError(reason)
+        return runtime.pause_cb(spec, claimed_run, reason, handoff_stage=stage)
+    return None
+
+
 def run_dispatch_stage(
     runtime: EngineRuntime,
     coding_executor: CodingExecutor,
@@ -1138,6 +1156,8 @@ def run_dispatch_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.DISPATCH):
+        return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
@@ -1204,6 +1224,8 @@ def run_full_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Single-host FULL execution: single claim, single ConvergenceLoop, single MergeQueue."""
+    if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.CONVERGE):
+        return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
@@ -1220,12 +1242,18 @@ def run_full_stage(
 
     d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    fast_cmd = runtime.resolve_fast_verify_cmd(spec) or ""
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
     d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
     c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
+    # Choosing one converge pass does not reuse dispatch evidence. Stage-tagged
+    # fingerprints apply only to reuse, but explicitly stage-dependent commands
+    # still need both launch environments.
     profiles_match = (
         d_cmd == c_cmd
+        and "FORGECRUISE_VERIFY_STAGE" not in d_cmd
+        and "FORGECRUISE_VERIFY_STAGE" not in fast_cmd
         and d_rev_prof == c_rev_prof
         and d_code_prof == c_code_prof
         and runtime.converge_runner is runtime.runner
@@ -1274,6 +1302,7 @@ def run_full_stage(
             post_review_comments=False,
             commit_scope="dispatch",
         )
+        d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
         d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
         pre_dispatch_snapshot = capture_verify_execution_snapshot(
             runtime, spec=spec, cfg=dispatch_cfg, worktree_path=wt
@@ -1298,6 +1327,7 @@ def run_full_stage(
             outcome=d_out,
             worktree_path=wt,
             review_profile=d_rev_prof,
+            verify_profile=d_ver_prof,
             fast_verify_cmd=d_fast_cmd,
             pre_dispatch_snapshot=pre_dispatch_snapshot,
         )
@@ -1405,6 +1435,8 @@ def run_boundary_resumed_spec(
             "contract changed after claim.",
             handoff_stage=h_stage,
         )
+    if policy_err := runtime.branch_policy_error(live_spec):
+        return runtime.pause_cb(live_spec, run, policy_err, handoff_stage=h_stage)
     try:
         runtime.validate_retained_worktree(run)
     except (ValueError, OSError, RuntimeError) as exc:
