@@ -1463,12 +1463,12 @@ def test_timeout_and_continuation_config_defaults_bounds_and_layer_precedence(
     # 1. Defaults on ProjectConfig and WorkspaceConfig
     default_proj = ProjectConfig()
     assert default_proj.coding_timeout_sec == 3600
-    assert default_proj.review_timeout_sec == 900
+    assert default_proj.review_timeout_sec == 1800
     assert default_proj.max_coding_continuations == 2
 
     default_ws = WorkspaceConfig()
     assert default_ws.coding_timeout_sec == 3600
-    assert default_ws.review_timeout_sec == 900
+    assert default_ws.review_timeout_sec == 1800
     assert default_ws.max_coding_continuations == 2
 
     # 2. Validation bounds: 30..7200 and 0..5

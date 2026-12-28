@@ -133,7 +133,7 @@ forgecruise serve --host 0.0.0.0 --port 8787
 ### 统一跨执行器 `(model, effort)` 阶段配置与超时续跑
 
 - **统一阶段模型与推理强度**：支持在 `workspace.yaml`、`config.yaml`、`local.yaml` 或环境变量中配置 `coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort` 以及 `review_policy.skeptic_verifier_model`/`review_policy.skeptic_verifier_effort`（推理强度取值 `none | low | medium | high | xhigh | max`），也支持在单份 `spec.md` frontmatter 中用 `coding_model`、`coding_effort`、`review_model`、`review_effort` 按需覆盖，控制面会将其统一映射至 `agy`、`codex` 与 `orca`。
-- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 3600`（60 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
+- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 3600`（60 分钟），独立审查默认 `review_timeout_sec: 1800`（30 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
 
 ### 两层收敛审查体系（Convergent Review）
 
