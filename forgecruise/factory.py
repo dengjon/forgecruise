@@ -205,6 +205,16 @@ def build_runner(
     )
 
 
+def _configured_bot_identities(cfg: ProjectConfig) -> tuple[str, ...]:
+    """Collect configured bot names from `host_auth` and `github_app`."""
+    names: list[str] = []
+    if cfg.host_auth and cfg.host_auth.bot_name:
+        names.append(cfg.host_auth.bot_name)
+    if cfg.github_app and cfg.github_app.bot_name:
+        names.append(cfg.github_app.bot_name)
+    return tuple(names)
+
+
 def build_host(
     ctx: WorkspaceContext,
     store: RuntimeStore,
@@ -214,6 +224,7 @@ def build_host(
 ) -> GitHostAdapter:
     """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
     cfg = ctx.config
+    bot_identities = _configured_bot_identities(cfg)
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else build_github_token_provider(cfg)
@@ -222,6 +233,8 @@ def build_host(
             ctx.target_repo,
             token_provider=resolved_provider,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
@@ -229,6 +242,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
@@ -236,6 +251,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.LOCAL:
         return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)

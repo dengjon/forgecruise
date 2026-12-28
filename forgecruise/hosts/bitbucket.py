@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Literal
 
-from forgecruise.config import HostAuthConfig, detect_git_origin_url
+from forgecruise.config import ApprovalPolicyConfig, HostAuthConfig, detect_git_origin_url
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_HTTP_RETRY_ATTEMPTS,
@@ -85,11 +85,16 @@ class BitbucketAdapter:
         http_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
         http_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
         sleep_fn: Callable[[float], None] | None = None,
+        approval_policy: ApprovalPolicyConfig | None = None,
+        bot_identities: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
         self.repo_url = repo_url
         self.repo_locks = repo_locks or GitRepoLocks()
+        self.approval_policy = (
+            approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+        )
         self._flavor: BitbucketFlavor = resolve_bitbucket_flavor(
             repo_root,
             host_auth=host_auth,
@@ -112,6 +117,8 @@ class BitbucketAdapter:
                 http_retry_attempts=http_retry_attempts,
                 http_retry_base_delay_sec=http_retry_base_delay_sec,
                 sleep_fn=sleep_fn,
+                approval_policy=self.approval_policy,
+                bot_identities=bot_identities,
             )
         else:
             self._delegate = BitbucketCloudAdapter(
@@ -129,6 +136,8 @@ class BitbucketAdapter:
                 http_retry_attempts=http_retry_attempts,
                 http_retry_base_delay_sec=http_retry_base_delay_sec,
                 sleep_fn=sleep_fn,
+                approval_policy=self.approval_policy,
+                bot_identities=bot_identities,
             )
 
     @property
@@ -222,7 +231,7 @@ class BitbucketAdapter:
         delete_source_branch: bool = True,
         expected_head_sha: str | None = None,
     ) -> str:
-        """Merge Bitbucket PR `#pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
+        """Merge Bitbucket PR `#pr_number` and refresh target ref."""
         return self._delegate.merge_pull_request(
             pr_number=pr_number,
             target_branch=target_branch,

@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -25,12 +25,14 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ApprovalPolicyConfig,
     GitHubAppConfig,
 )
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_HTTP_RETRY_ATTEMPTS,
     DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
+    NormalizedReviewerVerdict,
     SubprocessFn,
     bound_ci_log,
     build_host_subprocess_env,
@@ -38,6 +40,7 @@ from forgecruise.hosts._common import (
     check_refresh_target,
     default_http_request,
     ensure_remote_branch,
+    evaluate_pr_approval,
     execute_http_with_retry,
     push_remote_branch,
     run_host_git,
@@ -98,9 +101,16 @@ query($owner: String!, $repo: String!, $endCursor: String) {
         state
         reviewDecision
         mergeStateStatus
-        latestReviews(first: 20) {
+        latestReviews(first: 100) {
+          pageInfo {
+            hasNextPage
+          }
           nodes {
             state
+            author {
+              __typename
+              login
+            }
           }
         }
         commits(last: 1) {
@@ -589,40 +599,129 @@ def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str
     return CheckStatus.PASSED, f"{len(items)} check(s) green"
 
 
-def _is_pr_approved(data: dict[str, Any]) -> bool:
+def _extract_github_review_verdict(review: Mapping[str, Any]) -> NormalizedReviewerVerdict:
+    review_state = str(review.get("state") or "").strip().upper()
+    blocking_veto = review_state == "CHANGES_REQUESTED"
+    is_approved = review_state == "APPROVED"
+
+    author = review.get("author") if "author" in review else review.get("user")
+    actors_list: list[str] = []
+    is_bot = False
+    ambiguous = False
+
+    if author is not None:
+        if not isinstance(author, Mapping):
+            ambiguous = True
+        else:
+            raw_login = author.get("login")
+            if raw_login is not None and not isinstance(raw_login, str):
+                ambiguous = True
+                login = ""
+            else:
+                login = raw_login.strip() if isinstance(raw_login, str) else ""
+
+            typename = str(author.get("__typename") or "").strip().lower()
+            author_type = str(author.get("type") or "").strip().lower()
+            is_bot_flag = author.get("is_bot") is True or author.get("isBot") is True
+            login_lower = login.lower()
+            is_bot = (
+                typename == "bot"
+                or author_type == "bot"
+                or is_bot_flag
+                or login_lower.endswith("[bot]")
+                or login_lower.startswith("app/")
+            )
+
+            if login:
+                actors_list.append(login)
+                if is_bot:
+                    base = login[4:] if login_lower.startswith("app/") else login
+                    slug = base[:-5] if base.lower().endswith("[bot]") else base
+                    for candidate in (base, slug, f"{slug}[bot]" if slug else ""):
+                        if candidate and candidate.lower() not in {a.lower() for a in actors_list}:
+                            actors_list.append(candidate)
+
+    return NormalizedReviewerVerdict(
+        actors=tuple(actors_list),
+        approved=is_approved,
+        blocking_veto=blocking_veto,
+        is_bot=is_bot,
+        ambiguous_actor=ambiguous,
+    )
+
+
+def _is_pr_approved(
+    data: dict[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> bool:
     review_decision = str(data.get("reviewDecision") or "").strip().upper()
-    if review_decision == "APPROVED":
-        return True
     if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
         return False
-    if review_decision != "":
+    if review_decision not in {"", "APPROVED"}:
         return False
 
+    evidence_complete = not bool(data.get("latestReviewsTruncated"))
+    has_explicit_truncation_flag = "latestReviewsTruncated" in data
     raw_reviews = data.get("latestReviews")
-    if isinstance(raw_reviews, dict):
-        raw_reviews = raw_reviews.get("nodes")
-    if not isinstance(raw_reviews, list):
+
+    review_items: list[Any]
+    if isinstance(raw_reviews, Mapping):
+        page_info = raw_reviews.get("pageInfo")
+        if isinstance(page_info, Mapping) and page_info.get("hasNextPage"):
+            evidence_complete = False
+        nodes = raw_reviews.get("nodes")
+        if not isinstance(nodes, list):
+            return False
+        total_count = raw_reviews.get("totalCount")
+        if isinstance(total_count, int) and total_count > len(nodes):
+            evidence_complete = False
+        review_items = nodes
+    elif isinstance(raw_reviews, list):
+        review_items = raw_reviews
+        if not has_explicit_truncation_flag and len(review_items) >= 100:
+            evidence_complete = False
+    else:
         return False
 
-    has_approval = False
-    for review in raw_reviews:
-        if not isinstance(review, dict):
+    verdicts: list[NormalizedReviewerVerdict] = []
+    for review in review_items:
+        if not isinstance(review, Mapping):
+            evidence_complete = False
             continue
-        review_state = str(review.get("state") or "").strip().upper()
-        if review_state == "CHANGES_REQUESTED":
-            return False
-        if review_state == "APPROVED":
-            has_approval = True
-    return has_approval
+        verdicts.append(_extract_github_review_verdict(review))
+
+    return evaluate_pr_approval(
+        verdicts,
+        policy=approval_policy,
+        bot_identities=bot_identities,
+        evidence_complete=evidence_complete,
+    )
 
 
 def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
     latest_reviews: list[dict[str, Any]] = []
+    latest_reviews_truncated = False
     raw_reviews = node.get("latestReviews")
-    if isinstance(raw_reviews, Mapping) and isinstance(raw_reviews.get("nodes"), list):
-        latest_reviews = [item for item in raw_reviews["nodes"] if isinstance(item, dict)]
+    if isinstance(raw_reviews, Mapping):
+        page_info = raw_reviews.get("pageInfo")
+        if isinstance(page_info, Mapping) and page_info.get("hasNextPage"):
+            latest_reviews_truncated = True
+        nodes = raw_reviews.get("nodes")
+        if isinstance(nodes, list):
+            latest_reviews = [item for item in nodes if isinstance(item, dict)]
+            if len(latest_reviews) != len(nodes):
+                latest_reviews_truncated = True
+            total_count = raw_reviews.get("totalCount")
+            if isinstance(total_count, int) and total_count > len(latest_reviews):
+                latest_reviews_truncated = True
+        else:
+            latest_reviews_truncated = True
     elif isinstance(raw_reviews, list):
         latest_reviews = [item for item in raw_reviews if isinstance(item, dict)]
+        if len(latest_reviews) >= 100:
+            latest_reviews_truncated = True
 
     rollup_items: list[dict[str, Any]] = []
     commits = node.get("commits")
@@ -651,12 +750,18 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
         "state": node.get("state") or "OPEN",
         "reviewDecision": node.get("reviewDecision") or "",
         "latestReviews": latest_reviews,
+        "latestReviewsTruncated": latest_reviews_truncated,
         "mergeStateStatus": node.get("mergeStateStatus") or "CLEAN",
         "statusCheckRollup": rollup_items,
     }
 
 
-def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
+def _parse_gh_pr_payload(
+    data: dict[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> PullRequestInfo:
     raw_state = str(data.get("state") or "OPEN").upper()
     if raw_state == "MERGED":
         state = PullRequestState.MERGED
@@ -689,7 +794,11 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
         head_sha=str(data.get("headRefOid") or ""),
         merge_sha=merge_sha,
         state=state,
-        approved=_is_pr_approved(data),
+        approved=_is_pr_approved(
+            data,
+            approval_policy=approval_policy,
+            bot_identities=bot_identities,
+        ),
         checks_status=checks_status,
         checks_summary=checks_summary,
         mergeable=mergeable,
@@ -715,6 +824,8 @@ class GitHubCLIAdapter:
         read_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
         read_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
         sleep_fn: Callable[[float], None] | None = None,
+        approval_policy: ApprovalPolicyConfig | None = None,
+        bot_identities: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = shutil.which(gh_bin) or gh_bin
@@ -729,6 +840,16 @@ class GitHubCLIAdapter:
         self.read_retry_attempts = max(1, int(read_retry_attempts))
         self.read_retry_base_delay_sec = max(0.0, float(read_retry_base_delay_sec))
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self.approval_policy = (
+            approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+        )
+        self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+
+    def _effective_bot_identities(self) -> tuple[str, ...]:
+        names: list[str] = list(self._extra_bot_identities)
+        if self.token_provider is not None and self.token_provider.config.bot_name:
+            names.append(self.token_provider.config.bot_name)
+        return tuple(names)
 
     def _known_secrets(self) -> tuple[str, ...]:
         if self.token_provider is None:
@@ -865,7 +986,11 @@ class GitHubCLIAdapter:
 
         if not isinstance(payload, dict):
             raise GitHostError("Expected JSON object from gh pr view")
-        return _parse_gh_pr_payload(payload)
+        return _parse_gh_pr_payload(
+            payload,
+            approval_policy=self.approval_policy,
+            bot_identities=self._effective_bot_identities(),
+        )
 
     def _list_open_pull_requests_graphql(self, branch_prefix: str) -> list[PullRequestInfo]:
         results_by_num: dict[int, PullRequestInfo] = {}
@@ -911,7 +1036,11 @@ class GitHubCLIAdapter:
                 for node in nodes:
                     if not isinstance(node, Mapping) or "number" not in node:
                         continue
-                    pr = _parse_gh_pr_payload(_normalize_graphql_pr_node(node))
+                    pr = _parse_gh_pr_payload(
+                        _normalize_graphql_pr_node(node),
+                        approval_policy=self.approval_policy,
+                        bot_identities=self._effective_bot_identities(),
+                    )
                     if pr.state != PullRequestState.OPEN:
                         continue
                     if branch_prefix and not pr.branch_name.startswith(branch_prefix):
@@ -962,7 +1091,11 @@ class GitHubCLIAdapter:
         for item in payload:
             if not isinstance(item, dict):
                 continue
-            pr = _parse_gh_pr_payload(item)
+            pr = _parse_gh_pr_payload(
+                item,
+                approval_policy=self.approval_policy,
+                bot_identities=self._effective_bot_identities(),
+            )
             if pr.state != PullRequestState.OPEN:
                 continue
             if branch_prefix and not pr.branch_name.startswith(branch_prefix):
@@ -1291,6 +1424,11 @@ class GitHubCLIAdapter:
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` remotely via `gh pr merge` without colliding with local worktrees."""
+        if merge_strategy not in {MergeStrategy.SQUASH, MergeStrategy.MERGE, MergeStrategy.REBASE}:
+            raise GitHostError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by GitHub; use 'squash', 'merge', or 'rebase'."
+            )
         # Deliberately omit `--delete-branch` so `gh` never runs local `git branch -D` while a
         # linked worktree still holds the PR head branch; delete the remote ref via API instead.
         if merge_strategy == MergeStrategy.MERGE:

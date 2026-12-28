@@ -22,6 +22,7 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ApprovalPolicyConfig,
 )
 from forgecruise.models import PullRequestInfo, PullRequestState
 from forgecruise.workspace import GitRepoLocks, build_sanitized_env
@@ -54,7 +55,7 @@ _COMMON_SECRET_RE = re.compile(
     r"|ATBB[A-Za-z0-9_\-]{6,}"
     r"|ATCTT[A-Za-z0-9_\-=]{6,}"
     r"|BBDC-[A-Za-z0-9_\-]{6,}"
-    r"|https?://[^/\s:@]+:[^/\s@]+@"
+    r"|(?:https?|ssh)://[^/\s:@]+:[^/\s@]+@"
     r")",
     re.IGNORECASE,
 )
@@ -342,15 +343,122 @@ def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
         quoted = urllib.parse.quote(secret, safe="")
         if quoted and quoted != secret:
             cleaned = cleaned.replace(quoted, "[REDACTED]")
-    cleaned = _COMMON_SECRET_RE.sub(
-        lambda m: (
-            "https://[REDACTED]@"
-            if m.group(0).lower().startswith(("http://", "https://"))
-            else "[REDACTED]"
-        ),
-        cleaned,
-    )
+
+    def _redact_match(match: re.Match[str]) -> str:
+        raw = match.group(0).lower()
+        if raw.startswith("ssh://"):
+            return "ssh://[REDACTED]@"
+        if raw.startswith(("http://", "https://")):
+            return "https://[REDACTED]@"
+        return "[REDACTED]"
+
+    cleaned = _COMMON_SECRET_RE.sub(_redact_match, cleaned)
     return cleaned
+
+
+@dataclass(frozen=True)
+class NormalizedReviewerVerdict:
+    """Provider-neutral reviewer/participant verdict with canonical actor identifiers."""
+
+    actors: tuple[str, ...]
+    approved: bool = False
+    blocking_veto: bool = False
+    is_bot: bool = False
+    ambiguous_actor: bool = False
+
+
+def expand_bot_identities(bot_names: Iterable[str]) -> frozenset[str]:
+    """Expand configured bot names into lowercase canonical forms (bare slug and `<slug>[bot]`)."""
+    expanded: set[str] = set()
+    for raw in bot_names:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        expanded.add(cleaned)
+        if cleaned.startswith("app/") and len(cleaned) > 4:
+            slug = cleaned[4:]
+            expanded.add(slug)
+            if not slug.endswith("[bot]"):
+                expanded.add(f"{slug}[bot]")
+        elif cleaned.endswith("[bot]") and len(cleaned) > 5:
+            slug = cleaned[:-5]
+            expanded.add(slug)
+            expanded.add(f"app/{slug}")
+        else:
+            expanded.add(f"{cleaned}[bot]")
+            expanded.add(f"app/{cleaned}")
+    return frozenset(expanded)
+
+
+def evaluate_pr_approval(
+    verdicts: Iterable[NormalizedReviewerVerdict],
+    *,
+    policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+    evidence_complete: bool = True,
+) -> bool:
+    """Evaluate PR approval deterministically from normalized canonical reviewer verdicts.
+
+    Invariants:
+    - Any active blocking veto fails closed (`False`), regardless of `authorized_approvers`
+      or `ignore_bot_approvers`.
+    - Truncated/incomplete review evidence (`evidence_complete=False`) fails closed (`False`).
+    - Positive approvals with missing, empty, or ambiguous canonical actors never qualify.
+    - When `ignore_bot_approvers=True`, provider-marked bots (`is_bot=True`) and configured bot
+      identities (`policy.bot_accounts` + `bot_identities` in bare and `<slug>[bot]` forms)
+      are excluded.
+    - When `authorized_approvers` is non-empty, only listed canonical actors (case-insensitive)
+      satisfy the approval gate.
+    """
+    effective_policy = policy if policy is not None else ApprovalPolicyConfig()
+    verdict_list = list(verdicts)
+
+    for verdict in verdict_list:
+        if verdict.blocking_veto:
+            return False
+
+    if not evidence_complete:
+        return False
+
+    raw_authorized = effective_policy.authorized_approvers
+    if raw_authorized:
+        if any(not isinstance(item, str) or not item.strip() for item in raw_authorized):
+            return False
+        authorized_set: frozenset[str] | None = frozenset(
+            item.strip().lower() for item in raw_authorized
+        )
+    else:
+        authorized_set = None
+
+    bot_set = (
+        expand_bot_identities((*effective_policy.bot_accounts, *bot_identities))
+        if effective_policy.ignore_bot_approvers
+        else frozenset()
+    )
+
+    for verdict in verdict_list:
+        if not verdict.approved or verdict.ambiguous_actor:
+            continue
+        canonical_actors = tuple(
+            actor.strip().lower()
+            for actor in verdict.actors
+            if isinstance(actor, str) and actor.strip()
+        )
+        if not canonical_actors:
+            continue
+        if effective_policy.ignore_bot_approvers and (
+            verdict.is_bot or any(actor in bot_set for actor in canonical_actors)
+        ):
+            continue
+        if authorized_set is not None and not any(
+            actor in authorized_set for actor in canonical_actors
+        ):
+            continue
+        return True
+
+    return False
 
 
 def truncate_utf8(text: str, max_bytes: int) -> str:

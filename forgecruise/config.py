@@ -73,7 +73,15 @@ DEFAULT_USER_WORKSPACE_FILE = "~/.config/forgecruise/workspace"
 PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
-    {"orca", "host_auth", "github_app", "review_policy", "pr_report", "boundary_policy"}
+    {
+        "orca",
+        "host_auth",
+        "github_app",
+        "review_policy",
+        "pr_report",
+        "boundary_policy",
+        "approval_policy",
+    }
 )
 
 _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
@@ -520,6 +528,38 @@ class PrReportConfig(BaseModel):
     max_body_bytes: int = Field(default=48 * 1024, ge=4 * 1024, le=60 * 1024)
     refresh_after_convergence: bool = True
     enable_coding_notes: bool = True
+
+
+class ApprovalPolicyConfig(BaseModel):
+    """Declarative host-agnostic PR approval identity and bot-exclusion policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    authorized_approvers: list[str] = Field(default_factory=list)
+    ignore_bot_approvers: bool = Field(default=True)
+    bot_accounts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
+        return data
+
+    @field_validator("authorized_approvers", "bot_accounts")
+    @classmethod
+    def _validate_actor_identifiers(cls, values: list[str], info: Any) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError(f"{info.field_name} entries cannot be empty or whitespace-only")
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(cleaned)
+        return normalized
 
 
 class BoundaryPolicyConfig(BaseModel):
@@ -1092,6 +1132,7 @@ class ProjectConfig(BaseModel):
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
+    approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -1106,6 +1147,8 @@ class ProjectConfig(BaseModel):
             copied.pop("pr_report")
         if "boundary_policy" in copied and copied["boundary_policy"] is None:
             copied.pop("boundary_policy")
+        if "approval_policy" in copied and copied["approval_policy"] is None:
+            copied.pop("approval_policy")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
             copied.pop("verify_env_allowlist")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
@@ -1412,6 +1455,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "review_policy": ReviewPolicyConfig,
     "pr_report": PrReportConfig,
     "boundary_policy": BoundaryPolicyConfig,
+    "approval_policy": ApprovalPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,
 }

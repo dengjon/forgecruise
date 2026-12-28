@@ -93,6 +93,7 @@ class MergeStrategy(StrEnum):
     """Git merge strategy used when landing a Pull Request into its target branch."""
 
     SQUASH = "squash"
+    SQUASH_FF_ONLY = "squash_ff_only"
     MERGE = "merge"
     REBASE = "rebase"
 

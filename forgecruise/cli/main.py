@@ -1304,7 +1304,10 @@ def cmd_spec_promote(
     spec_id: Annotated[str | None, typer.Option("--id")] = None,
     merge_strategy: Annotated[
         MergeStrategy | None,
-        typer.Option("--merge-strategy", help="PR merge strategy (squash, merge, rebase)."),
+        typer.Option(
+            "--merge-strategy",
+            help="PR merge strategy (squash, squash_ff_only, merge, rebase).",
+        ),
     ] = None,
     base_sync: Annotated[
         BaseSyncStrategy,

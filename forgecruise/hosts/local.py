@@ -760,6 +760,11 @@ class LocalGitAdapter:
         expected_target_sha: str | None = None,
     ) -> str:
         """Merge open `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
+        if merge_strategy not in {MergeStrategy.SQUASH, MergeStrategy.MERGE, MergeStrategy.REBASE}:
+            raise LocalGitError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by LocalGitAdapter; use 'squash', 'merge', or 'rebase'."
+            )
         with self.repo_locks.merge_branch(target_branch):
             pr = self.pr_store.get_local_pr(pr_number=pr_number)
             if pr is None:
