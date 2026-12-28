@@ -215,6 +215,7 @@ class CodingExecutor:
         session_ref: str | None = None,
         handoff_stage: HandoffStage | None = None,
         boundary_spec_sha: str | None = None,
+        drift_context: str = "",
         stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, bool]:
         effective_runner = runner or self.runtime.runner
@@ -301,6 +302,11 @@ class CodingExecutor:
                     effort=eff_effort,
                     allowed_paths_mode=self.runtime.config.boundary_policy.allowed_paths_mode,
                     protected_paths=list(self.runtime.config.protected_paths),
+                    drift_context=(
+                        drift_context
+                        if (attempt == 0 and not is_autofix and round_num == 0)
+                        else ""
+                    ),
                 )
                 sem_ctx = (
                     self.runtime.agent_call_semaphore

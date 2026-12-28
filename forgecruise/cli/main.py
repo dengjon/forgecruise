@@ -75,6 +75,7 @@ from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
 from forgecruise.engine._helpers import resolve_stage_runner_config, resolve_verify_cmd
+from forgecruise.engine._spec_drift import SpecDriftReport, probe_spec_drift
 from forgecruise.factory import (
     build_engine,
     build_github_token_provider,
@@ -1387,29 +1388,134 @@ def cmd_spec_promote(
         )
 
 
+def _render_spec_drift_cli(report: SpecDriftReport) -> None:
+    """Render a strictly redacted, Rich-escaped read-only drift summary to stdout."""
+    safe_branch = rich_escape(redact_text(report.target_branch))
+    if report.status != "ok":
+        console.print(f"[yellow]Drift probe unavailable[/yellow] for target `{safe_branch}`.")
+        for note in report.notes:
+            console.print(f"  - Note: {rich_escape(redact_text(note))}")
+        return
+
+    base_short = rich_escape(report.base_sha[:12]) if report.base_sha else "unknown"
+    if report.baseline_sha:
+        window = f"{rich_escape(report.baseline_sha[:12])}..{base_short}"
+    else:
+        window = "lookback unavailable"
+    drift_badge = (
+        "[bold yellow]drift detected[/bold yellow]"
+        if report.has_drift
+        else "[green]no path drift[/green]"
+    )
+    incomplete_note = " (history incomplete)" if report.history_incomplete else ""
+    console.print(
+        f"Drift status: {drift_badge} | target=`{safe_branch}` @ `{base_short}` "
+        f"({window}{incomplete_note})"
+    )
+
+    if report.path_statuses:
+        console.print("[bold]Allowed Paths:[/bold]")
+        for item in report.path_statuses:
+            safe_rule = rich_escape(redact_text(item.rule))
+            detail_parts: list[str] = []
+            if item.renamed_to:
+                dests = ", ".join(rich_escape(redact_text(p)) for p in item.renamed_to[:5])
+                detail_parts.append(f"renamed_to: {dests}")
+            if item.touched_files:
+                touched = ", ".join(rich_escape(redact_text(p)) for p in item.touched_files[:5])
+                detail_parts.append(f"touched: {touched}")
+            suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            status_tag = rich_escape(f"[{item.status}]")
+            console.print(f"  - {status_tag} `{safe_rule}`{suffix}")
+
+    if report.upstream_merges:
+        console.print("[bold]Verified Upstream Merges:[/bold]")
+        for merge in report.upstream_merges:
+            safe_dep = rich_escape(redact_text(merge.spec_id))
+            safe_title = rich_escape(redact_text(merge.title))
+            sha_part = f" @ `{rich_escape(merge.merge_sha[:12])}`" if merge.merge_sha else ""
+            title_part = f" — {safe_title}" if safe_title else ""
+            files_part = ""
+            if merge.changed_files:
+                preview = ", ".join(rich_escape(redact_text(p)) for p in merge.changed_files[:5])
+                extra = max(0, merge.changed_files_total - min(5, len(merge.changed_files)))
+                more = f" (+{extra} more)" if extra > 0 else ""
+                files_part = f" ({merge.changed_files_total} file(s): {preview}{more})"
+            console.print(f"  - {safe_dep}{sha_part}{title_part}{files_part}")
+
+    for warning in report.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {rich_escape(redact_text(warning))}")
+    for note in report.notes:
+        console.print(f"  [dim]Note: {rich_escape(redact_text(note))}[/dim]")
+
+
 @spec_app.command("check")
 def cmd_spec_check(
     spec_id: str,
+    drift: Annotated[
+        bool,
+        typer.Option(
+            "--drift",
+            help=(
+                "Run strictly read-only Git drift probe against target_branch and merged "
+                "depends_on summaries (advisory only; exit code remains contract validity)."
+            ),
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Validate Spec frontmatter, markdown body, and dependency graph acyclicity."""
-    _ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
     try:
         issues = spec_store.check_spec(spec_id)
     except (SpecNotFoundError, SpecValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
+    normalized_id = spec_id.strip().upper()
     ok = len(issues) == 0
+
+    drift_report: SpecDriftReport | None = None
+    if drift:
+        all_specs = spec_store.list_specs(include_archived=True)
+        specs_by_id = {item.id: item for item in all_specs}
+        spec = specs_by_id[normalized_id]
+        store_res = open_readonly_runtime_store(ctx.runtime_db)
+        try:
+            drift_report = probe_spec_drift(
+                ctx.target_repo,
+                spec,
+                base_sha=None,
+                store=store_res.store,
+                specs_by_id=specs_by_id,
+            )
+            if store_res.status in {"migration_required", "error"} and store_res.error:
+                drift_report.notes.append(
+                    f"Runtime store unavailable ({store_res.status}): "
+                    f"{redact_text(store_res.error)}"
+                )
+        finally:
+            if store_res.store is not None:
+                store_res.store.close()
+
     if json_mode:
-        _emit_json({"ok": ok, "spec_id": spec_id.strip().upper(), "issues": issues})
-    elif ok:
-        console.print(f"[green]Spec {rich_escape(spec_id.strip().upper())} is valid.[/green]")
+        payload: dict[str, Any] = {"ok": ok, "spec_id": normalized_id, "issues": issues}
+        if drift_report is not None:
+            payload["drift"] = drift_report.to_dict(redact=True)
+        _emit_json(payload)
     else:
-        for issue in issues:
-            err_console.print(f"- {rich_escape(issue)}")
+        if ok:
+            console.print(f"[green]Spec {rich_escape(normalized_id)} is valid.[/green]")
+        else:
+            for issue in issues:
+                err_console.print(f"- {rich_escape(issue)}")
+        if drift_report is not None:
+            _render_spec_drift_cli(drift_report)
     if not ok:
         raise typer.Exit(code=1)
 
