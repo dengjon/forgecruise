@@ -312,6 +312,8 @@ def run_poll_approved_prs(
     )
     norm_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
     excluded = {item.strip().upper() for item in (exclude_spec_ids or ()) if item.strip()}
+    if norm_id is not None and norm_id in excluded:
+        return []
     specs = runtime.sync_specs()
     by_id = {s.id: s for s in specs}
     processed: list[RunRecord] = []

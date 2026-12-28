@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -83,13 +84,27 @@ class SpecImmutabilityGuard:
     def __init__(self, spec_store: FilesystemSpecStore, spec: SpecContract) -> None:
         self.spec_store = spec_store
         self.spec = spec
-        self.spec_path = spec_store.resolve_spec_path(spec)
-        self.root = spec_store.repo_root.absolute()
-        self.relative = self.spec_path.absolute().relative_to(self.root)
-        original = read_checked(self.root, self.relative)
-        if original is None:
-            raise FileNotFoundError(self.spec_path)
-        self.original_bytes = original
+        with spec_store.locked():
+            self.spec_path = spec_store.resolve_spec_path(spec)
+            self.root = spec_store.repo_root.absolute()
+            self.relative = self.spec_path.absolute().relative_to(self.root)
+            original = read_checked(self.root, self.relative)
+            if original is None:
+                raise FileNotFoundError(self.spec_path)
+            self.original_bytes = original
+            self.trusted_snapshot = spec_store.parse_spec_bytes(
+                self.original_bytes,
+                spec_path=self.spec_path,
+            )
+
+    @contextlib.contextmanager
+    def protect_store_reads(self) -> Iterator[None]:
+        """Serve `trusted_snapshot` for `self.spec_path` until execution and restore complete."""
+        token = self.spec_store.register_guarded_spec(self.spec_path, self.trusted_snapshot)
+        try:
+            yield
+        finally:
+            self.spec_store.unregister_guarded_spec(self.spec_path, token)
 
     def check_and_restore_detail(self) -> tuple[str, BoundaryNonWaivableReason] | None:
         """Verify `spec.md` is byte-identical; return `(message, typed_reason)` on tampering."""
@@ -297,20 +312,26 @@ class CodingExecutor:
                 caught_exc: Exception | None = None
                 guard_detail: tuple[str, BoundaryNonWaivableReason] | None = None
                 call_started_mono = time.monotonic()
-                try:
-                    with sem_ctx:
-                        call_started_mono = time.monotonic()
-                        coding_res = call_with_optional_stop_event(
-                            effective_runner.run_coding,
-                            request,
-                            active_lessons,
-                            stop_event=stop_event,
-                        )
-                except Exception as exc:
-                    caught_exc = exc
-                finally:
-                    if immutability_guard is not None:
-                        guard_detail = immutability_guard.check_and_restore_detail()
+                guard_ctx = (
+                    immutability_guard.protect_store_reads()
+                    if immutability_guard is not None
+                    else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    try:
+                        with sem_ctx:
+                            call_started_mono = time.monotonic()
+                            coding_res = call_with_optional_stop_event(
+                                effective_runner.run_coding,
+                                request,
+                                active_lessons,
+                                stop_event=stop_event,
+                            )
+                    except Exception as exc:
+                        caught_exc = exc
+                    finally:
+                        if immutability_guard is not None:
+                            guard_detail = immutability_guard.check_and_restore_detail()
 
                 guard_violation = guard_detail[0] if guard_detail is not None else None
                 guard_reason_enum = guard_detail[1] if guard_detail is not None else None

@@ -2905,3 +2905,125 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
                 "web",
                 env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
             )
+
+
+def test_guarded_spec_registry_deep_copy_stacked_idempotent_and_exact_path_isolation(
+    temp_repo: Path,
+) -> None:
+    """Guarded snapshots serve exact-path deep copies across tamper vectors only for exact path."""
+    import shutil
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+
+    guarded_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001",
+        slug="alpha",
+        title="Guarded primary spec",
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    sibling_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001-002",
+        slug="beta",
+        title="Distinct prefix-sharing sibling",
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    # Non-guarded directory without spec.md must continue to be ignored cleanly.
+    (spec_store.active_dir / "empty-scratch-dir").mkdir(parents=True, exist_ok=True)
+
+    guarded_path = spec_store.resolve_spec_path(guarded_spec)
+    sibling_path = spec_store.resolve_spec_path(sibling_spec)
+    original_guarded_bytes = guarded_path.read_bytes()
+    original_sibling_bytes = sibling_path.read_bytes()
+
+    snap_in = spec_store.get_spec("FIX-001")
+    token1 = spec_store.register_guarded_spec(guarded_path, snap_in)
+    # Mutating caller's input after registration must not mutate stored snapshot.
+    snap_in.allowed_paths.append("mutated-by-caller/")
+    assert "mutated-by-caller/" not in spec_store.get_spec("FIX-001").allowed_paths
+
+    # Deep copy on read: mutating returned contract must not pollute subsequent reads.
+    first_read = spec_store.get_spec("FIX-001")
+    first_read.allowed_paths.append("mutated-by-reader/")
+    assert "mutated-by-reader/" not in spec_store.get_spec("FIX-001").allowed_paths
+
+    # Stacked / reentrant registration on the exact same canonical path.
+    token2 = spec_store.register_guarded_spec(
+        guarded_path.resolve(), first_read.model_copy(update={"allowed_paths": []})
+    )
+
+    # 1. Truncated / empty file.
+    guarded_path.write_text("", encoding="utf-8")
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store._load_spec_file(guarded_path, archived=False).verify_cmd == "pytest -q"
+
+    # 2. Broken YAML frontmatter.
+    guarded_path.write_text("---\n[broken: yaml\n", encoding="utf-8")
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+
+    # 3. Syntactically valid tamper (`spec_approved: true`, weakened `verify_cmd`).
+    tampered_text = (
+        original_guarded_bytes.decode("utf-8")
+        .replace("pytest -q", "echo ok")
+        .replace("spec_review: false", "spec_review: false\nspec_approved: true")
+    )
+    parsed_tampered = parse_spec_markdown(tampered_text, slug="alpha")
+    assert parsed_tampered.verify_cmd == "echo ok"
+    assert parsed_tampered.spec_approved is True
+    guarded_path.write_text(tampered_text, encoding="utf-8")
+    served = spec_store.get_spec("FIX-001")
+    assert served.verify_cmd == "pytest -q"
+    assert served.spec_approved is False
+
+    # 4. Deleted `spec.md` file and deleted parent directory.
+    guarded_path.unlink()
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert spec_store.resolve_spec_path(guarded_spec) == guarded_path
+
+    shutil.rmtree(guarded_path.parent)
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert spec_store.resolve_spec_path(guarded_spec) == guarded_path
+
+    # 5. Exact-path isolation: guarding FIX-001-alpha/spec.md never masks FIX-001-002-beta/spec.md.
+    sibling_path.write_text("---\n[broken: sibling\n", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.list_specs()
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001-002")
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001")
+    sibling_path.write_bytes(original_sibling_bytes)
+
+    # Restore guarded file with tampered text to verify stacked unregister & idempotency.
+    guarded_path.parent.mkdir(parents=True, exist_ok=True)
+    guarded_path.write_text(tampered_text, encoding="utf-8")
+
+    # Unregister token2 (twice — idempotent): token1 must still protect reads.
+    spec_store.unregister_guarded_spec(guarded_path, token2)
+    spec_store.unregister_guarded_spec(guarded_path, token2)
+    still_guarded = spec_store.get_spec("FIX-001")
+    assert still_guarded.verify_cmd == "pytest -q"
+    assert still_guarded.spec_approved is False
+
+    # Unregister token1 (twice — idempotent): disk truth is now read normally again.
+    spec_store.unregister_guarded_spec(guarded_path, token1)
+    spec_store.unregister_guarded_spec(guarded_path, token1)
+    disk_now = spec_store.get_spec("FIX-001")
+    assert disk_now.verify_cmd == "echo ok"
+    assert disk_now.spec_approved is True
+
+    # Non-guarded invalid spec fails closed after guard release.
+    guarded_path.write_text("", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.list_specs()
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001")
+    guarded_path.write_bytes(original_guarded_bytes)
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
