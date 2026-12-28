@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import http.client
 import io
 import json
+import socket
+import ssl
 import subprocess
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +20,10 @@ from forgecruise.config import HostAuthConfig, ReviewPolicyConfig, load_config
 from forgecruise.hosts._common import (
     GitHostError,
     HttpResponse,
+    _HttpTransportError,
     _SafeRedirectHandler,
+    _TrackedHTTPConnection,
+    _TrackedHTTPSConnection,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -1242,3 +1250,772 @@ def test_orca_imports_public_runner_protocol_without_private_codex_symbols() -> 
     orca_src = Path("forgecruise/ade/orca.py").read_text(encoding="utf-8")
     assert "from forgecruise.runners._protocol import" in orca_src
     assert "from forgecruise.runners.codex import" not in orca_src
+
+
+# ---------------------------------------------------------------------------
+# 6. FIX-030: Below-handler transient HTTP transport retry & pre-send proofs
+# ---------------------------------------------------------------------------
+
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBelowHandlerResponse:
+    def __init__(
+        self,
+        status: int = 200,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+        reason: str = "OK",
+        read_error: BaseException | None = None,
+    ) -> None:
+        self.status = status
+        self.code = status
+        self.reason = reason
+        self.msg = reason
+        self.url = ""
+        msg = http.client.HTTPMessage()
+        for key, value in (headers or {}).items():
+            msg[key] = value
+        self.headers = msg
+        self._stream = io.BytesIO(body)
+        self._read_error = read_error
+        self.closed = False
+
+    def info(self) -> http.client.HTTPMessage:
+        return self.headers
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def read(self, amt: int | None = None) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
+        return self._stream.read() if amt is None else self._stream.read(amt)
+
+    def readline(self, amt: int = -1) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
+        return self._stream.readline(amt)
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __enter__(self) -> _FakeBelowHandlerResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _clear_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in _PROXY_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_http_transport_retry_hop0_connect_failures_proxy_tunnel_and_max_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hop-0 connect() failures (refused, EAI_AGAIN, proxy 503 after CONNECT send) retry on POST."""
+    _clear_proxy_env(monkeypatch)
+    connect_calls = 0
+    sent_chunks: list[bytes] = []
+    sleeps: list[float] = []
+
+    def fake_https_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if connect_calls == 1:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        if connect_calls == 2:
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        if connect_calls == 3:
+            # Simulate proxy CONNECT tunnel write inside connect(), then 503 from proxy
+            conn.sock = _FakeSocket()  # type: ignore[assignment]
+            conn.send(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")
+            raise OSError("Tunnel connection failed: 503 Service Unavailable")
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_http_connect(conn: http.client.HTTPConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPConnection)
+        connect_calls += 1
+        if connect_calls == 1:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        assert isinstance(conn, (_TrackedHTTPConnection, _TrackedHTTPSConnection))
+        sent_chunks.append(bytes(data))
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        assert isinstance(conn, (_TrackedHTTPConnection, _TrackedHTTPSConnection))
+        return _FakeBelowHandlerResponse(status=200, body=b"X" * 64, headers={"X-Ok": "1"})
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_https_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", fake_http_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    resp = execute_http_with_retry(
+        default_http_request,
+        "POST",
+        "https://api.example.test/v1/tokens",
+        {"Accept": "application/json"},
+        b'{"hello":"world"}',
+        15,
+        max_attempts=4,
+        base_delay_sec=0.25,
+        sleep_fn=sleeps.append,
+        max_bytes=16,
+    )
+    assert resp.status == 200
+    assert resp.body == b"X" * 16
+    assert resp.headers.get("x-ok") == "1"
+    assert connect_calls == 4
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert any(chunk.startswith(b"CONNECT api.example.test:443") for chunk in sent_chunks)
+    assert sum(1 for chunk in sent_chunks if chunk.startswith(b"POST ")) == 1
+
+    # Also exercise plain HTTP (_TrackedHTTPHandler / _TrackedHTTPConnection) hop-0 retry
+    connect_calls = 0
+    sleeps.clear()
+    http_resp = execute_http_with_retry(
+        default_http_request,
+        "POST",
+        "http://api.example.test/v1/ping",
+        {},
+        b"ping",
+        10,
+        max_attempts=2,
+        base_delay_sec=0.2,
+        sleep_fn=sleeps.append,
+        max_bytes=8,
+    )
+    assert http_resp.status == 200
+    assert http_resp.body == b"X" * 8
+    assert connect_calls == 2
+    assert sleeps == [0.2]
+
+
+def test_http_transport_late_errors_after_origin_send_fail_closed_on_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identical errno values after origin send begins must NEVER replay POST."""
+    _clear_proxy_env(monkeypatch)
+
+    # (a) Headers sent, body send() raises OSError(ENETUNREACH)
+    connect_calls = 0
+    send_calls = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_send_fail_on_body(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 2:
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send_fail_on_body)
+
+    with pytest.raises(_HttpTransportError) as exc_info:
+        execute_http_with_retry(
+            default_http_request,
+            "POST",
+            "https://api.example.test/v1/items",
+            {"Content-Type": "application/json"},
+            b'{"id": 1}',
+            10,
+            max_attempts=3,
+            base_delay_sec=0.25,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info.value.pre_send_first_hop is False
+    assert connect_calls == 1
+    assert send_calls == 2
+    assert sleeps == []
+
+    # (b) Headers + body sent completely, getresponse() raises OSError(EHOSTUNREACH)
+    connect_calls = 0
+    send_calls = 0
+    sleeps.clear()
+
+    def fake_send_ok(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal send_calls
+        send_calls += 1
+
+    def fake_getresponse_unreachable(conn: http.client.HTTPConnection) -> Any:
+        raise OSError(errno.EHOSTUNREACH, "No route to host")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send_ok)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_unreachable)
+
+    with pytest.raises(_HttpTransportError) as exc_info_resp:
+        execute_http_with_retry(
+            default_http_request,
+            "POST",
+            "https://api.example.test/v1/items",
+            {"Content-Type": "application/json"},
+            b'{"id": 2}',
+            10,
+            max_attempts=3,
+            base_delay_sec=0.25,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info_resp.value.pre_send_first_hop is False
+    assert connect_calls == 1
+    assert send_calls == 2
+    assert sleeps == []
+
+
+def test_http_transport_post_303_redirect_get_refused_fails_closed_without_post_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST -> 303 -> GET -> ConnectionRefusedError must NEVER replay POST."""
+    _clear_proxy_env(monkeypatch)
+    connect_calls = 0
+    sent_methods: list[str] = []
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if connect_calls == 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused on redirect")
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        raw = bytes(data)
+        if raw.startswith((b"POST ", b"GET ")):
+            sent_methods.append(raw.split(b" ", 1)[0].decode("ascii"))
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        return _FakeBelowHandlerResponse(
+            status=303,
+            headers={"Location": "https://api.example.test/v1/result/1"},
+            reason="See Other",
+        )
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    with pytest.raises(_HttpTransportError) as exc_info:
+        execute_http_with_retry(
+            default_http_request,
+            "POST",
+            "https://api.example.test/v1/jobs",
+            {},
+            b'{"job":1}',
+            10,
+            max_attempts=3,
+            base_delay_sec=0.25,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info.value.pre_send_first_hop is False
+    assert connect_calls == 2
+    assert sent_methods == ["POST"]
+    assert sleeps == []
+
+
+def test_http_transport_custom_http_fn_propagating_marked_error_fails_closed_on_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom http_fn propagating a marked pre-send error must never replay POST."""
+    _clear_proxy_env(monkeypatch)
+    wrapper_calls = 0
+    connect_calls = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            conn.sock = _FakeSocket()  # type: ignore[assignment]
+            return
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "Second nested call refused")
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        _ = (conn, data)
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        return _FakeBelowHandlerResponse(status=200, body=b'{"step":1}')
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    def custom_wrapper(
+        method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int
+    ) -> HttpResponse:
+        nonlocal wrapper_calls
+        wrapper_calls += 1
+        # Initial side-effecting call succeeds
+        default_http_request(method, url, headers, body, timeout)
+        # Second nested call fails pre-send and raises _HttpTransportError(pre_send_first_hop=True)
+        return default_http_request(method, f"{url}/follow-up", headers, body, timeout)
+
+    with pytest.raises(_HttpTransportError) as exc_info:
+        execute_http_with_retry(
+            custom_wrapper,
+            "POST",
+            "https://api.example.test/v1/composite",
+            {},
+            b"{}",
+            10,
+            max_attempts=3,
+            base_delay_sec=0.25,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info.value.pre_send_first_hop is True
+    assert wrapper_calls == 1
+    assert connect_calls == 2
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("phase", "error_factory"),
+    [
+        ("getresponse", lambda: TimeoutError("timed out")),
+        ("getresponse", lambda: ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")),
+        ("getresponse", lambda: http.client.RemoteDisconnected("Remote end closed connection")),
+        ("connect", lambda: ssl.SSLEOFError("EOF occurred in violation of protocol")),
+        ("body_read", lambda: http.client.IncompleteRead(b"partial", expected=100)),
+    ],
+)
+def test_http_transport_post_connect_errors_retry_on_get_but_fail_closed_on_post(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    error_factory: Any,
+) -> None:
+    """Post-connect errors retry on safe GET and never replay unsafe POST."""
+    _clear_proxy_env(monkeypatch)
+
+    for method, expect_retry in (("GET", True), ("POST", False)):
+        state = {"connect_calls": 0}
+        sleeps: list[float] = []
+
+        def fake_connect(
+            conn: http.client.HTTPSConnection,
+            *,
+            _state: dict[str, int] = state,
+        ) -> None:
+            _state["connect_calls"] += 1
+            if phase == "connect" and _state["connect_calls"] == 1:
+                raise error_factory()
+            conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+        def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+            _ = (conn, data)
+
+        def fake_getresponse(
+            conn: http.client.HTTPConnection,
+            *,
+            _state: dict[str, int] = state,
+        ) -> _FakeBelowHandlerResponse:
+            if phase == "getresponse" and _state["connect_calls"] == 1:
+                raise error_factory()
+            if phase == "body_read" and _state["connect_calls"] == 1:
+                return _FakeBelowHandlerResponse(status=200, read_error=error_factory())
+            return _FakeBelowHandlerResponse(status=200, body=b"recovered")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+        if expect_retry:
+            resp = execute_http_with_retry(
+                default_http_request,
+                method,
+                "https://api.example.test/v1/resource",
+                {},
+                None,
+                10,
+                max_attempts=3,
+                base_delay_sec=0.25,
+                sleep_fn=sleeps.append,
+            )
+            assert resp.status == 200
+            assert resp.body == b"recovered"
+            assert state["connect_calls"] == 2
+            assert sleeps == [0.25]
+        else:
+            with pytest.raises(_HttpTransportError) as exc_info:
+                execute_http_with_retry(
+                    default_http_request,
+                    method,
+                    "https://api.example.test/v1/resource",
+                    {},
+                    b"{}",
+                    10,
+                    max_attempts=3,
+                    base_delay_sec=0.25,
+                    sleep_fn=sleeps.append,
+                )
+            assert exc_info.value.pre_send_first_hop is False
+            assert state["connect_calls"] == 1
+            assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: ssl.SSLCertVerificationError("certificate verify failed"),
+        lambda: ssl.SSLError("WRONG_VERSION_NUMBER"),
+        lambda: socket.gaierror(socket.EAI_NONAME, "Name or service not known"),
+        lambda: OSError("Tunnel connection failed: 407 Proxy Authentication Required"),
+        lambda: FileNotFoundError(errno.ENOENT, "No such file or directory"),
+    ],
+)
+def test_http_transport_non_retryable_errors_fail_fast_on_get_and_post(
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: Any,
+) -> None:
+    """Permanent SSL, DNS, proxy 407, and filesystem errors never retry on GET or POST."""
+    _clear_proxy_env(monkeypatch)
+
+    for method in ("GET", "POST"):
+        connect_calls = 0
+        sleeps: list[float] = []
+
+        def fake_connect(conn: http.client.HTTPSConnection) -> None:
+            nonlocal connect_calls
+            connect_calls += 1
+            raise error_factory()
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+
+        with pytest.raises(_HttpTransportError) as exc_info:
+            execute_http_with_retry(
+                default_http_request,
+                method,
+                "https://api.example.test/v1/resource",
+                {},
+                None if method == "GET" else b"{}",
+                10,
+                max_attempts=3,
+                base_delay_sec=0.25,
+                sleep_fn=sleeps.append,
+            )
+        assert exc_info.value.pre_send_first_hop is False
+        assert connect_calls == 1
+        assert sleeps == []
+
+
+def test_http_transport_non_retryable_direct_http_error_and_causeless_git_host_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct HTTPError and causeless GitHostError (SSRF/redirect or domain) never retry."""
+    _clear_proxy_env(monkeypatch)
+
+    for method in ("GET", "POST"):
+        # 1. urllib.error.HTTPError raised directly by a custom http_fn
+        calls = 0
+        sleeps: list[float] = []
+
+        def raises_http_error(
+            _m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: int
+        ) -> HttpResponse:
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(
+                "https://api.example.test/v1/x",
+                503,
+                "Service Unavailable",
+                http.client.HTTPMessage(),
+                None,
+            )
+
+        with pytest.raises(urllib.error.HTTPError):
+            execute_http_with_retry(
+                raises_http_error,
+                method,
+                "https://api.example.test/v1/x",
+                {},
+                None,
+                10,
+                max_attempts=3,
+                base_delay_sec=0.25,
+                sleep_fn=sleeps.append,
+            )
+        assert calls == 1
+        assert sleeps == []
+
+        # 2. GitHostError with __cause__ is None (e.g. SSRF / redirect policy block)
+        connect_calls = 0
+        sleeps.clear()
+
+        def fake_connect(conn: http.client.HTTPSConnection) -> None:
+            nonlocal connect_calls
+            connect_calls += 1
+            conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+        def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+            _ = (conn, data)
+
+        def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+            return _FakeBelowHandlerResponse(
+                status=302,
+                headers={"Location": "ftp://evil.example.net/secret"},
+                reason="Found",
+            )
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+        with pytest.raises(GitHostError, match="Blocked unsafe URL") as block_exc:
+            execute_http_with_retry(
+                default_http_request,
+                method,
+                "https://api.example.test/v1/redirect-ssrf",
+                {},
+                None if method == "GET" else b"{}",
+                10,
+                max_attempts=3,
+                base_delay_sec=0.25,
+                sleep_fn=sleeps.append,
+            )
+        assert block_exc.value.__cause__ is None
+        assert connect_calls == 1
+        assert sleeps == []
+
+        # 3. Direct causeless GitHostError from custom http_fn (e.g. domain/JSON error)
+        custom_calls = 0
+        sleeps.clear()
+
+        def raises_causeless_git_host_error(
+            _m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: int
+        ) -> HttpResponse:
+            nonlocal custom_calls
+            custom_calls += 1
+            raise GitHostError("Invalid JSON payload")
+
+        with pytest.raises(GitHostError, match="Invalid JSON payload") as domain_exc:
+            execute_http_with_retry(
+                raises_causeless_git_host_error,
+                method,
+                "https://api.example.test/v1/domain-error",
+                {},
+                None,
+                10,
+                max_attempts=3,
+                base_delay_sec=0.25,
+                sleep_fn=sleeps.append,
+            )
+        assert domain_exc.value.__cause__ is None
+        assert custom_calls == 1
+        assert sleeps == []
+
+
+def test_http_error_body_incomplete_read_preserves_status_and_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTPError body IncompleteRead preserves status, partial body, and Retry-After."""
+    _clear_proxy_env(monkeypatch)
+
+    # (a) 403 with IncompleteRead -> preserves status == 403, partial body, zero retry on GET
+    connect_calls = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        _ = (conn, data)
+
+    def fake_getresponse_403(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        return _FakeBelowHandlerResponse(
+            status=403,
+            reason="Forbidden",
+            headers={"X-Deny": "yes"},
+            read_error=http.client.IncompleteRead(b"forbidden-partial", expected=100),
+        )
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_403)
+
+    resp_403 = execute_http_with_retry(
+        default_http_request,
+        "GET",
+        "https://api.example.test/v1/secret",
+        {},
+        None,
+        10,
+        max_attempts=3,
+        base_delay_sec=0.25,
+        sleep_fn=sleeps.append,
+    )
+    assert resp_403.status == 403
+    assert resp_403.body == b"forbidden-partial"
+    assert resp_403.headers.get("x-deny") == "yes"
+    assert connect_calls == 1
+    assert sleeps == []
+
+    # (b) 429 with Retry-After + IncompleteRead -> preserves 429 & Retry-After, honors Retry-After
+    connect_calls = 0
+    sleeps.clear()
+
+    def fake_getresponse_429_then_200(
+        conn: http.client.HTTPConnection,
+    ) -> _FakeBelowHandlerResponse:
+        if connect_calls == 1:
+            return _FakeBelowHandlerResponse(
+                status=429,
+                reason="Too Many Requests",
+                headers={"Retry-After": "1.75"},
+                read_error=http.client.IncompleteRead(b"rate-limited", expected=100),
+            )
+        return _FakeBelowHandlerResponse(status=200, body=b"ok-after-429")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_429_then_200)
+
+    resp_429_ok = execute_http_with_retry(
+        default_http_request,
+        "GET",
+        "https://api.example.test/v1/limited",
+        {},
+        None,
+        10,
+        max_attempts=3,
+        base_delay_sec=0.25,
+        sleep_fn=sleeps.append,
+    )
+    assert resp_429_ok.status == 200
+    assert resp_429_ok.body == b"ok-after-429"
+    assert connect_calls == 2
+    assert sleeps == [1.75]
+
+
+def test_http_transport_and_status_share_single_max_attempts_budget_and_dynamic_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed transport/status retries share max_attempts and resolve time.sleep dynamically."""
+    _clear_proxy_env(monkeypatch)
+    dynamic_sleeps: list[float] = []
+    monkeypatch.setattr("forgecruise.hosts._common.time.sleep", dynamic_sleeps.append)
+
+    # (a) Recovery within shared budget of 3: refused -> HTTP 503 -> HTTP 200
+    connect_calls = 0
+
+    def fake_connect_recover(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        _ = (conn, data)
+
+    def fake_getresponse_recover(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        if connect_calls == 2:
+            return _FakeBelowHandlerResponse(status=503, body=b"unavailable", reason="Unavailable")
+        return _FakeBelowHandlerResponse(status=200, body=b"recovered")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect_recover)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_recover)
+
+    resp = execute_http_with_retry(
+        default_http_request,
+        "POST",
+        "https://api.example.test/v1/mixed",
+        {},
+        b"{}",
+        10,
+        max_attempts=3,
+        base_delay_sec=0.25,
+    )
+    assert resp.status == 200
+    assert resp.body == b"recovered"
+    assert connect_calls == 3
+    assert dynamic_sleeps == [0.25, 0.5]
+
+    # (b) Exhaustion at max_attempts=3 (ends on HTTP 502)
+    connect_calls = 0
+    dynamic_sleeps.clear()
+
+    def fake_getresponse_exhaust_status(
+        conn: http.client.HTTPConnection,
+    ) -> _FakeBelowHandlerResponse:
+        if connect_calls == 2:
+            return _FakeBelowHandlerResponse(status=503, body=b"503", reason="Unavailable")
+        return _FakeBelowHandlerResponse(status=502, body=b"502", reason="Bad Gateway")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_exhaust_status)
+
+    resp_exhausted = execute_http_with_retry(
+        default_http_request,
+        "POST",
+        "https://api.example.test/v1/mixed",
+        {},
+        b"{}",
+        10,
+        max_attempts=3,
+        base_delay_sec=0.25,
+    )
+    assert resp_exhausted.status == 502
+    assert connect_calls == 3
+    assert dynamic_sleeps == [0.25, 0.5]
+
+    # (c) Exhaustion at max_attempts=3 (ends on transport error after 503)
+    connect_calls = 0
+    dynamic_sleeps.clear()
+
+    def fake_connect_exhaust_transport(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls >= 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Still down")
+        conn.sock = _FakeSocket()  # type: ignore[assignment]
+
+    def fake_getresponse_503(conn: http.client.HTTPConnection) -> _FakeBelowHandlerResponse:
+        return _FakeBelowHandlerResponse(status=503, body=b"503", reason="Unavailable")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect_exhaust_transport)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse_503)
+
+    with pytest.raises(GitHostError, match="Still down"):
+        execute_http_with_retry(
+            default_http_request,
+            "POST",
+            "https://api.example.test/v1/mixed",
+            {},
+            b"{}",
+            10,
+            max_attempts=3,
+            base_delay_sec=0.25,
+        )
+    assert connect_calls == 3
+    assert dynamic_sleeps == [0.25, 0.5]

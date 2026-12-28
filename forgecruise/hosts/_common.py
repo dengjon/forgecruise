@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.utils
+import errno
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -37,6 +42,42 @@ MAX_HTTP_RETRY_DELAY_SEC = 30.0
 DEFAULT_GIT_TIMEOUT_SEC = 120
 
 _TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+_SAFE_RETRY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+_PRE_CONNECT_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.ECONNREFUSED,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.EHOSTDOWN,
+        errno.ENETDOWN,
+        errno.EADDRNOTAVAIL,
+    }
+)
+_TRANSIENT_POST_CONNECT_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EPIPE,
+        errno.ETIMEDOUT,
+    }
+)
+_PROXY_TUNNEL_RETRYABLE_RE = re.compile(
+    r"^tunnel connection failed:\s*(?:429|502|503|504)\b",
+    re.IGNORECASE,
+)
+_FILESYSTEM_OSERRORS: tuple[type[OSError], ...] = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+    FileExistsError,
+)
+_HTTP_TRANSPORT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    urllib.error.URLError,
+    TimeoutError,
+    OSError,
+    http.client.HTTPException,
+)
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
     {"authorization", "private-token", "cookie", "proxy-authorization"}
 )
@@ -117,6 +158,25 @@ class GitHostError(RuntimeError):
     """Raised when Git host CLI, HTTP API, authentication, or remote Git operations fail."""
 
 
+class _HttpTransportError(GitHostError):
+    """Transport-level HTTP failure carrying affirmative hop-0 pre-send proof."""
+
+    def __init__(self, message: str, *, pre_send_first_hop: bool = False) -> None:
+        super().__init__(message)
+        self.pre_send_first_hop = pre_send_first_hop
+
+
+@dataclass
+class _RequestPhaseTracker:
+    """Mutable per-request lifecycle state proving hop-0 pre-send connection failures."""
+
+    redirect_count: int = 0
+    connect_attempts: int = 0
+    in_connect: bool = False
+    connect_failed_pre_send: bool = False
+    origin_send_started: bool = False
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     """Minimal HTTP response envelope used by pure-stdlib host adapters."""
@@ -167,6 +227,10 @@ def _strip_sensitive_headers(req: urllib.request.Request) -> None:
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Redirect handler enforcing http/https whitelist and stripping auth on cross-origin hops."""
 
+    def __init__(self, tracker: _RequestPhaseTracker | None = None) -> None:
+        super().__init__()
+        self._tracker = tracker
+
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -176,6 +240,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        if self._tracker is not None:
+            self._tracker.redirect_count += 1
         orig_parsed = validate_http_url(req.full_url)
         resolved_newurl = urllib.parse.urljoin(req.full_url, newurl)
         new_parsed = validate_http_url(resolved_newurl)
@@ -191,6 +257,218 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if not same_host_port or downgraded_scheme:
             _strip_sensitive_headers(redirected)
         return redirected
+
+
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection subclass tracking hop-0 connection setup vs origin send."""
+
+    def __init__(
+        self,
+        host: str,
+        *args: Any,
+        tracker: _RequestPhaseTracker,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._tracker = tracker
+
+    def connect(self) -> None:
+        self._tracker.connect_attempts += 1
+        self._tracker.in_connect = True
+        self._tracker.connect_failed_pre_send = False
+        try:
+            super().connect()
+        except BaseException:
+            if (
+                self._tracker.redirect_count == 0
+                and self._tracker.connect_attempts == 1
+                and not self._tracker.origin_send_started
+            ):
+                self._tracker.connect_failed_pre_send = True
+            raise
+        finally:
+            self._tracker.in_connect = False
+
+    def send(self, data: Any) -> None:
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if not self._tracker.in_connect:
+            self._tracker.origin_send_started = True
+            self._tracker.connect_failed_pre_send = False
+        super().send(data)
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection subclass tracking hop-0 connection setup vs origin send."""
+
+    def __init__(
+        self,
+        host: str,
+        *args: Any,
+        tracker: _RequestPhaseTracker,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._tracker = tracker
+
+    def connect(self) -> None:
+        self._tracker.connect_attempts += 1
+        self._tracker.in_connect = True
+        self._tracker.connect_failed_pre_send = False
+        try:
+            super().connect()
+        except BaseException:
+            if (
+                self._tracker.redirect_count == 0
+                and self._tracker.connect_attempts == 1
+                and not self._tracker.origin_send_started
+            ):
+                self._tracker.connect_failed_pre_send = True
+            raise
+        finally:
+            self._tracker.in_connect = False
+
+    def send(self, data: Any) -> None:
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if not self._tracker.in_connect:
+            self._tracker.origin_send_started = True
+            self._tracker.connect_failed_pre_send = False
+        super().send(data)
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    """HTTPHandler binding each connection to a per-request `_RequestPhaseTracker`."""
+
+    def __init__(self, tracker: _RequestPhaseTracker, debuglevel: int = 0) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self._tracker = tracker
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(self._make_connection, req)
+
+    def _make_connection(
+        self,
+        host: str,
+        **kwargs: Any,
+    ) -> _TrackedHTTPConnection:
+        return _TrackedHTTPConnection(host, tracker=self._tracker, **kwargs)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler binding each connection to a per-request `_RequestPhaseTracker`."""
+
+    def __init__(
+        self,
+        tracker: _RequestPhaseTracker,
+        debuglevel: int = 0,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(debuglevel=debuglevel, context=context)
+        self._tracker = tracker
+        self._ssl_context = context
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(self._make_connection, req, context=self._ssl_context)
+
+    def _make_connection(
+        self,
+        host: str,
+        **kwargs: Any,
+    ) -> _TrackedHTTPSConnection:
+        return _TrackedHTTPSConnection(host, tracker=self._tracker, **kwargs)
+
+
+def _unwrap_transport_cause(exc: BaseException) -> BaseException | str | None:
+    """Unwrap up to 4 hops of GitHostError / URLError wrappers to a root transport cause."""
+    current: BaseException = exc
+    for _ in range(4):
+        if isinstance(current, GitHostError):
+            if current.__cause__ is None:
+                return None
+            current = current.__cause__
+            continue
+        if isinstance(current, urllib.error.HTTPError):
+            return None
+        if isinstance(current, urllib.error.URLError):
+            reason = current.reason
+            if isinstance(reason, BaseException):
+                current = reason
+                continue
+            if isinstance(reason, str):
+                return reason
+            return None
+        return current
+    if isinstance(current, (GitHostError, urllib.error.URLError)):
+        return None
+    return current
+
+
+def _is_pre_connect_transport_error(exc: BaseException) -> bool:
+    """Return True if `exc` is an allowlisted pre-connect / proxy-tunnel transport error."""
+    err = _unwrap_transport_cause(exc)
+    if err is None:
+        return False
+    if isinstance(err, str):
+        return bool(_PROXY_TUNNEL_RETRYABLE_RE.match(err.strip()))
+    if isinstance(err, (ssl.SSLCertVerificationError, ssl.SSLError, *_FILESYSTEM_OSERRORS)):
+        return False
+    if isinstance(err, socket.gaierror):
+        return err.errno == socket.EAI_AGAIN
+    if isinstance(err, ConnectionRefusedError):
+        return True
+    if isinstance(err, OSError):
+        if err.errno in _PRE_CONNECT_ERRNOS:
+            return True
+        if _PROXY_TUNNEL_RETRYABLE_RE.match(str(err).strip()):
+            return True
+    return False
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    """Return True if `exc` is a retryable transport failure for safe read-only methods."""
+    if _is_pre_connect_transport_error(exc):
+        return True
+    err = _unwrap_transport_cause(exc)
+    if err is None or isinstance(err, str):
+        return False
+    if isinstance(err, ssl.SSLCertVerificationError):
+        return False
+    if isinstance(err, ssl.SSLError):
+        return isinstance(err, ssl.SSLEOFError)
+    if isinstance(err, _FILESYSTEM_OSERRORS):
+        return False
+    if isinstance(err, socket.gaierror):
+        return False
+    if isinstance(
+        err,
+        (
+            TimeoutError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            http.client.IncompleteRead,
+            http.client.BadStatusLine,
+        ),
+    ):
+        return True
+    if isinstance(err, OSError):
+        return err.errno in _TRANSIENT_POST_CONNECT_ERRNOS
+    return False
+
+
+def _is_retryable_transport_error(
+    exc: BaseException,
+    *,
+    method: str,
+    is_default_http: bool,
+) -> bool:
+    """Gate transport retries by HTTP method safety and affirmative hop-0 pre-send proof."""
+    if method.strip().upper() in _SAFE_RETRY_METHODS:
+        return _is_transient_transport_error(exc)
+    return (
+        is_default_http and isinstance(exc, _HttpTransportError) and exc.pre_send_first_hop is True
+    )
 
 
 def read_bounded_bytes(stream: Any, max_bytes: int) -> bytes:
@@ -221,22 +499,53 @@ def default_http_request(
     """Execute a scheme-validated, redirect-hardened, byte-bounded stdlib HTTP request."""
     validate_http_url(url)
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    tracker = _RequestPhaseTracker()
+    redirect_handler = _SafeRedirectHandler(tracker=tracker)
+    http_handler = _TrackedHTTPHandler(tracker)
+    https_handler = _TrackedHTTPSHandler(tracker)
+    opener = urllib.request.build_opener(redirect_handler, http_handler, https_handler)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        resp = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        limit = min(max_bytes, DEFAULT_HTTP_ERROR_MAX_BYTES)
+        try:
+            err_body = read_bounded_bytes(exc.fp, limit) if exc.fp is not None else b""
+        except _HTTP_TRANSPORT_EXCEPTIONS as read_exc:
+            if isinstance(read_exc, http.client.IncompleteRead) and isinstance(
+                read_exc.partial, bytes
+            ):
+                err_body = read_exc.partial[: max(0, limit)]
+            else:
+                err_body = b""
+        finally:
+            with contextlib.suppress(Exception):
+                exc.close()
+        return HttpResponse(status=status, body=err_body, headers=err_headers)
+    except _HTTP_TRANSPORT_EXCEPTIONS as exc:
+        pre_send_first_hop = (
+            tracker.connect_failed_pre_send
+            and tracker.redirect_count == 0
+            and tracker.connect_attempts == 1
+            and not tracker.origin_send_started
+            and _is_pre_connect_transport_error(exc)
+        )
+        raise _HttpTransportError(
+            f"HTTP request failed ({method}): {exc}",
+            pre_send_first_hop=pre_send_first_hop,
+        ) from exc
+
+    try:
+        with resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
             payload = read_bounded_bytes(resp, max_bytes)
             return HttpResponse(status=int(resp.status), body=payload, headers=resp_headers)
-    except urllib.error.HTTPError as exc:
-        err_body = (
-            read_bounded_bytes(exc.fp, min(max_bytes, DEFAULT_HTTP_ERROR_MAX_BYTES))
-            if exc.fp is not None
-            else b""
-        )
-        err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpResponse(status=int(exc.code), body=err_body, headers=err_headers)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise GitHostError(f"HTTP request failed ({method}): {exc}") from exc
+    except _HTTP_TRANSPORT_EXCEPTIONS as exc:
+        raise _HttpTransportError(
+            f"HTTP request failed ({method}): {exc}",
+            pre_send_first_hop=False,
+        ) from exc
 
 
 def parse_retry_after_seconds(raw_value: str | None) -> float | None:
@@ -273,33 +582,54 @@ def execute_http_with_retry(
     *,
     max_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
     base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    sleep_fn: Callable[[float], None] | None = None,
     max_bytes: int | None = None,
 ) -> HttpResponse:
-    """Invoke `http_fn` with scheme validation, byte cap, and 429/502/503/504 backoff retries."""
+    """Invoke `http_fn` with scheme validation, byte cap, and bounded status/transport retries."""
     validate_http_url(url)
     attempts = max(1, int(max_attempts))
     effective_max_bytes = DEFAULT_HTTP_MAX_BYTES if max_bytes is None else max(0, int(max_bytes))
+    effective_sleep = time.sleep if sleep_fn is None else sleep_fn
+    is_default_http = http_fn is default_http_request
 
     last_resp: HttpResponse | None = None
     for attempt in range(attempts):
-        if http_fn is default_http_request:
-            resp = default_http_request(
-                method,
-                url,
-                headers,
-                body,
-                timeout,
-                max_bytes=effective_max_bytes,
-            )
-        else:
-            resp = http_fn(method, url, headers, body, timeout)
-            if max_bytes is not None and len(resp.body) > effective_max_bytes:
-                resp = HttpResponse(
-                    status=resp.status,
-                    body=resp.body[:effective_max_bytes],
-                    headers=resp.headers,
+        try:
+            if is_default_http:
+                resp = default_http_request(
+                    method,
+                    url,
+                    headers,
+                    body,
+                    timeout,
+                    max_bytes=effective_max_bytes,
                 )
+            else:
+                resp = http_fn(method, url, headers, body, timeout)
+                if max_bytes is not None and len(resp.body) > effective_max_bytes:
+                    resp = HttpResponse(
+                        status=resp.status,
+                        body=resp.body[:effective_max_bytes],
+                        headers=resp.headers,
+                    )
+        except (
+            GitHostError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            if attempt + 1 < attempts and _is_retryable_transport_error(
+                exc,
+                method=method,
+                is_default_http=is_default_http,
+            ):
+                delay = min(max(0.0, base_delay_sec) * (2**attempt), MAX_HTTP_RETRY_DELAY_SEC)
+                if delay > 0:
+                    effective_sleep(delay)
+                continue
+            raise
+
         last_resp = resp
         if resp.status not in _TRANSIENT_HTTP_STATUSES or attempt + 1 >= attempts:
             return resp
@@ -313,10 +643,10 @@ def execute_http_with_retry(
         delay = (
             retry_after
             if retry_after is not None
-            else min(base_delay_sec * (2**attempt), MAX_HTTP_RETRY_DELAY_SEC)
+            else min(max(0.0, base_delay_sec) * (2**attempt), MAX_HTTP_RETRY_DELAY_SEC)
         )
         if delay > 0:
-            sleep_fn(delay)
+            effective_sleep(delay)
 
     assert last_resp is not None
     return last_resp
