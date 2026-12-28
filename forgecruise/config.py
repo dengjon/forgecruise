@@ -16,7 +16,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -82,6 +82,8 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "pr_report",
         "boundary_policy",
         "approval_policy",
+        "notifications",
+        "webhook_trigger",
     }
 )
 
@@ -99,8 +101,15 @@ _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
 )
 
 _LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
-    {"verify_proxy_url", "verify_cache_dir", "verify_env_passthrough"}
+    {
+        "verify_proxy_url",
+        "verify_cache_dir",
+        "verify_env_passthrough",
+        "notifications",
+        "webhook_trigger",
+    }
 )
+_LOCAL_ONLY_KEYS: frozenset[str] = _LOCAL_ONLY_FIELDS
 
 SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -1346,6 +1355,377 @@ class BranchPolicyRule(BaseModel):
         return normalized
 
 
+NOTIFICATION_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "run.needs_human",
+        "run.merged",
+        "run.aborted",
+        "scheduler.queue_stalled",
+    }
+)
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+_RESERVED_WEBHOOK_HEADERS: frozenset[str] = frozenset(
+    {
+        "content-type",
+        "content-length",
+        "host",
+        "transfer-encoding",
+        "x-forgecruise-signature-256",
+    }
+)
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_env_var_name(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _ENV_VAR_NAME_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid environment variable name for {field_name}: {value!r}")
+    return cleaned
+
+
+def _validate_notification_events(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str) or _has_control_chars(raw):
+            raise ValueError(f"Invalid notification event name: {raw!r}")
+        cleaned = raw.strip()
+        if cleaned not in NOTIFICATION_EVENT_TYPES:
+            valid = ", ".join(sorted(NOTIFICATION_EVENT_TYPES))
+            raise ValueError(
+                f"Unsupported notification event {cleaned!r}; expected one of: {valid}"
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
+
+
+def validate_webhook_sink_url(
+    url: str,
+    *,
+    allow_insecure_http: bool = False,
+    err_cls: type[Exception] = ValueError,
+) -> str:
+    """Validate an outbound notification webhook URL (HTTPS unless loopback or opt-in)."""
+    if not isinstance(url, str) or not url.strip():
+        raise err_cls("Webhook sink URL cannot be empty.")
+    cleaned = url.strip()
+    if _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+        raise err_cls("Webhook sink URL cannot contain whitespace or control characters.")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        raise err_cls("Invalid webhook sink URL.") from None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise err_cls("Webhook sink URL must use https:// (or http:// for explicit loopback).")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise err_cls("Webhook sink URL must not embed credentials.")
+    hostname = parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        raise err_cls("Webhook sink URL has an invalid port.") from None
+    if not hostname or (port is not None and not (1 <= port <= 65535)):
+        raise err_cls("Webhook sink URL must specify a valid host.")
+    is_loopback = hostname.lower() in _LOOPBACK_HOSTS
+    if scheme == "http" and not is_loopback and not allow_insecure_http:
+        raise err_cls(
+            "Webhook sink URL requires https:// for non-loopback hosts unless "
+            "`allow_insecure_http: true` is explicitly set in `.forgecruise/local.yaml`."
+        )
+    return cleaned
+
+
+class WebhookSinkConfig(BaseModel):
+    """Machine-local outbound webhook notification sink configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["webhook"] = "webhook"
+    name: str | None = None
+    url: str
+    secret_env: str | None = None
+    allow_insecure_http: bool = False
+    timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
+    events: list[str] | None = None
+    dedupe_window_sec: StrictInt | None = Field(default=None, ge=0, le=86400)
+    headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("secret_env")
+    @classmethod
+    def _validate_secret_env(cls, value: str | None) -> str | None:
+        return _validate_env_var_name(value, field_name="secret_env")
+
+    @field_validator("events")
+    @classmethod
+    def _validate_events(cls, values: list[str] | None) -> list[str] | None:
+        return _validate_notification_events(values)
+
+    @field_validator("dedupe_window_sec", mode="before")
+    @classmethod
+    def _normalize_dedupe_window(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+    @field_validator("headers")
+    @classmethod
+    def _validate_headers(cls, values: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for key, val in values.items():
+            if not isinstance(key, str) or not isinstance(val, str):
+                raise ValueError("Webhook headers must map strings to strings.")
+            k = key.strip()
+            if not k or _has_control_chars(k) or _has_control_chars(val) or ":" in k:
+                raise ValueError(f"Invalid webhook header name or value: {key!r}")
+            if k.lower() in _RESERVED_WEBHOOK_HEADERS:
+                raise ValueError(f"Cannot override reserved webhook header {k!r}.")
+            cleaned[k] = val
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_url(self) -> WebhookSinkConfig:
+        self.url = validate_webhook_sink_url(
+            self.url, allow_insecure_http=self.allow_insecure_http, err_cls=ValueError
+        )
+        return self
+
+
+class CommandSinkConfig(BaseModel):
+    """Machine-local CLI command notification sink configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["command"] = "command"
+    name: str | None = None
+    argv: list[str] = Field(min_length=1)
+    timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
+    events: list[str] | None = None
+    dedupe_window_sec: StrictInt | None = Field(default=None, ge=0, le=86400)
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("argv")
+    @classmethod
+    def _validate_argv(cls, values: list[str]) -> list[str]:
+        if not values:
+            raise ValueError("command sink argv cannot be empty.")
+        for item in values:
+            if not isinstance(item, str) or _has_control_chars(item):
+                raise ValueError("command sink argv entries cannot contain control characters.")
+        exe = values[0]
+        if not exe or not Path(exe).is_absolute():
+            raise ValueError(
+                f"command sink argv[0] must be an absolute executable path, got {exe!r}."
+            )
+        return list(values)
+
+    @field_validator("events")
+    @classmethod
+    def _validate_events(cls, values: list[str] | None) -> list[str] | None:
+        return _validate_notification_events(values)
+
+    @field_validator("dedupe_window_sec", mode="before")
+    @classmethod
+    def _normalize_dedupe_window(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+
+class OrcaBotSinkConfig(BaseModel):
+    """Machine-local Orca Bot notification sink configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["orca_bot"] = "orca_bot"
+    name: str | None = None
+    bot_name: str = Field(min_length=1)
+    item_id: str | None = None
+    cli_bin: str | None = None
+    environment: str | None = None
+    timeout_sec: float = Field(default=15.0, ge=1.0, le=60.0)
+    events: list[str] | None = None
+    dedupe_window_sec: StrictInt | None = Field(default=None, ge=0, le=86400)
+
+    @field_validator("bot_name")
+    @classmethod
+    def _validate_bot_name(cls, value: str) -> str:
+        cleaned = value.strip().removeprefix("bot:")
+        if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+            raise ValueError(
+                "orca_bot sink bot_name must be a non-empty identifier without spaces."
+            )
+        return cleaned
+
+    @field_validator("name", "item_id", "cli_bin", "environment")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _has_control_chars(value):
+            raise ValueError("orca_bot sink fields cannot contain control characters.")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("events")
+    @classmethod
+    def _validate_events(cls, values: list[str] | None) -> list[str] | None:
+        return _validate_notification_events(values)
+
+    @field_validator("dedupe_window_sec", mode="before")
+    @classmethod
+    def _normalize_dedupe_window(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+
+NotificationSinkConfig = Annotated[
+    WebhookSinkConfig | CommandSinkConfig | OrcaBotSinkConfig,
+    Field(discriminator="type"),
+]
+
+
+class NotificationConfig(BaseModel):
+    """Strictly machine-local daemon notification configuration (`.forgecruise/local.yaml`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    stall_threshold_sec: StrictInt = Field(default=600, ge=60, le=86400)
+    dedupe_window_sec: StrictInt = Field(default=300, ge=0, le=86400)
+    events: list[str] | None = None
+    sinks: list[NotificationSinkConfig] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_null_sinks(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            copied = dict(data)
+            if "sinks" in copied and copied["sinks"] is None:
+                copied["sinks"] = []
+            return copied
+        return data
+
+    @field_validator("stall_threshold_sec", "dedupe_window_sec", mode="before")
+    @classmethod
+    def _normalize_ints(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+    @field_validator("events")
+    @classmethod
+    def _validate_events(cls, values: list[str] | None) -> list[str] | None:
+        return _validate_notification_events(values)
+
+
+WebhookProvider = Literal["github", "gitlab", "bitbucket_server", "bitbucket_cloud"]
+
+
+class WebhookTriggerConfig(BaseModel):
+    """Strictly machine-local daemon signal-only webhook wakeup listener configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    provider: WebhookProvider | None = None
+    secret_env: str | None = None
+    bind_host: str = Field(default="127.0.0.1", min_length=1)
+    bind_port: StrictInt = Field(default=8788, ge=0, le=65535)
+    path: str = Field(default="/webhook", min_length=1)
+    debounce_sec: float = Field(default=1.0, ge=0.0, le=30.0)
+    max_body_bytes: StrictInt = Field(default=262144, ge=1024, le=10 * 1024 * 1024)
+    max_concurrent_requests: StrictInt = Field(default=8, ge=1, le=128)
+    socket_timeout_sec: float = Field(default=5.0, ge=0.1, le=60.0)
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
+
+    @field_validator("secret_env")
+    @classmethod
+    def _validate_secret_env(cls, value: str | None) -> str | None:
+        return _validate_env_var_name(value, field_name="webhook_trigger.secret_env")
+
+    @field_validator("bind_host")
+    @classmethod
+    def _validate_bind_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+            raise ValueError(f"Invalid webhook_trigger.bind_host: {value!r}")
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            cleaned = cleaned[1:-1]
+        return cleaned
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if (
+            not cleaned.startswith("/")
+            or _has_control_chars(cleaned)
+            or any(ch.isspace() for ch in cleaned)
+            or "?" in cleaned
+            or "#" in cleaned
+        ):
+            raise ValueError(
+                f"Invalid webhook_trigger.path {value!r}; must start with '/' without query/spaces."
+            )
+        return cleaned
+
+    @field_validator("bind_port", "max_body_bytes", "max_concurrent_requests", mode="before")
+    @classmethod
+    def _normalize_ints(cls, value: Any) -> Any:
+        return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+    @model_validator(mode="after")
+    def _validate_enabled_requirements(self) -> WebhookTriggerConfig:
+        if self.enabled:
+            if self.provider is None:
+                raise ValueError(
+                    "webhook_trigger.provider is required when webhook_trigger.enabled is true."
+                )
+            if not self.secret_env:
+                raise ValueError(
+                    "webhook_trigger.secret_env is required when webhook_trigger.enabled is true."
+                )
+        return self
+
+    def resolve_secret(self, env: Mapping[str, str] | None = None) -> str:
+        """Fail-closed lookup of runtime webhook secret from `self.secret_env`."""
+        if not self.secret_env:
+            raise ConfigError("webhook_trigger.secret_env is not configured.")
+        source = os.environ if env is None else env
+        secret = source.get(self.secret_env, "").strip()
+        if not secret:
+            raise ConfigError(
+                f"Webhook trigger secret environment variable {self.secret_env!r} is unset or "
+                "empty; refusing to start webhook listener without a valid secret."
+            )
+        return secret
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -1420,6 +1800,8 @@ class ProjectConfig(BaseModel):
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
     approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
+    notifications: NotificationConfig | None = None
+    webhook_trigger: WebhookTriggerConfig | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1472,12 +1854,26 @@ class ProjectConfig(BaseModel):
         return validate_verify_env_passthrough(value, err_cls=ConfigError)
 
     def configured_credential_env_keys(self) -> tuple[str, ...]:
-        """Return configured host/app credential environment variable names."""
+        """Return configured host/app/notification/webhook credential env var names."""
         keys: list[str] = []
         if self.host_auth is not None:
             for raw in (self.host_auth.token_env, self.host_auth.human_token_env):
                 if raw and raw not in keys:
                     keys.append(raw)
+        if (
+            self.webhook_trigger is not None
+            and self.webhook_trigger.secret_env
+            and self.webhook_trigger.secret_env not in keys
+        ):
+            keys.append(self.webhook_trigger.secret_env)
+        if self.notifications is not None:
+            for sink in self.notifications.sinks:
+                if (
+                    isinstance(sink, WebhookSinkConfig)
+                    and sink.secret_env
+                    and sink.secret_env not in keys
+                ):
+                    keys.append(sink.secret_env)
         return tuple(keys)
 
     @model_validator(mode="after")
@@ -1837,6 +2233,8 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "approval_policy": ApprovalPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,
+    "notifications": NotificationConfig,
+    "webhook_trigger": WebhookTriggerConfig,
 }
 
 
@@ -1949,6 +2347,99 @@ def _coerce_optional_github_app(val: Any) -> GitHubAppConfig | None:
         return None
 
 
+def _coerce_optional_notifications(val: Any) -> NotificationConfig | None:
+    if isinstance(val, NotificationConfig):
+        return val
+    if not isinstance(val, Mapping):
+        return None
+    try:
+        return NotificationConfig.model_validate(val)
+    except ValidationError:
+        return None
+
+
+def _coerce_optional_webhook_trigger(val: Any) -> WebhookTriggerConfig | None:
+    if isinstance(val, WebhookTriggerConfig):
+        return val
+    if not isinstance(val, Mapping):
+        return None
+    try:
+        return WebhookTriggerConfig.model_validate(val)
+    except ValidationError:
+        return None
+
+
+def _webhook_listener_signature(cfg: WebhookTriggerConfig) -> tuple[Any, ...]:
+    return (
+        cfg.enabled,
+        cfg.bind_host,
+        cfg.bind_port,
+        cfg.path,
+        cfg.provider,
+        cfg.secret_env,
+    )
+
+
+def _validate_webhook_trigger_consistency(
+    validated_global: Mapping[str, Any],
+    normalized_projects: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Enforce a single workspace/daemon-level webhook_trigger without conflicting project binds."""
+    top_raw = validated_global.get("webhook_trigger")
+    top_cfg: WebhookTriggerConfig | None = None
+    if top_raw is not None:
+        try:
+            top_cfg = WebhookTriggerConfig.model_validate(top_raw)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid `webhook_trigger` in local.yaml: {exc}") from exc
+
+    resolved_entries: list[tuple[str, WebhookTriggerConfig]] = []
+    if top_cfg is not None:
+        resolved_entries.append(("local.yaml", top_cfg))
+
+    for pid, proj_map in sorted(normalized_projects.items()):
+        if "webhook_trigger" not in proj_map:
+            continue
+        proj_raw = proj_map.get("webhook_trigger")
+        if proj_raw is None:
+            if top_cfg is not None and top_cfg.enabled:
+                raise ConfigError(
+                    f"Conflicting `webhook_trigger` configuration in local.yaml (projects.{pid}): "
+                    "cannot override workspace-level webhook_trigger per project."
+                )
+            continue
+        merged_raw: dict[str, Any]
+        if isinstance(top_raw, Mapping):
+            merged_raw = deep_merge_config_dicts(
+                top_raw, proj_raw, source=f"local.yaml (projects.{pid}).webhook_trigger"
+            )
+        else:
+            merged_raw = dict(proj_raw)
+        try:
+            proj_cfg = WebhookTriggerConfig.model_validate(merged_raw)
+        except ValidationError as exc:
+            raise ConfigError(
+                f"Invalid `webhook_trigger` in local.yaml (projects.{pid}): {exc}"
+            ) from exc
+        resolved_entries.append((f"projects.{pid}", proj_cfg))
+
+    if len(resolved_entries) <= 1:
+        return
+
+    first_src, first_cfg = resolved_entries[0]
+    first_sig = _webhook_listener_signature(first_cfg)
+    for other_src, other_cfg in resolved_entries[1:]:
+        if _webhook_listener_signature(other_cfg) != first_sig:
+            raise ConfigError(
+                f"Conflicting `webhook_trigger` listener configuration between {first_src} "
+                f"({first_cfg.bind_host}:{first_cfg.bind_port}{first_cfg.path}, "
+                f"provider={first_cfg.provider}) and {other_src} "
+                f"({other_cfg.bind_host}:{other_cfg.bind_port}{other_cfg.path}, "
+                f"provider={other_cfg.provider}). Configure a single daemon-level "
+                "`webhook_trigger` in `.forgecruise/local.yaml`."
+            )
+
+
 _LOCAL_OVERRIDE_COERCERS: dict[str, Callable[[Any], Any]] = {
     "max_concurrent_runs": int,
     "host": HostKind,
@@ -1960,6 +2451,8 @@ _LOCAL_OVERRIDE_COERCERS: dict[str, Callable[[Any], Any]] = {
     "default_dispatch_mode": DispatchMode,
     "owner_filter": lambda v: str(v).strip() or None,
     "github_app": _coerce_optional_github_app,
+    "notifications": _coerce_optional_notifications,
+    "webhook_trigger": _coerce_optional_webhook_trigger,
 }
 
 
@@ -2020,6 +2513,7 @@ class LocalOverridesConfig(BaseModel):
             allowed_keys=_LOCAL_OVERRIDE_ALLOWED_FIELDS,
             source="local.yaml",
         )
+        _validate_webhook_trigger_consistency(validated_global, normalized_projects)
         return {"overrides": validated_global, "projects": normalized_projects}
 
     def project_override(self, project_id: str) -> dict[str, Any] | None:
@@ -2059,6 +2553,46 @@ class LocalOverridesConfig(BaseModel):
             return GitHubAppConfig.model_validate(merged)
         except ValidationError as exc:
             raise ConfigError(f"Invalid effective `github_app` configuration: {exc}") from exc
+
+    def resolve_webhook_trigger(self) -> WebhookTriggerConfig | None:
+        """Resolve the single workspace/daemon-level `WebhookTriggerConfig`, if configured."""
+        top_raw = self.overrides.get("webhook_trigger")
+        if top_raw is not None:
+            return _coerce_optional_webhook_trigger(top_raw)
+        for proj_map in self.projects.values():
+            proj_raw = proj_map.get("webhook_trigger")
+            if proj_raw is not None:
+                return _coerce_optional_webhook_trigger(proj_raw)
+        return None
+
+    def configured_secret_env_keys(self) -> tuple[str, ...]:
+        """Collect all configured webhook/notifier secret env var names in `local.yaml`."""
+        keys: list[str] = []
+
+        def _collect_from_mapping(mapping: Mapping[str, Any]) -> None:
+            wt = _coerce_optional_webhook_trigger(mapping.get("webhook_trigger"))
+            if wt is not None and wt.secret_env and wt.secret_env not in keys:
+                keys.append(wt.secret_env)
+            notif = _coerce_optional_notifications(mapping.get("notifications"))
+            if notif is not None:
+                for sink in notif.sinks:
+                    if (
+                        isinstance(sink, WebhookSinkConfig)
+                        and sink.secret_env
+                        and sink.secret_env not in keys
+                    ):
+                        keys.append(sink.secret_env)
+            ha = mapping.get("host_auth")
+            if isinstance(ha, Mapping):
+                for field in ("token_env", "human_token_env"):
+                    raw = ha.get(field)
+                    if isinstance(raw, str) and raw.strip() and raw.strip() not in keys:
+                        keys.append(raw.strip())
+
+        _collect_from_mapping(self.overrides)
+        for proj_map in self.projects.values():
+            _collect_from_mapping(proj_map)
+        return tuple(keys)
 
 
 class WorkspaceContext(BaseModel):

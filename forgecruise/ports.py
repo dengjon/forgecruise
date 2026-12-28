@@ -1,10 +1,11 @@
-"""Extensibility protocols for worktree sandboxes, agent runners, and Git hosts."""
+"""Extensibility protocols for worktree sandboxes, agent runners, notifiers, and Git hosts."""
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from forgecruise.models import (
     ApprovedPathBlob,
@@ -392,3 +393,45 @@ class GitHostAdapter(Protocol):
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` into `target_branch` using `merge_strategy` and return merge SHA."""
+
+
+@dataclass(frozen=True)
+class NotificationEvent:
+    """Immutable, sanitized notification event dispatched by the daemon."""
+
+    event_type: str
+    project_id: str
+    spec_id: str | None
+    run_id: str | None
+    gate: str | None
+    severity: Literal["info", "warning", "error"]
+    summary: str
+    pr_url: str | None
+    timestamp: str
+    dedupe_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this immutable notification event into a JSON-ready dict."""
+        return {
+            "event_type": self.event_type,
+            "project_id": self.project_id,
+            "spec_id": self.spec_id,
+            "run_id": self.run_id,
+            "gate": self.gate,
+            "severity": self.severity,
+            "summary": self.summary,
+            "pr_url": self.pr_url,
+            "timestamp": self.timestamp,
+            "dedupe_key": self.dedupe_key,
+        }
+
+
+@runtime_checkable
+class EventNotifier(Protocol):
+    """Non-fatal asynchronous notification dispatcher for committed daemon events."""
+
+    def notify(self, event: NotificationEvent) -> None:
+        """Enqueue `event` for asynchronous, non-fatal delivery."""
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        """Flush queued notifications up to `timeout_sec` and stop worker threads."""

@@ -1,0 +1,1323 @@
+"""Unit tests for EventNotifier sinks, committed-event polling, and WebhookWakeupServer."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from forgecruise.ade.orca import OrcaCLIClient
+from forgecruise.config import (
+    CommandSinkConfig,
+    ConfigError,
+    HostKind,
+    LocalOverridesConfig,
+    NotificationConfig,
+    OrcaBotSinkConfig,
+    ProjectConfig,
+    RunnerKind,
+    WebhookSinkConfig,
+    WebhookTriggerConfig,
+    WorkspaceConfig,
+    load_config,
+    load_local_overrides,
+    load_workspace_config,
+    load_workspace_project_context,
+    local_overrides_path,
+    project_config_path,
+    save_config,
+    save_workspace_config,
+    workspace_config_path,
+)
+from forgecruise.engine import WorkflowEngine
+from forgecruise.factory import build_event_notifier, build_webhook_wakeup_server
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    NeedsHumanGate,
+    RunPhase,
+    SpecKind,
+    SpecStatus,
+)
+from forgecruise.notifications import (
+    MAX_SUMMARY_CHARS,
+    CommandSink,
+    CompositeEventNotifier,
+    OrcaBotSink,
+    SinkRegistration,
+    WebhookSink,
+    sanitize_notification_summary,
+)
+from forgecruise.ports import EventNotifier, NotificationEvent
+from forgecruise.runners.mock import MockRunner, MockScenario
+from forgecruise.scheduler import ConcurrentScheduler, ScheduledProject
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
+from forgecruise.workspace import GitWorktreeSandbox
+from pydantic import ValidationError
+
+# ----------------------------------------------------------------------
+# 1. Machine-local config & layering tests
+# ----------------------------------------------------------------------
+
+
+def test_notifications_and_webhook_trigger_rejected_in_tracked_configs(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """`notifications` and `webhook_trigger` must be strictly local.yaml-only."""
+    # Single-repo config.yaml rejects notifications and webhook_trigger
+    for key, val in (
+        ("notifications", {"enabled": True, "sinks": []}),
+        ("webhook_trigger", {"enabled": False}),
+    ):
+        repo = tmp_path / f"single-{key}"
+        cfg_file = repo / ".forgecruise" / "config.yaml"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            yaml.safe_dump({"project_name": "demo", key: val}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match=key):
+            load_config(repo, env={})
+
+    # workspace.yaml top-level and defaults reject notifications and webhook_trigger
+    for key, val in (
+        ("notifications", {"enabled": True, "sinks": []}),
+        ("webhook_trigger", {"enabled": False}),
+    ):
+        ws = tmp_path / f"ws-top-{key}"
+        ws_file = workspace_config_path(ws)
+        ws_file.parent.mkdir(parents=True, exist_ok=True)
+        ws_file.write_text(yaml.safe_dump({"projects_dir": "projects", key: val}), encoding="utf-8")
+        with pytest.raises(ConfigError, match=key):
+            load_workspace_config(ws)
+
+        ws_def = tmp_path / f"ws-def-{key}"
+        ws_def_file = workspace_config_path(ws_def)
+        ws_def_file.parent.mkdir(parents=True, exist_ok=True)
+        ws_def_file.write_text(
+            yaml.safe_dump({"projects_dir": "projects", "defaults": {key: val}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match=key):
+            load_workspace_config(ws_def)
+
+    # projects/<id>/config.yaml rejects notifications and webhook_trigger
+    ws_proj = tmp_path / "ws-proj-reject"
+    save_workspace_config(ws_proj, WorkspaceConfig(projects_dir="projects"))
+    proj_dir = ws_proj / "projects" / "app"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    for key, val in (
+        ("notifications", {"enabled": True, "sinks": []}),
+        ("webhook_trigger", {"enabled": False}),
+    ):
+        project_config_path(proj_dir).write_text(
+            yaml.safe_dump({"project_name": "app", "repo_path": str(temp_repo), key: val}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match=key):
+            load_workspace_project_context(ws_proj, "app", env={})
+
+    # WorkspaceConfig(defaults=ProjectConfig(...)) rejects explicitly set local-only fields
+    with pytest.raises(ConfigError, match="notifications"):
+        WorkspaceConfig(defaults=ProjectConfig(notifications=NotificationConfig()))
+    with pytest.raises(ConfigError, match="webhook_trigger"):
+        WorkspaceConfig(defaults=ProjectConfig(webhook_trigger=WebhookTriggerConfig()))
+
+    # save_config never serializes notifications or webhook_trigger
+    single_save = tmp_path / "single-save"
+    single_save.mkdir()
+    save_config(
+        single_save,
+        ProjectConfig(
+            project_name="saved",
+            notifications=NotificationConfig(sinks=[]),
+            webhook_trigger=WebhookTriggerConfig(
+                enabled=True, provider="github", secret_env="WH_SECRET"
+            ),
+        ),
+    )
+    saved_yaml = (single_save / ".forgecruise" / "config.yaml").read_text(encoding="utf-8")
+    assert "notifications" not in saved_yaml
+    assert "webhook_trigger" not in saved_yaml
+
+
+def test_webhook_trigger_fail_closed_and_conflicting_project_binds(tmp_path: Path) -> None:
+    """Disabled/omitted needs no provider/secret; enabled fails closed; conflicting binds fail."""
+    # Disabled/omitted works without provider or secret_env
+    disabled = WebhookTriggerConfig()
+    assert disabled.enabled is False
+    assert disabled.provider is None
+    assert disabled.secret_env is None
+    assert build_webhook_wakeup_server(disabled, env={}) is None
+    assert build_webhook_wakeup_server(None, env={}) is None
+
+    # Enabled requires both provider and secret_env
+    with pytest.raises(ValidationError, match="provider"):
+        WebhookTriggerConfig(enabled=True, secret_env="WH_SECRET")
+    with pytest.raises(ValidationError, match="secret_env"):
+        WebhookTriggerConfig(enabled=True, provider="github")
+
+    # Enabled with unset/empty runtime secret fails closed at daemon startup
+    enabled_cfg = WebhookTriggerConfig(
+        enabled=True,
+        provider="github",
+        secret_env="FC_TEST_WH_SECRET",
+        bind_port=0,
+    )
+    with pytest.raises(ConfigError, match="FC_TEST_WH_SECRET"):
+        build_webhook_wakeup_server(enabled_cfg, env={})
+    with pytest.raises(ConfigError, match="FC_TEST_WH_SECRET"):
+        build_webhook_wakeup_server(enabled_cfg, env={"FC_TEST_WH_SECRET": "   "})
+
+    server = build_webhook_wakeup_server(enabled_cfg, env={"FC_TEST_WH_SECRET": "s3cr3t"})
+    assert isinstance(server, WebhookWakeupServer)
+
+    # Conflicting per-project binds rejected in local.yaml
+    with pytest.raises(ConfigError, match="Conflicting `webhook_trigger`"):
+        LocalOverridesConfig.model_validate(
+            {
+                "projects": {
+                    "proj-a": {
+                        "webhook_trigger": {
+                            "enabled": True,
+                            "provider": "github",
+                            "secret_env": "SEC_A",
+                            "bind_port": 9001,
+                        }
+                    },
+                    "proj-b": {
+                        "webhook_trigger": {
+                            "enabled": True,
+                            "provider": "github",
+                            "secret_env": "SEC_A",
+                            "bind_port": 9002,
+                        }
+                    },
+                }
+            }
+        )
+
+    with pytest.raises(ConfigError, match="Conflicting `webhook_trigger`"):
+        LocalOverridesConfig.model_validate(
+            {
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "SEC_A",
+                    "bind_port": 9001,
+                },
+                "projects": {
+                    "proj-a": {
+                        "webhook_trigger": {
+                            "bind_port": 9002,
+                        }
+                    }
+                },
+            }
+        )
+
+    # Single workspace-level webhook_trigger in local.yaml loads cleanly
+    ws = tmp_path / "ws-local-ok"
+    save_workspace_config(ws, WorkspaceConfig(projects_dir="projects"))
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "gitlab",
+                    "secret_env": "GL_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 9100,
+                },
+                "notifications": {
+                    "stall_threshold_sec": 120,
+                    "dedupe_window_sec": 60,
+                    "sinks": [
+                        {
+                            "type": "webhook",
+                            "url": "https://hooks.example.com/fc",
+                            "secret_env": "NOTIF_SECRET",
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_local_overrides(ws)
+    assert loaded.resolve_webhook_trigger() is not None
+    assert loaded.resolve_webhook_trigger().provider == "gitlab"  # type: ignore[union-attr]
+    assert loaded.notifications is not None
+    assert loaded.notifications.stall_threshold_sec == 120
+    assert set(loaded.configured_secret_env_keys()) == {"GL_WH_SECRET", "NOTIF_SECRET"}
+
+
+def test_parse_webhook_listen_variants() -> None:
+    assert parse_webhook_listen("127.0.0.1:8788") == ("127.0.0.1", 8788)
+    assert parse_webhook_listen("[::1]:9000") == ("::1", 9000)
+    assert parse_webhook_listen("localhost:0") == ("localhost", 0)
+    for bad in ("", "127.0.0.1", "::1:8788", "127.0.0.1:99999", "127.0.0.1:abc", "127.0.0.1:80\n"):
+        with pytest.raises(ConfigError):
+            parse_webhook_listen(bad)
+
+
+# ----------------------------------------------------------------------
+# 2. Hardened Sink & CompositeEventNotifier tests
+# ----------------------------------------------------------------------
+
+
+def _sample_event(
+    *,
+    event_type: str = "run.needs_human",
+    project_id: str = "demo",
+    spec_id: str | None = "FIX-001",
+    run_id: str | None = "run-001",
+    gate: str | None = "awaiting_pr_approval",
+    summary: str = "PR #12 ready for approval.",
+    pr_url: str | None = "https://github.com/org/repo/pull/12",
+    dedupe_key: str = "run.needs_human:demo:FIX-001:run-001:awaiting_pr_approval",
+) -> NotificationEvent:
+    return NotificationEvent(
+        event_type=event_type,
+        project_id=project_id,
+        spec_id=spec_id,
+        run_id=run_id,
+        gate=gate,
+        severity="warning",
+        summary=summary,
+        pr_url=pr_url,
+        timestamp="2026-12-28T00:00:00Z",
+        dedupe_key=dedupe_key,
+    )
+
+
+def test_webhook_sink_url_guards_redirects_hmac_and_fail_closed_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """WebhookSink enforces HTTPS/loopback, no credentials, no redirects, no unsigned fallback."""
+    # Reject non-loopback HTTP unless opt-in, and reject embedded credentials
+    with pytest.raises(ValidationError, match="https://"):
+        WebhookSinkConfig(url="http://hooks.example.com/notify")
+    with pytest.raises(ValidationError, match="credentials"):
+        WebhookSinkConfig(url="https://user:pass@hooks.example.com/notify")
+
+    # Loopback HTTP and opt-in insecure HTTP are allowed
+    assert WebhookSinkConfig(url="http://127.0.0.1:9999/h").url == "http://127.0.0.1:9999/h"
+    assert WebhookSinkConfig(url="http://[::1]:9999/h").url == "http://[::1]:9999/h"
+    assert WebhookSinkConfig(url="http://localhost:9999/h").url == "http://localhost:9999/h"
+    assert (
+        WebhookSinkConfig(url="http://hooks.internal/h", allow_insecure_http=True).url
+        == "http://hooks.internal/h"
+    )
+
+    # Start local loopback capture server supporting 200 and 302 redirect tests
+    received: list[tuple[str, dict[str, str], bytes]] = []
+
+    class _CaptureHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            received.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        # Implicit proxy env vars must be ignored (ProxyHandler({}))
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+        # 1. Missing/empty secret_env fails closed (ZERO HTTP requests sent!)
+        missing_cfg = WebhookSinkConfig(
+            url=f"http://127.0.0.1:{port}/hook?api_key=LEAKME",
+            secret_env="MISSING_SIGN_SECRET",
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            WebhookSink(missing_cfg, env={}).deliver(_sample_event())
+        assert received == []
+        assert "LEAKME" not in caplog.text
+        assert "MISSING_SIGN_SECRET" in caplog.text
+
+        # 2. Signed delivery verifies raw-byte HMAC-SHA256
+        secret = "top-secret-hmac-key"
+        ok_cfg = WebhookSinkConfig(
+            url=f"http://127.0.0.1:{port}/hook",
+            secret_env="SIGN_SECRET",
+            timeout_sec=5.0,
+        )
+        ev = _sample_event()
+        WebhookSink(ok_cfg, env={"SIGN_SECRET": secret}).deliver(ev)
+        assert len(received) == 1
+        path, hdrs, raw_body = received[0]
+        assert path == "/hook"
+        expected_sig = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+        assert hmac.compare_digest(hdrs["x-forgecruise-signature-256"], expected_sig)
+        assert json.loads(raw_body.decode("utf-8"))["spec_id"] == "FIX-001"
+
+        # 3. Redirects are disabled (302 does NOT follow to /target)
+        received.clear()
+        redir_cfg = WebhookSinkConfig(
+            url=f"http://127.0.0.1:{port}/redirect",
+            timeout_sec=5.0,
+        )
+        WebhookSink(redir_cfg, env={}).deliver(ev)
+        assert [item[0] for item in received] == ["/redirect"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5.0)
+
+
+def test_command_sink_absolute_path_sanitized_env_stdin_and_timeout(tmp_path: Path) -> None:
+    """CommandSink rejects relative argv[0], strips secrets, passes stdin JSON, bounds timeout."""
+    with pytest.raises(ValidationError, match="absolute"):
+        CommandSinkConfig(argv=["echo", "hello"])
+    with pytest.raises(ValidationError, match="absolute"):
+        CommandSinkConfig(argv=["./notify.sh"])
+
+    safe_cwd = tmp_path / "state"
+    safe_cwd.mkdir()
+    out_file = tmp_path / "captured.json"
+    script = tmp_path / "sink_script.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "data = {\n"
+        "  'cwd': os.getcwd(),\n"
+        "  'event': payload,\n"
+        "  'has_gh_token': 'GH_TOKEN' in os.environ,\n"
+        "  'has_wh_secret': 'CUSTOM_WH_SECRET' in os.environ,\n"
+        "}\n"
+        f"open({str(out_file)!r}, 'w', encoding='utf-8').write(json.dumps(data))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    sink = CommandSink(
+        CommandSinkConfig(argv=[str(script)], timeout_sec=5.0),
+        cwd=safe_cwd,
+        extra_forbidden_env_keys=("CUSTOM_WH_SECRET",),
+        base_env={
+            **os.environ,
+            "GH_TOKEN": "ghp_secret_value_123456",
+            "CUSTOM_WH_SECRET": "super-secret-wh",
+        },
+    )
+    sink.deliver(_sample_event())
+
+    captured = json.loads(out_file.read_text(encoding="utf-8"))
+    assert Path(captured["cwd"]).resolve() == safe_cwd.resolve()
+    assert captured["event"]["event_type"] == "run.needs_human"
+    assert captured["event"]["spec_id"] == "FIX-001"
+    assert captured["has_gh_token"] is False
+    assert captured["has_wh_secret"] is False
+
+    # Bounded process-group timeout completes non-fatally
+    sleeper = tmp_path / "slow_sink.py"
+    sleeper.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+    sleeper.chmod(0o755)
+    slow_sink = CommandSink(
+        CommandSinkConfig(argv=[str(sleeper)], timeout_sec=1.0),
+        cwd=safe_cwd,
+    )
+    t0 = time.monotonic()
+    slow_sink.deliver(_sample_event())
+    assert (time.monotonic() - t0) < 4.0
+
+
+def test_orca_bot_sink_item_ownership_and_non_fatal_fallback() -> None:
+    """OrcaBotSink tracks owned items, never mutates unrelated items, degrades non-fatally."""
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[1:4] == ["bot", "item", "add"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"id": 42}}), stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    client = OrcaCLIClient(cli_bin="/usr/local/bin/orca-fake", runner_fn=_fake_runner)
+    sink = OrcaBotSink(OrcaBotSinkConfig(bot_name="forge-bot"), client=client)
+
+    # 1. Unrelated spec merge/abort BEFORE any tracked item -> ZERO calls (never touch unrelated!)
+    sink.deliver(_sample_event(event_type="run.merged", spec_id="FIX-999", run_id="run-999"))
+    sink.deliver(_sample_event(event_type="run.aborted", spec_id="FIX-998", run_id="run-998"))
+    assert calls == []
+
+    # 2. run.needs_human creates item (--status in-progress --for bot:forge-bot), sets needs-you
+    sink.deliver(_sample_event(event_type="run.needs_human", spec_id="FIX-001"))
+    assert len(calls) == 2
+    assert calls[0][:4] == ["/usr/local/bin/orca-fake", "bot", "item", "add"]
+    assert "--status" in calls[0] and "in-progress" in calls[0]
+    assert "--for" in calls[0] and "bot:forge-bot" in calls[0]
+    assert calls[1][:5] == ["/usr/local/bin/orca-fake", "bot", "item", "set", "42"]
+    assert "--status" in calls[1] and "needs-you" in calls[1]
+    assert sink.tracked_items == {("demo", "FIX-001"): "42"}
+
+    # 3. run.aborted for tracked item adds a status note WITHOUT closing item
+    calls.clear()
+    sink.deliver(_sample_event(event_type="run.aborted", spec_id="FIX-001"))
+    assert len(calls) == 1
+    assert calls[0][:5] == ["/usr/local/bin/orca-fake", "bot", "item", "set", "42"]
+    assert "done" not in calls[0]
+    assert sink.tracked_items == {("demo", "FIX-001"): "42"}
+
+    # 4. run.merged for tracked item calls `done 42` and untrack
+    calls.clear()
+    sink.deliver(_sample_event(event_type="run.merged", spec_id="FIX-001"))
+    assert len(calls) == 1
+    assert calls[0][:5] == ["/usr/local/bin/orca-fake", "bot", "item", "done", "42"]
+    assert sink.tracked_items == {}
+
+    # 5. Unsupported subcommand / missing bot context degrades non-fatally
+    def _failing_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=json.dumps({"ok": False, "error": {"code": "unknown_command", "message": "no"}}),
+            stderr="",
+        )
+
+    broken_client = OrcaCLIClient(cli_bin="/usr/local/bin/orca-fake", runner_fn=_failing_runner)
+    broken_sink = OrcaBotSink(OrcaBotSinkConfig(bot_name="forge-bot"), client=broken_client)
+    broken_sink.deliver(_sample_event(event_type="scheduler.queue_stalled", spec_id=None))
+
+
+def test_composite_notifier_dedupe_overflow_redaction_and_isolation() -> None:
+    """CompositeEventNotifier deduplicates per-sink, drops newest on overflow, isolates errors."""
+    now = [100.0]
+    delivered_a: list[NotificationEvent] = []
+    delivered_b: list[NotificationEvent] = []
+    gate_block = threading.Event()
+    entered_first = threading.Event()
+
+    class _RecordingSink:
+        def __init__(self, name: str, bucket: list[NotificationEvent], *, block: bool = False):
+            self.name = name
+            self._bucket = bucket
+            self._block = block
+
+        def deliver(self, event: NotificationEvent) -> None:
+            if self._block:
+                entered_first.set()
+                gate_block.wait(timeout=3.0)
+            self._bucket.append(event)
+
+    class _ExplodingSink:
+        name = "exploding"
+
+        def deliver(self, event: NotificationEvent) -> None:
+            raise RuntimeError("boom-provider-error")
+
+    # Summary redaction + URL query stripping + <= 500 char truncation
+    raw = "Failed with Bearer secret_token_xyz123 and https://example.com/cb?token=LEAK#frag " + (
+        "x" * 700
+    )
+    sanitized = sanitize_notification_summary(raw, secret_values=("MY_SECRET_VALUE",))
+    assert len(sanitized) <= MAX_SUMMARY_CHARS
+    assert "secret_token_xyz123" not in sanitized
+    assert "token=LEAK" not in sanitized
+    assert "https://example.com/cb" in sanitized
+
+    # Dedupe + error isolation
+    notifier = CompositeEventNotifier(
+        [
+            SinkRegistration(sink=_ExplodingSink(), dedupe_window_sec=60),
+            SinkRegistration(sink=_RecordingSink("a", delivered_a), dedupe_window_sec=60),
+            SinkRegistration(sink=_RecordingSink("b", delivered_b), dedupe_window_sec=0),
+        ],
+        secret_values=("MY_SUPER_SECRET",),
+        clock=lambda: now[0],
+    )
+    assert isinstance(notifier, EventNotifier)
+
+    ev1 = _sample_event(summary="Token MY_SUPER_SECRET at https://ci.test/run?auth=123")
+    notifier.notify(ev1)
+    notifier.notify(ev1)  # deduped for sink a, delivered for sink b
+    time.sleep(0.05)
+    now[0] += 61.0
+    notifier.notify(ev1)  # past dedupe window for sink a
+    notifier.close(timeout_sec=5.0)
+
+    assert len(delivered_a) == 2
+    assert len(delivered_b) == 3
+    assert "MY_SUPER_SECRET" not in delivered_a[0].summary
+    assert "auth=123" not in delivered_a[0].summary
+
+    # Queue overflow drops newest and increments dropped_count
+    overflow_bucket: list[NotificationEvent] = []
+    overflow_notifier = CompositeEventNotifier(
+        [SinkRegistration(sink=_RecordingSink("slow", overflow_bucket, block=True))],
+        maxsize=2,
+    )
+    overflow_notifier.notify(_sample_event(dedupe_key="k0"))
+    assert entered_first.wait(timeout=2.0)
+    for idx in range(1, 10):
+        overflow_notifier.notify(_sample_event(dedupe_key=f"k{idx}"))
+    gate_block.set()
+    overflow_notifier.close(timeout_sec=5.0)
+    assert overflow_notifier.dropped_count == 7
+    assert len(overflow_bucket) == 3
+
+
+# ----------------------------------------------------------------------
+# 3. Committed-event cursor & scheduler.queue_stalled tests
+# ----------------------------------------------------------------------
+
+
+class _ListNotifier:
+    """In-memory EventNotifier test double recording events and close calls."""
+
+    def __init__(self) -> None:
+        self.events: list[NotificationEvent] = []
+        self.closed = False
+        self.dropped_count = 0
+
+    def notify(self, event: NotificationEvent) -> None:
+        self.events.append(event)
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        self.closed = True
+
+
+def _build_local_engine(
+    repo: Path,
+    *,
+    scenarios: dict[str, MockScenario] | None = None,
+    project_id: str = "demo",
+    max_concurrent_runs: int = 2,
+) -> tuple[WorkflowEngine, FilesystemSpecStore, RuntimeStore]:
+    cfg = ProjectConfig(
+        project_name=project_id,
+        default_branch="main",
+        protected_branches=["main"],
+        protected_paths=[".github/", ".forgecruise/"],
+        default_verify_cmd=f"{sys.executable} -c 'print(1)'",
+        max_concurrent_runs=max_concurrent_runs,
+        runner=RunnerKind.MOCK,
+        host=HostKind.LOCAL,
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    store = RuntimeStore(repo / ".forgecruise" / "state" / "runtime.db")
+    sandbox = GitWorktreeSandbox(
+        repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=repo / ".forgecruise" / "state" / "worktrees",
+        state_dir=repo / ".forgecruise" / "state",
+        project_id=project_id,
+    )
+    host = LocalGitAdapter(repo, store)
+    runner = MockRunner(scenarios=scenarios or {})
+    engine = WorkflowEngine(
+        repo_root=repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        project_id=project_id,
+    )
+    return engine, spec_store, store
+
+
+def test_committed_event_startup_watermark_and_internal_abort(
+    temp_repo: Path,
+) -> None:
+    """Startup watermark skips historical alerts; new needs_human/merged/aborted deliver."""
+    engine, spec_store, store = _build_local_engine(temp_repo)
+    try:
+        # Historical events persisted BEFORE daemon startup must NOT be replayed
+        store.append_event("run.merged", "old merge", spec_id="FIX-000", run_id="run-000")
+        store.append_event(
+            "run.needs_human",
+            "old pause",
+            spec_id="FIX-000",
+            run_id="run-000",
+            payload={"gate": "awaiting_pr_approval"},
+        )
+
+        # Create a stale lease-expired transient run to verify store.py internal abort event
+        stale = store.claim_and_create_run(
+            spec_id="FIX-010",
+            phase=RunPhase.CODING,
+            branch_name="fc/FIX-010-stale",
+            target_branch="main",
+            max_autofix_rounds=1,
+            lease_ttl_sec=-60,
+        )
+        assert stale is not None
+
+        notifier = _ListNotifier()
+        scheduler = ConcurrentScheduler(
+            engine,
+            interval=0.05,
+            notifier=notifier,
+        )
+
+        # Emit new events during cycle 1 via fetch_fn
+        def _emit_live_events() -> None:
+            # Reclaim expired lease -> store.py records committed run.aborted!
+            reclaimed = store.claim_and_create_run(
+                spec_id="FIX-010",
+                phase=RunPhase.CODING,
+                branch_name="fc/FIX-010-new",
+                target_branch="main",
+                max_autofix_rounds=1,
+            )
+            assert reclaimed is not None
+            store.append_event(
+                "run.needs_human",
+                "PR #7 waiting for approval",
+                spec_id="FIX-011",
+                run_id="run-011",
+                payload={
+                    "gate": NeedsHumanGate.AWAITING_PR_APPROVAL.value,
+                    "pr_url": "https://github.com/org/repo/pull/7?token=secret",
+                },
+            )
+            store.append_event(
+                "run.merged",
+                "Merged FIX-012 into main.",
+                spec_id="FIX-012",
+                run_id="run-012",
+            )
+
+        scheduler._fetch_fn = _emit_live_events
+        scheduler.run_forever(max_cycles=1)
+
+        assert notifier.closed is True
+        types = [ev.event_type for ev in notifier.events]
+        assert types == ["run.aborted", "run.needs_human", "run.merged"]
+        assert notifier.events[0].run_id == stale.id
+        assert notifier.events[1].gate == "awaiting_pr_approval"
+        assert notifier.events[1].pr_url == "https://github.com/org/repo/pull/7"
+        assert all(ev.spec_id != "FIX-000" for ev in notifier.events)
+    finally:
+        store.close()
+
+
+def test_queue_stalled_detection_suppressions_and_reset(
+    temp_repo: Path,
+    git_repo_factory: Any,
+    tmp_path: Path,
+) -> None:
+    """Verify queue_stalled fires after threshold and suppresses during holds/deps/drain/cap."""
+    now = [1000.0]
+
+    # 1. Spec with unmet depends_on & spec awaiting spec_review -> SUPPRESSED
+    engine, spec_store, store = _build_local_engine(temp_repo)
+    try:
+        s_rev = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="needs-spec-review",
+            title="Awaiting spec review",
+            spec_review=True,
+        )
+        spec_store.set_status(s_rev.id, SpecStatus.READY)
+        s_dep = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="blocked-dep",
+            title="Blocked by unmet dep",
+            depends_on=[s_rev.id],
+        )
+        spec_store.set_status(s_dep.id, SpecStatus.READY)
+        notifier = _ListNotifier()
+        sched = ConcurrentScheduler(
+            engine,
+            interval=0.05,
+            notifier=notifier,
+            stall_threshold_sec=60.0,
+            clock=lambda: now[0],
+        )
+        sched._evaluate_queue_stall()
+        now[0] += 120.0
+        sched._evaluate_queue_stall()
+        assert notifier.events == []
+
+        # 2. Add genuinely dispatchable spec -> timer starts at t0 and fires at t0 + 60
+        ready_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="truly-ready",
+            title="Ready work",
+            spec_review=False,
+        )
+        spec_store.set_status(ready_spec.id, SpecStatus.READY)
+        sched._evaluate_queue_stall()  # starts timer at now[0]
+        assert notifier.events == []
+        now[0] += 59.0
+        sched._evaluate_queue_stall()
+        assert notifier.events == []
+        now[0] += 2.0
+        sched._evaluate_queue_stall()
+        assert len(notifier.events) == 1
+        stalled_ev = notifier.events[0]
+        assert stalled_ev.event_type == "scheduler.queue_stalled"
+        assert stalled_ev.spec_id is None
+        assert stalled_ev.run_id is None
+        assert stalled_ev.dedupe_key == "scheduler.queue_stalled:demo"
+
+        # 3. Draining suppresses and resets timer
+        notifier.events.clear()
+        sched.request_drain()
+        now[0] += 100.0
+        sched._evaluate_queue_stall()
+        assert notifier.events == []
+        assert sched._stall_since == {}
+        sched._drain_requested = False
+
+        # 4. Global concurrency capacity limit suppresses timer for idle sibling project
+        repo_b = git_repo_factory(tmp_path / "repo-b")
+        engine_b, _ss_b, store_b = _build_local_engine(repo_b, project_id="proj-b")
+        try:
+            # Occupy global slot on proj-b via an active transient run
+            active_b = store_b.claim_and_create_run(
+                spec_id="FIX-001",
+                phase=RunPhase.CODING,
+                branch_name="fc/FIX-001-b",
+                target_branch="main",
+                max_autofix_rounds=1,
+            )
+            assert active_b is not None
+            multi_notifier = _ListNotifier()
+            multi_sched = ConcurrentScheduler(
+                projects=[
+                    ScheduledProject(project_id="demo", engine=engine),
+                    ScheduledProject(project_id="proj-b", engine=engine_b),
+                ],
+                global_max_concurrent_runs=1,
+                notifier=multi_notifier,
+                stall_threshold_sec=60.0,
+                clock=lambda: now[0],
+            )
+            multi_sched._evaluate_queue_stall()
+            now[0] += 200.0
+            multi_sched._evaluate_queue_stall()
+            assert multi_notifier.events == []
+        finally:
+            store_b.close()
+
+        # 5. Timer resets when dispatchable work empties (spec closed)
+        spec_store.set_status(ready_spec.id, SpecStatus.CLOSED)
+        sched._stall_since["demo"] = now[0] - 100.0
+        sched._evaluate_queue_stall()
+        assert "demo" not in sched._stall_since
+    finally:
+        store.close()
+
+
+# ----------------------------------------------------------------------
+# 4. Hardened signal-only WebhookWakeupServer & lifecycle tests
+# ----------------------------------------------------------------------
+
+
+def _post_raw(
+    port: int,
+    path: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def _raw_http_exchange(port: int, raw_request: bytes, *, timeout: float = 3.0) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def test_webhook_server_signatures_framing_event_filter_and_debounce() -> None:
+    """Verify GitHub/GitLab/Bitbucket signatures, framing errors, event filter, and debounce."""
+    secret = "webhook-raw-secret-123"
+    body = b'{"action":"opened","number":42}'
+    hmac_sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    # 1. GitHub: valid HMAC + wake event -> 202; ping -> 204; bad sig -> 401; dup sig -> 400
+    wakeups = threading.Event()
+    wake_count = [0]
+
+    def _on_wake() -> None:
+        wake_count[0] += 1
+        wakeups.set()
+
+    gh_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="github",
+            secret_env="S",
+            bind_port=0,
+            debounce_sec=0.0,
+            max_body_bytes=1024,
+            socket_timeout_sec=1.0,
+        ),
+        secret=secret,
+        on_wakeup=_on_wake,
+    )
+    gh_srv.start()
+    try:
+        port = gh_srv.bound_port
+
+        # Valid pull_request wakes
+        status, _ = _post_raw(
+            port,
+            "/webhook",
+            body,
+            {"X-Hub-Signature-256": hmac_sig, "X-GitHub-Event": "pull_request"},
+        )
+        assert status == 202
+        assert wakeups.wait(timeout=2.0)
+        assert wake_count[0] == 1
+
+        # Valid ping returns 204 without waking
+        status, _ = _post_raw(
+            port,
+            "/webhook",
+            body,
+            {"X-Hub-Signature-256": hmac_sig, "X-GitHub-Event": "ping"},
+        )
+        assert status == 204
+        assert wake_count[0] == 1
+
+        # Irrelevant event (issues) returns 204 without waking
+        status, _ = _post_raw(
+            port,
+            "/webhook",
+            body,
+            {"X-Hub-Signature-256": hmac_sig, "X-GitHub-Event": "issues"},
+        )
+        assert status == 204
+        assert wake_count[0] == 1
+
+        # Bad/missing signature -> 401
+        status, _ = _post_raw(
+            port,
+            "/webhook",
+            body,
+            {"X-Hub-Signature-256": "sha256=deadbeef", "X-GitHub-Event": "pull_request"},
+        )
+        assert status == 401
+        status, _ = _post_raw(port, "/webhook", body, {"X-GitHub-Event": "pull_request"})
+        assert status == 401
+
+        # Duplicate signature header -> 400
+        dup_sig_raw = (
+            f"POST /webhook HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"X-Hub-Signature-256: {hmac_sig}\r\n"
+            f"X-Hub-Signature-256: {hmac_sig}\r\n"
+            f"X-GitHub-Event: pull_request\r\n\r\n"
+        ).encode() + body
+        assert b"400 Bad Request" in _raw_http_exchange(port, dup_sig_raw)
+
+        # Missing Content-Length -> 411
+        no_cl = b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        assert b"411 Length Required" in _raw_http_exchange(port, no_cl)
+
+        # Duplicate Content-Length -> 400
+        dup_cl = (
+            b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        assert b"400 Bad Request" in _raw_http_exchange(port, dup_cl)
+
+        # Transfer-Encoding: chunked -> 400
+        chunked = (
+            b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        assert b"400 Bad Request" in _raw_http_exchange(port, chunked)
+
+        # Oversized Content-Length (> max_body_bytes=1024) -> 413 BEFORE buffering
+        oversized = b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n"
+        assert b"413" in _raw_http_exchange(port, oversized)
+    finally:
+        gh_srv.stop(timeout_sec=5.0)
+
+    # 2. GitLab exact constant-time token verification
+    gl_wakes = [0]
+    gl_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True, provider="gitlab", secret_env="S", bind_port=0, debounce_sec=0.0
+        ),
+        secret=secret,
+        on_wakeup=lambda: gl_wakes.__setitem__(0, gl_wakes[0] + 1),
+    )
+    gl_srv.start()
+    try:
+        st, _ = _post_raw(
+            gl_srv.bound_port,
+            "/webhook",
+            body,
+            {"X-Gitlab-Token": secret, "X-Gitlab-Event": "Merge Request Hook"},
+        )
+        assert st == 202 and gl_wakes[0] == 1
+        st, _ = _post_raw(
+            gl_srv.bound_port,
+            "/webhook",
+            body,
+            {"X-Gitlab-Token": "wrong", "X-Gitlab-Event": "Merge Request Hook"},
+        )
+        assert st == 401 and gl_wakes[0] == 1
+        st, _ = _post_raw(
+            gl_srv.bound_port,
+            "/webhook",
+            body,
+            {"X-Gitlab-Token": secret, "X-Gitlab-Event": "Issue Hook"},
+        )
+        assert st == 204 and gl_wakes[0] == 1
+    finally:
+        gl_srv.stop(timeout_sec=5.0)
+
+    # 3. Bitbucket Server & Cloud: X-Hub-Signature AND optional X-Hub-Signature-256 compat
+    for provider, wake_ev, ping_ev in (
+        ("bitbucket_server", "pr:reviewer:approved", "diagnostics:ping"),
+        ("bitbucket_cloud", "pullrequest:approved", "repo:fork"),
+    ):
+        bb_wakes = [0]
+        bb_srv = WebhookWakeupServer(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider=provider,  # type: ignore[arg-type]
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            ),
+            secret=secret,
+            on_wakeup=lambda b=bb_wakes: b.__setitem__(0, b[0] + 1),  # type: ignore[misc]
+        )
+        bb_srv.start()
+        try:
+            st1, _ = _post_raw(
+                bb_srv.bound_port,
+                "/webhook",
+                body,
+                {"X-Hub-Signature": hmac_sig, "X-Event-Key": wake_ev},
+            )
+            st2, _ = _post_raw(
+                bb_srv.bound_port,
+                "/webhook",
+                body,
+                {"X-Hub-Signature-256": hmac_sig, "X-Event-Key": wake_ev},
+            )
+            st3, _ = _post_raw(
+                bb_srv.bound_port,
+                "/webhook",
+                body,
+                {"X-Hub-Signature": hmac_sig, "X-Event-Key": ping_ev},
+            )
+            # Both signature headers together rejected as duplicate -> 400
+            st4, _ = _post_raw(
+                bb_srv.bound_port,
+                "/webhook",
+                body,
+                {
+                    "X-Hub-Signature": hmac_sig,
+                    "X-Hub-Signature-256": hmac_sig,
+                    "X-Event-Key": wake_ev,
+                },
+            )
+            assert st1 == 202 and st2 == 202 and st3 == 204 and st4 == 400
+            assert bb_wakes[0] == 2
+        finally:
+            bb_srv.stop(timeout_sec=5.0)
+
+    # 4. Debounce coalescing: 5 rapid webhooks coalesce into 1 wakeup
+    debounced_wakes = [0]
+    debounced_evt = threading.Event()
+
+    def _debounced_cb() -> None:
+        debounced_wakes[0] += 1
+        debounced_evt.set()
+
+    db_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="github",
+            secret_env="S",
+            bind_port=0,
+            debounce_sec=0.15,
+        ),
+        secret=secret,
+        on_wakeup=_debounced_cb,
+    )
+    db_srv.start()
+    try:
+        for _ in range(5):
+            st, _ = _post_raw(
+                db_srv.bound_port,
+                "/webhook",
+                body,
+                {"X-Hub-Signature-256": hmac_sig, "X-GitHub-Event": "push"},
+            )
+            assert st == 202
+        assert debounced_evt.wait(timeout=2.0)
+        time.sleep(0.1)
+        assert debounced_wakes[0] == 1
+    finally:
+        db_srv.stop(timeout_sec=5.0)
+
+
+def test_webhook_server_concurrency_cap_503_and_slow_request_timeout() -> None:
+    """Excess concurrent connections get 503; stalled partial requests hit socket_timeout_sec."""
+    srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="gitlab",
+            secret_env="S",
+            bind_port=0,
+            max_concurrent_requests=1,
+            socket_timeout_sec=0.35,
+            debounce_sec=0.0,
+        ),
+        secret="tok",
+    )
+    srv.start()
+    try:
+        port = srv.bound_port
+        # Hold the single concurrency slot open with a slow partial body
+        slow_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            slow_sock.sendall(
+                b"POST /webhook HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 50\r\n"
+                b"X-Gitlab-Token: tok\r\n"
+                b"X-Gitlab-Event: Push Hook\r\n\r\n"
+                b"part"
+            )
+            time.sleep(0.05)
+
+            # Second concurrent connection MUST be rejected with 503 immediately
+            resp_503 = _raw_http_exchange(
+                port,
+                b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+                timeout=2.0,
+            )
+            assert b"503 Service Unavailable" in resp_503
+
+            # First connection times out under socket_timeout_sec and returns 408
+            slow_sock.settimeout(2.0)
+            slow_resp = slow_sock.recv(4096)
+            assert b"408" in slow_resp
+        finally:
+            slow_sock.close()
+    finally:
+        srv.stop(timeout_sec=5.0)
+
+
+def test_scheduler_webhook_and_notifier_lifecycle_across_drain_stop_max_cycles_and_startup_error(
+    temp_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify webhook starts after _WakeupPipe and stops cleanly across all exit modes."""
+    secret = "lifecycle-secret"
+
+    # 1. max_cycles exit + real webhook wakeup cutting sleep short
+    engine, _ss, store = _build_local_engine(temp_repo)
+    try:
+        order: list[str] = []
+
+        class _TrackedWebhook(WebhookWakeupServer):
+            def start(self) -> None:
+                order.append("webhook.start")
+                super().start()
+
+            def stop(self, timeout_sec: float = 5.0) -> None:
+                order.append("webhook.stop")
+                super().stop(timeout_sec=timeout_sec)
+
+        class _TrackedNotifier(_ListNotifier):
+            def close(self, timeout_sec: float = 5.0) -> None:
+                order.append("notifier.close")
+                super().close(timeout_sec=timeout_sec)
+
+        wh = _TrackedWebhook(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider="gitlab",
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            ),
+            secret=secret,
+        )
+        notif = _TrackedNotifier()
+        sched = ConcurrentScheduler(
+            engine,
+            interval=10.0,
+            notifier=notif,
+            webhook_server=wh,
+        )
+
+        # Wake cycle 1 early via real HTTP webhook so max_cycles=2 completes fast (<2s)
+        def _send_wake() -> None:
+            deadline = time.monotonic() + 3.0
+            while not wh.is_running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            st, _ = _post_raw(
+                wh.bound_port,
+                "/webhook",
+                b"{}",
+                {"X-Gitlab-Token": secret, "X-Gitlab-Event": "Push Hook"},
+            )
+            assert st == 202
+
+        sender = threading.Thread(target=_send_wake, daemon=True)
+        sender.start()
+        t0 = time.monotonic()
+        summary = sched.run_forever(max_cycles=2)
+        elapsed = time.monotonic() - t0
+        sender.join(timeout=3.0)
+
+        assert summary.cycles == 2
+        assert elapsed < 3.0
+        assert not wh.is_running
+        assert notif.closed is True
+        assert order == ["webhook.start", "webhook.stop", "notifier.close"]
+
+        # 2. Drain (SIGUSR1) stops webhook first and polls committed events through final reap
+        wh_drain = _TrackedWebhook(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider="gitlab",
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            ),
+            secret=secret,
+        )
+        notif_drain = _TrackedNotifier()
+        sched_drain = ConcurrentScheduler(
+            engine,
+            interval=5.0,
+            notifier=notif_drain,
+            webhook_server=wh_drain,
+        )
+
+        def _trigger_drain() -> None:
+            deadline = time.monotonic() + 3.0
+            while not wh_drain.is_running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            store.append_event("run.merged", "Merged during drain", spec_id="FIX-050", run_id="r50")
+            sched_drain.request_drain()
+
+        threading.Thread(target=_trigger_drain, daemon=True).start()
+        drain_summary = sched_drain.run_forever()
+        assert drain_summary.drained is True
+        assert not wh_drain.is_running
+        assert any(ev.spec_id == "FIX-050" for ev in notif_drain.events)
+
+        # 3. Stop (SIGTERM/SIGINT) cleans up webhook and notifier cleanly
+        wh_stop = _TrackedWebhook(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider="gitlab",
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            ),
+            secret=secret,
+        )
+        notif_stop = _TrackedNotifier()
+        sched_stop = ConcurrentScheduler(
+            engine,
+            interval=5.0,
+            notifier=notif_stop,
+            webhook_server=wh_stop,
+        )
+
+        def _trigger_stop() -> None:
+            deadline = time.monotonic() + 3.0
+            while not wh_stop.is_running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            sched_stop.request_stop()
+
+        threading.Thread(target=_trigger_stop, daemon=True).start()
+        sched_stop.run_forever()
+        assert not wh_stop.is_running
+        assert notif_stop.closed is True
+
+        # 4. Startup failure (symlink state_path) closes notifier without starting webhook
+        bad_link = tmp_path / "symlink_state.json"
+        bad_link.symlink_to(tmp_path / "nowhere.json")
+        order.clear()
+        wh_fail = _TrackedWebhook(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider="gitlab",
+                secret_env="S",
+                bind_port=0,
+            ),
+            secret=secret,
+        )
+        notif_fail = _TrackedNotifier()
+        sched_fail = ConcurrentScheduler(
+            engine,
+            interval=5.0,
+            notifier=notif_fail,
+            webhook_server=wh_fail,
+            state_path=bad_link,
+            state_dir=tmp_path,
+        )
+        with pytest.raises(ValueError):
+            sched_fail.run_forever(max_cycles=1)
+        assert "webhook.start" not in order
+        assert notif_fail.closed is True
+    finally:
+        store.close()
+
+
+def test_build_event_notifier_returns_none_when_disabled_or_empty(tmp_path: Path) -> None:
+    assert build_event_notifier(None, cwd=tmp_path) is None
+    assert build_event_notifier(NotificationConfig(enabled=False, sinks=[]), cwd=tmp_path) is None
+    assert build_event_notifier(NotificationConfig(enabled=True, sinks=[]), cwd=tmp_path) is None

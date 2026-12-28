@@ -83,9 +83,11 @@ from forgecruise.engine._helpers import (
 )
 from forgecruise.factory import (
     build_engine,
+    build_event_notifier,
     build_github_token_provider,
     build_runner,
     build_sandbox,
+    build_webhook_wakeup_server,
 )
 from forgecruise.handoff import ClaimConflictError, GitStateChannel, HandoffError
 from forgecruise.harness.lessons import (
@@ -2749,6 +2751,16 @@ def cmd_run_once(
             help="Exit cleanly without error if another orchestrator already holds the lock.",
         ),
     ] = False,
+    webhook_listen: Annotated[
+        str | None,
+        typer.Option(
+            "--webhook-listen",
+            help=(
+                "Bind signal-only webhook wakeup listener at `<host:port>` "
+                "(requires `webhook_trigger` provider & secret_env in `.forgecruise/local.yaml`)."
+            ),
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -2937,6 +2949,16 @@ def cmd_run_daemon(
             help="Exit cleanly without error if another orchestrator already holds the lock.",
         ),
     ] = False,
+    webhook_listen: Annotated[
+        str | None,
+        typer.Option(
+            "--webhook-listen",
+            help=(
+                "Bind signal-only webhook wakeup listener at `<host:port>` "
+                "(requires `webhook_trigger` provider & secret_env in `.forgecruise/local.yaml`)."
+            ),
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -3002,7 +3024,11 @@ def cmd_run_daemon(
                     on_error=_on_error,
                     on_project_error=_on_ws_project_error,
                     on_scheduler_ready=sig_state.bind_scheduler,
+                    webhook_listen=webhook_listen,
                 )
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
         except OrchestratorLockError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
@@ -3047,6 +3073,28 @@ def cmd_run_daemon(
     token_provider = build_github_token_provider(cfg)
     summary = SchedulerSummary()
 
+    # Validate webhook_trigger config & runtime secret fail-closed BEFORE acquiring locks.
+    try:
+        webhook_server = build_webhook_wakeup_server(
+            cfg.webhook_trigger,
+            listen_override=webhook_listen,
+        )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
+
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    notifier = build_event_notifier(
+        cfg.notifications,
+        cwd=ctx.state_dir,
+        orca_config=cfg.orca,
+        extra_forbidden_env_keys=cfg.configured_credential_env_keys(),
+    )
+    stall_threshold = (
+        float(cfg.notifications.stall_threshold_sec) if cfg.notifications is not None else None
+    )
+    scheduler_started = False
+
     try:
         with (
             _daemon_signal_scope(handle_drain=True) as sig_state,
@@ -3059,6 +3107,9 @@ def cmd_run_daemon(
             ) as lock,
         ):
             if lock.skipped:
+                if notifier is not None:
+                    with suppress(Exception):
+                        notifier.close(timeout_sec=5.0)
                 _emit_locked_skip(
                     action="daemon",
                     lock=lock,
@@ -3148,12 +3199,24 @@ def cmd_run_daemon(
                     state_path=state_path,
                     receipt_path=receipt_path,
                     state_dir=ctx.state_dir,
+                    notifier=notifier,
+                    stall_threshold_sec=stall_threshold,
+                    webhook_server=webhook_server,
                 )
                 sig_state.bind_scheduler(scheduler)
+                scheduler_started = True
                 summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
     except OrchestratorLockError as exc:
+        if not scheduler_started and notifier is not None:
+            with suppress(Exception):
+                notifier.close(timeout_sec=5.0)
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
+    except BaseException:
+        if not scheduler_started and notifier is not None:
+            with suppress(Exception):
+                notifier.close(timeout_sec=5.0)
+        raise
 
     _emit_daemon_completion(
         label="Daemon",

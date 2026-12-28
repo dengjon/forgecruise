@@ -3243,3 +3243,68 @@ def test_branch_policy_and_new_spec_fields_validation(temp_repo: Path) -> None:
         backport_of="FIX-999",
     )
     assert any("backport_of" in err for err in spec_store.check_spec(bad_bp.id))
+
+
+def test_local_only_notifications_and_webhook_trigger_layering(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """`notifications` and `webhook_trigger` merge from local.yaml and reject tracked configs."""
+    ws_root = tmp_path / "ws-notif-layer"
+    save_workspace_config(ws_root, WorkspaceConfig(projects_dir="projects"))
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(projects_dir="projects"), "api")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "api", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "stall_threshold_sec": 90,
+                    "dedupe_window_sec": 45,
+                    "sinks": [
+                        {
+                            "type": "webhook",
+                            "url": "https://hooks.example.com/events",
+                            "secret_env": "HOOK_SECRET",
+                        }
+                    ],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "GH_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 8799,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx = load_workspace_project_context(ws_root, "api", env={})
+    assert ctx.config.notifications is not None
+    assert ctx.config.notifications.stall_threshold_sec == 90
+    assert ctx.config.webhook_trigger is not None
+    assert ctx.config.webhook_trigger.bind_port == 8799
+    assert "HOOK_SECRET" in ctx.config.configured_credential_env_keys()
+    assert "GH_WH_SECRET" in ctx.config.configured_credential_env_keys()
+
+    # Forbid webhook/notifier secret env keys in verify_env_passthrough
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_env_passthrough": ["CUSTOM_SIGNING_ENV"],
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "CUSTOM_SIGNING_ENV",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="CUSTOM_SIGNING_ENV"):
+        load_workspace_project_context(ws_root, "api", env={})

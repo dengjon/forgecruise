@@ -1095,6 +1095,100 @@ class OrcaCLIClient:
             "preserving worktree safely",
         )
 
+    def bot_item_add(
+        self,
+        *,
+        title: str,
+        bot_name: str,
+        status: str = "in-progress",
+        description: str | None = None,
+        link: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a bot tracking item via `orca bot item add --status ... --for bot:<name>`."""
+        clean_title = title.strip()
+        clean_bot = bot_name.strip().removeprefix("bot:")
+        if not clean_title:
+            raise OrcaCLIError("Orca bot item title cannot be empty.", code="invalid_title")
+        if not clean_bot:
+            raise OrcaCLIError("Orca bot_name cannot be empty.", code="invalid_bot_name")
+        args = [
+            "bot",
+            "item",
+            "add",
+            "--title",
+            clean_title,
+            "--status",
+            status.strip() or "in-progress",
+            "--for",
+            f"bot:{clean_bot}",
+        ]
+        if description and description.strip():
+            args.extend(["--description", description.strip()])
+        if link and link.strip():
+            args.extend(["--link", link.strip()])
+        args.append("--json")
+        return self.run_json(args, timeout_sec=timeout_sec)
+
+    def bot_item_set(
+        self,
+        item_id: str,
+        *,
+        status: str | None = None,
+        comment: str | None = None,
+        note: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Update an Orca bot item via `orca bot item set <id>`."""
+        clean_id = item_id.strip()
+        if not clean_id:
+            raise OrcaCLIError("Orca bot item_id cannot be empty.", code="invalid_item_id")
+        args = ["bot", "item", "set", clean_id]
+        if status is not None and status.strip():
+            args.extend(["--status", status.strip()])
+        if comment is not None and comment.strip():
+            args.extend(["--comment", comment.strip()])
+        if note is not None and note.strip():
+            args.extend(["--note", note.strip()])
+        args.append("--json")
+        return self.run_json(args, timeout_sec=timeout_sec)
+
+    def bot_item_done(
+        self,
+        item_id: str,
+        *,
+        note: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Close an Orca bot item via `orca bot item done <id>`."""
+        clean_id = item_id.strip()
+        if not clean_id:
+            raise OrcaCLIError("Orca bot item_id cannot be empty.", code="invalid_item_id")
+        args = ["bot", "item", "done", clean_id]
+        if note is not None and note.strip():
+            args.extend(["--note", note.strip()])
+        args.append("--json")
+        return self.run_json(args, timeout_sec=timeout_sec)
+
+
+def extract_bot_item_id(payload: dict[str, Any]) -> str | None:
+    """Extract a canonical string item identifier from an `orca bot item add --json` payload."""
+    result = _unwrap_result(payload)
+    item = _as_dict(result.get("item")) or _as_dict(payload.get("item"))
+    candidates: list[Any] = []
+    for src in (item, result, payload):
+        if src is None:
+            continue
+        candidates.extend((src.get("id"), src.get("itemId"), src.get("item_id"), src.get("number")))
+    for raw in candidates:
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int) and raw >= 0:
+            return str(raw)
+        if isinstance(raw, str) and (cleaned := raw.strip()):
+            return cleaned
+    return None
+
 
 class OrcaWorktreeObserver:
     """Non-fatal `WorktreeObserver` projecting ForgeCruise lifecycle state to Orca ADE."""
