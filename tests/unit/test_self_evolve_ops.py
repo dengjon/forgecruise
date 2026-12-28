@@ -644,6 +644,215 @@ def test_brief_byte_budget_truncation(tmp_path: Path) -> None:
     assert len(raw_bytes) <= 2048
 
 
+def test_brief_recovers_superseded_gate_reasons_and_preserves_transient_and_ungated_behavior(
+    tmp_path: Path,
+) -> None:
+    """FIX-031: brief queries scoped run.needs_human before store.close() & preserves precedence."""
+    from forgecruise.models import StepOutcomeCode
+
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        # 1. Legacy retried CIRCUIT_BREAKER_TRIPPED run (rev=2) with stale rev=1 & matching rev=2.
+        store.create_run(
+            RunRecord(
+                id="run-cb-legacy",
+                spec_id="FIX-101",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-101",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=2,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T10:05:00Z",
+                updated_at="2026-12-28T10:05:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-cb-1",
+                run_id="run-cb-legacy",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest failed",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            )
+        )
+        store.append_event(
+            "run.needs_human",
+            "Stale rev-1 circuit breaker message",
+            spec_id="FIX-101",
+            run_id="run-cb-legacy",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        )
+        store.append_event(
+            "run.needs_human",
+            "Verification failed on test_auth.py after 2 autofix rounds",
+            spec_id="FIX-101",
+            run_id="run-cb-legacy",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        )
+
+        # 2. Legacy retried AWAITING_PR_APPROVAL run -> recovers PR approval pause reason.
+        store.create_run(
+            RunRecord(
+                id="run-pr-retried",
+                spec_id="FIX-102",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-102",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T10:04:00Z",
+                updated_at="2026-12-28T10:04:00Z",
+            )
+        )
+        store.append_event(
+            "run.needs_human",
+            "PR #88 awaiting human approval on protected branch 'main'.",
+            spec_id="FIX-102",
+            run_id="run-pr-retried",
+            payload={"gate": "awaiting_pr_approval", "pause_revision": 1},
+        )
+
+        # 3. Transient interruption run with matching event -> MUST stay in transient_interruptions!
+        store.create_run(
+            RunRecord(
+                id="run-transient-retry",
+                spec_id="FIX-103",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-103",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T10:03:00Z",
+                updated_at="2026-12-28T10:03:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-tr-timeout",
+                run_id="run-transient-retry",
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.FAILED,
+                summary="Coding runner timed out",
+                outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            )
+        )
+        store.append_event(
+            "run.needs_human",
+            "Coding timed out after 1800s",
+            spec_id="FIX-103",
+            run_id="run-transient-retry",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        )
+
+        # 4. Ungated HANDED_OFF retry (new suffix format) & legacy ungated retry & manual abort
+        #    -> MUST NOT fabricate gates or pull historical pause events when gate is None.
+        store.create_run(
+            RunRecord(
+                id="run-handed-new",
+                spec_id="FIX-104",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-104",
+                target_branch="main",
+                needs_human_gate=None,
+                status_reason="Handed off to converge worker. (superseded by human retry)",
+                started_at="2026-12-28T10:02:00Z",
+                updated_at="2026-12-28T10:02:00Z",
+            )
+        )
+        store.create_run(
+            RunRecord(
+                id="run-handed-legacy",
+                spec_id="FIX-105",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-105",
+                target_branch="main",
+                needs_human_gate=None,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T10:01:00Z",
+                updated_at="2026-12-28T10:01:00Z",
+            )
+        )
+        # Earlier unrelated pause event on run-handed-legacy must NOT be attached when gate=None.
+        store.append_event(
+            "run.needs_human",
+            "Earlier waived boundary pause should not leak to ungated handoff retry",
+            spec_id="FIX-105",
+            run_id="run-handed-legacy",
+            payload={"gate": "path_boundary_violation", "pause_revision": 1},
+        )
+        store.create_run(
+            RunRecord(
+                id="run-manual-abort",
+                spec_id="FIX-106",
+                phase=RunPhase.ABORTED,
+                branch_name="fc/fix-106",
+                target_branch="main",
+                needs_human_gate=None,
+                status_reason="Aborted by engineer.",
+                started_at="2026-12-28T10:00:00Z",
+                updated_at="2026-12-28T10:00:00Z",
+            )
+        )
+
+    brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={
+            "alive": False,
+            "state": "stopped",
+            "engine_commit": base_sha,
+            "error": None,
+        },
+    )
+
+    # Transient interruption precedence preserved
+    assert [t.run_id for t in brief.transient_interruptions] == ["run-transient-retry"]
+
+    conv_by_id = {c.run_id: c for c in brief.convergence_failures}
+    assert "run-transient-retry" not in conv_by_id
+    assert conv_by_id["run-cb-legacy"].reason_excerpt == (
+        "Verification failed on test_auth.py after 2 autofix rounds"
+    )
+    assert conv_by_id["run-cb-legacy"].gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+
+    assert conv_by_id["run-pr-retried"].gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert conv_by_id["run-pr-retried"].reason_excerpt == (
+        "PR #88 awaiting human approval on protected branch 'main'."
+    )
+
+    assert conv_by_id["run-handed-new"].gate is None
+    assert conv_by_id["run-handed-new"].reason_excerpt == "Handed off to converge worker."
+
+    assert conv_by_id["run-handed-legacy"].gate is None
+    assert conv_by_id["run-handed-legacy"].reason_excerpt == "Run ended in aborted"
+    assert "waived boundary pause" not in conv_by_id["run-handed-legacy"].reason_excerpt
+
+    assert conv_by_id["run-manual-abort"].gate is None
+    assert conv_by_id["run-manual-abort"].reason_excerpt == "Aborted by engineer."
+
+    # Neither convergence_failures nor clusters/suggestions leak the bare legacy placeholder.
+    for conv in brief.convergence_failures:
+        assert "Superseded by human retry." not in conv.reason_excerpt
+    v_cluster = next(
+        c for c in brief.failure_clusters if c.cluster_key == "gate:circuit_breaker:verify"
+    )
+    assert v_cluster.sample_title == "Verification failed on test_auth.py after 2 autofix rounds"
+    assert any(
+        "Verification failed on test_auth.py after 2 autofix rounds" in s.evidence
+        for s in brief.suggestions
+    )
+
+
 # ======================================================================
 # 2. Evaluator Adapter & Guarded Proposal Materializer Tests
 # ======================================================================
