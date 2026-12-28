@@ -250,7 +250,12 @@ class EngineRuntime:
         # Polling and recovery must still observe external merges on blocked Specs.
         if not observe_only and spec_id and run_id and pr_number is not None:
             run = self.store.get_run(run_id)
-            if run and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+            # An interrupted MERGING run can still carry its previous approval gate.
+            if (
+                run
+                and run.phase == RunPhase.NEEDS_HUMAN
+                and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+            ):
                 spec = self.spec_store.get_spec(spec_id)
                 if reason := pr_approval_policy_error(self.config, spec, self.cli_flag):
                     from forgecruise.scheduler import _ApprovePrPrecheckError

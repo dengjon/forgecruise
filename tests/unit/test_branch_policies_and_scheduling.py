@@ -857,6 +857,52 @@ def test_rejected_approval_never_fetches_pr(
     assert not runtime_store.list_events_by_types(["daemon.error"])
 
 
+@pytest.mark.parametrize("missing_spec", [False, True], ids=["policy-tightened", "missing-spec"])
+def test_interrupted_merge_observes_pr_despite_retained_approval_gate(
+    temp_repo: Path, runtime_store: RuntimeStore, missing_spec: bool
+) -> None:
+    cfg = ProjectConfig(
+        branch_policies=[BranchPolicyRule(branches=["main"], allowed_kinds=[SpecKind.FIX])]
+    )
+    host = Mock(spec=LocalGitAdapter)
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, host=host)
+    if not missing_spec:
+        specs.create_spec(spec_id="PERF-001", kind=SpecKind.PERF, slug="interrupted")
+    run = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id="PERF-001",
+            phase=RunPhase.MERGING,
+            lease_expires_at="2000-01-01T00:00:00Z",
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name="fc/PERF-001",
+            target_branch="main",
+            head_sha="a" * 40,
+            pr_number=42,
+        )
+    )
+    host.get_pull_request.return_value = PullRequestInfo(
+        number=42,
+        url="local://pr/42",
+        branch_name=run.branch_name,
+        target_branch=run.target_branch,
+        head_sha="a" * 40,
+        state=PullRequestState.OPEN if missing_spec else PullRequestState.MERGED,
+        merge_sha=None if missing_spec else "b" * 40,
+    )
+
+    [recovered] = engine.reconcile_interrupted_runs()
+    host.get_pull_request.assert_called_once_with(branch_name=run.branch_name, pr_number=42)
+    assert recovered.id == run.id
+    if missing_spec:
+        assert recovered.phase == RunPhase.NEEDS_HUMAN
+        assert recovered.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    else:
+        assert recovered.phase == RunPhase.MERGED
+        assert recovered.merge_sha == "b" * 40
+        assert recovered.needs_human_gate is None
+
+
 def test_spike_external_merge_records_incident_audit_event(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
