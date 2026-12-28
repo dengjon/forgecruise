@@ -3814,7 +3814,13 @@ def test_cli_daemon_webhook_listen_fail_closed_and_notifier_scope(
     assert no_secret.exit_code == 2
     assert "FC_CLI_WH_SECRET" in json.loads(no_secret.stdout)["error"]
 
-    # 3. Standalone `run once` does NOT dispatch daemon notifications
+    # 3. Standalone `run once` rejects `--webhook-listen` and does NOT dispatch notifications
+    bad_once = cli_runner.invoke(
+        app,
+        ["run", "once", "--path", str(repo), "--webhook-listen", "127.0.0.1:0"],
+    )
+    assert bad_once.exit_code != 0
+
     spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
     spec_store.ensure_dirs()
     s1 = spec_store.create_spec(

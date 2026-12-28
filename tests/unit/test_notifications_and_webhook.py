@@ -1321,3 +1321,113 @@ def test_build_event_notifier_returns_none_when_disabled_or_empty(tmp_path: Path
     assert build_event_notifier(None, cwd=tmp_path) is None
     assert build_event_notifier(NotificationConfig(enabled=False, sinks=[]), cwd=tmp_path) is None
     assert build_event_notifier(NotificationConfig(enabled=True, sinks=[]), cwd=tmp_path) is None
+
+
+def test_webhook_non_ascii_signature_returns_401_and_slowloris_drip_hits_cumulative_deadline() -> (
+    None
+):
+    """Non-ASCII signature headers return 401; slowloris byte-dripping hits cumulative deadline."""
+    body = b'{"ok":true}'
+
+    # 1. Non-ASCII signature bytes return 401 cleanly (never TypeError / empty drop)
+    for provider, sig_header, ev_header, ev_value in (
+        ("github", b"X-Hub-Signature-256", b"X-GitHub-Event", b"pull_request"),
+        ("bitbucket_server", b"X-Hub-Signature", b"X-Event-Key", b"pr:opened"),
+        ("bitbucket_cloud", b"X-Hub-Signature", b"X-Event-Key", b"pullrequest:updated"),
+    ):
+        srv = WebhookWakeupServer(
+            WebhookTriggerConfig(
+                enabled=True,
+                provider=provider,  # type: ignore[arg-type]
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            ),
+            secret="my-secret",
+        )
+        srv.start()
+        try:
+            raw_req = (
+                b"POST /webhook HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + sig_header
+                + b": sha256=\xff\xfe\r\n"
+                + ev_header
+                + b": "
+                + ev_value
+                + b"\r\n\r\n"
+                + body
+            )
+            resp = _raw_http_exchange(srv.bound_port, raw_req, timeout=2.0)
+            assert b"401 Unauthorized" in resp
+        finally:
+            srv.stop(timeout_sec=5.0)
+
+    # 2. Slowloris byte-dripping in BOTH body and headers hits single cumulative deadline
+    drip_wakes = [0]
+    drip_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="gitlab",
+            secret_env="S",
+            bind_port=0,
+            socket_timeout_sec=0.35,
+            debounce_sec=0.0,
+        ),
+        secret="tok",
+        on_wakeup=lambda: drip_wakes.__setitem__(0, drip_wakes[0] + 1),
+    )
+    drip_srv.start()
+    try:
+        port = drip_srv.bound_port
+
+        # 2a. Body byte-dripping (1 byte every 0.12s over 10 bytes = 1.2s > 0.35s deadline)
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                b"POST /webhook HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 10\r\n"
+                b"X-Gitlab-Token: tok\r\n"
+                b"X-Gitlab-Event: Push Hook\r\n\r\n"
+            )
+            for _ in range(10):
+                try:
+                    sock.sendall(b"a")
+                except OSError:
+                    break
+                time.sleep(0.12)
+            resp_body_drip = sock.recv(4096)
+        elapsed_body = time.monotonic() - t0
+        assert b"408" in resp_body_drip
+        assert elapsed_body < 1.0
+        assert drip_wakes[0] == 0
+
+        # 2b. Header line-dripping (1 header every 0.12s over 6 lines = 0.72s > 0.35s deadline)
+        t1 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(b"POST /webhook HTTP/1.1\r\n")
+            lines = [
+                b"Host: 127.0.0.1\r\n",
+                b"X-Gitlab-Token: tok\r\n",
+                b"X-Gitlab-Event: Push Hook\r\n",
+                b"X-Pad-1: a\r\n",
+                b"X-Pad-2: b\r\n",
+                b"Content-Length: 2\r\n\r\n{}",
+            ]
+            for line in lines:
+                time.sleep(0.12)
+                try:
+                    sock.sendall(line)
+                except OSError:
+                    break
+            resp_hdr_drip = sock.recv(4096)
+        elapsed_hdr = time.monotonic() - t1
+        assert b"202" not in resp_hdr_drip
+        assert elapsed_hdr < 1.0
+        assert drip_wakes[0] == 0
+    finally:
+        drip_srv.stop(timeout_sec=5.0)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import io
 import json
 import logging
 import socket
@@ -139,7 +140,7 @@ def verify_webhook_signature(
         if not vals:
             return 401, "Missing X-Hub-Signature-256 header"
         expected = "sha256=" + hmac.new(secret_bytes, raw_body, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(vals[0].strip(), expected):
+        if not hmac.compare_digest(vals[0].strip().encode("utf-8"), expected.encode("utf-8")):
             return 401, "Invalid webhook signature"
         return 200, "ok"
 
@@ -152,7 +153,7 @@ def verify_webhook_signature(
             return 401, "Missing X-Hub-Signature header"
         provided = (primary[0] if primary else compat[0]).strip()
         expected = "sha256=" + hmac.new(secret_bytes, raw_body, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(provided, expected):
+        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             return 401, "Invalid webhook signature"
         return 200, "ok"
 
@@ -304,6 +305,24 @@ class _BoundedWebhookHTTPServer(ThreadingHTTPServer):
                 thread.join(timeout=slice_timeout)
 
 
+class _DeadlineSocketIO(io.RawIOBase):
+    """Raw socket reader enforcing a single cumulative wall-clock deadline across all reads."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Connection read deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
+
+
 class _WebhookRequestHandler(BaseHTTPRequestHandler):
     """Signal-only HTTP handler enforcing strict framing, deadlines, and HMAC checks."""
 
@@ -315,7 +334,12 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        self._deadline = time.monotonic() + self.server.socket_timeout_sec
         self.connection.settimeout(self.server.socket_timeout_sec)
+        with contextlib.suppress(Exception):
+            self.rfile.close()
+        self._deadline_rfile = io.BufferedReader(_DeadlineSocketIO(self.connection, self._deadline))
+        self.rfile = self._deadline_rfile
         self.close_connection = True
 
     def handle_one_request(self) -> None:
@@ -326,6 +350,12 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict[str, Any] | None) -> None:
         self.close_connection = True
+        write_timeout = min(
+            self.server.socket_timeout_sec,
+            max(0.1, self._deadline - time.monotonic()),
+        )
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(write_timeout)
         if status == 204 or payload is None:
             self.send_response(status)
             self.send_header("Connection", "close")
@@ -351,19 +381,17 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
     do_HEAD = _reject_method
     do_OPTIONS = _reject_method
 
-    def _read_exact_bounded(self, content_length: int, deadline: float) -> tuple[int, bytes]:
+    def _read_exact_bounded(self, content_length: int) -> tuple[int, bytes]:
         if content_length == 0:
             return 200, b""
         buf = bytearray()
         remaining = content_length
         while remaining > 0:
-            time_left = deadline - time.monotonic()
-            if time_left <= 0:
+            if (self._deadline - time.monotonic()) <= 0:
                 return 408, b""
-            self.connection.settimeout(max(0.01, time_left))
             to_read = min(_READ_CHUNK_BYTES, remaining)
             try:
-                chunk = self.rfile.read(to_read)
+                chunk = self._deadline_rfile.read1(to_read)
             except TimeoutError:
                 return 408, b""
             except OSError:
@@ -375,7 +403,6 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
         return 200, bytes(buf)
 
     def do_POST(self) -> None:  # noqa: N802
-        deadline = time.monotonic() + self.server.socket_timeout_sec
         req_path = urllib.parse.urlsplit(self.path).path
         if req_path != self.server.webhook_path:
             self._send_json(404, {"ok": False, "error": "Not found"})
@@ -404,8 +431,8 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": "Payload exceeds max_body_bytes"})
             return
 
-        # 3. Read exact raw bytes under per-connection deadline.
-        read_status, raw_body = self._read_exact_bounded(content_length, deadline)
+        # 3. Read exact raw bytes under single cumulative per-connection deadline.
+        read_status, raw_body = self._read_exact_bounded(content_length)
         if read_status != 200:
             err = "Request body read timed out" if read_status == 408 else "Incomplete request body"
             self._send_json(read_status, {"ok": False, "error": err})

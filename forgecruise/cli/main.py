@@ -2751,16 +2751,6 @@ def cmd_run_once(
             help="Exit cleanly without error if another orchestrator already holds the lock.",
         ),
     ] = False,
-    webhook_listen: Annotated[
-        str | None,
-        typer.Option(
-            "--webhook-listen",
-            help=(
-                "Bind signal-only webhook wakeup listener at `<host:port>` "
-                "(requires `webhook_trigger` provider & secret_env in `.forgecruise/local.yaml`)."
-            ),
-        ),
-    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
