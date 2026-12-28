@@ -31,7 +31,7 @@ from forgecruise.engine._helpers import (
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
-from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._pr_guard import record_external_merge, validate_pr_branch_identity
 from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
     lookup_paused_promote_from_remote_sha,
@@ -44,6 +44,7 @@ from forgecruise.engine.planner import (
     WorkPlan,
     WorkPlanner,
 )
+from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -57,6 +58,7 @@ from forgecruise.models import (
     Lesson,
     NeedsHumanGate,
     PathBoundaryCheck,
+    PullRequestInfo,
     PullRequestState,
     ReviewFinding,
     ReviewMode,
@@ -87,6 +89,17 @@ if TYPE_CHECKING:
 
 _TERMINAL_OR_DRAFT = frozenset({SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT})
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+class SpikeAwareRunReconciler(RunReconciler):
+    """Route externally merged SPIKEs through the same incident audit as live polling."""
+
+    def _recover_external_merge(
+        self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
+    ) -> RunRecord:
+        if existing_spec is not None and existing_spec.kind == SpecKind.SPIKE:
+            return record_external_merge(self.runtime, existing_spec, run, pr)
+        return super()._recover_external_merge(run, existing_spec, pr)
 
 
 def run_review_worktree(
@@ -1290,46 +1303,26 @@ def run_convert_spec(
 ) -> tuple[SpecContract, dict[str, object]]:
     """Safely convert a `SPIKE` Spec under lock, invalidating prior evidence & `fc/state`."""
     with spec_store.locked():
-        current = spec_store.get_spec(spec_id)
-        if current.archived or current.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
-            raise ValueError(
-                f"Cannot convert terminal Spec {current.id} (status={current.status.value})."
-            )
-        if current.kind != SpecKind.SPIKE:
-            raise ValueError(
-                f"Spec {current.id} has kind {current.kind.value!r}; only 'spike' Specs can be "
-                "converted."
-            )
-        if to_kind == SpecKind.SPIKE:
-            raise ValueError("Target conversion kind must be one of: feat, fix, perf, refactor.")
-
-        runs = store.list_runs(spec_id=current.id)
+        candidate, old_spec_sha = spec_store.prepare_conversion(
+            spec_id, to_kind=to_kind, config=config
+        )
+        runs = store.list_runs(spec_id=candidate.id)
         for existing_run in runs:
             if existing_run.phase.is_transient:
                 raise ValueError(
-                    f"Cannot convert {current.id}: active in-flight run {existing_run.id} "
+                    f"Cannot convert {candidate.id}: active in-flight run {existing_run.id} "
                     f"is in phase {existing_run.phase.value!r}."
                 )
 
-        # Validate target branch_policies BEFORE clearing fc/state or mutating spec.md.
-        probe_updates: dict[str, object] = {"kind": to_kind}
-        if to_kind == SpecKind.FEAT:
-            probe_updates["spec_review"] = True
-            probe_updates["spec_approved"] = False
-        candidate_probe = current.model_copy(update=probe_updates)
-        if policy_err := validate_branch_policy_for_spec(config, candidate_probe):
-            raise ValueError(policy_err)
-
-        old_spec_sha = compute_spec_sha(current)
         handoff_cleared = False
         if config.handoff_mode == HandoffMode.GIT_STATE and handoff_channel is not None:
             handoff_cleared = handoff_channel.invalidate_envelope_for_conversion(
                 channel_project_id,
-                current.id,
+                candidate.id,
                 expected_spec_sha=old_spec_sha,
             )
 
-        converted, _ = spec_store.convert_spec(current.id, to_kind=to_kind, config=config)
+        converted = spec_store.save_spec(candidate)
         new_spec_sha = compute_spec_sha(converted)
 
         now = utc_now_iso()
@@ -1357,7 +1350,7 @@ def run_convert_spec(
                             "needs_human_gate": None,
                             "boundary_approval": None,
                             "status_reason": (
-                                f"Invalidated by spec conversion ({current.id}: spike -> "
+                                f"Invalidated by spec conversion ({candidate.id}: spike -> "
                                 f"{to_kind.value}); fresh verification and 0-lessons review "
                                 "required."
                             ),

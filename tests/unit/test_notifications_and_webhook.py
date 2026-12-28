@@ -15,6 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -26,6 +27,7 @@ from forgecruise.config import (
     LocalOverridesConfig,
     NotificationConfig,
     OrcaBotSinkConfig,
+    OrcaConfig,
     ProjectConfig,
     RunnerKind,
     WebhookSinkConfig,
@@ -66,11 +68,49 @@ from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace_daemon import WorkspaceDaemon
 from pydantic import ValidationError
 
 # ----------------------------------------------------------------------
 # 1. Machine-local config & layering tests
 # ----------------------------------------------------------------------
+
+
+def test_webhook_rejects_empty_bracketed_host() -> None:
+    with pytest.raises(ValidationError, match="bind_host"):
+        WebhookTriggerConfig(bind_host=" [] ")
+    assert WebhookTriggerConfig(bind_host="[::1]").bind_host == "::1"
+
+
+@pytest.mark.parametrize("key", ["enabled", "stall_threshold_sec", "dedupe_window_sec"])
+def test_null_notification_fields_rejected(tmp_path: Path, key: str) -> None:
+    save_workspace_config(tmp_path, WorkspaceConfig())
+    sink = {"type": "webhook", "url": "https://example.com", "secret_env": "SIGNING_KEY"}
+    local_overrides_path(tmp_path).write_text(
+        yaml.safe_dump({"notifications": {key: None, "sinks": [sink]}}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_local_overrides(tmp_path)
+
+
+def test_workspace_notifier_merges_local_orca(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    defaults = ProjectConfig(
+        orca=OrcaConfig(cli_bin="shared", environment="shared", setup_policy="run")
+    )
+    save_workspace_config(tmp_path, WorkspaceConfig(defaults=defaults))
+    local_overrides_path(tmp_path).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/local/orca", "environment": "local"}}),
+        encoding="utf-8",
+    )
+    builder = Mock(return_value=None)
+    monkeypatch.setattr("forgecruise.workspace_daemon.build_event_notifier", builder)
+    WorkspaceDaemon(tmp_path, env={}).run_forever(max_cycles=1, reconcile=False)
+    builder.assert_called_once()
+    assert builder.call_args.kwargs["orca_config"] == OrcaConfig(
+        cli_bin="/local/orca", environment="local", setup_policy="run"
+    )
 
 
 def test_notifications_and_webhook_trigger_rejected_in_tracked_configs(
@@ -652,6 +692,49 @@ def _build_local_engine(
         project_id=project_id,
     )
     return engine, spec_store, store
+
+
+def test_event_cursor_retries_without_replaying_history(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _, store = _build_local_engine(temp_repo)
+    with store:
+        store.append_event("run.merged", "old merge", spec_id="FIX-000", run_id="old")
+        notifier = _ListNotifier()
+        scheduler = ConcurrentScheduler(engine, notifier=notifier)
+        watermark = Mock(side_effect=[OSError(), OSError(), store.latest_event_id()])
+        monkeypatch.setattr(store, "latest_event_id", watermark)
+        scheduler._init_event_cursor(scheduler._projects[0])
+        scheduler._poll_committed_events()
+        assert not notifier.events and not scheduler._event_cursors
+        scheduler._poll_committed_events()
+        store.append_event("run.merged", "live merge", spec_id="FIX-001", run_id="live")
+        scheduler._poll_committed_events()
+        assert [event.spec_id for event in notifier.events] == ["FIX-001"]
+
+
+def test_interrupted_webhook_stop_still_drains_and_releases(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _, store = _build_local_engine(temp_repo)
+    notifier = _ListNotifier()
+    server = Mock(spec=WebhookWakeupServer)
+    server.stop.side_effect = KeyboardInterrupt
+    lock = Mock()
+    close = Mock(wraps=store.close)
+    monkeypatch.setattr(store, "close", close)
+    scheduler = ConcurrentScheduler(
+        engine, notifier=notifier, webhook_server=server, managed_stores=[store], managed_lock=lock
+    )
+    drain = Mock(wraps=scheduler._drain_teardown)
+    monkeypatch.setattr(scheduler, "_drain_teardown", drain)
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.run_forever(max_cycles=1)
+    drain.assert_called_once()
+    assert scheduler._wakeup_pipe is None
+    assert notifier.closed
+    close.assert_called_once()
+    lock.release.assert_called_once()
 
 
 def test_committed_event_startup_watermark_and_internal_abort(

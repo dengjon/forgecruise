@@ -82,6 +82,9 @@ def build_sandbox(
 ) -> WorkspaceSandbox:
     """Construct configured `WorkspaceSandbox` (`git` or `orca`) with locks & semaphores."""
     cfg = ctx.config
+    verify_forbidden_keys = tuple(
+        dict.fromkeys((*cfg.configured_credential_env_keys(), *ctx.workspace_secret_env_keys))
+    )
     resolved_author_name = (
         author_name
         or (cfg.github_app.bot_name if cfg.github_app else None)
@@ -108,7 +111,7 @@ def build_sandbox(
             verify_timeout_sec=cfg.verify_timeout_sec,
             verify_env_allowlist=cfg.verify_env_allowlist,
             verify_env_passthrough=cfg.verify_env_passthrough,
-            verify_env_forbidden_keys=cfg.configured_credential_env_keys(),
+            verify_env_forbidden_keys=verify_forbidden_keys,
             verify_proxy_url=cfg.verify_proxy_url,
             verify_cache_dir=cfg.verify_cache_dir,
             verify_transient_retries=cfg.verify_transient_retries,
@@ -134,7 +137,7 @@ def build_sandbox(
         verify_timeout_sec=cfg.verify_timeout_sec,
         verify_env_allowlist=cfg.verify_env_allowlist,
         verify_env_passthrough=cfg.verify_env_passthrough,
-        verify_env_forbidden_keys=cfg.configured_credential_env_keys(),
+        verify_env_forbidden_keys=verify_forbidden_keys,
         verify_proxy_url=cfg.verify_proxy_url,
         verify_cache_dir=cfg.verify_cache_dir,
         verify_transient_retries=cfg.verify_transient_retries,

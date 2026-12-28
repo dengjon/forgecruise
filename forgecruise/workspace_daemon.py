@@ -170,6 +170,14 @@ class WorkspaceDaemon:
                 contexts.append(ctx)
             except Exception as exc:
                 errors[proj_id] = str(exc)
+        # Include credentials from tracked project configs in every verification sandbox.
+        credentials = {
+            key for ctx in contexts for key in ctx.config.configured_credential_env_keys()
+        }
+        for ctx in contexts:
+            ctx.workspace_secret_env_keys = tuple(
+                sorted(credentials.union(ctx.workspace_secret_env_keys))
+            )
         return contexts, errors
 
     def _build_lock_set(
@@ -606,7 +614,7 @@ class WorkspaceDaemon:
             resolved_notifier = build_event_notifier(
                 notif_cfg,
                 cwd=ws_state_dir,
-                orca_config=ws_cfg.defaults.orca,
+                orca_config=local_cfg.resolve_orca(ws_cfg.defaults.orca),
                 extra_forbidden_env_keys=secret_env_keys,
                 env=self._env,
             )

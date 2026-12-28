@@ -889,7 +889,6 @@ class ConcurrentScheduler:
                 project.project_id,
                 exc,
             )
-            self._event_cursors.setdefault(project.project_id, 0)
 
     def _poll_committed_events(self) -> None:
         """Consume committed SQLite events per project strictly outside DB transactions."""
@@ -899,7 +898,10 @@ class ConcurrentScheduler:
             proj_id = proj.project_id
             if proj_id not in self._event_cursors:
                 self._init_event_cursor(proj)
-            cursor = self._event_cursors.get(proj_id, 0)
+            cursor = self._event_cursors.get(proj_id)
+            if cursor is None:
+                # Retry the watermark on the next poll without replaying history.
+                continue
             while True:
                 try:
                     events = proj.engine.store.list_events(since_id=cursor, limit=100)
@@ -2444,22 +2446,26 @@ class ConcurrentScheduler:
             had_exception = True
             raise
         finally:
-            # 1. Stop accepting webhook connections and join active handlers BEFORE closing pipe.
-            if active_webhook_server is not None:
-                with contextlib.suppress(Exception):
-                    active_webhook_server.stop(timeout_sec=5.0)
             try:
-                # 2. Drain/join workers while keeping committed-event polling active through reap.
-                interrupted, clean_drained = self._drain_teardown(
-                    executor,
-                    wakeup_pipe,
-                    natural_max_cycles=natural_max_cycles,
-                )
+                # Stop handlers before closing the pipe, but always drain workers on interruption.
+                try:
+                    if active_webhook_server is not None:
+                        with contextlib.suppress(Exception):
+                            active_webhook_server.stop(timeout_sec=5.0)
+                finally:
+                    interrupted, clean_drained = self._drain_teardown(
+                        executor,
+                        wakeup_pipe,
+                        natural_max_cycles=natural_max_cycles,
+                    )
+            except BaseException:
+                had_exception = True
+                raise
             finally:
                 try:
                     self._wakeup_pipe = None
                     wakeup_pipe.close()
-                    # 3. Flush notifier with bounded timeout before closing stores/releasing locks.
+                    # Flush notifications before closing stores and releasing locks.
                     self._close_notifier(timeout_sec=5.0)
                     self._sync_stop_events()
                     # Strict teardown: webhook stopped -> workers joined & events polled ->

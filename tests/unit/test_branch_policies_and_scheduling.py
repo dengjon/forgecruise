@@ -49,6 +49,8 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     SpecStatus,
+    StepKind,
+    StepStatus,
     compute_spec_sha,
 )
 from forgecruise.projections import compute_pending_backports, project_spec_views
@@ -903,8 +905,9 @@ def test_interrupted_merge_observes_pr_despite_retained_approval_gate(
         assert recovered.needs_human_gate is None
 
 
+@pytest.mark.parametrize("startup", [False, True])
 def test_spike_external_merge_records_incident_audit_event(
-    temp_repo: Path, runtime_store: RuntimeStore
+    temp_repo: Path, runtime_store: RuntimeStore, startup: bool
 ) -> None:
     _create_branch(temp_repo, "feat/spike-ext")
     cfg = load_config(temp_repo).model_copy(update={"protected_branches": []})
@@ -932,8 +935,24 @@ def test_spike_external_merge_records_incident_audit_event(
         commit_title="external host merge of spike",
     )
 
-    polled = engine.poll_approved_prs(spec_id=spike.id)
+    if startup:
+        runtime_store.update_run(
+            r.model_copy(
+                update={
+                    "phase": RunPhase.VERIFYING,
+                    "lease_expires_at": None,
+                    "pr_approved": True,
+                    "had_human_intervention": False,
+                }
+            ),
+            preserve_newer_lease=False,
+        )
+        polled = engine.reconcile_interrupted_runs()
+    else:
+        polled = engine.poll_approved_prs(spec_id=spike.id)
     assert len(polled) == 1
+    assert not polled[0].pr_approved
+    assert polled[0].had_human_intervention
     assert polled[0].phase == RunPhase.MERGED
     assert "spike_external_merge_violation" in polled[0].status_reason
 
@@ -945,7 +964,53 @@ def test_spike_external_merge_records_incident_audit_event(
 
     detail = runtime_store.get_run_detail(r.id)
     assert detail is not None
-    assert any(step.outcome_code == "spike_external_merge_violation" for step in detail.steps)
+    assert any(
+        step.kind == StepKind.MERGE
+        and step.status == StepStatus.FAILED
+        and step.outcome_code == "spike_external_merge_violation"
+        for step in detail.steps
+    )
+
+
+@pytest.mark.parametrize("field", ["depends_on", "merge_after", "backport_of", "status"])
+def test_invalid_spike_conversion_preserves_handoff(
+    temp_repo: Path, runtime_store: RuntimeStore, field: str
+) -> None:
+    cfg = load_config(temp_repo).model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+    store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spike = store.create_spec(
+        kind=SpecKind.SPIKE, slug="invalid-conversion", allowed_paths=["app/"]
+    )
+    value = {"status": SpecStatus.ACTIVE, "backport_of": "FIX-999"}.get(field, ["FIX-999"])
+    original = store.save_spec(spike.model_copy(update={field: value}))
+    channel = Mock(spec=GitStateChannel)
+    with pytest.raises(SpecValidationError, match="active|FIX-999"):
+        run_convert_spec(
+            spec_store=store,
+            store=runtime_store,
+            config=cfg,
+            spec_id=spike.id,
+            to_kind=SpecKind.FIX,
+            handoff_channel=channel,
+        )
+    channel.invalidate_envelope_for_conversion.assert_not_called()
+    assert store.get_spec(spike.id) == original
+    assert not runtime_store.list_events_by_types(["spec.converted"])
+
+
+@pytest.mark.parametrize("kind", [SpecKind.FIX, SpecKind.PERF, SpecKind.REFACTOR])
+def test_spike_conversion_requires_fresh_explicit_review(temp_repo: Path, kind: SpecKind) -> None:
+    store = FilesystemSpecStore(
+        specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
+    )
+    spike = store.create_spec(
+        kind=SpecKind.SPIKE, slug="reviewed", allowed_paths=["app/"], spec_review=True
+    )
+    approved = store.approve_spec(spike.id)
+    assert approved.spec_approved and approved.status == SpecStatus.READY
+    converted, _ = store.convert_spec(spike.id, to_kind=kind)
+    assert converted.spec_review and not converted.spec_approved
+    assert converted.status == SpecStatus.REVIEW_REQUIRED
 
 
 def test_conversion_disallows_retained_approval_after_head_change(

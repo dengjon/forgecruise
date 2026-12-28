@@ -15,6 +15,7 @@ from forgecruise.hosts._common import (
     bound_ci_log,
     check_refresh_target,
     evaluate_pr_approval,
+    expand_bot_identities,
     push_remote_branch,
     truncate_utf8,
     validate_commit_sha,
@@ -57,6 +58,9 @@ def _is_cloud_pr_approved(
     if not isinstance(participants, list):
         return False
 
+    bot_identities = tuple(bot_identities)
+    bot_accounts = approval_policy.bot_accounts if approval_policy else ()
+    bot_names = expand_bot_identities((*bot_identities, *bot_accounts))
     verdicts: list[NormalizedReviewerVerdict] = []
     for entry in participants:
         if not isinstance(entry, Mapping):
@@ -73,7 +77,7 @@ def _is_cloud_pr_approved(
             if not isinstance(user, Mapping):
                 ambiguous = True
             else:
-                for key in ("uuid", "account_id", "nickname"):
+                for key in ("uuid", "account_id"):
                     raw_val = user.get(key)
                     if raw_val is None:
                         continue
@@ -84,10 +88,14 @@ def _is_cloud_pr_approved(
                     if cleaned:
                         actors_list.append(cleaned)
                 user_type = str(user.get("type") or "").strip().lower()
-                if user_type in {"bot", "app", "service"}:
-                    is_bot = True
-                if any(a.lower().endswith("[bot]") for a in actors_list):
-                    is_bot = True
+                # Mutable nicknames can exclude known bots, never authorize an approval.
+                nickname = str(user.get("nickname") or "").strip().lower()
+                is_bot = (
+                    user_type in {"bot", "app", "app_user", "service"}
+                    or nickname in bot_names
+                    or nickname.endswith("[bot]")
+                    or any(a.lower().endswith("[bot]") for a in actors_list)
+                )
 
         verdicts.append(
             NormalizedReviewerVerdict(

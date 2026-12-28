@@ -1259,6 +1259,20 @@ class FilesystemSpecStore:
         config: ProjectConfig | None = None,
     ) -> tuple[SpecContract, str]:
         """Convert a non-terminal `SPIKE` Spec into a mergeable kind under lock."""
+        with self._lock:
+            candidate, old_spec_sha = self.prepare_conversion(
+                spec_id, to_kind=to_kind, config=config
+            )
+            return self.save_spec(candidate), old_spec_sha
+
+    def prepare_conversion(
+        self,
+        spec_id: str,
+        *,
+        to_kind: SpecKind,
+        config: ProjectConfig | None = None,
+    ) -> tuple[SpecContract, str]:
+        """Validate without writes. Hold locked() through handoff invalidation and save_spec()."""
         if to_kind == SpecKind.SPIKE:
             raise SpecValidationError(
                 "Target conversion kind must be one of: feat, fix, perf, refactor."
@@ -1274,6 +1288,8 @@ class FilesystemSpecStore:
                 raise SpecValidationError(
                     f"Cannot convert terminal Spec {spec.id} (status={spec.status.value})."
                 )
+            if spec.status == SpecStatus.ACTIVE:
+                raise SpecValidationError(f"Cannot convert active Spec {spec.id}.")
             if spec.kind != SpecKind.SPIKE:
                 raise SpecValidationError(
                     f"Spec {spec.id} has kind {spec.kind.value!r}; only 'spike' Specs can be "
@@ -1282,7 +1298,7 @@ class FilesystemSpecStore:
 
             old_spec_sha = compute_spec_sha(spec)
             updates: dict[str, Any] = {"kind": to_kind}
-            if to_kind == SpecKind.FEAT:
+            if to_kind == SpecKind.FEAT or spec.spec_review:
                 updates["spec_review"] = True
                 updates["spec_approved"] = False
                 if spec.status != SpecStatus.DRAFT:
@@ -1305,8 +1321,7 @@ class FilesystemSpecStore:
             if graph_errors:
                 raise SpecValidationError("; ".join(graph_errors))
 
-            saved = self.save_spec(candidate)
-            return saved, old_spec_sha
+            return candidate, old_spec_sha
 
     def set_status(self, spec_id: str, status: SpecStatus) -> SpecContract:
         """Update `status` field in frontmatter while preserving all other contract fields."""

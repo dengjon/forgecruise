@@ -517,8 +517,8 @@ def test_bitbucket_cloud_approval_policy_and_native_vetoes() -> None:
             }
         ]
     }
-    # Matches canonical uuid / account_id / nickname, NEVER display_name
-    for allowed in ("{1111-2222}", "557058:ABCDEF", "alice-nick"):
+    # Only immutable identifiers may authorize approvals.
+    for allowed in ("{1111-2222}", "557058:ABCDEF"):
         assert (
             _is_cloud_pr_approved(
                 cloud_pr, approval_policy=ApprovalPolicyConfig(authorized_approvers=[allowed])
@@ -531,6 +531,17 @@ def test_bitbucket_cloud_approval_policy_and_native_vetoes() -> None:
         )
         is False
     )
+
+    assert not _is_cloud_pr_approved(
+        cloud_pr, approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice-nick"])
+    )
+    for user in ({"nickname": "alice-nick"}, {"uuid": "{other}", "nickname": "557058:abcdef"}):
+        assert not _is_cloud_pr_approved(
+            {"participants": [{"approved": True, "user": user}]},
+            approval_policy=ApprovalPolicyConfig(
+                authorized_approvers=["alice-nick", "557058:abcdef"]
+            ),
+        )
 
     # Display-name-only / missing user fails closed
     assert (
@@ -576,6 +587,17 @@ def test_bitbucket_cloud_approval_policy_and_native_vetoes() -> None:
         is True
     )
 
+    app_pr = {
+        "participants": [{"approved": True, "user": {"account_id": "app1", "type": "app_user"}}]
+    }
+    assert not _is_cloud_pr_approved(app_pr)
+    assert not _is_cloud_pr_approved(
+        app_pr, approval_policy=ApprovalPolicyConfig(authorized_approvers=["app1"])
+    )
+    assert _is_cloud_pr_approved(
+        app_pr, approval_policy=ApprovalPolicyConfig(ignore_bot_approvers=False)
+    )
+
     # changes_requested blocks unconditionally
     vetoed = {
         "participants": [
@@ -589,7 +611,7 @@ def test_bitbucket_cloud_approval_policy_and_native_vetoes() -> None:
     }
     assert (
         _is_cloud_pr_approved(
-            vetoed, approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice-nick"])
+            vetoed, approval_policy=ApprovalPolicyConfig(authorized_approvers=["{1111-2222}"])
         )
         is False
     )

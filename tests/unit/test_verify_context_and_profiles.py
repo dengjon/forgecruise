@@ -1126,6 +1126,62 @@ def test_verify_env_passthrough_rejects_all_forbidden_and_invalid_keys_load_and_
         sb.run_verify(clean_dir, "true")
 
 
+def test_workspace_credentials_forbidden_across_sibling_projects(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    ws = tmp_path / "ws"
+    cfg = WorkspaceConfig()
+    save_workspace_config(ws, cfg)
+    for pid in ("alpha", "beta"):
+        project = project_dir_path(ws, cfg, pid)
+        project.mkdir(parents=True)
+        raw: dict[str, Any] = {"repo_path": str(temp_repo)}
+        if pid == "alpha":
+            raw["host_auth"] = {"provider": "gitlab", "human_token_env": "CORP_HUMAN"}
+        project_config_path(project).write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    alpha = {
+        "host_auth": {"token_env": "CORP_GIT_PAT"},
+        "webhook_trigger": {"secret_env": "CORP_HMAC"},
+        "notifications": {
+            "sinks": [
+                {"type": "webhook", "url": "https://example.com/hook", "secret_env": "CORP_SIGN"}
+            ]
+        },
+    }
+    local_keys = {"CORP_GIT_PAT", "CORP_HMAC", "CORP_SIGN"}
+    for key in local_keys:
+        passthrough = {"verify_env_passthrough": [key]}
+        for config in (
+            {**alpha, **passthrough},
+            {"projects": {"alpha": alpha, "beta": passthrough}},
+            {"projects": {"alpha": alpha}, **passthrough},
+        ):
+            with pytest.raises(ConfigError, match=key):
+                LocalOverridesConfig.model_validate(config)
+
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"projects": {"alpha": alpha}}), encoding="utf-8"
+    )
+    ctx = load_workspace_project_context(ws, "beta", env={})
+    assert local_keys.issubset(ctx.workspace_secret_env_keys)
+    contexts, errors = WorkspaceDaemon(ws, env={})._discover_project_contexts()
+    assert not errors
+    beta = next(c for c in contexts if c.project_id == "beta")
+    for kind in (SandboxKind.GIT, SandboxKind.ORCA):
+        beta.config.sandbox = kind
+        sb = build_sandbox(beta)
+        assert isinstance(sb, GitWorktreeSandbox)
+        assert (local_keys | {"CORP_HUMAN"}).issubset(sb.verify_env_forbidden_keys)
+        clean_dir = tmp_path / kind.value
+        clean_dir.mkdir()
+        sb.verify_env_passthrough = ("CORP_HMAC",)
+        with pytest.raises(WorkspaceError, match="CORP_HMAC"):
+            sb.run_verify(clean_dir, "true")
+
+
 def test_verify_env_passthrough_rejects_configured_host_auth_credential_env_names(
     temp_repo: Path, tmp_path: Path
 ) -> None:

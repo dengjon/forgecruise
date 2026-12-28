@@ -1672,10 +1672,10 @@ class WebhookTriggerConfig(BaseModel):
     @classmethod
     def _validate_bind_host(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
-            raise ValueError(f"Invalid webhook_trigger.bind_host: {value!r}")
         if cleaned.startswith("[") and cleaned.endswith("]"):
             cleaned = cleaned[1:-1]
+        if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+            raise ValueError(f"Invalid webhook_trigger.bind_host: {value!r}")
         return cleaned
 
     @field_validator("path")
@@ -2307,7 +2307,7 @@ def _validate_overlay_mapping(
             probe.setdefault("installation_id", 1)
 
         try:
-            submodel.model_validate(probe)
+            submodel.model_validate(stored_val if key == "notifications" else probe)
         except ValidationError as exc:
             raise ConfigError(f"Invalid `{key}` override in {source}: {exc}") from exc
         cleaned[key] = stored_val
@@ -2317,21 +2317,6 @@ def _validate_overlay_mapping(
             ProjectConfig.model_validate(probe_top)
         except ValidationError as exc:
             raise ConfigError(f"Invalid override value in {source}: {exc}") from exc
-
-    raw_passthrough = cleaned.get("verify_env_passthrough")
-    raw_host_auth = cleaned.get("host_auth")
-    if raw_passthrough is not None and isinstance(raw_host_auth, Mapping):
-        cred_keys = [
-            raw_host_auth[field]
-            for field in ("token_env", "human_token_env")
-            if isinstance(raw_host_auth.get(field), str) and raw_host_auth[field].strip()
-        ]
-        if cred_keys:
-            validate_verify_env_passthrough(
-                raw_passthrough,
-                extra_forbidden_keys=cred_keys,
-                err_cls=ConfigError,
-            )
 
     return cleaned
 
@@ -2516,6 +2501,16 @@ class LocalOverridesConfig(BaseModel):
         _validate_webhook_trigger_consistency(validated_global, normalized_projects)
         return {"overrides": validated_global, "projects": normalized_projects}
 
+    @model_validator(mode="after")
+    def _validate_workspace_passthrough(self) -> LocalOverridesConfig:
+        # Each verification command inherits from the same daemon environment.
+        forbidden = self.configured_secret_env_keys()
+        for mapping in (self.overrides, *self.projects.values()):
+            validate_verify_env_passthrough(
+                mapping.get("verify_env_passthrough"), extra_forbidden_keys=forbidden
+            )
+        return self
+
     def project_override(self, project_id: str) -> dict[str, Any] | None:
         """Return raw override mapping for `project_id` (case-insensitive), or None."""
         return self.projects.get(project_id.strip().lower())
@@ -2554,6 +2549,21 @@ class LocalOverridesConfig(BaseModel):
         except ValidationError as exc:
             raise ConfigError(f"Invalid effective `github_app` configuration: {exc}") from exc
 
+    def resolve_orca(self, base: OrcaConfig | None) -> OrcaConfig | None:
+        """Apply the global machine-local Orca overlay to workspace defaults."""
+        if "orca" not in self.overrides:
+            return base
+        override = self.overrides["orca"]
+        if override is None:
+            return None
+        merged = deep_merge_config_dicts(
+            base.model_dump() if base else {}, override, source="local.yaml.orca"
+        )
+        try:
+            return OrcaConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid effective `orca` configuration: {exc}") from exc
+
     def resolve_webhook_trigger(self) -> WebhookTriggerConfig | None:
         """Resolve the single workspace/daemon-level `WebhookTriggerConfig`, if configured."""
         top_raw = self.overrides.get("webhook_trigger")
@@ -2566,7 +2576,7 @@ class LocalOverridesConfig(BaseModel):
         return None
 
     def configured_secret_env_keys(self) -> tuple[str, ...]:
-        """Collect all configured webhook/notifier secret env var names in `local.yaml`."""
+        """Collect all configured host, webhook and notifier credential names in `local.yaml`."""
         keys: list[str] = []
 
         def _collect_from_mapping(mapping: Mapping[str, Any]) -> None:
@@ -2606,6 +2616,7 @@ class WorkspaceContext(BaseModel):
     project_id: str | None = None
     config: ProjectConfig
     workspace_config: WorkspaceConfig | None = None
+    workspace_secret_env_keys: tuple[str, ...] = Field(default=(), exclude=True)
     specs_root: Path
     lessons_dir: Path
     state_dir: Path
@@ -3212,6 +3223,7 @@ def load_workspace_project_context(
         project_id=clean_id,
         config=effective,
         workspace_config=ws_cfg,
+        workspace_secret_env_keys=local_cfg.configured_secret_env_keys() if apply_overrides else (),
         specs_root=specs_root,
         lessons_dir=specs_root / "lessons",
         state_dir=p_state,
