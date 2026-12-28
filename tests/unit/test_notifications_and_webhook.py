@@ -790,6 +790,27 @@ def test_interrupted_webhook_stop_still_drains_and_releases(
     lock.release.assert_called_once()
 
 
+def test_committed_event_redacts_secret_before_truncation(temp_repo: Path) -> None:
+    engine, _, store = _build_local_engine(temp_repo)
+    secret = "custom-sensitive-value"
+    sink = Mock()
+    with store:
+        notifier = CompositeEventNotifier([SinkRegistration(sink)], secret_values=[secret])
+        scheduler = ConcurrentScheduler(engine, notifier=notifier)
+        scheduler._init_event_cursor(scheduler._projects[0])
+        try:
+            message = "x" * (MAX_SUMMARY_CHARS - 15) + secret + " extra text"
+            store.append_event("run.aborted", message, spec_id="FIX-001", run_id="r1")
+            scheduler._poll_committed_events()
+        finally:
+            notifier.close()
+    sink.deliver.assert_called_once()
+    summary = sink.deliver.call_args.args[0].summary
+    assert "custom" not in summary
+    assert "[REDACTED]" in summary
+    assert len(summary) <= MAX_SUMMARY_CHARS
+
+
 def test_committed_event_startup_watermark_and_internal_abort(
     temp_repo: Path,
 ) -> None:
@@ -1145,6 +1166,8 @@ def test_webhook_server_signatures_framing_event_filter_and_debounce() -> None:
         # Oversized Content-Length (> max_body_bytes=1024) -> 413 BEFORE buffering
         oversized = b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n"
         assert b"413" in _raw_http_exchange(port, oversized)
+        huge_header = oversized.replace(b"999999", b"9" * 5000)
+        assert b"413" in _raw_http_exchange(port, huge_header)
     finally:
         gh_srv.stop(timeout_sec=5.0)
 
@@ -1320,6 +1343,27 @@ def test_webhook_server_concurrency_cap_503_and_slow_request_timeout() -> None:
         srv.stop(timeout_sec=5.0)
 
 
+def test_webhook_thread_start_failure_closes_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = WebhookWakeupServer(
+        WebhookTriggerConfig(enabled=True, provider="github", secret_env="S", bind_port=0),
+        secret="test-secret",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("start failed")))
+        shutdown = Mock()
+        patch.setattr("forgecruise.webhook._BoundedWebhookHTTPServer.shutdown", shutdown)
+        with pytest.raises(RuntimeError, match="start failed"):
+            server.start()
+        assert not server.is_running
+        server.stop()
+        shutdown.assert_not_called()
+    server.start()
+    try:
+        assert server.is_running
+    finally:
+        server.stop()
+
+
 def test_scheduler_webhook_and_notifier_lifecycle_across_drain_stop_max_cycles_and_startup_error(
     temp_repo: Path,
     tmp_path: Path,
@@ -1357,9 +1401,12 @@ def test_scheduler_webhook_and_notifier_lifecycle_across_drain_stop_max_cycles_a
             secret=secret,
         )
         notif = _TrackedNotifier()
+        fetched = threading.Event()
+        fetch = Mock(side_effect=fetched.set)
         sched = ConcurrentScheduler(
             engine,
             interval=10.0,
+            fetch_fn=fetch,
             notifier=notif,
             webhook_server=wh,
         )
@@ -1369,6 +1416,7 @@ def test_scheduler_webhook_and_notifier_lifecycle_across_drain_stop_max_cycles_a
             deadline = time.monotonic() + 3.0
             while not wh.is_running and time.monotonic() < deadline:
                 time.sleep(0.02)
+            assert fetched.wait(3.0)
             st, _ = _post_raw(
                 wh.bound_port,
                 "/webhook",
@@ -1385,6 +1433,9 @@ def test_scheduler_webhook_and_notifier_lifecycle_across_drain_stop_max_cycles_a
         sender.join(timeout=3.0)
 
         assert summary.cycles == 2
+        assert fetch.call_count == 2
+        sched._maybe_fetch()
+        assert fetch.call_count == 2
         assert elapsed < 3.0
         assert not wh.is_running
         assert notif.closed is True

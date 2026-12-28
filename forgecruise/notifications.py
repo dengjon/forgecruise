@@ -81,10 +81,10 @@ def sanitize_notification_summary(
 ) -> str:
     """Redact secrets, strip URL query strings, normalize whitespace, and bound length."""
     text = raw or ""
-    text = _URL_WITH_QUERY_OR_FRAGMENT_RE.sub(r"\1", text)
     for secret in secret_values:
         if isinstance(secret, str) and len(secret) >= 4 and secret in text:
             text = text.replace(secret, "[REDACTED]")
+    text = _URL_WITH_QUERY_OR_FRAGMENT_RE.sub(r"\1", text)
     text = redact_text(text)
     text = _CONTROL_CHAR_RE.sub(" ", text)
     text = _WHITESPACE_RE.sub(" ", text).strip()
@@ -170,7 +170,9 @@ def map_runtime_event_to_notification(
         run_id=event.run_id,
         gate=gate,
         severity=severity,
-        summary=sanitize_notification_summary(raw_summary),
+        # Only the destination notifier knows the configured secrets. Preserve the
+        # complete message until it can redact before normalization and truncation.
+        summary=raw_summary,
         pr_url=sanitize_pr_url(pr_url),
         timestamp=event.created_at or utc_now_iso(),
         dedupe_key=dedupe_key,

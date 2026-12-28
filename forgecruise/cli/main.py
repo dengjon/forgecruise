@@ -69,6 +69,7 @@ from forgecruise.config import (
     read_default_workspace_hint,
     resolve_workspace,
     state_dir_path,
+    validate_branch_policy_for_spec,
     validate_project_id,
     workspace_config_path,
 )
@@ -1318,7 +1319,10 @@ def cmd_spec_retarget(
 
         try:
             updated = spec_store.retarget_specs(
-                normalized_ids, target_branch=target_branch, base_branch=base_branch
+                normalized_ids,
+                target_branch=target_branch,
+                base_branch=base_branch,
+                config=ctx.config,
             )
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -1855,6 +1859,10 @@ def cmd_spec_claim(
             spec = spec_store.get_spec(spec_id)
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        if policy_error := validate_branch_policy_for_spec(ctx.config, spec):
+            _fail(policy_error, json_mode=json_mode, exit_code=1)
             return
 
         if spec.archived or spec.status != SpecStatus.READY:

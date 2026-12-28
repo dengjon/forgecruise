@@ -814,6 +814,7 @@ class ConcurrentScheduler:
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
         self._last_fetch_monotonic: float | None = None
+        self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
         self._completed_runs: list[RunRecord] = []
         self._executed_runs = 0
@@ -876,6 +877,7 @@ class ConcurrentScheduler:
         """Wake the scheduling loop safely from a background thread (e.g. webhook listener)."""
         pipe = self._wakeup_pipe
         if pipe is not None:
+            self._fetch_requested.set()
             pipe.notify_from_thread()
 
     def _init_event_cursor(self, project: ScheduledProject) -> None:
@@ -1125,10 +1127,12 @@ class ConcurrentScheduler:
             return
         now = time.monotonic()
         if (
-            self._last_fetch_monotonic is not None
+            not self._fetch_requested.is_set()
+            and self._last_fetch_monotonic is not None
             and (now - self._last_fetch_monotonic) < self.interval
         ):
             return
+        self._fetch_requested.clear()
         self._last_fetch_monotonic = now
         try:
             self._fetch_fn()

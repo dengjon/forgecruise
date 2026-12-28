@@ -707,6 +707,16 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
                 {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
             ],
         }
+        if argv[1:3] == ["api", "graphql"]:
+            # Bob has only commented. Alice's approval is the sole active opinion.
+            node = {
+                **payload,
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [payload["latestReviews"][1]],
+                },
+            }
+            payload = {"data": {"repository": {"pullRequest": node}}}
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
     adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_runner)
@@ -714,6 +724,7 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
     assert pr_info is not None
     assert pr_info.approved is True
     assert recorded_argvs[0][-1] == GH_PR_JSON_FIELDS
+    assert recorded_argvs[1][1:3] == ["api", "graphql"]
 
 
 def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) -> None:

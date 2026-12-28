@@ -54,6 +54,7 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecKind,
+    StepKind,
     compute_spec_sha,
 )
 from forgecruise.ports import VerifyContext as PortsVerifyContext
@@ -538,6 +539,35 @@ def test_cli_verify_and_workflow_verify_worktree_inject_context_and_profile(
         assert wf_env["FORGECRUISE_BASE_SHA"] == base_sha
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("branch_pattern", ["main", "release/*"])
+def test_full_run_uses_one_pass_for_equivalent_verify_commands(
+    temp_repo: Path, runtime_store: RuntimeStore, branch_pattern: str
+) -> None:
+    cfg = load_config(temp_repo)
+    cfg.protected_branches = []
+    cfg.default_verify_cmd = "true"
+    cfg.verify_profiles = [
+        VerifyProfileRule(name="branch", branches=[branch_pattern], default_verify_cmd="true")
+    ]
+    specs = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    runner = MockRunner()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=specs,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=runner,
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="one-pass", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    run = engine.tick(spec_id=spec.id)[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert len(runner.review_calls) == 1
+    assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1
 
 
 def test_engine_fast_full_promotion_and_merge_trial_thread_verify_context(
@@ -1137,6 +1167,30 @@ def test_verify_env_passthrough_rejects_all_forbidden_and_invalid_keys_load_and_
     sb.verify_env_passthrough = (forbidden_key,)
     with pytest.raises(WorkspaceError):
         sb.run_verify(clean_dir, "true")
+
+
+def test_workspace_default_credentials_remain_forbidden_after_project_clear(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    ws = tmp_path / "ws"
+    key = "CORP_SVC_CRED"
+    cfg = WorkspaceConfig(
+        defaults=ProjectConfig(host_auth=HostAuthConfig(provider="gitlab", token_env=key))
+    )
+    save_workspace_config(ws, cfg)
+    project = project_dir_path(ws, cfg, "beta")
+    project.mkdir(parents=True)
+    project_config_path(project).write_text(
+        yaml.safe_dump({"repo_path": str(temp_repo), "host_auth": None}), encoding="utf-8"
+    )
+    ctx = load_workspace_project_context(ws, "beta", env={})
+    assert ctx.config.host_auth is None
+    assert key in build_sandbox(ctx).verify_env_forbidden_keys
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"verify_env_passthrough": [key]}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_workspace_project_context(ws, "beta", env={})
 
 
 def test_workspace_credentials_forbidden_across_sibling_projects(

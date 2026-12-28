@@ -407,6 +407,45 @@ def test_strategy_checks_follow_target_origin(temp_repo: Path, git_repo_factory:
     assert "_bitbucket_root" not in cloud.model_dump()
 
 
+def test_claim_and_batch_retarget_validate_policy_before_writes(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(temp_repo)
+    cfg.branch_policies = [
+        BranchPolicyRule(
+            branches=["release/*"], allowed_kinds=[SpecKind.FIX], allow_promotion=False
+        )
+    ]
+    save_config(temp_repo, cfg)
+    store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    fix = store.create_spec(kind=SpecKind.FIX, slug="allowed")
+    feat = store.create_spec(kind=SpecKind.FEAT, slug="blocked", spec_review=False)
+    for spec in (fix, feat):
+        store.mark_ready(spec.id, config=cfg)
+    cli = CliRunner()
+    opts = ["--path", str(temp_repo), "--json"]
+    result = cli.invoke(
+        cli_app, ["spec", "retarget", fix.id, feat.id, "--target-branch", "release/1", *opts]
+    )
+    assert result.exit_code == 1 and "does not allow kind" in result.stdout
+    assert all(store.get_spec(s.id).target_branch == "main" for s in (fix, feat))
+
+    publish = Mock()
+    monkeypatch.setattr(GitStateChannel, "claim_spec", publish)
+    promo = store.create_promotion_spec(
+        promote_from="weekly/int", target_branch="release/1", spec_review=False
+    )
+    for candidate, error in (
+        (feat.model_copy(update={"target_branch": "release/1"}), "does not allow kind"),
+        (fix.model_copy(update={"merge_strategy": MergeStrategy.SQUASH_FF_ONLY}), "squash_ff_only"),
+        (promo, "allow_promotion"),
+    ):
+        store.save_spec(candidate.model_copy(update={"status": SpecStatus.READY}))
+        claim = cli.invoke(cli_app, ["spec", "claim", candidate.id, *opts])
+        assert claim.exit_code == 1 and error in claim.stdout
+    publish.assert_not_called()
+
+
 def test_branch_policy_allowed_kinds_and_allow_promotion_enforced_everywhere(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -572,6 +611,14 @@ def test_merge_after_combined_cycles_and_implicit_promotion_deadlock(temp_repo: 
     spec_store.save_spec(m_direct.model_copy(update={"merge_after": [helper.id]}))
     trans_issues = spec_store.check_spec(m_direct.id)
     assert any("Dependency cycle detected" in i for i in trans_issues)
+
+    # Snapshot promotions never wait for branch members, even transitively.
+    spec_store.save_spec(promo.model_copy(update={"wait_for_branch_specs": False}))
+    assert not spec_store.check_spec(m_direct.id)
+    for field in ("depends_on", "merge_after"):
+        member = m_direct.model_copy(update={"merge_after": [], field: [promo.id]})
+        spec_store.save_spec(member)
+        assert not spec_store.check_spec(member.id)
 
 
 def test_merge_after_parallel_dispatch_resumable_hold_and_poll_freshness_landing(
@@ -1789,8 +1836,10 @@ def test_auto_merge_false_with_pending_checks_reports_approval_gate_and_cli(
     _create_branch(temp_repo, "staging/req-ci")
 
     class _PendingChecksHost(LocalGitAdapter):
+        checks = CheckStatus.PENDING
+
         def _with_pending(self, pr: PullRequestInfo) -> PullRequestInfo:
-            return pr.model_copy(update={"checks_status": CheckStatus.PENDING})
+            return pr.model_copy(update={"checks_status": self.checks})
 
         def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
             return self._with_pending(super().ensure_pull_request(**kwargs))
@@ -1858,4 +1907,15 @@ def test_auto_merge_false_with_pending_checks_reports_approval_gate_and_cli(
     assert r2.phase == RunPhase.NEEDS_HUMAN
     assert r2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert "waiting for ci checks" in r2.status_reason.lower()
+    assert f"forgecruise pr approve {s2.id}" in r2.status_reason
     assert r2.suggested_cli == f"forgecruise run once --spec {s2.id}"
+
+    host.checks = CheckStatus.PASSED
+    engine_req.tick(spec_id=s2.id)
+    refreshed = runtime_store.get_run(r2.id)
+    assert refreshed.phase == RunPhase.NEEDS_HUMAN
+    assert refreshed.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "awaiting human PR approval" in refreshed.status_reason
+    assert "pending" not in refreshed.status_reason
+    assert refreshed.suggested_cli == f"forgecruise pr approve {s2.id}"
+    assert engine_req.approve_pr(s2.id, approver="alice").phase == RunPhase.MERGED

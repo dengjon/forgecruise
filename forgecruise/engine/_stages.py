@@ -464,7 +464,6 @@ class SameRunDispatchProof:
             or head_sha != self.reviewed_head_sha
             or cfg.review_runner is not self.review_runner
             or runtime.resolve_review_profile(stage=cfg.stage, spec=spec) != self.review_profile
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
             or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
@@ -1243,15 +1242,18 @@ def run_full_stage(
 
     d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
-    d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
-    c_ver_prof = runtime.resolve_verify_profile(spec, stage="converge")
+    fast_cmd = runtime.resolve_fast_verify_cmd(spec) or ""
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
     d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
     c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
+    # Choosing one converge pass does not reuse dispatch evidence. Stage-tagged
+    # fingerprints apply only to reuse, but explicitly stage-dependent commands
+    # still need both launch environments.
     profiles_match = (
         d_cmd == c_cmd
-        and d_ver_prof == c_ver_prof
+        and "FORGECRUISE_VERIFY_STAGE" not in d_cmd
+        and "FORGECRUISE_VERIFY_STAGE" not in fast_cmd
         and d_rev_prof == c_rev_prof
         and d_code_prof == c_code_prof
         and runtime.converge_runner is runtime.runner
@@ -1300,6 +1302,7 @@ def run_full_stage(
             post_review_comments=False,
             commit_scope="dispatch",
         )
+        d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
         d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
         pre_dispatch_snapshot = capture_verify_execution_snapshot(
             runtime, spec=spec, cfg=dispatch_cfg, worktree_path=wt

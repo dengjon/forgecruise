@@ -91,7 +91,7 @@ _PR_GRAPHQL_NODE_FIELDS = """
         state
         reviewDecision
         mergeStateStatus
-        latestReviews(first: 100) {
+        latestReviews: latestOpinionatedReviews(first: 100) {
           pageInfo {
             hasNextPage
           }
@@ -647,6 +647,9 @@ def _needs_typed_review_hydration(data: Mapping[str, Any]) -> bool:
         state = str(review.get("state") or "").strip().upper()
         if state == "CHANGES_REQUESTED":
             return False
+        # A later comment can hide either an approval or a still-active veto.
+        if state == "COMMENTED":
+            return True
         if state == "APPROVED":
             has_approved = True
             if _review_author_lacks_type(review):
@@ -762,6 +765,8 @@ def _is_pr_approved(
         if not isinstance(review, Mapping):
             evidence_complete = False
             continue
+        if str(review.get("state") or "").strip().upper() == "COMMENTED":
+            return False  # Unhydrated latestReviews cannot establish the active opinion.
         verdicts.append(
             _extract_github_review_verdict(
                 review,

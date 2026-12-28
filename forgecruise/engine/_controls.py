@@ -47,6 +47,7 @@ from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryApprovalGrant,
+    CheckStatus,
     ControlIntent,
     ControlIntentKind,
     ControlIntentStatus,
@@ -396,6 +397,22 @@ def run_poll_approved_prs(
                     runtime.store.update_run(latest.model_copy(update={"status_reason": ma_reason}))
                 continue
             if runtime.has_stale_spike_approval(spec, latest, pr):
+                continue
+            # Once required CI clears, replace the polling hint with the outstanding
+            # approval action without re-pausing the run or changing its evidence.
+            if (
+                latest.status_reason.startswith("Waiting for CI checks to pass on ")
+                and pr.state == PullRequestState.OPEN
+                and pr.head_sha
+                and pr.head_sha == latest.head_sha
+                and pr.checks_status == CheckStatus.PASSED
+                and not pr.approved
+                and runtime.requires_human_approval(spec.target_branch)
+            ):
+                prompt, cli = runtime.branch_approval_prompt(spec, pr.number, checks_passed=True)
+                runtime.store.update_run(
+                    latest.model_copy(update={"status_reason": prompt, "suggested_cli": cli})
+                )
                 continue
             if runtime.is_pr_ready_to_merge(spec.target_branch, pr):
                 out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)

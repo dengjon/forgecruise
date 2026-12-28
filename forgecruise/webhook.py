@@ -426,8 +426,10 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
         if not (cl_raw.isascii() and cl_raw.isdigit()):
             self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
             return
-        content_length = int(cl_raw)
-        if content_length > self.server.max_body_bytes:
+        digits = cl_raw.lstrip("0") or "0"
+        limit = self.server.max_body_bytes
+        content_length = int(digits) if len(digits) <= len(str(limit)) else limit + 1
+        if content_length > limit:
             self._send_json(413, {"ok": False, "error": "Payload exceeds max_body_bytes"})
             return
 
@@ -571,10 +573,14 @@ class WebhookWakeupServer:
             name="fc-webhook-server",
             daemon=True,
         )
+        try:
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
         self._server = server
         self._serve_thread = thread
         self._started = True
-        thread.start()
 
     def stop(self, timeout_sec: float = 5.0) -> None:
         """Stop accepting connections, cancel debounce timers, and join active handlers."""

@@ -736,6 +736,7 @@ class FilesystemSpecStore:
         *,
         target_branch: str,
         base_branch: str | None = None,
+        config: ProjectConfig | None = None,
     ) -> list[SpecContract]:
         """Atomically retarget mutable pre-execution Specs onto `target_branch`."""
         if not spec_ids:
@@ -795,6 +796,10 @@ class FilesystemSpecStore:
                     raise SpecValidationError(
                         f"Spec validation failed for {spec.id}: {exc}"
                     ) from exc
+                if config is not None and (
+                    policy_error := validate_branch_policy_for_spec(config, candidate)
+                ):
+                    raise SpecValidationError(policy_error)
                 updated_by_id[spec.id] = candidate
 
             candidate_all = [updated_by_id.get(item.id, item) for item in all_specs]
@@ -1070,6 +1075,7 @@ class FilesystemSpecStore:
                     continue
                 if (
                     dep.is_promotion
+                    and dep.wait_for_branch_specs
                     and dep.promote_from == spec.target_branch
                     and not dep.archived
                     and dep.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
@@ -1111,6 +1117,7 @@ class FilesystemSpecStore:
                     continue
                 if (
                     ma_spec.is_promotion
+                    and ma_spec.wait_for_branch_specs
                     and ma_spec.promote_from == spec.target_branch
                     and not ma_spec.archived
                     and ma_spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
@@ -1136,6 +1143,7 @@ class FilesystemSpecStore:
         for spec in all_specs:
             if (
                 spec.is_promotion
+                and spec.wait_for_branch_specs
                 and spec.promote_from is not None
                 and not spec.archived
                 and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}

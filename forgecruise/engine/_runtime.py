@@ -1533,6 +1533,21 @@ class EngineRuntime:
             finished_at=finished_at,
         )
 
+    def branch_approval_prompt(
+        self, spec: SpecContract, pr_number: int | None, *, checks_passed: bool
+    ) -> tuple[str, str]:
+        prefix = (
+            "All checks and AI review passed"
+            if checks_passed
+            else "Local verification and AI review passed"
+        )
+        suffix = f" (PR #{pr_number})" if pr_number is not None else ""
+        return (
+            f"{prefix}; awaiting human PR approval per branch policy on "
+            f"{spec.target_branch!r}{suffix}.",
+            f"forgecruise pr approve {spec.id}{self.cli_flag}",
+        )
+
     def pause_needs_human(
         self,
         *,
@@ -1554,28 +1569,21 @@ class EngineRuntime:
                 and self.requires_human_approval(spec.target_branch)
                 and not run.pr_approved
                 and reason.startswith("Waiting for CI checks to pass on ")
-                and (
-                    "checks=passed)" in reason
-                    if self.config.require_checks_on_unprotected
-                    else "checks=failed)" not in reason
-                )
+                and "checks=failed)" not in reason
             ):
                 pr_num = run.pr_number
                 if pr_num is None:
                     pr_match = re.search(r"\(PR #(\d+),", reason)
                     if pr_match:
                         pr_num = int(pr_match.group(1))
-                pr_suffix = f" (PR #{pr_num})" if pr_num is not None else ""
-                prefix = (
-                    "All checks and AI review passed"
-                    if "checks=passed)" in reason
-                    else "Local verification and AI review passed"
+                checks_passed = "checks=passed)" in reason
+                prompt, approve_cli = self.branch_approval_prompt(
+                    spec, pr_num, checks_passed=checks_passed
                 )
-                reason = (
-                    f"{prefix}; awaiting human PR approval per branch "
-                    f"policy on {spec.target_branch!r}{pr_suffix}."
-                )
-                suggested_cli = f"forgecruise pr approve {spec.id}{self.cli_flag}"
+                if self.config.require_checks_on_unprotected and not checks_passed:
+                    reason = f"{reason} Branch policy also requires approval via {approve_cli}."
+                else:
+                    reason, suggested_cli = prompt, approve_cli
         updates: dict[str, Any] = {
             "phase": RunPhase.NEEDS_HUMAN,
             "needs_human_gate": gate,

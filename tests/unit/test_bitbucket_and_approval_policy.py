@@ -940,6 +940,7 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
             return subprocess.CompletedProcess(argv, 0, json.dumps([untyped_bot_payload]), "")
         if argv[1:3] == ["api", "graphql"]:
             query_arg = next((arg for arg in argv if arg.startswith("query=")), "")
+            assert "latestReviews: latestOpinionatedReviews(first: 100)" in query_arg
             pr_node = {
                 "number": 88,
                 "url": "https://github.com/org/repo/pull/88",
@@ -947,7 +948,7 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
                 "baseRefName": "main",
                 "headRefOid": "abcd1234",
                 "state": "OPEN",
-                "reviewDecision": "APPROVED",
+                "reviewDecision": untyped_bot_payload["reviewDecision"],
                 "mergeStateStatus": "CLEAN",
                 "latestReviews": {
                     "pageInfo": {"hasNextPage": graphql_reviews_state["hasNextPage"]},
@@ -1021,6 +1022,25 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
     assert pr_trunc is not None and pr_trunc.approved is False
     listed_trunc = adapter_default.list_open_pull_requests("fc/")
     assert len(listed_trunc) == 1 and listed_trunc[0].approved is False
+
+    # A comment cannot replace a reviewer's last approval or veto on either CLI path.
+    alice = {"login": "alice", "__typename": "User"}
+    bob = {"login": "bob", "__typename": "User"}
+    approval = {"state": "APPROVED", "author": alice}
+    graphql_reviews_state["hasNextPage"] = False
+    for veto in (False, True):
+        comment = {"state": "COMMENTED", "author": bob if veto else alice}
+        untyped_bot_payload["reviewDecision"] = "" if veto else "APPROVED"
+        untyped_bot_payload["latestReviews"] = [approval, comment] if veto else [comment]
+        graphql_reviews_state["nodes"] = [approval]
+        if veto:
+            graphql_reviews_state["nodes"].append({"state": "CHANGES_REQUESTED", "author": bob})
+        recorded_cmds.clear()
+        pr = adapter_default.get_pull_request(branch_name="fc/FEAT-062")
+        assert pr is not None and pr.approved is (not veto)
+        listed = adapter_default.list_open_pull_requests("fc/")
+        assert len(listed) == 1 and listed[0].approved is (not veto)
+        assert sum(cmd[1:3] == ["api", "graphql"] for cmd in recorded_cmds) == 2
 
 
 def test_gitlab_approval_policy_bots_and_native_gates() -> None:

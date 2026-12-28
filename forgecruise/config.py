@@ -3260,6 +3260,16 @@ def load_workspace_project_context(
         source=f"project {clean_id!r} ({proj_cfg_file})",
     )
 
+    # Project overrides can clear host_auth without removing the workspace credentials
+    # from the daemon environment.
+    workspace_secrets = set(ws_cfg.defaults.configured_credential_env_keys())
+    if apply_overrides:
+        workspace_secrets.update(local_cfg.configured_secret_env_keys())
+    workspace_secret_env_keys = tuple(sorted(workspace_secrets))
+    validate_verify_env_passthrough(
+        effective.verify_env_passthrough, extra_forbidden_keys=workspace_secret_env_keys
+    )
+
     # Resolve target_repo and managed checkout mode
     m_repo_dir = managed_repo_path(ws_root, clean_id) if effective.repo_url else None
     if repo_override is not None:
@@ -3289,7 +3299,7 @@ def load_workspace_project_context(
         project_id=clean_id,
         config=effective,
         workspace_config=ws_cfg,
-        workspace_secret_env_keys=local_cfg.configured_secret_env_keys() if apply_overrides else (),
+        workspace_secret_env_keys=workspace_secret_env_keys,
         specs_root=specs_root,
         lessons_dir=specs_root / "lessons",
         state_dir=p_state,
