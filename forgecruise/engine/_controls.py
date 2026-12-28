@@ -73,7 +73,11 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
-from forgecruise.projections import redact_text
+from forgecruise.projections import (
+    LEGACY_RETRY_SUPERSEDED_REASON,
+    RETRY_SUPERSEDED_SUFFIX,
+    redact_text,
+)
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
@@ -323,6 +327,8 @@ def run_poll_approved_prs(
     )
     norm_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
     excluded = {item.strip().upper() for item in (exclude_spec_ids or ()) if item.strip()}
+    if norm_id is not None and norm_id in excluded:
+        return []
     specs = runtime.sync_specs()
     by_id = {s.id: s for s in specs}
     processed: list[RunRecord] = []
@@ -1482,6 +1488,19 @@ def _guard_retry_pr_state(
         )
 
 
+def _format_retry_superseded_reason(existing: str | None) -> str:
+    """Preserve a non-placeholder run reason with an idempotent retry-superseded suffix."""
+    cleaned = (existing or "").strip()
+    if not cleaned or cleaned == LEGACY_RETRY_SUPERSEDED_REASON:
+        return LEGACY_RETRY_SUPERSEDED_REASON
+    if cleaned.endswith(RETRY_SUPERSEDED_SUFFIX):
+        base = cleaned[: -len(RETRY_SUPERSEDED_SUFFIX)].strip()
+        if not base or base == LEGACY_RETRY_SUPERSEDED_REASON:
+            return LEGACY_RETRY_SUPERSEDED_REASON
+        return cleaned
+    return f"{cleaned}{RETRY_SUPERSEDED_SUFFIX}"
+
+
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1514,7 +1533,7 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
             latest.model_copy(
                 update={
                     "phase": RunPhase.ABORTED,
-                    "status_reason": "Superseded by human retry.",
+                    "status_reason": _format_retry_superseded_reason(latest.status_reason),
                     "finished_at": retry_ts,
                 }
             )

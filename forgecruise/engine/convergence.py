@@ -83,23 +83,21 @@ class ConvergenceLoop:
                 self.runtime, run, cfg.stage, prev_head_sha, frozen_ledger
             )
         if conflict_reentry_full_and_delta:
-            prev_head_sha = None
-            frozen_ledger = []
+            prev_head_sha, frozen_ledger = None, []
             cfg = replace(cfg, full_review_round=round_num)
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
-        skip_local, last_diff, first_iter = cfg.skip_initial_local_checks, "", True
-        skip_next_commit = False
-        dispatch_proof, reused_proof = same_run_dispatch_proof, None
+        skips = _ops.ConvergenceSkipState.from_initial(cfg.skip_initial_local_checks)
+        last_diff, first_iter, skip_next_commit = "", True, False
+        dispatch_proof = same_run_dispatch_proof
         cov_warns = _rev_ops.CoverageWarningTracker(
             self.runtime, spec.id, run.id, cfg.post_review_comments
         )
 
         def _post_reused(pr_info: _m.PullRequestInfo | None) -> None:
-            nonlocal reused_proof
-            if reused_proof is not None:
-                reused_proof = reused_proof.maybe_post_comment(
+            if skips.reused_proof is not None:
+                skips.reused_proof = skips.reused_proof.maybe_post_comment(
                     self.runtime, spec, run, pr_info, head_sha, round_num, cfg
                 )
 
@@ -128,7 +126,7 @@ class ConvergenceLoop:
             )
 
         def _resolve_conflict(conflict_pr: _m.PullRequestInfo | None) -> bool:
-            nonlocal run, base_sha, head_sha, current_pr, skip_local, reused_proof
+            nonlocal run, base_sha, head_sha, current_pr
             nonlocal prev_head_sha, frozen_ledger, skip_next_commit, first_iter, cfg
             c_res = _ops.handle_convergence_conflict(
                 self.runtime,
@@ -148,8 +146,8 @@ class ConvergenceLoop:
                 run = c_res.run
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
-            current_pr, skip_local, reused_proof = None, False, None
-            prev_head_sha, frozen_ledger = None, []
+            current_pr, prev_head_sha, frozen_ledger = None, None, []
+            skips.clear_all()
             skip_next_commit, first_iter = True, False
             cfg = replace(
                 _ops.build_post_conflict_convergence_cfg(cfg), full_review_round=round_num
@@ -160,7 +158,7 @@ class ConvergenceLoop:
             eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
             review_baseline = prev_head_sha
             if not first_iter:
-                skip_local = False
+                skips.clear_all()
 
             # 1. Spec immutability + path boundary check BEFORE committing or pushing
             b_ok, run, boundary, head_sha = _ops.check_immutability_and_paths(
@@ -218,21 +216,23 @@ class ConvergenceLoop:
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
             notes = self.coding_executor.get_coding_notes(run.id)
 
+            spec_ctx = (spec, eval_spec, effective_spec_sha)
+            candidate = (worktree_path, base_sha, head_sha, round_num, initial_round)
             if dispatch_proof is not None:
                 proof, dispatch_proof = dispatch_proof, None
-                d_status, run, boundary, reused_proof = proof.consume(
+                d_paused, run, boundary = _ops.consume_dispatch_proof_for_round(
                     self.runtime,
-                    spec_ctx=(spec, eval_spec, effective_spec_sha),
-                    candidate=(worktree_path, base_sha, head_sha, round_num, initial_round),
-                    run=run,
-                    boundary=boundary,
-                    cfg=cfg,
-                    council_plan=council_plan,
+                    proof,
+                    spec_ctx,
+                    candidate,
+                    run,
+                    boundary,
+                    cfg,
+                    council_plan,
+                    skips,
                 )
-                if d_status == "paused":
+                if d_paused:
                     return _fail(run)
-                if d_status == "reuse":
-                    skip_local = True
 
             # 2.5 Opt-in Fast Deterministic Pre-Review Gate (short-circuits before PR_SYNC/REVIEW)
             prev_round_num = round_num
@@ -247,7 +247,7 @@ class ConvergenceLoop:
                 base_sha=base_sha,
                 head_sha=head_sha,
                 round_num=round_num,
-                skip_local=skip_local,
+                skip_local=skips.skip_fast_verify,
                 active_lessons=active_lessons,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
@@ -290,23 +290,14 @@ class ConvergenceLoop:
                 cfg = replace(cfg, expected_remote_sha=head_sha)
 
             # 4. Epistemically Isolated 0-Lessons Independent Review
-            paused_audit, skip_local = _rev_ops.evaluate_pre_round_audit_guard(
-                self.runtime,
-                spec=spec,
-                run=run,
-                head_sha=head_sha,
-                base_sha=base_sha,
-                cfg=cfg,
-                skip_local=skip_local,
-                council_plan=council_plan,
+            paused_audit = _ops.evaluate_pre_round_audit_and_skips(
+                self.runtime, spec, run, head_sha, base_sha, cfg, council_plan, skips
             )
             if paused_audit is not None:
                 return _fail(paused_audit)
-            if not skip_local:
-                reused_proof = None
-            else:
+            if skips.skip_review_and_finalize_audit:
                 _post_reused(current_pr)
-            if not skip_local and not cfg.skip_review:
+            if not skips.skip_review_and_finalize_audit and not cfg.skip_review:
                 review_pr = (
                     None
                     if cfg.sync_pr_after_local_checks
@@ -341,6 +332,7 @@ class ConvergenceLoop:
                 round_fps.append({normalize_finding_fingerprint(f) for f in blocking})
                 round_prior_closed.append(prior_closed)
                 if rev_status == "failed":
+                    skips.clear_all()
                     cont, run, round_num = _ops.handle_review_failure_and_autofix(
                         self.runtime,
                         self.coding_executor,
@@ -364,25 +356,33 @@ class ConvergenceLoop:
                         return _fail(run)
                     continue
 
-            # 5. Deterministic Verification + head_sha-aligned Remote CI Check
-            v_status, run, refreshed_pr, failure_log = _ops.execute_verify_and_ci(
-                self.runtime,
-                spec=spec,
-                eval_spec=eval_spec,
-                spec_sha=effective_spec_sha,
-                run=run,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                last_diff=last_diff,
-                changed_files=boundary.changed_files,
-                round_num=round_num,
-                current_pr=current_pr,
-                skip_local=skip_local,
-                cfg=cfg,
-                coding_notes=notes,
-                stop_event=stop_event,
+            # 5. Pre-Step-5 Revalidation + Deterministic Verification + Remote CI Check
+            v_status, run, boundary, head_sha, refreshed_pr, failure_log = (
+                _ops.run_step5_verify_with_revalidation(
+                    self.runtime,
+                    self.coding_executor,
+                    skips,
+                    spec_ctx,
+                    candidate,
+                    run,
+                    boundary,
+                    last_diff,
+                    current_pr,
+                    cfg,
+                    notes,
+                    immutability_guard,
+                    stop_event,
+                )
             )
+            if v_status == "restart":
+                prev_head_sha, frozen_ledger, skip_next_commit = None, [], True
+                round_counts, round_fps, round_prior_closed = [], [], []
+                cfg = _ops.build_drift_restart_convergence_cfg(
+                    cfg,
+                    verify_cmd=self.runtime.resolve_verify_cmd(spec, stage=cfg.stage),
+                    round_num=round_num,
+                )
+                continue
             current_pr = refreshed_pr
             cov_warns.flush(current_pr)
             if v_status in {"passed", "failed"}:
@@ -406,14 +406,14 @@ class ConvergenceLoop:
                     boundary.changed_files,
                     cfg,
                     council_plan,
-                    skip_local,
+                    skips.skip_review_and_finalize_audit,
                     notes,
                     stop_event,
                     review_baseline,
                 )
                 return outcome if ok else _fail(run)
 
-            reused_proof = None
+            skips.clear_all()
 
             # Verify / Remote CI failed -> budget, zero-change guard & Auto-Fix
             ok, run, round_num = _ops.handle_verify_failure_and_autofix(

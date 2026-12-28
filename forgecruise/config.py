@@ -1763,7 +1763,7 @@ class ProjectConfig(BaseModel):
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     auto_resolve_conflicts: bool = Field(default=True)
     max_conflict_resolve_rounds: StrictInt = Field(default=2, ge=0, le=3)
-    coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
+    coding_timeout_sec: int = Field(default=3600, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
     spec_dir: str = Field(default="specs", min_length=1)
@@ -2714,6 +2714,30 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
     return dict(raw_data)
 
 
+def validate_orca_surface_compatibility(
+    config: ProjectConfig,
+    *,
+    source: str = "configuration",
+) -> None:
+    """Reject `orca.surface == 'terminal'` whenever coding or converge uses `RunnerKind.ORCA`."""
+    if config.orca is None or config.orca.surface != "terminal":
+        return
+    orca_stages: list[str] = []
+    if config.runner == RunnerKind.ORCA:
+        orca_stages.append("runner: orca")
+    if config.converge_runner == RunnerKind.ORCA:
+        orca_stages.append("converge_runner: orca")
+    if not orca_stages:
+        return
+    joined = " / ".join(orca_stages)
+    raise ConfigError(
+        f"Invalid {source}: `{joined}` cannot be combined with `orca.surface: terminal`. "
+        "OrcaAgentRunner requires `orca.surface: chat` (structured chat sessions); "
+        "set `orca.surface: chat`, or use `sandbox: orca` with a headless coding runner "
+        "such as `antigravity` or `codex`."
+    )
+
+
 def apply_env_overrides(
     config: ProjectConfig,
     env: Mapping[str, str] | None = None,
@@ -2846,9 +2870,9 @@ def apply_env_overrides(
                 )
             updates[field_name] = parsed_int
 
-    if not updates:
-        return config
-    return config.model_copy(update=updates)
+    effective = config if not updates else config.model_copy(update=updates)
+    validate_orca_surface_compatibility(effective, source="effective configuration")
+    return effective
 
 
 def load_config(
@@ -2878,7 +2902,9 @@ def load_config(
     except ValidationError as exc:
         raise ConfigError(f"Invalid configuration in {cfg_path}: {exc}") from exc
 
-    return apply_env_overrides(loaded, env=env) if apply_overrides else loaded
+    effective = apply_env_overrides(loaded, env=env) if apply_overrides else loaded
+    validate_orca_surface_compatibility(effective, source=str(cfg_path))
+    return effective
 
 
 def save_config(repo_root: Path, config: ProjectConfig) -> Path:
@@ -3153,6 +3179,10 @@ def load_workspace_project_context(
     env_repo_raw = source_env.get(ENV_REPO_PATH, "").strip() if apply_overrides else ""
     if apply_overrides:
         effective = apply_env_overrides(effective, env=source_env)
+    validate_orca_surface_compatibility(
+        effective,
+        source=f"project {clean_id!r} ({proj_cfg_file})",
+    )
 
     # Resolve target_repo and managed checkout mode
     m_repo_dir = managed_repo_path(ws_root, clean_id) if effective.repo_url else None

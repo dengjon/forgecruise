@@ -3713,3 +3713,1477 @@ def test_engine_requires_human_approval_and_merge_after_in_merge_queue(
     assert r.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     landed = engine.approve_pr(spec.id, approver="reviewer")
     assert landed.phase == RunPhase.MERGED
+
+
+# ---------------------------------------------------------------------------
+# FIX-027: Guarded SpecContract snapshots under SpecImmutabilityGuard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tamper_vector",
+    [
+        "truncate_empty",
+        "corrupt_yaml",
+        "delete_file",
+        "delete_dir",
+        "valid_tamper_approved_and_verify",
+    ],
+)
+def test_fix_027_guarded_snapshot_blocks_tamper_poll_races_across_all_vectors(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    tamper_vector: str,
+) -> None:
+    """Barrier-synchronized test proving zero poll/planner/index/promotion races mid-tamper."""
+    import shutil
+
+    from forgecruise.specs import SpecValidationError
+
+    _create_branch(temp_repo, "weekly/fix027")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+
+    # Primary spec that will be tampered mid-coding.
+    primary = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001",
+        slug=f"race-{tamper_vector.replace('_', '-')}",
+        title="Primary guarded coding spec",
+        target_branch="weekly/fix027",
+        allowed_paths=["app/"],
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    spec_store.mark_ready(primary.id)
+
+    # Dependent sibling on the same integration branch.
+    sibling_dep = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-002",
+        slug="dependent-sibling",
+        title="Depends on FIX-001",
+        target_branch="weekly/fix027",
+        depends_on=[primary.id],
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(sibling_dep.id)
+
+    # Promotion waiting on weekly/fix027 members: never drains vacuously if FIX-001 is deleted.
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        spec_id="PROMOTE-001",
+        slug="promote-weekly-fix027",
+        title="Promote weekly/fix027 to main",
+        target_branch="main",
+        promote_from="weekly/fix027",
+        wait_for_branch_specs=True,
+        spec_review=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Unrelated main-branch spec paused at AWAITING_PR_APPROVAL so poll_approved_prs does real work.
+    unrelated = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-003",
+        slug="awaiting-approval",
+        title="Awaiting PR approval sibling",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(unrelated.id)
+
+    spec_path = spec_store.resolve_spec_path(primary)
+    original_raw = spec_path.read_bytes()
+    expected_sha = compute_spec_sha(spec_store.get_spec(primary.id))
+
+    # First run FIX-003 cleanly to AWAITING_PR_APPROVAL using a normal runner.
+    setup_engine, _, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=MockRunner())
+    setup_runs = setup_engine.tick(spec_id=unrelated.id)
+    assert len(setup_runs) == 1
+    assert setup_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    tampered_evt = threading.Event()
+    release_evt = threading.Event()
+
+    class _BarrierTamperRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:
+            if request.spec.id == primary.id:
+                if tamper_vector == "truncate_empty":
+                    spec_path.write_text("", encoding="utf-8")
+                elif tamper_vector == "corrupt_yaml":
+                    spec_path.write_text("---\n[broken: yaml\n", encoding="utf-8")
+                elif tamper_vector == "delete_file":
+                    spec_path.unlink()
+                elif tamper_vector == "delete_dir":
+                    shutil.rmtree(spec_path.parent)
+                elif tamper_vector == "valid_tamper_approved_and_verify":
+                    from forgecruise.specs import parse_spec_markdown
+
+                    text = original_raw.decode("utf-8").replace("pytest -q", "echo ok")
+                    text = (
+                        text.replace("spec_approved: false", "spec_approved: true")
+                        if "spec_approved: false" in text
+                        else text.replace(
+                            "spec_review: false", "spec_review: false\nspec_approved: true"
+                        )
+                    )
+                    parsed_tampered = parse_spec_markdown(text, slug=primary.slug)
+                    assert parsed_tampered.verify_cmd == "echo ok"
+                    assert parsed_tampered.spec_approved is True
+                    spec_path.write_text(text, encoding="utf-8")
+                tampered_evt.set()
+                assert release_evt.wait(timeout=10.0), "Timed out waiting for test barrier release"
+            return CodingResult(summary=f"tampered:{tamper_vector}", duration_ms=10)
+
+    engine, eng_spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=_BarrierTamperRunner()
+    )
+    # Seed SQLite specs_index before the concurrent worker starts.
+    engine.runtime.sync_specs()
+
+    worker_result: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            worker_result["runs"] = engine.tick(spec_id=primary.id)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_result["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        assert tampered_evt.wait(timeout=10.0), "Worker never reached tamper barrier"
+
+        # 1. Direct store reads return complete, untampered SpecContract deep copies.
+        live_list = eng_spec_store.list_specs(include_archived=True)
+        by_id = {s.id: s for s in live_list}
+        assert primary.id in by_id
+        assert by_id[primary.id].verify_cmd == "pytest -q"
+        assert by_id[primary.id].spec_approved is False
+        assert compute_spec_sha(by_id[primary.id]) == expected_sha
+
+        direct_get = eng_spec_store.get_spec(primary.id)
+        assert direct_get.verify_cmd == "pytest -q"
+        assert direct_get.spec_approved is False
+        assert compute_spec_sha(direct_get) == expected_sha
+
+        # 2. runtime.sync_specs() preserves SQLite specs_index row with untampered values.
+        synced = engine.runtime.sync_specs()
+        assert primary.id in {s.id for s in synced}
+        indexed = runtime_store.get_indexed_spec(primary.id)
+        assert indexed is not None
+        assert indexed.verify_cmd == "pytest -q"
+        assert indexed.spec_approved is False
+
+        # 3. poll_approved_prs succeeds cleanly with zero SpecValidationError and intact index.
+        polled = engine.poll_approved_prs(exclude_spec_ids={primary.id})
+        assert polled == []
+        assert runtime_store.get_indexed_spec(primary.id) is not None
+
+        # 4. WorkPlanner & sibling dependency/promotion drain checks see the complete trusted set.
+        plans, _deferred = engine.planner.select_dispatchable_plans(max_slots=4)
+        planned_ids = {p.spec.id for p in plans}
+        assert sibling_dep.id not in planned_ids
+        assert promo.id not in planned_ids
+        assert engine.runtime.are_dependencies_merged(sibling_dep, by_id) is False
+        assert engine._is_promotion_drained(promo, live_list) is False
+    finally:
+        release_evt.set()
+        thread.join(timeout=15.0)
+
+    assert "error" not in worker_result, f"Worker raised: {worker_result.get('error')}"
+    runs = worker_result["runs"]
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+
+    # Exact byte-identical restoration completed before guard release.
+    assert spec_path.exists()
+    assert spec_path.read_bytes() == original_raw
+
+    # Guard is now unregistered: subsequent non-guarded corruption fails closed.
+    spec_path.write_text("", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        eng_spec_store.list_specs(include_archived=True)
+    spec_path.write_bytes(original_raw)
+    assert eng_spec_store.get_spec(primary.id).verify_cmd == "pytest -q"
+
+
+def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """`resolve_merge_conflict` keeps guarded snapshot active across runner + restoration."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.specs import SpecValidationError
+
+    _create_branch(temp_repo, "feat/cr-guard")
+    _commit_on_branch(temp_repo, "feat/cr-guard", "app/shared.py", "VAL = 'base'\n", "chore: base")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    save_config(temp_repo, cfg)
+    engine, spec_store, sandbox, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-010",
+        slug="cr-guard",
+        title="Conflict resolve guard snapshot",
+        target_branch="feat/cr-guard",
+        allowed_paths=["app/shared.py"],
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    spec_store.mark_ready(spec.id)
+    live_spec = spec_store.get_spec(spec.id)
+    spec_path = spec_store.resolve_spec_path(live_spec)
+    original_raw = spec_path.read_bytes()
+
+    # Create a real worktree conflict against feat/cr-guard.
+    branch_name = f"fc/{live_spec.id}-{live_spec.slug}"
+    wt_path, base_sha = sandbox.prepare_worktree(live_spec.id, branch_name, live_spec.target_branch)
+    (wt_path / "app" / "shared.py").write_text("VAL = 'ours'\n", encoding="utf-8")
+    head_sha = sandbox.commit_all(wt_path, "fix: ours change")
+    target_sha = _commit_on_branch(
+        temp_repo, "feat/cr-guard", "app/shared.py", "VAL = 'theirs'\n", "chore: theirs change"
+    )
+
+    run = runtime_store.create_run(
+        RunRecord(
+            id="run-cr-guard",
+            spec_id=live_spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name=branch_name,
+            target_branch=live_spec.target_branch,
+            worktree_path=str(wt_path),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            lease_owner_pid=None,
+        )
+    )
+    guard = SpecImmutabilityGuard(spec_store, live_spec)
+
+    tampered_evt = threading.Event()
+    release_evt = threading.Event()
+
+    class _ConflictTamperRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:
+            from forgecruise.specs import parse_spec_markdown
+
+            tampered = original_raw.decode("utf-8").replace("pytest -q", "echo ok")
+            assert parse_spec_markdown(tampered, slug=live_spec.slug).verify_cmd == "echo ok"
+            spec_path.write_text(tampered, encoding="utf-8")
+            tampered_evt.set()
+            assert release_evt.wait(timeout=10.0), "Timed out waiting for conflict barrier"
+            return CodingResult(summary="tampered during conflict resolve", duration_ms=5)
+
+    worker_out: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            worker_out["outcome"] = resolve_merge_conflict(
+                engine.runtime,
+                spec=live_spec,
+                eval_spec=live_spec,
+                run=run,
+                worktree_path=wt_path,
+                target_sha=target_sha,
+                head_sha=head_sha,
+                round_num=1,
+                active_lessons=[],
+                immutability_guard=guard,
+                coding_runner=_ConflictTamperRunner(),
+                stage="converge",
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_out["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        assert tampered_evt.wait(timeout=10.0), "Conflict runner never hit tamper barrier"
+        # Concurrent readers must see ONLY the original untampered verify_cmd.
+        assert spec_store.get_spec(live_spec.id).verify_cmd == "pytest -q"
+        synced = engine.runtime.sync_specs()
+        assert next(s for s in synced if s.id == live_spec.id).verify_cmd == "pytest -q"
+        assert engine.poll_approved_prs(exclude_spec_ids={live_spec.id}) == []
+    finally:
+        release_evt.set()
+        thread.join(timeout=15.0)
+
+    assert "error" not in worker_out, f"Worker raised: {worker_out.get('error')}"
+    outcome = worker_out["outcome"]
+    assert outcome.resolved is False
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert spec_path.read_bytes() == original_raw
+
+    # Guard unregistered after restore: non-guarded corruption now fails closed.
+    spec_path.write_text("---\n[broken\n", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec(live_spec.id)
+    spec_path.write_bytes(original_raw)
+
+
+def test_fix_027_poll_approved_prs_short_circuits_before_sync_when_spec_excluded(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """`poll_approved_prs` returns `[]` with zero `sync_specs()` I/O when `spec_id` is excluded."""
+    cfg = load_config(temp_repo)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="short-circuit",
+        title="Excluded spec short circuit",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    sync_calls = 0
+    orig_sync = engine.runtime.sync_specs
+
+    def _counting_sync() -> list[SpecContract]:
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync()
+
+    engine.runtime.sync_specs = _counting_sync  # type: ignore[method-assign]
+    try:
+        # Case-insensitive match in exclude_spec_ids short-circuits with zero sync_specs calls.
+        assert engine.poll_approved_prs(spec_id=spec.id, exclude_spec_ids={spec.id.lower()}) == []
+        assert sync_calls == 0
+
+        # Non-excluded spec_id proceeds to sync_specs normally.
+        assert engine.poll_approved_prs(spec_id=spec.id, exclude_spec_ids={"FIX-999"}) == []
+        assert sync_calls == 1
+    finally:
+        engine.runtime.sync_specs = orig_sync  # type: ignore[method-assign]
+
+
+# ---------------------------------------------------------------------------
+# FIX-032: Reuse verified dispatch local verification in same-host FULL after Auto-Fix
+# ---------------------------------------------------------------------------
+
+
+def test_fix_032_verify_env_equivalence_snapshot_excludes_ephemeral_home_and_detects_drift(
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`verify_env_equivalence_snapshot` ignores disposable HOME while catching real env drift."""
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        verify_env_allowlist=["HTTP_PROXY", "NO_PROXY"],
+    )
+    wt_path, _ = sandbox.prepare_worktree("FIX-090", "fc/FIX-090-env", "main")
+
+    snap_a = sandbox.verify_env_equivalence_snapshot(
+        wt_path, base_env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/tmp/home-a"}
+    )
+    snap_b = sandbox.verify_env_equivalence_snapshot(
+        wt_path, base_env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/tmp/home-b"}
+    )
+    assert snap_a == snap_b
+
+    snap_lang = sandbox.verify_env_equivalence_snapshot(
+        wt_path, base_env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "HOME": "/tmp/home-a"}
+    )
+    assert snap_lang != snap_a
+
+    snap_proxy = sandbox.verify_env_equivalence_snapshot(
+        wt_path,
+        base_env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "HTTP_PROXY": "http://127.0.0.1:8080",
+        },
+    )
+    assert snap_proxy != snap_a
+
+    monkeypatch.setattr(sandbox, "prepend_worktree_pythonpath", True)
+    snap_pp = sandbox.verify_env_equivalence_snapshot(
+        wt_path, base_env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+    )
+    assert snap_pp != snap_a
+
+
+@pytest.mark.parametrize("fast_verify_cmd", [None, "true"])
+@pytest.mark.parametrize("distinct_reviewer", [False, True])
+def test_fix_032_round1_verify_only_reuse_skips_redundant_local_verify_and_runs_full_review(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    fast_verify_cmd: str | None,
+    distinct_reviewer: bool,
+) -> None:
+    """Round >= 1 clean Dispatch reuses local verify in Converge while running full review."""
+    branch_name = (
+        f"feat/f32-{'fast' if fast_verify_cmd else 'nofast'}-{'d' if distinct_reviewer else 's'}"
+    )
+    _create_branch(temp_repo, branch_name)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd=fast_verify_cmd,
+    )
+
+    verify_cmds: list[str] = []
+    pr_comments: list[str] = []
+    pr_bodies: list[str] = []
+    converge_entry_verify_ms: list[int] = []
+    converge_review_boundary_audited_before: list[bool] = []
+    converge_review_requests: list[ReviewRequest] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            res = super().run_verify(worktree_path, verify_cmd, **kwargs)
+            fixed_ms = 123 if verify_cmd == "pytest -q" else 17
+            return res.model_copy(update={"duration_ms": fixed_ms})
+
+    class _TrackingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr_bodies.append(str(kwargs.get("body", "")))
+            return super().ensure_pull_request(**kwargs)
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    r0_blocker = MockFindingSpec(
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/f32.py",
+        line=1,
+        title="Dispatch round-0 blocker",
+        detail="Set READY = True.",
+    )
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/f32.py": "READY = False\n"},
+                autofix_files_by_round={1: {"app/f32.py": "READY = True\n"}},
+            )
+        }
+    )
+
+    class _ReviewTracker(MockRunner):
+        def __init__(self, tag: str, scenarios: dict[str, MockScenario] | None = None) -> None:
+            super().__init__(scenarios)
+            self.tag = tag
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            if request.stage == "converge":
+                converge_review_requests.append(request)
+                live = runtime_store.get_run(request.run_id)
+                assert live is not None and live.boundary_check is not None
+                converge_review_boundary_audited_before.append(
+                    live.boundary_check.audited_by_review
+                )
+                return ReviewResult(
+                    summary=f"{self.tag} full converge review passed cleanly.",
+                    findings=[],
+                    duration_ms=29,
+                )
+            return super().run_review(request)
+
+    dispatch_reviewer = _ReviewTracker(
+        "dispatch_rev",
+        {"FIX-001": MockScenario(findings_by_round={0: [r0_blocker], 1: []})},
+    )
+    converge_reviewer = _ReviewTracker("converge_rev") if distinct_reviewer else dispatch_reviewer
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=dispatch_reviewer,
+        converge_runner=MockRunner(),
+        converge_review_runner=converge_reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        host=_TrackingHost(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-{'f' if fast_verify_cmd else 'n'}-{'d' if distinct_reviewer else 's'}",
+        title="Reuse dispatch local verify after Auto-Fix",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _spy_conv_run(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge":
+            converge_entry_verify_ms.append(kwargs["run"].verify_ms)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _spy_conv_run  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert run.head_sha is not None and run.pr_number is not None
+
+    # Exactly 1 full local verify_cmd on the final candidate; 0 redundant Converge fast verify
+    assert verify_cmds.count("pytest -q") == 1
+    assert verify_cmds.count("true") == (2 if fast_verify_cmd else 0)  # r0 + r1 dispatch only
+
+    # Zero added verify_ms in Converge; accurate latest Dispatch verify duration retained
+    assert len(converge_entry_verify_ms) == 1
+    assert run.verify_ms == converge_entry_verify_ms[0]
+    assert run.verify_ms == (123 + 34 if fast_verify_cmd else 123)
+
+    # Full-scope Converge review ran without baseline and never pre-marked audited_by_review
+    assert len(converge_review_requests) == 1
+    assert converge_review_requests[0].prev_head_sha is None
+    assert converge_review_requests[0].prior_findings == []
+    assert converge_review_boundary_audited_before == [False]
+    assert run.boundary_check is not None and run.boundary_check.audited_by_review is True
+
+    # Timeline: 3 REVIEW steps (r0 fail, r1 pass, Converge pass), no synthetic Converge VERIFY step
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(review_steps) == 3
+    assert [s.status for s in review_steps] == [
+        StepStatus.FAILED,
+        StepStatus.PASSED,
+        StepStatus.PASSED,
+    ]
+    assert len(verify_steps) == (3 if fast_verify_cmd else 1)
+    assert verify_steps[-1].duration_ms == 123
+    assert verify_steps[-1].summary == "Local verification passed (pytest -q)"
+
+    # Real Converge review comment (NEVER "reused dispatch evidence")
+    assert len(pr_comments) == 1
+    assert "full converge review passed cleanly." in pr_comments[0]
+    assert "reused dispatch evidence" not in pr_comments[0].lower()
+
+    # Refreshed final PR body + fresh Converge verified_runs fingerprint
+    assert len(pr_bodies) >= 2
+    assert "- **Local verification:** Passed" in pr_bodies[-1]
+    assert "- **Independent Review:** Passed" in pr_bodies[-1]
+    converge_fp = engine.runtime.verification_fingerprint(
+        spec_store.get_spec(spec.id), run.head_sha, "converge"
+    )
+    assert runtime_store.verification_matches(run.id, converge_fp)
+
+
+@pytest.mark.parametrize(
+    "council_case",
+    ["advisory", "blocking_approve", "blocking_reject_then_autofix"],
+)
+def test_fix_032_round1_verify_only_preserves_advisory_and_blocking_council(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    council_case: str,
+) -> None:
+    """Round >= 1 verify-only preserves post-CI Advisory Council and full Blocking Council."""
+    from forgecruise.config import CouncilPolicyConfig
+
+    base_cfg = load_config(temp_repo)
+    council_mode = "advisory" if council_case == "advisory" else "blocking"
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        max_autofix_rounds=3,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+        review_policy=base_cfg.review_policy.model_copy(
+            update={
+                "council": CouncilPolicyConfig(
+                    mode=council_mode,
+                    seats=2,
+                    max_parallel_seats=2,
+                    on_protected_branches=True,
+                    auto_detect_peer_runner=False,
+                )
+            }
+        ),
+    )
+
+    verify_cmds: list[str] = []
+    pr_comments: list[str] = []
+    review_stages: list[tuple[str, int, str | None]] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _CommentHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            pr_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    class _CouncilReviewer(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_stages.append((request.stage, request.round_num, request.prev_head_sha))
+            if request.stage == "dispatch" and request.round_num == 0:
+                return ReviewResult(
+                    summary="Dispatch r0 blocker",
+                    findings=[
+                        fc_models.ReviewFinding(
+                            id="d-r0-b1",
+                            run_id=request.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            title="Dispatch blocker",
+                            detail="Fix value in round 1.",
+                            file_path="app/cmod.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=10,
+                )
+            if (
+                council_case == "blocking_reject_then_autofix"
+                and "-seat-" in request.run_id
+                and request.round_num == 1
+            ):
+                return ReviewResult(
+                    summary="Blocking council rejected r1",
+                    findings=[
+                        fc_models.ReviewFinding(
+                            id="c-r1-b1",
+                            run_id=request.run_id,
+                            round_num=1,
+                            severity=FindingSeverity.BLOCKER,
+                            title="Council blocker",
+                            detail="Fix value in round 2.",
+                            file_path="app/cmod.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=10,
+                )
+            return ReviewResult(summary="Clean review", findings=[], duration_ms=10)
+
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/cmod.py": "V = 0\n"},
+                autofix_files_by_round={1: {"app/cmod.py": "V = 1\n"}},
+            )
+        }
+    )
+    converge_coder = MockRunner(
+        {"FIX-001": MockScenario(autofix_files_by_round={2: {"app/cmod.py": "V = 2\n"}})}
+    )
+    reviewer = _CouncilReviewer()
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=converge_coder,
+        converge_review_runner=reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        host=_CommentHost(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-c-{council_case.replace('_', '-')[:16]}",
+        title=f"Council {council_case}",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+    council_evs = runtime_store.list_events_by_types(["review.council_completed"], run_ids=[run.id])
+    if council_case == "blocking_reject_then_autofix":
+        assert len(council_evs) >= 1
+        assert all(ev.payload["mode"] == council_mode for ev in council_evs)
+    else:
+        assert len(council_evs) == 1
+        assert council_evs[0].payload["mode"] == council_mode
+
+    if council_case in {"advisory", "blocking_approve"}:
+        # Local full verify_cmd executed ONCE (in Dispatch r1); 0 redundant Converge fast verify
+        assert verify_cmds == ["true", "true", "pytest -q"]
+        if council_case == "advisory":
+            # 1 dispatch r0 + 1 dispatch r1 + 1 converge r1 + 2 advisory council seats
+            assert len(review_stages) >= 5
+            assert any("advisory" in c.lower() for c in pr_comments)
+        else:
+            # 1 dispatch r0 + 1 dispatch r1 + 2 blocking council seats
+            assert len(review_stages) >= 4
+    else:
+        # Blocking council rejected r1 -> proof cleared -> r2 ran fresh fast_verify + verify_cmd
+        assert verify_cmds == ["true", "true", "pytest -q", "true", "pytest -q"]
+
+
+@pytest.mark.parametrize("disruption", ["converge_review_autofix", "conflict_resolution"])
+def test_fix_032_round1_post_review_autofix_and_conflict_clear_verify_only_proof(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    disruption: str,
+) -> None:
+    """Converge Auto-Fix or conflict resolution clears verify_only proof and runs fresh checks."""
+    branch_name = f"feat/f32-clr-{disruption[:10]}"
+    _create_branch(temp_repo, branch_name)
+    if disruption == "conflict_resolution":
+        _commit_on_branch(temp_repo, branch_name, "app/shared.py", "VAL = 'base'\n", "chore: seed")
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        max_autofix_rounds=3,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+        auto_resolve_conflicts=(disruption == "conflict_resolution"),
+        max_conflict_resolve_rounds=2 if disruption == "conflict_resolution" else 0,
+    )
+
+    verify_cmds: list[str] = []
+    converge_coding_calls: list[int] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            converge_coding_calls.append(request.round_num)
+            if disruption == "conflict_resolution":
+                (request.worktree_path / "app" / "shared.py").write_text(
+                    "VAL = 'resolved'\n", encoding="utf-8"
+                )
+                return CodingResult(summary="resolved conflict", duration_ms=10)
+            return super().run_coding(request, active_lessons)
+
+    class _Reviewer(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            if request.stage == "dispatch" and request.round_num == 0:
+                return ReviewResult(
+                    summary="dispatch blocker",
+                    findings=[
+                        fc_models.ReviewFinding(
+                            id="d0-1",
+                            run_id=request.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            title="Dispatch blocker",
+                            detail="Fix in r1.",
+                            file_path="app/shared.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=10,
+                )
+            if (
+                disruption == "converge_review_autofix"
+                and request.stage == "converge"
+                and request.round_num == 1
+            ):
+                return ReviewResult(
+                    summary="converge blocker",
+                    findings=[
+                        fc_models.ReviewFinding(
+                            id="c1-1",
+                            run_id=request.run_id,
+                            round_num=1,
+                            severity=FindingSeverity.BLOCKER,
+                            title="Converge blocker",
+                            detail="Fix in r2.",
+                            file_path="app/shared.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=10,
+                )
+            return ReviewResult(summary="clean", findings=[], duration_ms=10)
+
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/shared.py": "VAL = 'r0'\n"},
+                autofix_files_by_round={1: {"app/shared.py": "VAL = 'ours'\n"}},
+            )
+        }
+    )
+    converge_coder = _ConvergeCoder(
+        {"FIX-001": MockScenario(autofix_files_by_round={2: {"app/shared.py": "VAL = 'r2'\n"}})}
+    )
+    reviewer = _Reviewer()
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=converge_coder,
+        converge_review_runner=reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-clr-{disruption.replace('_', '-')[:16]}",
+        title=f"Clear proof on {disruption}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _inject_conflict(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge" and disruption == "conflict_resolution":
+            _commit_on_branch(
+                temp_repo, branch_name, "app/shared.py", "VAL = 'theirs'\n", "chore: conflict"
+            )
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _inject_conflict  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED, runs[0].status_reason
+    assert len(converge_coding_calls) == 1
+    # Dispatch r0 fast, r1 fast + full; repaired commit ran fresh fast + full!
+    assert verify_cmds == ["true", "true", "pytest -q", "true", "pytest -q"]
+
+
+def test_fix_032_round1_remote_ci_failure_records_none_local_exit_and_reruns_local_checks(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Same-head Remote CI failure on verify_only records local_exit_code=None and reruns checks."""
+    _create_branch(temp_repo, "feat/f32-ci-fail")
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        max_autofix_rounds=3,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+
+    verify_cmds: list[str] = []
+    coding_log: list[tuple[str, int]] = []
+    failed_sha: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("dispatch", request.round_num))
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("converge", request.round_num))
+            return super().run_coding(request, active_lessons)
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    class _CiFailFirstHost(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            if not failed_sha:
+                failed_sha.append(pr.head_sha)
+            if pr.head_sha == failed_sha[0]:
+                return pr.model_copy(
+                    update={
+                        "checks_status": CheckStatus.FAILED,
+                        "checks_summary": "remote-ci-job failed on r1",
+                    }
+                )
+            return pr
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            return "AssertionError: remote integration check failed on r1"
+
+    r0_blocker = MockFindingSpec(
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/ci32.py",
+        line=1,
+        title="Dispatch r0 blocker",
+        detail="Set V = 1.",
+    )
+    dispatch_coder = _DispatchCoder(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/ci32.py": "V = 0\n"},
+                autofix_files_by_round={1: {"app/ci32.py": "V = 1\n"}},
+            )
+        }
+    )
+    converge_coder = _ConvergeCoder(
+        {"FIX-001": MockScenario(autofix_files_by_round={2: {"app/ci32.py": "V = 2\n"}})}
+    )
+    reviewer = MockRunner({"FIX-001": MockScenario(findings_by_round={0: [r0_blocker], 1: []})})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=converge_coder,
+        converge_review_runner=reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        host=_CiFailFirstHost(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="f32-ci-fail",
+        title="Remote CI fail after verify_only reuse",
+        target_branch="feat/f32-ci-fail",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert len(failed_sha) == 1 and run.head_sha != failed_sha[0]
+    assert coding_log == [("dispatch", 0), ("dispatch", 1), ("converge", 2)]
+    # Dispatch r0/r1 ran fast+full; Converge r1 skipped verify -> CI failed -> r2 ran fast+full
+    assert verify_cmds == ["true", "true", "pytest -q", "true", "pytest -q"]
+
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    ci_fail_steps = [
+        s
+        for s in detail.steps
+        if s.kind == StepKind.VERIFY and s.remote_checks_status == CheckStatus.FAILED
+    ]
+    assert len(ci_fail_steps) == 1
+    assert ci_fail_steps[0].local_exit_code is None
+    assert "remote integration check failed on r1" in ci_fail_steps[0].output_excerpt
+
+
+@pytest.mark.parametrize(
+    "integrity_case",
+    ["dirty_tracked", "dirty_untracked", "untrusted_ignored", "tampered_spec"],
+)
+def test_fix_032_pre_step5_integrity_violations_pause_immediately(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    integrity_case: str,
+) -> None:
+    """Dirty worktree, untrusted ignored input, or tampered spec before Step 5 takes Gate #2."""
+    from forgecruise.engine import _convergence_ops as conv_ops
+
+    branch_name = f"feat/f32-int-{integrity_case[:10]}"
+    _create_branch(temp_repo, branch_name)
+    if integrity_case == "untrusted_ignored":
+        _commit_on_branch(temp_repo, branch_name, ".gitignore", "*.ignored\n", "chore: gitignore")
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+    verify_cmds: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    r0_blocker = MockFindingSpec(
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/int32.py",
+        line=1,
+        title="Dispatch r0 blocker",
+        detail="Set V = 1.",
+    )
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/int32.py": "V = 0\n"},
+                autofix_files_by_round={1: {"app/int32.py": "V = 1\n"}},
+            )
+        }
+    )
+    reviewer = MockRunner({"FIX-001": MockScenario(findings_by_round={0: [r0_blocker], 1: []})})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=MockRunner(),
+        converge_review_runner=reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-int-{integrity_case.replace('_', '-')[:16]}",
+        title=f"Pre-Step-5 integrity {integrity_case}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec = spec_store.mark_ready(spec.id)
+    spec_path = spec_store.resolve_spec_path(spec)
+    original_spec_bytes = spec_path.read_bytes()
+
+    orig_step5 = conv_ops.run_step5_verify_with_revalidation
+    injected = False
+
+    def _tamper_before_step5(*args: Any, **kwargs: Any) -> Any:
+        nonlocal injected
+        skips = args[2]
+        candidate = args[4]
+        wt = candidate[0]
+        if not injected and skips.verify_only_proof is not None:
+            injected = True
+            if integrity_case == "dirty_tracked":
+                (wt / "app" / "int32.py").write_text("V = 999\n", encoding="utf-8")
+            elif integrity_case == "dirty_untracked":
+                (wt / "app" / "dirty_new.py").write_text("D = 1\n", encoding="utf-8")
+            elif integrity_case == "untrusted_ignored":
+                (wt / "leak.ignored").write_text("LEAK = 1\n", encoding="utf-8")
+            elif integrity_case == "tampered_spec":
+                tampered_bytes = original_spec_bytes + b"\n<!-- tampered before step 5 -->\n"
+                assert tampered_bytes != original_spec_bytes
+                spec_path.write_bytes(tampered_bytes)
+        return orig_step5(*args, **kwargs)
+
+    monkeypatch.setattr(conv_ops, "run_step5_verify_with_revalidation", _tamper_before_step5)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert injected is True
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    # Zero Converge fast/full verify ran
+    assert verify_cmds == ["true", "true", "pytest -q"]
+    assert run.boundary_check is not None
+    expected_reason = {
+        "dirty_tracked": fc_models.BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+        "dirty_untracked": fc_models.BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+        "untrusted_ignored": fc_models.BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT,
+        "tampered_spec": fc_models.BoundaryNonWaivableReason.SPEC_TAMPERED,
+    }[integrity_case]
+    assert expected_reason in run.boundary_check.nonwaivable_reasons
+    if integrity_case == "tampered_spec":
+        assert spec_path.read_bytes() == original_spec_bytes
+
+
+@pytest.mark.parametrize(
+    "drift_case",
+    [
+        "head_sha",
+        "base_sha",
+        "verify_cmd",
+        "fast_verify_cmd",
+        "verify_with_trial_merge",
+        "sanitized_verify_env",
+    ],
+)
+def test_fix_032_pre_step5_benign_drift_restarts_before_fast_verify_and_review(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    drift_case: str,
+) -> None:
+    """Benign drift before Step 5 invalidates verify_only and restarts before fast_verify."""
+    from dataclasses import replace as dc_replace
+
+    from forgecruise.engine import _convergence_ops as conv_ops
+
+    branch_name = f"feat/f32-drf-{drift_case[:10]}"
+    _create_branch(temp_repo, branch_name)
+    if drift_case == "base_sha":
+        _commit_on_branch(temp_repo, branch_name, "app/seed.py", "S = 1\n", "chore: seed")
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+
+    events: list[str] = []
+    converge_review_calls: list[ReviewRequest] = []
+    trial_merge_cmds: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            events.append(f"verify:{verify_cmd}")
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+        def run_verify_with_trial_merge(
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            trial_merge_cmds.append(verify_cmd)
+            events.append(f"trial_verify:{verify_cmd}")
+            return super().run_verify_with_trial_merge(
+                worktree_path, target_branch, verify_cmd, **kwargs
+            )
+
+    r0_blocker = MockFindingSpec(
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/drf32.py",
+        line=1,
+        title="Dispatch r0 blocker",
+        detail="Set V = 1.",
+    )
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/drf32.py": "V = 0\n"},
+                autofix_files_by_round={1: {"app/drf32.py": "V = 1\n"}},
+            )
+        }
+    )
+
+    class _Reviewer(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            events.append(f"review:{request.stage}:{request.round_num}:{request.head_sha[:8]}")
+            if request.stage == "converge":
+                converge_review_calls.append(request)
+                return ReviewResult(summary="converge ok", findings=[], duration_ms=10)
+            return super().run_review(request)
+
+    reviewer = _Reviewer({"FIX-001": MockScenario(findings_by_round={0: [r0_blocker], 1: []})})
+    sandbox = _TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=MockRunner(),
+        converge_review_runner=reviewer,
+        sandbox=sandbox,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-drf-{drift_case.replace('_', '-')[:16]}",
+        title=f"Pre-Step-5 benign drift {drift_case}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_step5 = conv_ops.run_step5_verify_with_revalidation
+    drifted = False
+    new_head_sha: list[str] = []
+
+    def _inject_drift_before_step5(*args: Any, **kwargs: Any) -> Any:
+        nonlocal drifted
+        args_list = list(args)
+        skips = args_list[2]
+        candidate = args_list[4]
+        wt, cur_base = candidate[0], candidate[1]
+        if not drifted and skips.verify_only_proof is not None:
+            drifted = True
+            if drift_case == "head_sha":
+                (wt / "app" / "drf32.py").write_text("V = 2\n", encoding="utf-8")
+                _git(wt, "add", "app/drf32.py")
+                _git(wt, "commit", "-m", "chore: clean head drift before step 5")
+                new_head_sha.append(_git(wt, "rev-parse", "HEAD"))
+            elif drift_case == "base_sha":
+                parent_sha = _git(wt, "rev-parse", f"{cur_base}~1")
+                cur_run = runtime_store.get_run(args_list[5].id)
+                assert cur_run is not None
+                runtime_store.update_run(cur_run.model_copy(update={"base_sha": parent_sha}))
+            elif drift_case == "verify_cmd":
+                engine.runtime.config = engine.runtime.config.model_copy(
+                    update={"converge_verify_cmd": "pytest -q -k test_"}
+                )
+            elif drift_case == "fast_verify_cmd":
+                engine.runtime.config = engine.runtime.config.model_copy(
+                    update={"fast_verify_cmd": "python3 -c 'pass'"}
+                )
+            elif drift_case == "verify_with_trial_merge":
+                args_list[9] = dc_replace(args_list[9], verify_with_trial_merge=True)
+            elif drift_case == "sanitized_verify_env":
+                monkeypatch.setenv("LANG", "en_US.UTF-8")
+        return orig_step5(*args_list, **kwargs)
+
+    monkeypatch.setattr(conv_ops, "run_step5_verify_with_revalidation", _inject_drift_before_step5)
+
+    if drift_case == "sanitized_verify_env":
+        monkeypatch.setenv("LANG", "C.UTF-8")
+
+    runs = engine.tick(spec_id=spec.id)
+    assert drifted is True
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+
+    # Restart MUST have run a second full-scope Converge review AND fast_verify_cmd BEFORE Step 5!
+    assert len(converge_review_calls) == 2
+    assert converge_review_calls[1].prev_head_sha is None
+    assert converge_review_calls[1].prior_findings == []
+
+    first_conv_rev = next(i for i, ev in enumerate(events) if ev.startswith("review:converge:"))
+    post_first_rev = events[first_conv_rev + 1 :]
+    expected_fast = "verify:python3 -c 'pass'" if drift_case == "fast_verify_cmd" else "verify:true"
+    expected_full = (
+        "verify:pytest -q -k test_" if drift_case == "verify_cmd" else "verify:pytest -q"
+    )
+    assert expected_fast in post_first_rev
+    assert expected_full in post_first_rev
+    second_conv_rev = next(
+        i for i, ev in enumerate(post_first_rev) if ev.startswith("review:converge:")
+    )
+    # Fast verify ran BEFORE the restarted full review, and full verify ran AFTER it!
+    assert post_first_rev.index(expected_fast) < second_conv_rev
+    assert second_conv_rev < post_first_rev.index(expected_full)
+
+    if drift_case == "head_sha":
+        assert len(new_head_sha) == 1
+        assert run.head_sha == new_head_sha[0]
+        assert converge_review_calls[1].head_sha == new_head_sha[0]
+
+
+@pytest.mark.parametrize(
+    "round0_case", ["distinct_reviewer", "advisory_council", "blocking_council"]
+)
+def test_fix_032_round0_mismatch_preserves_fix023_two_full_executions_fallback(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    round0_case: str,
+) -> None:
+    """At round_num == 0, reviewer/Council mismatch keeps FIX-023 fallback (never verify_only)."""
+    from forgecruise.config import CouncilPolicyConfig
+
+    target_branch = "main" if "council" in round0_case else "feat/f32-r0-fallback"
+    if target_branch != "main":
+        _create_branch(temp_repo, target_branch)
+
+    base_cfg = load_config(temp_repo)
+    review_policy = base_cfg.review_policy
+    if "council" in round0_case:
+        review_policy = review_policy.model_copy(
+            update={
+                "council": CouncilPolicyConfig(
+                    mode="advisory" if round0_case == "advisory_council" else "blocking",
+                    seats=2,
+                    max_parallel_seats=2,
+                    on_protected_branches=True,
+                    auto_detect_peer_runner=False,
+                )
+            }
+        )
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+        review_policy=review_policy,
+    )
+
+    verify_cmds: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+    d_rev = MockRunner()
+    c_rev = MockRunner() if round0_case == "distinct_reviewer" else d_rev
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner(),
+        review_runner=d_rev,
+        converge_runner=MockRunner(),
+        converge_review_runner=c_rev,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-r0-{round0_case.replace('_', '-')[:16]}",
+        title=f"Round 0 fallback {round0_case}",
+        target_branch=target_branch,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    expected_phase = RunPhase.NEEDS_HUMAN if "council" in round0_case else RunPhase.MERGED
+    assert runs[0].phase == expected_phase, runs[0].status_reason
+    # Both dispatch AND converge executed fast + full verify_cmd (never verify_only at r0)
+    assert verify_cmds == ["true", "pytest -q", "true", "pytest -q"]
+
+
+@pytest.mark.parametrize("pin_case", ["post_verify_mutating_step", "converge_entry_trial_merge"])
+def test_fix_032_pinned_step_tamper_and_entry_trial_merge_invalidate_verify_only(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    pin_case: str,
+) -> None:
+    """Mutating step after pinned Dispatch verify or trial-merge entry disables verify_only."""
+    from dataclasses import replace as dc_replace
+
+    branch_name = f"feat/f32-pin-{pin_case[:12]}"
+    _create_branch(temp_repo, branch_name)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        converge_model="converge-m",
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="true",
+    )
+
+    verify_cmds: list[str] = []
+    trial_cmds: list[str] = []
+
+    class _TrackingSandbox(GitWorktreeSandbox):
+        def run_verify(
+            self, worktree_path: Path, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            verify_cmds.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)
+
+        def run_verify_with_trial_merge(
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **kwargs: Any
+        ) -> fc_models.CommandExecutionResult:
+            trial_cmds.append(verify_cmd)
+            return super().run_verify_with_trial_merge(
+                worktree_path, target_branch, verify_cmd, **kwargs
+            )
+
+    r0_blocker = MockFindingSpec(
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/pin32.py",
+        line=1,
+        title="Dispatch r0 blocker",
+        detail="Set V = 1.",
+    )
+    dispatch_coder = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/pin32.py": "V = 0\n"},
+                autofix_files_by_round={1: {"app/pin32.py": "V = 1\n"}},
+            )
+        }
+    )
+    reviewer = MockRunner({"FIX-001": MockScenario(findings_by_round={0: [r0_blocker], 1: []})})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=reviewer,
+        converge_runner=MockRunner(),
+        converge_review_runner=reviewer,
+        sandbox=_TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"f32-pin-{pin_case.replace('_', '-')[:16]}",
+        title=f"Pin check {pin_case}",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _mutate_converge_entry(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge":
+            if pin_case == "post_verify_mutating_step":
+                engine.runtime.record_step(
+                    kwargs["run"].id,
+                    1,
+                    StepKind.RECOVERY,
+                    StepStatus.PASSED,
+                    "Unexpected recovery step after Dispatch verify",
+                )
+            elif pin_case == "converge_entry_trial_merge":
+                kwargs["cfg"] = dc_replace(kwargs["cfg"], verify_with_trial_merge=True)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _mutate_converge_entry  # type: ignore[method-assign]
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED, runs[0].status_reason
+    # verify_only was invalidated at entry -> Converge ran fresh fast_verify + full verify!
+    assert verify_cmds == ["true", "true", "pytest -q", "true", "pytest -q"]
+    if pin_case == "converge_entry_trial_merge":
+        assert trial_cmds == ["pytest -q"]

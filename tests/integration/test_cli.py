@@ -2164,6 +2164,64 @@ def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
     assert "local.yaml" in str(data_hint["orca_error"])
 
 
+def test_cli_doctor_reports_config_error_on_orca_runner_with_terminal_surface(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """`forgecruise doctor` fails closed with `config_error` for orca runner + terminal surface."""
+    from forgecruise.config import OrcaConfig, SandboxKind
+
+    repo = git_repo_factory(tmp_path / "doctor-orca-terminal")
+
+    for bad_cfg, stage_label in (
+        (
+            ProjectConfig(
+                project_name="orca-term-runner",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=RunnerKind.ORCA,
+                orca=OrcaConfig(surface="terminal"),
+            ),
+            "runner: orca",
+        ),
+        (
+            ProjectConfig(
+                project_name="orca-term-converge",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=RunnerKind.MOCK,
+                converge_runner=RunnerKind.ORCA,
+                orca=OrcaConfig(surface="terminal"),
+            ),
+            "converge_runner: orca",
+        ),
+    ):
+        save_config(repo, bad_cfg)
+        res = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+        assert res.exit_code == 2, res.stdout
+        data = json.loads(res.stdout)
+        assert data["ok"] is False
+        assert data["config_valid"] is False
+        assert stage_label in str(data["config_error"])
+        assert "orca.surface: chat" in str(data["config_error"])
+
+    # sandbox: orca + headless runner + surface: terminal keeps config_valid=True
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="orca-term-sandbox",
+            default_branch="main",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.MOCK,
+            orca=OrcaConfig(surface="terminal", cli_bin="/nonexistent/orca-ide"),
+        ),
+    )
+    res_sandbox = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    data_sandbox = json.loads(res_sandbox.stdout)
+    assert data_sandbox["config_valid"] is True
+    assert data_sandbox["config_error"] is None
+
+
 def test_cli_run_once_drain_executes_multi_wave_parallel_and_dependent_dag(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],

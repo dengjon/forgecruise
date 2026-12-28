@@ -618,41 +618,44 @@ def resolve_merge_conflict(
     )
     coding_res: CodingResult | None = None
     caught_exc: Exception | None = None
-    guard_violation: str | None = None
+    guard_detail: tuple[str, BoundaryNonWaivableReason] | None = None
     sem_acquired = False
-    try:
-        acq_state = _acquire_semaphore_cancellable(
-            runtime.agent_call_semaphore,
-            stop_event=stop_event,
-            deadline=None,
-        )
-        if acq_state != "acquired":
-            runtime.sandbox.abort_conflict_merge(active_merge)
-            msg = f"Conflict resolution cancelled before acquiring agent slot ({acq_state})."
-            runtime.finish_step(
-                step,
-                StepStatus.FAILED,
-                msg,
-                duration_ms=elapsed_ms_since(cr_started_mono),
-                outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
-                duration_measured=True,
+    with immutability_guard.protect_store_reads():
+        try:
+            acq_state = _acquire_semaphore_cancellable(
+                runtime.agent_call_semaphore,
+                stop_event=stop_event,
+                deadline=None,
             )
-            _emit_result("aborted", reason=msg)
-            return _fail_outcome(msg)
-        sem_acquired = runtime.agent_call_semaphore is not None
-        cr_started_mono = time.monotonic()
-        coding_res = call_with_optional_stop_event(
-            coding_runner.run_coding,
-            request,
-            active_lessons,
-            stop_event=stop_event,
-        )
-    except Exception as exc:
-        caught_exc = exc
-    finally:
-        if sem_acquired and runtime.agent_call_semaphore is not None:
-            runtime.agent_call_semaphore.release()
-        guard_violation = immutability_guard.check_and_restore()
+            if acq_state != "acquired":
+                runtime.sandbox.abort_conflict_merge(active_merge)
+                msg = f"Conflict resolution cancelled before acquiring agent slot ({acq_state})."
+                runtime.finish_step(
+                    step,
+                    StepStatus.FAILED,
+                    msg,
+                    duration_ms=elapsed_ms_since(cr_started_mono),
+                    outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_ABORTED.value,
+                    duration_measured=True,
+                )
+                _emit_result("aborted", reason=msg)
+                return _fail_outcome(msg)
+            sem_acquired = runtime.agent_call_semaphore is not None
+            cr_started_mono = time.monotonic()
+            coding_res = call_with_optional_stop_event(
+                coding_runner.run_coding,
+                request,
+                active_lessons,
+                stop_event=stop_event,
+            )
+        except Exception as exc:
+            caught_exc = exc
+        finally:
+            if sem_acquired and runtime.agent_call_semaphore is not None:
+                runtime.agent_call_semaphore.release()
+            guard_detail = immutability_guard.check_and_restore_detail()
+
+    guard_violation = guard_detail[0] if guard_detail is not None else None
 
     if guard_violation is not None:
         runtime.sandbox.abort_conflict_merge(active_merge)

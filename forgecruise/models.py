@@ -1248,6 +1248,7 @@ class CodingRequest(BaseModel):
     effort: ReasoningEffort | None = Field(default=None)
     allowed_paths_mode: AllowedPathsMode = Field(default=AllowedPathsMode.HARD)
     protected_paths: list[str] = Field(default_factory=list)
+    drift_context: str = Field(default="")
 
 
 class CodingResult(BaseModel):

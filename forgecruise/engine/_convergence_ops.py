@@ -26,7 +26,10 @@ from forgecruise.engine._helpers import (
     elapsed_ms_since,
     render_pr_body,
 )
-from forgecruise.engine._review_ops import maybe_execute_advisory_council
+from forgecruise.engine._review_ops import (
+    evaluate_pre_round_audit_guard,
+    maybe_execute_advisory_council,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -1671,6 +1674,201 @@ def build_post_conflict_convergence_cfg(cfg: Any) -> Any:
             "skip_initial_local_checks": False,
         }
     )
+
+
+@dataclass
+class ConvergenceSkipState:
+    """Split skip flags keeping round-0 full reuse isolated from round>=1 verify-only reuse."""
+
+    skip_fast_verify: bool
+    skip_review_and_finalize_audit: bool
+    skip_local_verify: bool
+    reused_proof: Any | None = None
+    verify_only_proof: Any | None = None
+
+    @classmethod
+    def from_initial(cls, skip_initial: bool) -> ConvergenceSkipState:
+        return cls(skip_initial, skip_initial, skip_initial)
+
+    def clear_all(self) -> None:
+        self.skip_fast_verify = False
+        self.skip_review_and_finalize_audit = False
+        self.skip_local_verify = False
+        self.reused_proof = None
+        self.verify_only_proof = None
+
+    def activate_full(self, proof: Any) -> None:
+        self.skip_fast_verify = True
+        self.skip_review_and_finalize_audit = True
+        self.skip_local_verify = True
+        self.reused_proof = proof
+        self.verify_only_proof = None
+
+    def activate_verify_only(self, proof: Any) -> None:
+        self.skip_fast_verify = True
+        self.skip_review_and_finalize_audit = False
+        self.skip_local_verify = False
+        self.reused_proof = None
+        self.verify_only_proof = proof
+
+
+def build_drift_restart_convergence_cfg(cfg: Any, *, verify_cmd: str, round_num: int) -> Any:
+    """Return a copy of `ConvergenceConfig` forcing a full restart after benign verify drift."""
+    return type(cfg)(
+        **{
+            **cfg.__dict__,
+            "verify_cmd": verify_cmd,
+            "full_review_round": round_num,
+            "skip_initial_local_checks": False,
+        }
+    )
+
+
+def consume_dispatch_proof_for_round(
+    runtime: EngineRuntime,
+    proof: Any,
+    spec_ctx: tuple[SpecContract, SpecContract, str],
+    candidate: tuple[Path, str, str, int, int],
+    run: RunRecord,
+    boundary: PathBoundaryCheck,
+    cfg: Any,
+    council_plan: Any,
+    skips: ConvergenceSkipState,
+) -> tuple[bool, RunRecord, PathBoundaryCheck]:
+    """Consume an in-memory dispatch proof once before Step 2.5 and update `skips`."""
+    status, updated_run, updated_boundary, active_proof = proof.consume(
+        runtime,
+        spec_ctx=spec_ctx,
+        candidate=candidate,
+        run=run,
+        boundary=boundary,
+        cfg=cfg,
+        council_plan=council_plan,
+    )
+    if status == "paused":
+        return True, updated_run, updated_boundary
+    if status == "reuse":
+        skips.activate_full(active_proof)
+    elif status == "reuse_verify_only":
+        skips.activate_verify_only(active_proof)
+    return False, updated_run, updated_boundary
+
+
+def revalidate_verify_only_before_step5(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    skips: ConvergenceSkipState,
+    spec_ctx: tuple[SpecContract, SpecContract, str],
+    candidate: tuple[Path, str, str, int, int],
+    run: RunRecord,
+    boundary: PathBoundaryCheck,
+    cfg: Any,
+    immutability_guard: Any,
+) -> tuple[str, RunRecord, PathBoundaryCheck, str]:
+    """Revalidate a pending `verify_only` proof right before Step 5 and update `skips`."""
+    head_sha = candidate[2]
+    if skips.verify_only_proof is None:
+        return "ok", run, boundary, head_sha
+    proof, skips.verify_only_proof = skips.verify_only_proof, None
+    status, updated_run, updated_boundary, live_head = proof.revalidate_before_verify(
+        runtime,
+        coding_executor,
+        spec_ctx=spec_ctx,
+        candidate=candidate,
+        run=run,
+        boundary=boundary,
+        cfg=cfg,
+        immutability_guard=immutability_guard,
+    )
+    if status == "paused":
+        return "paused", updated_run, updated_boundary, live_head
+    if status == "restart":
+        skips.clear_all()
+        return "restart", updated_run, updated_boundary, live_head
+    skips.skip_local_verify = True
+    return "ok", updated_run, updated_boundary, live_head
+
+
+def evaluate_pre_round_audit_and_skips(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    head_sha: str,
+    base_sha: str,
+    cfg: Any,
+    council_plan: Any,
+    skips: ConvergenceSkipState,
+) -> RunRecord | None:
+    """Run Step-4 pre-round audit guard and update split skip/proof state fail-closed."""
+    paused_audit, skips.skip_review_and_finalize_audit = evaluate_pre_round_audit_guard(
+        runtime,
+        spec=spec,
+        run=run,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        cfg=cfg,
+        skip_local=skips.skip_review_and_finalize_audit,
+        council_plan=council_plan,
+    )
+    if paused_audit is not None:
+        return paused_audit
+    if not skips.skip_review_and_finalize_audit:
+        skips.reused_proof = None
+        if skips.verify_only_proof is None:
+            skips.skip_local_verify = False
+    return None
+
+
+def run_step5_verify_with_revalidation(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    skips: ConvergenceSkipState,
+    spec_ctx: tuple[SpecContract, SpecContract, str],
+    candidate: tuple[Path, str, str, int, int],
+    run: RunRecord,
+    boundary: PathBoundaryCheck,
+    last_diff: str,
+    current_pr: PullRequestInfo | None,
+    cfg: Any,
+    coding_notes: CodingPrNotes | None,
+    immutability_guard: Any,
+    stop_event: threading.Event | None,
+) -> tuple[str, RunRecord, PathBoundaryCheck, str, PullRequestInfo | None, str]:
+    """Run mandatory pre-Step-5 `verify_only` revalidation, then execute Step 5 verify + CI."""
+    spec, eval_spec, effective_spec_sha = spec_ctx
+    worktree_path, base_sha, head_sha, round_num, _initial_round = candidate
+    v_reval, run, boundary, head_sha = revalidate_verify_only_before_step5(
+        runtime,
+        coding_executor,
+        skips,
+        spec_ctx,
+        candidate,
+        run,
+        boundary,
+        cfg,
+        immutability_guard,
+    )
+    if v_reval in {"paused", "restart"}:
+        return v_reval, run, boundary, head_sha, current_pr, ""
+    v_status, run, refreshed_pr, failure_log = execute_verify_and_ci(
+        runtime,
+        spec=spec,
+        eval_spec=eval_spec,
+        spec_sha=effective_spec_sha,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        last_diff=last_diff,
+        changed_files=boundary.changed_files,
+        round_num=round_num,
+        current_pr=current_pr,
+        skip_local=skips.skip_local_verify,
+        cfg=cfg,
+        coding_notes=coding_notes,
+        stop_event=stop_event,
+    )
+    return v_status, run, boundary, head_sha, refreshed_pr, failure_log
 
 
 def check_immutability_and_paths(

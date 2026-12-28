@@ -31,6 +31,7 @@ from forgecruise.config import (
     WebhookTriggerConfig,
     WorkspaceContext,
     WorkspaceMode,
+    validate_orca_surface_compatibility,
 )
 from forgecruise.detect import RunnerCapabilities
 from forgecruise.engine import WorkflowEngine
@@ -189,8 +190,16 @@ def build_runner(
             )
 
     if runner_kind == RunnerKind.ORCA:
+        resolved_orca = orca_config or OrcaConfig()
+        if resolved_orca.surface == "terminal":
+            raise ConfigError(
+                "Invalid runner configuration: `runner: orca` / `converge_runner: orca` cannot "
+                "be combined with `orca.surface: terminal`. OrcaAgentRunner requires "
+                "`orca.surface: chat` (or use `sandbox: orca` with a headless coding runner "
+                "such as `antigravity` or `codex`)."
+            )
         return OrcaAgentRunner(
-            orca_config=orca_config or OrcaConfig(),
+            orca_config=resolved_orca,
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
@@ -368,6 +377,7 @@ def build_engine(
     if store is None:
         raise ValueError("RuntimeStore `store` is required to construct WorkflowEngine")
     cfg = ctx.config
+    validate_orca_surface_compatibility(cfg, source="effective project configuration")
     resolved_spec_store = spec_store or FilesystemSpecStore(
         ctx.specs_root, repo_root=ctx.control_root
     )

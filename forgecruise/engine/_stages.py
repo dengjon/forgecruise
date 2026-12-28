@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from forgecruise.config import WorkerRole
 from forgecruise.council import CouncilExecutionPlan
@@ -45,6 +47,7 @@ from forgecruise.models import (
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_text
 from forgecruise.review import build_issue_ledger
+from forgecruise.workspace import WorkspaceError
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator
@@ -52,13 +55,78 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SameRunDispatchProof",
+    "VerifyExecutionSnapshot",
     "build_same_run_dispatch_proof",
+    "capture_verify_execution_snapshot",
     "dispatch_claimed_spec",
     "run_boundary_resumed_spec",
     "run_converge_stage",
     "run_dispatch_stage",
     "run_full_stage",
 ]
+
+
+_MUTATING_STEP_KINDS: frozenset[StepKind] = frozenset(
+    {StepKind.CODING, StepKind.AUTOFIX, StepKind.RECOVERY, StepKind.MERGE}
+)
+
+
+@dataclass(frozen=True)
+class VerifyExecutionSnapshot:
+    """Deterministic pre/post-dispatch local verification execution equivalence contract."""
+
+    verify_cmd: str
+    fast_verify_cmd: str | None
+    verify_with_trial_merge: bool
+    boundary_policy_digest: str
+    verify_policy_digest: str
+    sandbox_env_digest: str
+
+
+def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
+    """Return a deterministic SHA-256 digest of runtime verification policy settings."""
+    payload = {
+        "prepend_worktree_pythonpath": bool(runtime.config.prepend_worktree_pythonpath),
+        "verify_env_allowlist": list(runtime.config.verify_env_allowlist),
+        "verify_env_passthrough": list(runtime.config.verify_env_passthrough),
+        "verify_proxy_url": runtime.config.verify_proxy_url,
+        "verify_cache_dir": runtime.config.verify_cache_dir,
+        "verify_timeout_sec": runtime.config.verify_timeout_sec,
+        "verify_transient_retries": runtime.config.verify_transient_retries,
+        "verify_total_budget_sec": runtime.config.verify_total_budget_sec,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def capture_verify_execution_snapshot(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    cfg: ConvergenceConfig,
+    worktree_path: Path,
+) -> VerifyExecutionSnapshot | None:
+    """Capture deterministic local verification equivalence inputs; fail closed as `None`."""
+    resolved_verify_cmd = runtime.resolve_verify_cmd(spec, stage=cfg.stage)
+    if cfg.verify_cmd != resolved_verify_cmd:
+        return None
+    snapshot_fn = getattr(runtime.sandbox, "verify_env_equivalence_snapshot", None)
+    if not callable(snapshot_fn):
+        return None
+    try:
+        sandbox_env_digest = snapshot_fn(worktree_path)
+    except (WorkspaceError, ValueError, OSError, TypeError):
+        return None
+    if not isinstance(sandbox_env_digest, str) or not sandbox_env_digest:
+        return None
+    return VerifyExecutionSnapshot(
+        verify_cmd=cfg.verify_cmd,
+        fast_verify_cmd=_effective_fast_verify_cmd(runtime, spec, cfg),
+        verify_with_trial_merge=bool(cfg.verify_with_trial_merge),
+        boundary_policy_digest=runtime.boundary_policy_digest(),
+        verify_policy_digest=_compute_verify_policy_digest(runtime),
+        sandbox_env_digest=sandbox_env_digest,
+    )
 
 
 def _effective_fast_verify_cmd(
@@ -154,9 +222,151 @@ def _find_clean_round0_dispatch_review_step(
     return rev_step
 
 
+def _is_passed_terminal_step(step: TimelineStep, *, require_local_exit_zero: bool = False) -> bool:
+    if (
+        step.status != StepStatus.PASSED
+        or step.outcome_code != StepOutcomeCode.PASSED.value
+        or step.finished_at is None
+    ):
+        return False
+    return not (require_local_exit_zero and step.local_exit_code != 0)
+
+
+def _find_pinned_verify_only_dispatch_steps(
+    runtime: EngineRuntime,
+    *,
+    run_id: str,
+    round_num: int,
+    verify_cmd: str,
+    fast_verify_cmd: str | None,
+    allowed_post_kinds: frozenset[StepKind],
+    require_post_review: bool = False,
+    expected_fast_step_id: str | None = None,
+    expected_fast_step_seq: int | None = None,
+    expected_review_step_id: str | None = None,
+    expected_review_step_seq: int | None = None,
+    expected_verify_step_id: str | None = None,
+    expected_verify_step_seq: int | None = None,
+) -> tuple[TimelineStep | None, TimelineStep, TimelineStep] | None:
+    """Locate and verify strictly ordered final-round Dispatch steps for `verify_only` reuse."""
+    if round_num < 1:
+        return None
+    steps = runtime.store.list_steps(run_id)
+    if not steps or any(step.round_num > round_num for step in steps):
+        return None
+    round_steps = [step for step in steps if step.round_num == round_num]
+    if not round_steps:
+        return None
+
+    expected_verify_summary = f"Local verification passed ({verify_cmd})"
+    if expected_verify_step_id is not None:
+        verify_matches = [
+            step
+            for step in round_steps
+            if step.id == expected_verify_step_id and step.seq == expected_verify_step_seq
+        ]
+    else:
+        verify_matches = [
+            step
+            for step in round_steps
+            if step.kind == StepKind.VERIFY and step.summary == expected_verify_summary
+        ]
+    if len(verify_matches) != 1:
+        return None
+    verify_step = verify_matches[0]
+    if (
+        verify_step.kind != StepKind.VERIFY
+        or verify_step.summary != expected_verify_summary
+        or not _is_passed_terminal_step(verify_step, require_local_exit_zero=True)
+    ):
+        return None
+
+    pre_steps = [step for step in round_steps if step.seq < verify_step.seq]
+    post_steps = [step for step in steps if step.seq > verify_step.seq]
+
+    if expected_review_step_id is not None:
+        review_matches = [
+            step
+            for step in pre_steps
+            if step.id == expected_review_step_id and step.seq == expected_review_step_seq
+        ]
+    else:
+        review_matches = [step for step in pre_steps if step.kind == StepKind.REVIEW]
+    if len(review_matches) != 1:
+        return None
+    review_step = review_matches[0]
+    if review_step.kind != StepKind.REVIEW or not _is_passed_terminal_step(review_step):
+        return None
+    if not (review_step.seq < verify_step.seq):
+        return None
+    for step in pre_steps:
+        if review_step.seq < step.seq < verify_step.seq and (
+            step.kind in _MUTATING_STEP_KINDS
+            or step.kind in {StepKind.VERIFY, StepKind.REVIEW}
+            or not _is_passed_terminal_step(step)
+        ):
+            return None
+
+    fast_step: TimelineStep | None = None
+    if fast_verify_cmd is not None:
+        expected_fast_summary = (
+            f"Fast pre-review verification passed ({redact_text(fast_verify_cmd)})"
+        )
+        if expected_fast_step_id is not None:
+            fast_matches = [
+                step
+                for step in pre_steps
+                if step.seq < review_step.seq
+                and step.id == expected_fast_step_id
+                and step.seq == expected_fast_step_seq
+            ]
+        else:
+            fast_matches = [
+                step
+                for step in pre_steps
+                if step.seq < review_step.seq
+                and step.kind == StepKind.VERIFY
+                and step.summary == expected_fast_summary
+            ]
+        if len(fast_matches) != 1:
+            return None
+        fast_step = fast_matches[0]
+        if (
+            fast_step.kind != StepKind.VERIFY
+            or fast_step.summary != expected_fast_summary
+            or not _is_passed_terminal_step(fast_step, require_local_exit_zero=True)
+            or not (fast_step.seq < review_step.seq < verify_step.seq)
+        ):
+            return None
+        for step in pre_steps:
+            if fast_step.seq < step.seq < review_step.seq and (
+                step.kind in _MUTATING_STEP_KINDS
+                or step.kind in {StepKind.VERIFY, StepKind.REVIEW}
+                or not _is_passed_terminal_step(step)
+            ):
+                return None
+
+    for step in post_steps:
+        if (
+            step.round_num != round_num
+            or step.kind not in allowed_post_kinds
+            or not _is_passed_terminal_step(step)
+        ):
+            return None
+    if require_post_review and not any(step.kind == StepKind.REVIEW for step in post_steps):
+        return None
+    return fast_step, review_step, verify_step
+
+
 @dataclass(frozen=True)
 class SameRunDispatchProof:
-    """In-memory same-run proof permitting two-pass FULL convergence to reuse round-0 dispatch."""
+    """In-memory same-run proof permitting two-pass FULL convergence reuse.
+
+    - `reuse_mode="full"`: FIX-023 round-0 full reuse (skips fast verify, review, local verify).
+    - `reuse_mode="verify_only"`: FIX-032 round >= 1 local verify-only reuse (skips redundant
+      fast verify and local full verify while executing full-scope Converge Review, Council,
+      pinned pre-Step-5 revalidation, PR sync, Remote CI, and finalization).
+    """
 
     run_id: str
     worktree_path: Path
@@ -171,6 +381,14 @@ class SameRunDispatchProof:
     boundary_check: PathBoundaryCheck
     review_step_id: str
     review_summary: str
+    reuse_mode: Literal["full", "verify_only"] = "full"
+    round_num: int = 0
+    verify_snapshot: VerifyExecutionSnapshot | None = None
+    review_step_seq: int | None = None
+    verify_step_id: str | None = None
+    verify_step_seq: int | None = None
+    fast_verify_step_id: str | None = None
+    fast_verify_step_seq: int | None = None
 
     def consume(
         self,
@@ -184,6 +402,15 @@ class SameRunDispatchProof:
         council_plan: CouncilExecutionPlan,
     ) -> tuple[str, RunRecord, PathBoundaryCheck, SameRunDispatchProof | None]:
         """Gate reuse on the first converge iteration before fast_verify_cmd and PR sync."""
+        if self.reuse_mode == "verify_only":
+            return self._consume_verify_only(
+                runtime,
+                spec_ctx=spec_ctx,
+                candidate=candidate,
+                run=run,
+                boundary=boundary,
+                cfg=cfg,
+            )
         spec, eval_spec, effective_spec_sha = spec_ctx
         worktree_path, base_sha, head_sha, round_num, initial_round = candidate
         recheck_t0 = time.monotonic()
@@ -240,6 +467,7 @@ class SameRunDispatchProof:
             or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or council_plan.is_active
             or live_council_plan.is_active
@@ -292,6 +520,239 @@ class SameRunDispatchProof:
         )
         return "reuse", updated_run, audited, self
 
+    def _consume_verify_only(
+        self,
+        runtime: EngineRuntime,
+        *,
+        spec_ctx: tuple[SpecContract, SpecContract, str],
+        candidate: tuple[Path, str, str, int, int],
+        run: RunRecord,
+        boundary: PathBoundaryCheck,
+        cfg: ConvergenceConfig,
+    ) -> tuple[str, RunRecord, PathBoundaryCheck, SameRunDispatchProof | None]:
+        """Gate `verify_only` reuse at Converge entry without marking boundary review-audited."""
+        spec, eval_spec, effective_spec_sha = spec_ctx
+        worktree_path, base_sha, head_sha, round_num, initial_round = candidate
+        recheck_t0 = time.monotonic()
+        recheck = runtime.sandbox.check_path_boundaries(
+            worktree_path,
+            base_sha,
+            eval_spec,
+            grant=run.boundary_approval,
+            expected_head_sha=head_sha,
+            spec_sha=effective_spec_sha,
+        )
+        if not recheck.passed:
+            runtime.record_step(
+                run.id,
+                round_num,
+                StepKind.PATH_CHECK,
+                StepStatus.FAILED,
+                recheck.reason,
+                duration_ms=elapsed_ms_since(recheck_t0),
+                outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+                duration_measured=True,
+            )
+            paused = runtime.pause_path(
+                spec,
+                run,
+                recheck.reason,
+                handoff_stage=cfg.handoff_stage,
+                boundary_check=recheck,
+                spec_sha=effective_spec_sha,
+            )
+            return "paused", paused, boundary, None
+
+        current_snapshot = capture_verify_execution_snapshot(
+            runtime, spec=spec, cfg=cfg, worktree_path=worktree_path
+        )
+        if (
+            self.verify_snapshot is None
+            or self.verify_snapshot.verify_with_trial_merge
+            or current_snapshot is None
+            or current_snapshot != self.verify_snapshot
+            or self.verify_step_id is None
+            or self.verify_step_seq is None
+            or self.review_step_seq is None
+            or (
+                self.fast_verify_cmd is not None
+                and (self.fast_verify_step_id is None or self.fast_verify_step_seq is None)
+            )
+            or spec.is_promotion
+            or eval_spec.is_promotion
+            or cfg.stage != "converge"
+            or cfg.skip_review
+            or cfg.verify_with_trial_merge
+            or round_num < 1
+            or round_num != self.round_num
+            or initial_round != self.round_num
+            or run.autofix_round != self.round_num
+            or run.boundary_approval is not None
+            or run.id != self.run_id
+            or worktree_path.resolve() != self.worktree_path
+            or (run.worktree_path and Path(run.worktree_path).resolve() != self.worktree_path)
+            or base_sha != self.base_sha
+            or (run.base_sha is not None and run.base_sha != self.base_sha)
+            or head_sha != self.head_sha
+            or head_sha != self.reviewed_head_sha
+            or cfg.verify_cmd != self.verify_cmd
+            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
+            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not _boundary_inputs_match(recheck, self.boundary_check)
+            or not _boundary_inputs_match(boundary, self.boundary_check)
+        ):
+            return "fallback", run, boundary, None
+
+        pinned = _find_pinned_verify_only_dispatch_steps(
+            runtime,
+            run_id=run.id,
+            round_num=self.round_num,
+            verify_cmd=self.verify_cmd,
+            fast_verify_cmd=self.fast_verify_cmd,
+            allowed_post_kinds=frozenset({StepKind.PATH_CHECK}),
+            expected_fast_step_id=self.fast_verify_step_id,
+            expected_fast_step_seq=self.fast_verify_step_seq,
+            expected_review_step_id=self.review_step_id,
+            expected_review_step_seq=self.review_step_seq,
+            expected_verify_step_id=self.verify_step_id,
+            expected_verify_step_seq=self.verify_step_seq,
+        )
+        if pinned is None or pinned[1].summary != self.review_summary:
+            return "fallback", run, boundary, None
+
+        return "reuse_verify_only", run, boundary, self
+
+    def revalidate_before_verify(
+        self,
+        runtime: EngineRuntime,
+        coding_executor: CodingExecutor,
+        *,
+        spec_ctx: tuple[SpecContract, SpecContract, str],
+        candidate: tuple[Path, str, str, int, int],
+        run: RunRecord,
+        boundary: PathBoundaryCheck,
+        cfg: ConvergenceConfig,
+        immutability_guard: SpecImmutabilityGuard,
+    ) -> tuple[str, RunRecord, PathBoundaryCheck, str]:
+        """Re-verify integrity and pinned equivalence immediately before Step 5.
+
+        Returns `("reuse"|"restart"|"paused", run, boundary, head_sha)`.
+        Integrity violations pause via Gate #2; benign drift invalidates and restarts the loop.
+        """
+        spec, eval_spec, effective_spec_sha = spec_ctx
+        worktree_path, base_sha, head_sha, round_num, initial_round = candidate
+        if self.reuse_mode != "verify_only":
+            return "restart", run, boundary, head_sha
+
+        guard_detail = immutability_guard.check_and_restore_detail()
+        if guard_detail is not None:
+            violation, nw_reason = guard_detail
+            paused = coding_executor.trip_path_violation(
+                spec,
+                run,
+                round_num,
+                violation,
+                cfg.handoff_stage,
+                nonwaivable_reason=nw_reason,
+                spec_sha=effective_spec_sha,
+            )
+            return "paused", paused, boundary, head_sha
+
+        live_head_sha = runtime.sandbox.get_head_sha(worktree_path)
+        recheck_t0 = time.monotonic()
+        recheck = runtime.sandbox.check_path_boundaries(
+            worktree_path,
+            base_sha,
+            eval_spec,
+            grant=run.boundary_approval,
+            expected_head_sha=live_head_sha,
+            spec_sha=effective_spec_sha,
+        )
+        if not recheck.passed:
+            runtime.record_step(
+                run.id,
+                round_num,
+                StepKind.PATH_CHECK,
+                StepStatus.FAILED,
+                recheck.reason,
+                duration_ms=elapsed_ms_since(recheck_t0),
+                outcome_code=StepOutcomeCode.BOUNDARY_VIOLATION.value,
+                duration_measured=True,
+            )
+            paused = runtime.pause_path(
+                spec,
+                run,
+                recheck.reason,
+                handoff_stage=cfg.handoff_stage,
+                boundary_check=recheck,
+                spec_sha=effective_spec_sha,
+            )
+            return "paused", paused, recheck, live_head_sha
+
+        live_run = runtime.store.get_run(run.id)
+        current_snapshot = capture_verify_execution_snapshot(
+            runtime, spec=spec, cfg=cfg, worktree_path=worktree_path
+        )
+        if (
+            self.verify_snapshot is None
+            or self.verify_snapshot.verify_with_trial_merge
+            or current_snapshot is None
+            or current_snapshot != self.verify_snapshot
+            or live_run is None
+            or spec.is_promotion
+            or eval_spec.is_promotion
+            or cfg.stage != "converge"
+            or cfg.skip_review
+            or cfg.verify_with_trial_merge
+            or round_num < 1
+            or round_num != self.round_num
+            or initial_round != self.round_num
+            or run.autofix_round != self.round_num
+            or live_run.autofix_round != self.round_num
+            or run.boundary_approval is not None
+            or live_run.boundary_approval is not None
+            or run.id != self.run_id
+            or worktree_path.resolve() != self.worktree_path
+            or (run.worktree_path and Path(run.worktree_path).resolve() != self.worktree_path)
+            or base_sha != self.base_sha
+            or (run.base_sha is not None and run.base_sha != self.base_sha)
+            or (live_run.base_sha is not None and live_run.base_sha != self.base_sha)
+            or head_sha != self.head_sha
+            or live_head_sha != self.head_sha
+            or live_head_sha != self.reviewed_head_sha
+            or cfg.verify_cmd != self.verify_cmd
+            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
+            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
+            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not _boundary_inputs_match(recheck, self.boundary_check)
+            or not _boundary_inputs_match(boundary, self.boundary_check)
+            or run.boundary_check is None
+            or not run.boundary_check.audited_by_review
+            or not _boundary_inputs_match(run.boundary_check, self.boundary_check)
+        ):
+            return "restart", run, recheck, live_head_sha
+
+        pinned = _find_pinned_verify_only_dispatch_steps(
+            runtime,
+            run_id=run.id,
+            round_num=self.round_num,
+            verify_cmd=self.verify_cmd,
+            fast_verify_cmd=self.fast_verify_cmd,
+            allowed_post_kinds=frozenset({StepKind.PATH_CHECK, StepKind.PR_SYNC, StepKind.REVIEW}),
+            require_post_review=True,
+            expected_fast_step_id=self.fast_verify_step_id,
+            expected_fast_step_seq=self.fast_verify_step_seq,
+            expected_review_step_id=self.review_step_id,
+            expected_review_step_seq=self.review_step_seq,
+            expected_verify_step_id=self.verify_step_id,
+            expected_verify_step_seq=self.verify_step_seq,
+        )
+        if pinned is None or pinned[1].summary != self.review_summary:
+            return "restart", run, recheck, live_head_sha
+
+        return "reuse", run, boundary, head_sha
+
     def maybe_post_comment(
         self,
         runtime: EngineRuntime,
@@ -303,6 +764,8 @@ class SameRunDispatchProof:
         cfg: ConvergenceConfig,
     ) -> SameRunDispatchProof | None:
         """Post one head-aligned reused-evidence review comment once PR head identity matches."""
+        if self.reuse_mode != "full":
+            return None
         if not cfg.post_review_comments or pr is None:
             return self
         if validate_pr_branch_identity(spec, run.branch_name, pr) is not None:
@@ -332,16 +795,15 @@ def build_same_run_dispatch_proof(
     review_profile: str,
     verify_profile: str,
     fast_verify_cmd: str | None,
+    pre_dispatch_snapshot: VerifyExecutionSnapshot | None = None,
 ) -> SameRunDispatchProof | None:
-    """Capture narrow in-memory dispatch proof iff Dispatch completed cleanly at round 0."""
+    """Capture narrow in-memory dispatch proof for round-0 full reuse or round>=1 verify-only."""
     run = outcome.run
     if (
         spec.is_promotion
         or dispatch_cfg.stage != "dispatch"
         or dispatch_cfg.skip_review
         or not outcome.passed
-        or outcome.round_num != 0
-        or run.autofix_round != 0
         or run.boundary_approval is not None
         or not outcome.base_sha
         or not outcome.head_sha
@@ -354,14 +816,63 @@ def build_same_run_dispatch_proof(
     boundary_check = run.boundary_check
     if boundary_check is None or not boundary_check.passed or not boundary_check.audited_by_review:
         return None
-    rev_step = _find_clean_round0_dispatch_review_step(
+
+    if outcome.round_num == 0:
+        if run.autofix_round != 0:
+            return None
+        rev_step = _find_clean_round0_dispatch_review_step(
+            runtime,
+            run_id=run.id,
+            verify_cmd=dispatch_cfg.verify_cmd,
+            fast_verify_cmd=fast_verify_cmd,
+        )
+        if rev_step is None:
+            return None
+        return SameRunDispatchProof(
+            run_id=run.id,
+            worktree_path=resolved_wt,
+            base_sha=outcome.base_sha,
+            head_sha=outcome.head_sha,
+            reviewed_head_sha=outcome.reviewed_head_sha,
+            review_runner=dispatch_cfg.review_runner,
+            review_profile=review_profile,
+            verify_profile=verify_profile,
+            verify_cmd=dispatch_cfg.verify_cmd,
+            fast_verify_cmd=fast_verify_cmd,
+            boundary_check=boundary_check.model_copy(deep=True),
+            review_step_id=rev_step.id,
+            review_summary=rev_step.summary,
+            reuse_mode="full",
+            round_num=0,
+        )
+
+    if (
+        outcome.round_num < 1
+        or run.autofix_round != outcome.round_num
+        or dispatch_cfg.verify_with_trial_merge
+        or pre_dispatch_snapshot is None
+        or pre_dispatch_snapshot.verify_with_trial_merge
+        or pre_dispatch_snapshot.verify_cmd != dispatch_cfg.verify_cmd
+        or pre_dispatch_snapshot.fast_verify_cmd != fast_verify_cmd
+    ):
+        return None
+    post_dispatch_snapshot = capture_verify_execution_snapshot(
+        runtime, spec=spec, cfg=dispatch_cfg, worktree_path=resolved_wt
+    )
+    if post_dispatch_snapshot is None or post_dispatch_snapshot != pre_dispatch_snapshot:
+        return None
+
+    pinned = _find_pinned_verify_only_dispatch_steps(
         runtime,
         run_id=run.id,
+        round_num=outcome.round_num,
         verify_cmd=dispatch_cfg.verify_cmd,
         fast_verify_cmd=fast_verify_cmd,
+        allowed_post_kinds=frozenset(),
     )
-    if rev_step is None:
+    if pinned is None:
         return None
+    fast_step, review_step, verify_step = pinned
     return SameRunDispatchProof(
         run_id=run.id,
         worktree_path=resolved_wt,
@@ -374,8 +885,16 @@ def build_same_run_dispatch_proof(
         verify_cmd=dispatch_cfg.verify_cmd,
         fast_verify_cmd=fast_verify_cmd,
         boundary_check=boundary_check.model_copy(deep=True),
-        review_step_id=rev_step.id,
-        review_summary=rev_step.summary,
+        review_step_id=review_step.id,
+        review_summary=review_step.summary,
+        reuse_mode="verify_only",
+        round_num=outcome.round_num,
+        verify_snapshot=pre_dispatch_snapshot,
+        review_step_seq=review_step.seq,
+        verify_step_id=verify_step.id,
+        verify_step_seq=verify_step.seq,
+        fast_verify_step_id=fast_step.id if fast_step is not None else None,
+        fast_verify_step_seq=fast_step.seq if fast_step is not None else None,
     )
 
 
@@ -768,6 +1287,9 @@ def run_full_stage(
             commit_scope="dispatch",
         )
         d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
+        pre_dispatch_snapshot = capture_verify_execution_snapshot(
+            runtime, spec=spec, cfg=dispatch_cfg, worktree_path=wt
+        )
         d_out = convergence.run(
             spec=spec,
             run=run,
@@ -790,6 +1312,7 @@ def run_full_stage(
             review_profile=d_rev_prof,
             verify_profile=d_ver_prof,
             fast_verify_cmd=d_fast_cmd,
+            pre_dispatch_snapshot=pre_dispatch_snapshot,
         )
         conv_cfg = ConvergenceConfig(
             stage="converge",

@@ -937,3 +937,203 @@ def test_orca_cancel_unknown_command_and_stale_done_remain_fail_closed(tmp_path:
         )
     assert getattr(timeout_exc.value, "cancellation_confirmed", None) is False
     assert not any(c[1:3] == ["terminal", "close"] for c in calls)
+
+
+def test_factory_orca_terminal_surface_guard_and_workflow_orphan_launch_pause(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Factory rejects orca+terminal; workflow pauses at NEEDS_HUMAN with zero relaunch."""
+    from forgecruise.config import ConfigError, WorkspaceContext, WorkspaceMode
+    from forgecruise.factory import build_runner
+
+    def _ctx(cfg: ProjectConfig, name: str) -> WorkspaceContext:
+        s_dir = tmp_path / f"state-{name}"
+        return WorkspaceContext(
+            mode=WorkspaceMode.SINGLE_REPO,
+            workspace_root=temp_repo,
+            control_root=temp_repo,
+            project_id=None,
+            config=cfg,
+            specs_root=temp_repo / "specs",
+            lessons_dir=temp_repo / "specs" / "lessons",
+            state_dir=s_dir,
+            runtime_db=s_dir / "runtime.db",
+            worktrees_dir=s_dir / "worktrees",
+            managed_repo_dir=None,
+            target_repo=temp_repo,
+            is_managed_checkout=False,
+        )
+
+    # 1. Factory rejects runner=orca and converge_runner=orca paired with orca.surface=terminal
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        build_runner(RunnerKind.ORCA, orca_config=OrcaConfig(surface="terminal"))
+
+    with RuntimeStore(tmp_path / "guard.db") as g_store:
+        for bad_cfg, label in (
+            (
+                ProjectConfig(
+                    project_name="bad-runner",
+                    sandbox=SandboxKind.ORCA,
+                    runner=RunnerKind.ORCA,
+                    orca=OrcaConfig(surface="terminal"),
+                ),
+                "bad-runner",
+            ),
+            (
+                ProjectConfig(
+                    project_name="bad-converge",
+                    sandbox=SandboxKind.ORCA,
+                    runner=RunnerKind.MOCK,
+                    converge_runner=RunnerKind.ORCA,
+                    orca=OrcaConfig(surface="terminal"),
+                ),
+                "bad-converge",
+            ),
+        ):
+            with pytest.raises(ConfigError, match="orca.surface: chat"):
+                build_engine(_ctx(bad_cfg, label), store=g_store)
+
+        # sandbox=orca + headless runner + surface=terminal remains valid!
+        good_cfg = ProjectConfig(
+            project_name="good-sandbox",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.CODEX,
+            orca=OrcaConfig(surface="terminal"),
+        )
+        ok_engine = build_engine(_ctx(good_cfg, "good-sandbox"), store=g_store)
+        assert isinstance(ok_engine.sandbox, OrcaWorktreeSandbox)
+        assert isinstance(ok_engine.runner, CodexRunner)
+
+    # 2. WorkflowEngine + real OrcaAgentRunner pauses cleanly at NEEDS_HUMAN with preserved
+    #    worktree and zero blind relaunch when live Orca 1.4.323 launch hits mid-poll read failure
+    orca_wt_root = tmp_path / "orca-wts-orphan"
+    orca_wt_root.mkdir()
+    recorded_cmds: list[list[str]] = []
+    launch_count = 0
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal launch_count
+        recorded_cmds.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {"ok": True, "result": {"repos": [{"id": "repo-1", "path": str(temp_repo)}]}}
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"worktrees": []}}), stderr=""
+            )
+        if sub == ["worktree", "create"]:
+            name = argv[argv.index("--name") + 1]
+            base_branch = argv[argv.index("--base-branch") + 1]
+            wt_dir = orca_wt_root / name
+            _git(temp_repo, "worktree", "add", "--detach", str(wt_dir), base_branch)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "worktree": {
+                                "id": f"repo-1::{wt_dir}",
+                                "repoId": "repo-1",
+                                "path": str(wt_dir),
+                            }
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if sub in (["worktree", "set"], ["reference", "add"]):
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {}}), stderr=""
+            )
+        if sub == ["agent", "launch"]:
+            launch_count += 1
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "outcome": {
+                                "kind": "structured",
+                                "handle": "orca_session_id:orphan-1",
+                            },
+                            "receipt": {"mode": "structured"},
+                            "prompt": {
+                                "delivery": "submit",
+                                "outcome": "journaled",
+                                "messageId": "msg-orphan-1",
+                            },
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["agent", "read"]:
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout=json.dumps(
+                    {"ok": False, "error": {"code": "ipc_lost", "message": "read failed"}}
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        orca_config=OrcaConfig(keep_worktree_on_needs_human=True),
+        client=client,
+    )
+    observer = OrcaWorktreeObserver(sandbox, client=client)
+    runner = OrcaAgentRunner(orca_config=OrcaConfig(surface="chat"), client=client, sandbox=sandbox)
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="orphan-pause", target_branch="main", allowed_paths=["app/"]
+    )
+    spec_store.mark_ready(spec.id)
+    cfg = ProjectConfig(
+        project_name="orphan-pause-test",
+        default_branch="main",
+        default_verify_cmd="true",
+        orca=OrcaConfig(keep_worktree_on_needs_human=True),
+    )
+    with RuntimeStore(tmp_path / "orphan.db") as store:
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            worktree_observer=observer,
+            runner=runner,
+            review_runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, store),
+        )
+        runs = engine.tick(spec_id=spec.id)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert runs[0].worktree_path is not None
+        assert Path(runs[0].worktree_path).is_dir()
+        assert launch_count == 1
+        assert not any(c[1:3] == ["worktree", "rm"] for c in recorded_cmds)

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
+import http.client
+import io
 import json
+import socket
+import ssl
 import stat
 import subprocess
 from pathlib import Path
@@ -16,11 +21,13 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     GitHubAppConfig,
 )
+from forgecruise.hosts._common import _TrackedHTTPSConnection
 from forgecruise.hosts.github import (
     GH_PR_JSON_FIELDS,
     GitHostError,
     GitHubAppTokenProvider,
     GitHubCLIAdapter,
+    _default_http_post,
     _parse_gh_pr_payload,
     decode_private_key_material,
 )
@@ -1212,3 +1219,188 @@ def test_status_deterministic_error_does_not_retry(tmp_path: Path, detail: str) 
     with pytest.raises(GitHostError):
         adapter.set_commit_status(sha="deadbeef", state="success", context="verify")
     run.assert_called_once()
+
+
+class _FakeHTTPSocket:
+    def close(self) -> None:
+        return None
+
+
+class _FakeTokenHTTPResponse:
+    def __init__(
+        self,
+        status: int = 201,
+        body: bytes = b"{}",
+        headers: dict[str, str] | None = None,
+        reason: str = "Created",
+    ) -> None:
+        self.status = status
+        self.code = status
+        self.reason = reason
+        self.msg = reason
+        self.url = ""
+        msg = http.client.HTTPMessage()
+        for key, value in (headers or {}).items():
+            msg[key] = value
+        self.headers = msg
+        self._stream = io.BytesIO(body)
+
+    def info(self) -> http.client.HTTPMessage:
+        return self.headers
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._stream.read() if amt is None else self._stream.read(amt)
+
+    def readline(self, amt: int = -1) -> bytes:
+        return self._stream.readline(amt)
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> _FakeTokenHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _clear_github_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_github_app_default_http_post_retries_hop0_connection_refused_below_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_default_http_post retries hop-0 ConnectionRefusedError and recovers on HTTP 201."""
+    _clear_github_proxy_env(monkeypatch)
+    connect_calls = 0
+    post_headers_sent = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if connect_calls <= 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        conn.sock = _FakeHTTPSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal post_headers_sent
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        if bytes(data).startswith(b"POST "):
+            post_headers_sent += 1
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeTokenHTTPResponse:
+        return _FakeTokenHTTPResponse(
+            status=201,
+            body=json.dumps(
+                {
+                    "token": "ghs_recovered_after_proxy_restart",
+                    "expires_at": "2026-12-28T18:00:00Z",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    monkeypatch.setattr("forgecruise.hosts._common.time.sleep", sleeps.append)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    payload = _default_http_post(
+        "https://api.github.com/app/installations/200002/access_tokens",
+        {"Authorization": "Bearer jwt-token", "Accept": "application/vnd.github+json"},
+    )
+    assert payload["token"] == "ghs_recovered_after_proxy_restart"
+    assert connect_calls == 3
+    assert post_headers_sent == 1
+    assert sleeps == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_connects", "expected_posts"),
+    [
+        ("header_send_enetunreach", 1, 1),
+        ("getresponse_ehostunreach", 1, 1),
+        ("redirect_303_refused", 2, 1),
+        ("connect_timeout", 1, 0),
+        ("ssl_cert_error", 1, 0),
+        ("permanent_dns_eai_noname", 1, 0),
+    ],
+)
+def test_github_app_default_http_post_fails_closed_without_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_connects: int,
+    expected_posts: int,
+) -> None:
+    """_default_http_post fails closed with zero POST replay on post-send/redirect/DNS/SSL."""
+    _clear_github_proxy_env(monkeypatch)
+    connect_calls = 0
+    post_headers_sent = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if scenario == "connect_timeout":
+            raise TimeoutError("connect timed out")
+        if scenario == "ssl_cert_error":
+            raise ssl.SSLCertVerificationError("certificate verify failed")
+        if scenario == "permanent_dns_eai_noname":
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        if scenario == "redirect_303_refused" and connect_calls == 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Redirect target refused")
+        conn.sock = _FakeHTTPSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal post_headers_sent
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        if bytes(data).startswith(b"POST "):
+            post_headers_sent += 1
+        if scenario == "header_send_enetunreach":
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeTokenHTTPResponse:
+        if scenario == "getresponse_ehostunreach":
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+        if scenario == "redirect_303_refused":
+            return _FakeTokenHTTPResponse(
+                status=303,
+                body=b"",
+                headers={"Location": "https://api.github.com/app/installations/200002/status"},
+                reason="See Other",
+            )
+        raise AssertionError(f"Unexpected getresponse in scenario {scenario}")
+
+    monkeypatch.setattr("forgecruise.hosts._common.time.sleep", sleeps.append)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    with pytest.raises(GitHostError):
+        _default_http_post(
+            "https://api.github.com/app/installations/200002/access_tokens",
+            {"Authorization": "Bearer jwt-token", "Accept": "application/vnd.github+json"},
+        )
+    assert connect_calls == expected_connects
+    assert post_headers_sent == expected_posts
+    assert sleeps == []

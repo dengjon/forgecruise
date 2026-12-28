@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import os
 import re
 import selectors
@@ -4497,25 +4498,14 @@ class GitWorktreeSandbox:
             )
         return result
 
-    def _run_verify_command(
+    _EPHEMERAL_VERIFY_HOME_SENTINEL = Path("/__forgecruise_ephemeral_verify_home__")
+
+    def _build_verify_extra_env(
         self,
         worktree_path: Path,
-        verify_cmd: str,
         *,
-        stop_event: threading.Event | None,
-        cache_dir: Path | None,
-        reset_checkout_sha: str | None = None,
         verify_context: VerifyContext | None = None,
-        timeout_sec: int | None = None,
-    ) -> CommandExecutionResult:
-        from forgecruise.detect import strip_host_toolchain_env
-
-        if timeout_sec is not None and (
-            isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1
-        ):
-            raise WorkspaceError("Invalid timeout_sec: expected positive integer.")
-        effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
-
+    ) -> dict[str, str]:
         extra_env: dict[str, str] = {
             "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
             "FORGECRUISE_REPO_DIR": str(self.repo_root),
@@ -4527,7 +4517,117 @@ class GitWorktreeSandbox:
             extra_env["FORGECRUISE_STATE_DIR"] = str(self.state_dir)
         if self.project_id:
             extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
+        return extra_env
 
+    def _build_verify_env(
+        self,
+        worktree_path: Path,
+        *,
+        isolated_home: Path | str,
+        cache_overrides: Mapping[str, str] | None = None,
+        base_env: Mapping[str, str] | None = None,
+        verify_context: VerifyContext | None = None,
+    ) -> dict[str, str]:
+        from forgecruise.detect import strip_host_toolchain_env
+
+        raw_env = os.environ if base_env is None else base_env
+        host_env = strip_host_toolchain_env(raw_env)
+        passthrough_env = _resolve_validated_verify_passthrough_env(
+            host_env,
+            verify_env_passthrough=self.verify_env_passthrough,
+            forbidden_keys=self.verify_env_forbidden_keys,
+        )
+        env = strip_host_toolchain_env(
+            build_sanitized_env(
+                base_env=host_env,
+                include_engine_python=self.include_engine_python,
+                extra_env=self._build_verify_extra_env(
+                    worktree_path, verify_context=verify_context
+                ),
+                isolated_home=isolated_home,
+                verify_env_allowlist=self.verify_env_allowlist,
+                verify_proxy_url=self.verify_proxy_url,
+                verify_cache_dir=self.verify_cache_dir,
+            )
+        )
+        if passthrough_env:
+            for pt_key, pt_val in passthrough_env.items():
+                env.setdefault(pt_key, pt_val)
+        if cache_overrides:
+            env.update(cache_overrides)
+        if self.prepend_worktree_pythonpath:
+            existing_pp = env.get("PYTHONPATH", "").strip()
+            env["PYTHONPATH"] = (
+                f"{worktree_path}{os.pathsep}{existing_pp}" if existing_pp else str(worktree_path)
+            )
+        return env
+
+    def verify_env_equivalence_snapshot(
+        self,
+        worktree_path: Path,
+        *,
+        base_env: Mapping[str, str] | None = None,
+    ) -> str:
+        """Return a deterministic SHA-256 digest of stable sanitized verification env inputs.
+
+        Excludes ephemeral per-invocation `isolated_home` tempdir names while capturing
+        effective sanitized env vars, PYTHONPATH/engine-Python behavior, allowlisted verify
+        env/proxy/cache overrides, and sandbox verification/boundary settings.
+        """
+        resolved_wt = worktree_path.resolve()
+        env = self._build_verify_env(
+            resolved_wt,
+            isolated_home=self._EPHEMERAL_VERIFY_HOME_SENTINEL,
+            base_env=base_env,
+        )
+        sentinel = str(self._EPHEMERAL_VERIFY_HOME_SENTINEL)
+        stable_env = {
+            k: v
+            for k, v in sorted(env.items())
+            if not (
+                k in {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}
+                and (v == sentinel or v.startswith(f"{sentinel}/"))
+            )
+        }
+        payload = {
+            "sandbox_cls": f"{type(self).__module__}.{type(self).__qualname__}",
+            "repo_root": str(self.repo_root.resolve()),
+            "worktree_path": str(resolved_wt),
+            "state_dir": str(self.state_dir.resolve()) if self.state_dir is not None else None,
+            "project_id": self.project_id,
+            "include_engine_python": bool(self.include_engine_python),
+            "prepend_worktree_pythonpath": bool(self.prepend_worktree_pythonpath),
+            "verify_env_allowlist": list(self.verify_env_allowlist),
+            "verify_env_passthrough": list(self.verify_env_passthrough),
+            "verify_proxy_url": self.verify_proxy_url,
+            "verify_cache_dir": self.verify_cache_dir,
+            "verify_timeout_sec": self.verify_timeout_sec,
+            "verify_total_budget_sec": self.verify_total_budget_sec,
+            "boundary_policy_digest": compute_boundary_policy_digest(
+                self.protected_paths, self.boundary_policy
+            ),
+            "sys_executable": sys.executable,
+            "env": stable_env,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _run_verify_command(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        cache_dir: Path | None,
+        reset_checkout_sha: str | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
+    ) -> CommandExecutionResult:
+        if timeout_sec is not None and (
+            isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1
+        ):
+            raise WorkspaceError("Invalid timeout_sec: expected positive integer.")
+        effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
         cache_overrides: dict[str, str] = {}
         if cache_dir is not None:
             if cache_dir.is_symlink():
@@ -4672,35 +4772,12 @@ class GitWorktreeSandbox:
                         budget_capped = True
 
                 with tempfile.TemporaryDirectory(prefix="fc-verify-home-") as isolated_home:
-                    host_env = strip_host_toolchain_env(os.environ)
-                    passthrough_env = _resolve_validated_verify_passthrough_env(
-                        host_env,
-                        verify_env_passthrough=self.verify_env_passthrough,
-                        forbidden_keys=self.verify_env_forbidden_keys,
+                    env = self._build_verify_env(
+                        worktree_path,
+                        isolated_home=isolated_home,
+                        cache_overrides=cache_overrides,
+                        verify_context=verify_context,
                     )
-                    env = strip_host_toolchain_env(
-                        build_sanitized_env(
-                            base_env=host_env,
-                            include_engine_python=self.include_engine_python,
-                            extra_env=extra_env,
-                            isolated_home=isolated_home,
-                            verify_env_allowlist=self.verify_env_allowlist,
-                            verify_proxy_url=self.verify_proxy_url,
-                            verify_cache_dir=self.verify_cache_dir,
-                        )
-                    )
-                    if passthrough_env:
-                        for pt_key, pt_val in passthrough_env.items():
-                            env.setdefault(pt_key, pt_val)
-                    if cache_overrides:
-                        env.update(cache_overrides)
-                    if self.prepend_worktree_pythonpath:
-                        existing_pp = env.get("PYTHONPATH", "").strip()
-                        env["PYTHONPATH"] = (
-                            f"{worktree_path}{os.pathsep}{existing_pp}"
-                            if existing_pp
-                            else str(worktree_path)
-                        )
                     res = run_subprocess_bounded(
                         ["/bin/sh", "-c", verify_cmd],
                         cwd=worktree_path,

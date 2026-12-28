@@ -270,10 +270,10 @@ export function SpecTable({
 
             {!isCollapsed && (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[880px] table-fixed border-collapse text-left text-xs">
+                <table className="w-full min-w-[1190px] table-fixed border-collapse text-left text-xs">
                   <thead>
                     <tr className="fc-hairline-b bg-[var(--fc-surface)] text-[11px] font-medium uppercase tracking-wider text-[var(--fc-text-muted)]">
-                      <th className="w-[170px] px-3.5 py-2">Status</th>
+                      <th className="w-[220px] px-3.5 py-2">Status</th>
                       <th className="px-3 py-2">Spec</th>
                       <th className="w-[190px] px-3 py-2">Branch</th>
                       <th className="w-[185px] px-3 py-2">Dependencies</th>
@@ -306,15 +306,22 @@ export function SpecTable({
                           className="fc-table-row cursor-pointer align-middle transition-colors"
                         >
                           {/* Readiness / Status */}
-                          <td className="px-3.5 py-2.5">{renderStatusCell(spec)}</td>
+                          <td className="overflow-hidden px-3.5 py-2.5 [&_.fc-pill]:max-w-full [&_.fc-pill]:whitespace-normal!">
+                            {renderStatusCell(spec)}
+                          </td>
 
                           {/* Spec ID + Kind/Promote + Title */}
-                          <td className="min-w-0 px-3 py-2.5">
-                            <div className="flex min-w-0 items-center gap-1.5">
+                          <td className="min-w-0 overflow-hidden px-3 py-2.5">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                               {showProjectBadge && spec.project_id ? (
-                                <span className="fc-pill fc-pill-neutral fc-mono shrink-0 !text-[10px]">
-                                  <FolderGit2 className="h-2.5 w-2.5 opacity-70" />
-                                  {spec.project_id}
+                                <span
+                                  className="fc-pill fc-pill-neutral fc-mono max-w-[140px] overflow-hidden !text-[10px]"
+                                  title={spec.project_id}
+                                >
+                                  <FolderGit2 className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                                  <span className="min-w-0 truncate">
+                                    {spec.project_id}
+                                  </span>
                                 </span>
                               ) : null}
                               <span className="fc-mono shrink-0 font-semibold text-[var(--fc-text)]">
@@ -322,7 +329,7 @@ export function SpecTable({
                               </span>
                               {isPromote ? (
                                 <span className="fc-pill fc-pill-accent shrink-0 uppercase tracking-wider !text-[10px]">
-                                  <GitMerge className="h-2.5 w-2.5" />
+                                  <GitMerge className="h-2.5 w-2.5 shrink-0" />
                                   PROMOTE
                                 </span>
                               ) : (
@@ -330,18 +337,18 @@ export function SpecTable({
                                   <StatusBadge value={spec.kind} variant="kind" />
                                 </span>
                               )}
-                              <span
-                                className="min-w-0 flex-1 truncate font-medium text-[var(--fc-text)]"
-                                title={spec.title}
-                              >
-                                {spec.title}
-                              </span>
+                            </div>
+                            <div
+                              className="mt-0.5 truncate font-medium text-[var(--fc-text)]"
+                              title={spec.title}
+                            >
+                              {spec.title}
                             </div>
                             {renderStageMeta(spec)}
                           </td>
 
                           {/* Branch / Promotion target */}
-                          <td className="min-w-0 px-3 py-2.5">
+                          <td className="min-w-0 overflow-hidden px-3 py-2.5">
                             {isPromote ? (
                               <div className="min-w-0">
                                 <span
@@ -368,7 +375,7 @@ export function SpecTable({
                           </td>
 
                           {/* Dependencies / Promotion Progress */}
-                          <td className="min-w-0 px-3 py-2.5">
+                          <td className="min-w-0 overflow-hidden px-3 py-2.5">
                             {isPromote ? (
                               <div className="space-y-1">
                                 <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -409,11 +416,12 @@ export function SpecTable({
                                     key={depId}
                                     type="button"
                                     aria-label={`Open upstream dependency ${depId}`}
+                                    title={depId}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onSelectSpec(depId, spec.project_id);
                                     }}
-                                    className="fc-mono cursor-pointer rounded border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--fc-amber)] hover:opacity-85"
+                                    className="fc-mono max-w-full cursor-pointer truncate rounded border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--fc-amber)] hover:opacity-85 focus-visible:outline focus-visible:outline-offset-1 focus-visible:outline-[var(--fc-accent)]"
                                   >
                                     {depId}
                                   </button>
@@ -434,7 +442,7 @@ export function SpecTable({
                           </td>
 
                           {/* Live Run / PR / Copy CLI */}
-                          <td className="min-w-0 px-3 py-2.5">
+                          <td className="min-w-0 overflow-hidden px-3 py-2.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               {spec.latest_run_id ? (
                                 <button
@@ -501,7 +509,7 @@ export function SpecTable({
                           </td>
 
                           {/* Owner */}
-                          <td className="px-3.5 py-2.5 text-right">
+                          <td className="overflow-hidden px-3.5 py-2.5 text-right">
                             {spec.owner ? (
                               <span
                                 className="fc-mono inline-block max-w-full truncate text-[11px] text-[var(--fc-text-secondary)]"

@@ -9,6 +9,7 @@ from forgecruise.config import PrCreationMode
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._helpers import render_pr_body
 from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._spec_drift import format_drift_context_for_coding, probe_spec_drift
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
     HandoffEnvelope,
@@ -247,6 +248,27 @@ def prepare_coding_execution(
         wt_path, status="in_progress", comment=f"Coding started for {spec.id}."
     )
 
+    drift_context = ""
+    try:
+        specs_by_id = (
+            {item.id: item for item in runtime.spec_store.list_specs(include_archived=True)}
+            if spec.depends_on
+            else None
+        )
+        drift_report = probe_spec_drift(
+            wt_path,
+            spec,
+            base_sha=base_sha,
+            store=runtime.store,
+            specs_by_id=specs_by_id,
+        )
+        drift_context = format_drift_context_for_coding(
+            drift_report,
+            allowed_paths_mode=runtime.config.boundary_policy.allowed_paths_mode,
+        )
+    except Exception:
+        drift_context = ""
+
     run, ok = coding_executor.run_coding(
         spec=spec,
         run=run,
@@ -262,6 +284,7 @@ def prepare_coding_execution(
         stage="dispatch",
         session_ref=run.coding_session_ref,
         handoff_stage=handoff_stage,
+        drift_context=drift_context,
         stop_event=stop_event,
     )
     if not ok:

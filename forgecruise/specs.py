@@ -254,12 +254,52 @@ class FilesystemSpecStore:
         self.archive_dir = self.specs_root / "archive"
         self.lessons_dir = self.specs_root / "lessons"
         self._lock = threading.RLock()
+        self._guarded_specs: dict[Path, list[tuple[object, SpecContract]]] = {}
 
     @contextmanager
     def locked(self) -> Iterator[None]:
         """Acquire the store's reentrant lock for compound read/sync operations."""
         with self._lock:
             yield
+
+    def _canonical_spec_key(self, spec_path: Path) -> Path:
+        """Return canonical exact `spec_path` key without following in-repo symlinks."""
+        norm_candidate = Path(os.path.normpath(str(spec_path.absolute())))
+        norm_root = Path(os.path.normpath(str(self.repo_root.absolute())))
+        resolved_root = self.repo_root.resolve(strict=False)
+        if norm_candidate.is_relative_to(norm_root):
+            return resolved_root / norm_candidate.relative_to(norm_root)
+        if norm_candidate.is_relative_to(resolved_root):
+            return norm_candidate
+        return spec_path.resolve(strict=False)
+
+    def _get_guarded_snapshot_unlocked(self, canonical_path: Path) -> SpecContract | None:
+        entries = self._guarded_specs.get(canonical_path)
+        if not entries:
+            return None
+        return entries[-1][1].model_copy(deep=True)
+
+    def register_guarded_spec(self, spec_path: Path, snapshot: SpecContract) -> object:
+        """Register an immutable trusted `SpecContract` snapshot for exact `spec_path`."""
+        key = self._canonical_spec_key(spec_path)
+        token = object()
+        stored = snapshot.model_copy(deep=True)
+        with self._lock:
+            self._guarded_specs.setdefault(key, []).append((token, stored))
+        return token
+
+    def unregister_guarded_spec(self, spec_path: Path, token: object) -> None:
+        """Idempotently remove a previously registered guarded snapshot by exact `token`."""
+        key = self._canonical_spec_key(spec_path)
+        with self._lock:
+            entries = self._guarded_specs.get(key)
+            if not entries:
+                return
+            remaining = [item for item in entries if item[0] is not token]
+            if remaining:
+                self._guarded_specs[key] = remaining
+            else:
+                self._guarded_specs.pop(key, None)
 
     def _validate_path(self, path: Path) -> None:
         """Check each component before following any link in a checkout."""
@@ -292,7 +332,14 @@ class FilesystemSpecStore:
         try:
             return path.relative_to(self.repo_root).as_posix()
         except ValueError:
-            return path.as_posix()
+            try:
+                return (
+                    path.resolve(strict=False)
+                    .relative_to(self.repo_root.resolve(strict=False))
+                    .as_posix()
+                )
+            except ValueError:
+                return path.as_posix()
 
     def _derive_safe_slug(self, spec: SpecContract) -> str:
         try:
@@ -300,8 +347,58 @@ class FilesystemSpecStore:
         except SpecValidationError:
             return spec.id.lower()
 
+    def parse_spec_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        spec_path: Path,
+        archived: bool | None = None,
+    ) -> SpecContract:
+        """Parse exact raw `spec.md` bytes using the store's path and slug validation rules."""
+        label = self._rel_path(spec_path)
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpecValidationError(f"Invalid UTF-8 in Spec file {label}: {exc}") from exc
+        if archived is None:
+            canonical = self._canonical_spec_key(spec_path)
+            archived = canonical.parent.parent == self._canonical_spec_key(self.archive_dir)
+        spec = parse_spec_markdown(raw, file_path=label, archived=archived)
+        entry_name = spec_path.parent.name
+        prefix = f"{spec.id}-"
+        if entry_name == spec.id:
+            derived_slug = self._derive_safe_slug(spec)
+        elif entry_name.startswith(prefix):
+            raw_slug = entry_name[len(prefix) :]
+            derived_slug = raw_slug if raw_slug.strip("-") else self._derive_safe_slug(spec)
+        else:
+            raise SpecValidationError(
+                f"Directory {entry_name!r} does not match Spec ID {spec.id!r}"
+            )
+        return spec.model_copy(update={"slug": derived_slug})
+
+    def _load_spec_file_unlocked(self, spec_file: Path, *, archived: bool) -> SpecContract:
+        guarded = self._get_guarded_snapshot_unlocked(self._canonical_spec_key(spec_file))
+        if guarded is not None:
+            return guarded
+        self._validate_path(spec_file)
+        return self.parse_spec_bytes(
+            spec_file.read_bytes(),
+            spec_path=spec_file,
+            archived=archived,
+        )
+
+    def _load_spec_file(self, spec_file: Path, *, archived: bool) -> SpecContract:
+        """Load a single `spec.md`, serving the exact active guarded snapshot when present."""
+        with self._lock:
+            return self._load_spec_file_unlocked(spec_file, archived=archived)
+
     def _read_frontmatter_id(self, spec_file: Path) -> str | None:
         """Read and normalize the frontmatter `id` from `spec_file`, or return None."""
+        with self._lock:
+            guarded = self._get_guarded_snapshot_unlocked(self._canonical_spec_key(spec_file))
+            if guarded is not None:
+                return guarded.id.strip().upper() or None
         if not spec_file.is_file():
             return None
         try:
@@ -325,56 +422,71 @@ class FilesystemSpecStore:
         archived: bool,
     ) -> Path | None:
         """Locate the actual on-disk `spec.md` for `spec_id` in the requested bucket."""
-        bucket = self.archive_dir if archived else self.active_dir
-        self._validate_path(bucket)
-        if not bucket.is_dir():
+        with self._lock:
+            bucket = self.archive_dir if archived else self.active_dir
+            self._validate_path(bucket)
+            resolved_bucket = self._canonical_spec_key(bucket)
+            target_id = spec_id.strip().upper()
+            prefix = f"{target_id}-"
+            if bucket.is_dir():
+                for entry in sorted(bucket.iterdir(), key=lambda p: p.name):
+                    if entry.name == target_id or entry.name.startswith(prefix):
+                        logical_spec_key = resolved_bucket / entry.name / "spec.md"
+                        guarded = self._get_guarded_snapshot_unlocked(logical_spec_key)
+                        if guarded is not None:
+                            if guarded.id.strip().upper() == target_id:
+                                return entry / "spec.md"
+                            continue
+                    if entry.is_symlink():
+                        raise SpecValidationError(f"Symlink in Spec path: {entry}")
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    if entry.name == target_id or entry.name.startswith(prefix):
+                        spec_file = entry / "spec.md"
+                        self._validate_path(spec_file)
+                        if (
+                            spec_file.is_file()
+                            and self._read_frontmatter_id(spec_file) == target_id
+                        ):
+                            return spec_file
+            for guarded_key in sorted(self._guarded_specs):
+                if guarded_key.name == "spec.md" and guarded_key.parent.parent == resolved_bucket:
+                    guarded = self._get_guarded_snapshot_unlocked(guarded_key)
+                    if guarded is not None and guarded.id.strip().upper() == target_id:
+                        return bucket / guarded_key.parent.name / "spec.md"
             return None
-        target_id = spec_id.strip().upper()
-        prefix = f"{target_id}-"
-        for entry in sorted(bucket.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink():
-                raise SpecValidationError(f"Symlink in Spec path: {entry}")
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            if entry.name == target_id or entry.name.startswith(prefix):
-                spec_file = entry / "spec.md"
-                self._validate_path(spec_file)
-                if spec_file.is_file() and self._read_frontmatter_id(spec_file) == target_id:
-                    return spec_file
-        return None
 
     def _scan_bucket(self, bucket_dir: Path, *, archived: bool) -> list[SpecContract]:
-        self._validate_path(bucket_dir)
-        if not bucket_dir.is_dir():
-            return []
-        found: list[SpecContract] = []
-        for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink():
-                raise SpecValidationError(f"Symlink in Spec path: {entry}")
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            spec_file = entry / "spec.md"
-            self._validate_path(spec_file)
-            if not spec_file.is_file():
-                continue
-            raw = spec_file.read_text(encoding="utf-8")
-            spec = parse_spec_markdown(
-                raw,
-                file_path=self._rel_path(spec_file),
-                archived=archived,
-            )
-            prefix = f"{spec.id}-"
-            if entry.name == spec.id:
-                derived_slug = self._derive_safe_slug(spec)
-            elif entry.name.startswith(prefix):
-                raw_slug = entry.name[len(prefix) :]
-                derived_slug = raw_slug if raw_slug.strip("-") else self._derive_safe_slug(spec)
-            else:
-                raise SpecValidationError(
-                    f"Directory {entry.name!r} does not match Spec ID {spec.id!r}"
-                )
-            found.append(spec.model_copy(update={"slug": derived_slug}))
-        return found
+        with self._lock:
+            self._validate_path(bucket_dir)
+            resolved_bucket = self._canonical_spec_key(bucket_dir)
+            found: list[SpecContract] = []
+            emitted_guarded: set[Path] = set()
+            if bucket_dir.is_dir():
+                for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+                    logical_spec_key = resolved_bucket / entry.name / "spec.md"
+                    guarded = self._get_guarded_snapshot_unlocked(logical_spec_key)
+                    if guarded is not None:
+                        found.append(guarded)
+                        emitted_guarded.add(logical_spec_key)
+                        continue
+                    if entry.is_symlink():
+                        raise SpecValidationError(f"Symlink in Spec path: {entry}")
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    spec_file = entry / "spec.md"
+                    self._validate_path(spec_file)
+                    if not spec_file.is_file():
+                        continue
+                    found.append(self._load_spec_file_unlocked(spec_file, archived=archived))
+            for guarded_key in sorted(self._guarded_specs):
+                if guarded_key in emitted_guarded:
+                    continue
+                if guarded_key.name == "spec.md" and guarded_key.parent.parent == resolved_bucket:
+                    guarded = self._get_guarded_snapshot_unlocked(guarded_key)
+                    if guarded is not None:
+                        found.append(guarded)
+            return found
 
     def list_specs(self, *, include_archived: bool = True) -> list[SpecContract]:
         """List specs from `active/` (and optionally `archive/`), ensuring unique IDs."""
