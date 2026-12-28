@@ -16,6 +16,7 @@ from forgecruise.engine._helpers import (
     call_with_optional_stop_event,
     elapsed_ms_since,
     is_interrupted_exception,
+    requires_human_approval,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime, MergeTrial
@@ -60,9 +61,11 @@ class MergeConflictInfo:
 def is_pr_checks_and_approval_ready(
     runtime: EngineRuntime, target_branch: str, pr: PullRequestInfo
 ) -> bool:
-    """Return True when non-mergeability PR gates (CI checks + protected approval) pass."""
+    """Return True when non-mergeability PR gates (CI checks + approval) pass."""
     if runtime.config.is_protected_branch(target_branch):
         return pr.approved and pr.checks_status == CheckStatus.PASSED
+    if requires_human_approval(runtime.config, target_branch) and not pr.approved:
+        return False
     if runtime.config.require_checks_on_unprotected:
         return pr.checks_status == CheckStatus.PASSED
     return pr.checks_status != CheckStatus.FAILED

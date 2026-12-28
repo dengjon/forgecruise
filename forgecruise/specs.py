@@ -19,7 +19,7 @@ import yaml
 from pydantic import ValidationError
 
 from forgecruise._yaml import safe_load_yaml
-from forgecruise.config import SpecIdStrategy
+from forgecruise.config import ProjectConfig, SpecIdStrategy, validate_branch_policy_for_spec
 from forgecruise.models import (
     BaseSyncStrategy,
     DispatchMode,
@@ -187,6 +187,7 @@ def render_spec_markdown(spec: SpecContract) -> str:
         "base_branch",
         "promote_from",
         "merge_strategy",
+        "backport_of",
         "fast_verify_cmd",
         "owner",
         "coding_timeout_sec",
@@ -208,6 +209,10 @@ def render_spec_markdown(spec: SpecContract) -> str:
         frontmatter_dict.pop("base_sync_strategy", None)
     if not frontmatter_dict.get("spec_approved"):
         frontmatter_dict.pop("spec_approved", None)
+    if not frontmatter_dict.get("merge_after"):
+        frontmatter_dict.pop("merge_after", None)
+    if not frontmatter_dict.get("backport_targets"):
+        frontmatter_dict.pop("backport_targets", None)
     if not frontmatter_dict.get("reviewers"):
         frontmatter_dict.pop("reviewers", None)
     if frontmatter_dict.get("dispatch_mode") == DispatchMode.ANY.value:
@@ -455,6 +460,9 @@ class FilesystemSpecStore:
         reviewers: list[str] | None = None,
         dispatch_mode: DispatchMode | str = DispatchMode.ANY,
         depends_on: list[str] | None = None,
+        merge_after: list[str] | None = None,
+        backport_targets: list[str] | None = None,
+        backport_of: str | None = None,
         spec_review: bool | None = None,
         allowed_paths: list[str] | None = None,
         authorized_protected_paths: list[str] | None = None,
@@ -557,6 +565,9 @@ class FilesystemSpecStore:
                     integration_review=integration_review,
                     base_sync_strategy=resolved_base_sync,
                     depends_on=depends_on or [],
+                    merge_after=merge_after or [],
+                    backport_targets=backport_targets or [],
+                    backport_of=backport_of,
                     spec_review=resolved_review,
                     spec_approved=False,
                     allowed_paths=allowed_paths or [],
@@ -728,6 +739,10 @@ class FilesystemSpecStore:
             raise SpecValidationError(
                 f"promote_from ({clean_promote_from!r}) "
                 f"cannot equal target_branch ({clean_target!r})"
+            )
+        if kind == SpecKind.SPIKE:
+            raise SpecValidationError(
+                f"Promotion Spec cannot use kind 'spike' (promote_from={clean_promote_from!r})"
             )
 
         with self._lock:
@@ -924,7 +939,7 @@ class FilesystemSpecStore:
                 current = parent_of.get(current)
             return False
 
-        # 4. Validate depends_on existence, closed targets, and transitive branch compatibility
+        # 4. Validate depends_on, merge_after, backport_of, and implicit promotion deadlocks
         for spec in all_specs:
             spec_is_terminal = spec.archived or spec.status in {
                 SpecStatus.CLOSED,
@@ -940,6 +955,18 @@ class FilesystemSpecStore:
                         errors.append(f"Spec {spec.id} depends on closed Spec {dep_id}")
                     continue
                 if spec_is_terminal:
+                    continue
+                if (
+                    dep.is_promotion
+                    and dep.promote_from == spec.target_branch
+                    and not dep.archived
+                    and dep.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                ):
+                    errors.append(
+                        f"Implicit promotion deadlock: Spec {spec.id} "
+                        f"(target_branch={spec.target_branch!r}) cannot depend on "
+                        f"Promotion Spec {dep.id} (promote_from={dep.promote_from!r})"
+                    )
                     continue
 
                 t_a = dep.target_branch
@@ -959,16 +986,75 @@ class FilesystemSpecStore:
                         f"{dep.id} (target_branch={t_a!r}): incompatible branch lineage"
                     )
 
-        # 5. 3-color DFS cycle detection on Spec `depends_on` edges
+            for ma_id in spec.merge_after:
+                ma_spec = by_id.get(ma_id)
+                if ma_spec is None:
+                    errors.append(f"Spec {spec.id} has merge_after unknown Spec {ma_id}")
+                    continue
+                if ma_spec.status == SpecStatus.CLOSED:
+                    if not spec_is_terminal:
+                        errors.append(f"Spec {spec.id} has merge_after closed Spec {ma_id}")
+                    continue
+                if spec_is_terminal:
+                    continue
+                if (
+                    ma_spec.is_promotion
+                    and ma_spec.promote_from == spec.target_branch
+                    and not ma_spec.archived
+                    and ma_spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                ):
+                    errors.append(
+                        f"Implicit promotion deadlock: Spec {spec.id} "
+                        f"(target_branch={spec.target_branch!r}) cannot merge_after "
+                        f"Promotion Spec {ma_spec.id} (promote_from={ma_spec.promote_from!r})"
+                    )
+
+            if spec.backport_of is not None and spec.backport_of not in by_id:
+                errors.append(
+                    f"Spec {spec.id} has backport_of referencing unknown Spec {spec.backport_of}"
+                )
+
+        # 5. 3-color DFS cycle detection across combined `depends_on ∪ merge_after`
+        # plus implicit promotion edges (`PROMO -> member` for active promotions).
+        implicit_promo_edges: dict[str, list[str]] = {}
+        active_members_by_branch: dict[str, list[str]] = {}
+        for spec in all_specs:
+            if not spec.archived and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                active_members_by_branch.setdefault(spec.target_branch, []).append(spec.id)
+        for spec in all_specs:
+            if (
+                spec.is_promotion
+                and spec.promote_from is not None
+                and not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                implicit_promo_edges[spec.id] = sorted(
+                    mid
+                    for mid in active_members_by_branch.get(spec.promote_from, [])
+                    if mid != spec.id
+                )
+
         color: dict[str, int] = {spec_id: 0 for spec_id in by_id}
         stack: list[str] = []
+
+        def _combined_neighbors(node_id: str) -> list[str]:
+            node = by_id[node_id]
+            seen_nb: set[str] = set()
+            ordered: list[str] = []
+            for nb in (
+                *node.depends_on,
+                *node.merge_after,
+                *implicit_promo_edges.get(node_id, ()),
+            ):
+                if nb in by_id and nb not in seen_nb:
+                    seen_nb.add(nb)
+                    ordered.append(nb)
+            return ordered
 
         def dfs(node_id: str) -> None:
             color[node_id] = 1
             stack.append(node_id)
-            for dep_id in by_id[node_id].depends_on:
-                if dep_id not in by_id:
-                    continue
+            for dep_id in _combined_neighbors(node_id):
                 dep_state = color[dep_id]
                 if dep_state == 1:
                     cycle_start = stack.index(dep_id)
@@ -985,7 +1071,7 @@ class FilesystemSpecStore:
 
         return errors
 
-    def check_spec(self, spec_id: str) -> list[str]:
+    def check_spec(self, spec_id: str, *, config: ProjectConfig | None = None) -> list[str]:
         """Return a list of validation issues for `spec_id` (empty list means valid)."""
         with self._lock:
             all_specs = self.list_specs(include_archived=True)
@@ -998,6 +1084,10 @@ class FilesystemSpecStore:
             issues: list[str] = []
             if not spec.body_markdown.strip():
                 issues.append(f"Spec {spec.id} markdown body cannot be empty")
+            if config is not None:
+                policy_err = validate_branch_policy_for_spec(config, spec)
+                if policy_err is not None:
+                    issues.append(policy_err)
 
             graph_errors = self.validate_dependency_graph(all_specs)
             for err in graph_errors:
@@ -1005,10 +1095,10 @@ class FilesystemSpecStore:
                     issues.append(err)
             return issues
 
-    def mark_ready(self, spec_id: str) -> SpecContract:
+    def mark_ready(self, spec_id: str, *, config: ProjectConfig | None = None) -> SpecContract:
         """Transition a validated Spec to `review_required` (if unapproved) or `ready`."""
         with self._lock:
-            issues = self.check_spec(spec_id)
+            issues = self.check_spec(spec_id, config=config)
             if issues:
                 raise SpecValidationError("; ".join(issues))
 
@@ -1027,10 +1117,10 @@ class FilesystemSpecStore:
             )
             return self.save_spec(spec.model_copy(update={"status": next_status}))
 
-    def approve_spec(self, spec_id: str) -> SpecContract:
+    def approve_spec(self, spec_id: str, *, config: ProjectConfig | None = None) -> SpecContract:
         """Record human spec approval and advance `draft`/`review_required` Spec to `ready`."""
         with self._lock:
-            issues = self.check_spec(spec_id)
+            issues = self.check_spec(spec_id, config=config)
             if issues:
                 raise SpecValidationError("; ".join(issues))
 
@@ -1048,6 +1138,63 @@ class FilesystemSpecStore:
             return self.save_spec(
                 spec.model_copy(update={"spec_approved": True, "status": next_status})
             )
+
+    def convert_spec(
+        self,
+        spec_id: str,
+        *,
+        to_kind: SpecKind,
+        config: ProjectConfig | None = None,
+    ) -> tuple[SpecContract, str]:
+        """Convert a non-terminal `SPIKE` Spec into a mergeable kind under lock."""
+        if to_kind == SpecKind.SPIKE:
+            raise SpecValidationError(
+                "Target conversion kind must be one of: feat, fix, perf, refactor."
+            )
+        with self._lock:
+            all_specs = self.list_specs(include_archived=True)
+            by_id = {item.id: item for item in all_specs}
+            target = spec_id.strip().upper()
+            if target not in by_id:
+                raise SpecNotFoundError(f"Spec {target!r} not found under {self.specs_root}")
+            spec = by_id[target]
+            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                raise SpecValidationError(
+                    f"Cannot convert terminal Spec {spec.id} (status={spec.status.value})."
+                )
+            if spec.kind != SpecKind.SPIKE:
+                raise SpecValidationError(
+                    f"Spec {spec.id} has kind {spec.kind.value!r}; only 'spike' Specs can be "
+                    "converted."
+                )
+
+            old_spec_sha = compute_spec_sha(spec)
+            updates: dict[str, Any] = {"kind": to_kind}
+            if to_kind == SpecKind.FEAT:
+                updates["spec_review"] = True
+                updates["spec_approved"] = False
+                if spec.status != SpecStatus.DRAFT:
+                    updates["status"] = SpecStatus.REVIEW_REQUIRED
+            elif spec.status == SpecStatus.NEEDS_HUMAN:
+                updates["status"] = SpecStatus.READY
+
+            candidate = spec.model_copy(update=updates)
+            if config is not None:
+                policy_err = validate_branch_policy_for_spec(config, candidate)
+                if policy_err is not None:
+                    raise SpecValidationError(policy_err)
+
+            candidate_all = [candidate if item.id == spec.id else item for item in all_specs]
+            graph_errors = [
+                err
+                for err in self.validate_dependency_graph(candidate_all)
+                if _exact_spec_id_in_text(spec.id, err)
+            ]
+            if graph_errors:
+                raise SpecValidationError("; ".join(graph_errors))
+
+            saved = self.save_spec(candidate)
+            return saved, old_spec_sha
 
     def set_status(self, spec_id: str, status: SpecStatus) -> SpecContract:
         """Update `status` field in frontmatter while preserving all other contract fields."""

@@ -3198,3 +3198,48 @@ def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
         WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=[]))
     with pytest.raises(ConfigError, match="verify_proxy_url"):
         WorkspaceConfig(defaults=ProjectConfig(verify_proxy_url="http://127.0.0.1:8080"))
+
+
+def test_branch_policy_and_new_spec_fields_validation(temp_repo: Path) -> None:
+    """Validate BranchPolicyRule, SpecKind.SPIKE, merge_after, and backport_targets/of."""
+    from forgecruise.config import BranchPolicyRule
+
+    cfg = ProjectConfig(
+        branch_policies=[
+            BranchPolicyRule(
+                branches=["release/*"],
+                allowed_kinds=[SpecKind.FIX],
+                allow_promotion=False,
+                require_human_approval=True,
+                auto_merge=False,
+                merge_strategy=MergeStrategy.REBASE,
+                promotion_merge_strategy=MergeStrategy.MERGE,
+                default_backport_targets=["main"],
+            )
+        ]
+    )
+    save_config(temp_repo, cfg)
+    reloaded = load_config(temp_repo)
+    assert len(reloaded.branch_policies) == 1
+    assert reloaded.branch_policies[0].allowed_kinds == [SpecKind.FIX]
+    assert reloaded.branch_policies[0].default_backport_targets == ["main"]
+
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, reloaded), repo_root=temp_repo)
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="spike-validation",
+        title="Spike defaults and validation",
+        target_branch="main",
+        backport_targets=["release/1.0"],
+    )
+    assert spike.kind == SpecKind.SPIKE
+    assert spike.spec_review is False
+
+    # backport_of unknown spec fails check_spec
+    bad_bp = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bad-bp",
+        title="Bad backport ref",
+        backport_of="FIX-999",
+    )
+    assert any("backport_of" in err for err in spec_store.check_spec(bad_bp.id))

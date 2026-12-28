@@ -47,6 +47,7 @@ function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone 
     if (key === "feat") return "accent";
     if (key === "fix") return "amber";
     if (key === "perf") return "emerald";
+    if (key === "spike") return "blue";
     return "neutral";
   }
 

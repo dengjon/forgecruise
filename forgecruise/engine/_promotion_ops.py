@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import elapsed_ms_since
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
@@ -35,6 +36,44 @@ from forgecruise.review import build_issue_ledger
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
+
+
+def validate_promotion_preconditions(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    source_branch: str,
+    target_branch: str,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Enforce branch policy and branch mergeability before preparing a Promotion worktree."""
+    from forgecruise.workspace import WorkspaceError
+
+    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=handoff_stage)
+    merge_check_t0 = time.monotonic()
+    try:
+        mergeable, conflicts, ahead = runtime.sandbox.check_branch_mergeability(
+            source_branch, target_branch
+        )
+    except WorkspaceError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=handoff_stage)
+    if ahead == 0:
+        zero_msg = (
+            f"Promotion branch {source_branch!r} has 0 commits ahead of "
+            f"{target_branch!r}; nothing to promote."
+        )
+        return runtime.pause_cb(spec, run, zero_msg, handoff_stage=handoff_stage)
+    if not mergeable:
+        files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
+        msg = (
+            f"Promotion branch {source_branch!r} has merge conflicts with "
+            f"{target_branch!r} in: {files}"
+        )
+        record_promotion_conflict_step(runtime, run.id, msg, merge_check_t0)
+        return runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage)
+    return None
 
 
 def record_promotion_conflict_step(
@@ -341,19 +380,31 @@ def converge_and_land_promotion(
     head = outcome.run.head_sha
     head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
     if head_lag or not runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
-        is_prot = runtime.config.is_protected_branch(target_branch)
-        reason = (
-            f"All promotion checks and holistic review passed; awaiting human PR "
-            f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
-            if is_prot
-            else f"Waiting for CI checks to pass on {target_branch!r} "
-            f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
-        )
-        cli = (
-            f"forgecruise pr approve {spec.id}{runtime.cli_flag}"
-            if is_prot
-            else f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
-        )
+        needs_approval = runtime.requires_human_approval(target_branch)
+        if head_lag:
+            reason = (
+                f"Waiting for host PR #{outcome.pr.number} head_sha to catch up "
+                f"and CI checks to settle on {target_branch!r}."
+            )
+            cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
+        elif needs_approval and not outcome.pr.approved:
+            if runtime.config.is_protected_branch(target_branch):
+                reason = (
+                    f"All promotion checks and holistic review passed; awaiting human PR "
+                    f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
+                )
+            else:
+                reason = (
+                    f"All promotion checks and holistic review passed; awaiting human PR "
+                    f"approval per branch policy on {target_branch!r} (PR #{outcome.pr.number})."
+                )
+            cli = f"forgecruise pr approve {spec.id}{runtime.cli_flag}"
+        else:
+            reason = (
+                f"Waiting for CI checks to pass on {target_branch!r} "
+                f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
+            )
+            cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
         return runtime.pause_needs_human(
             spec=spec,
             run=outcome.run,
@@ -395,6 +446,8 @@ def resume_promotion_after_boundary_approval(
     """Resume a Promotion Spec cleanly after a Promotion-level `BoundaryApprovalGrant`."""
     if not spec.promote_from:
         raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
+    if policy_err := validate_branch_policy_for_spec(runtime.config, spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=HandoffStage.CONVERGE)
     if not run.worktree_path or not run.base_sha:
         return runtime.pause_cb(
             spec,

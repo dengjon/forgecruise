@@ -37,6 +37,7 @@ from forgecruise.models import (
     MergeStrategy,
     ReasoningEffort,
     ReviewScopePolicy,
+    SpecKind,
     TestIntegrityMode,
     validate_git_branch_name,
 )
@@ -1280,6 +1281,71 @@ class VerifyProfileRule(BaseModel):
         return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
 
 
+class BranchPolicyRule(BaseModel):
+    """Monotonic declarative per-branch governance rule (first match wins)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    branches: list[str] = Field(min_length=1)
+    allowed_kinds: list[SpecKind] | None = None
+    allow_promotion: bool = True
+    require_human_approval: bool = False
+    auto_merge: bool = True
+    merge_strategy: MergeStrategy | None = None
+    promotion_merge_strategy: MergeStrategy | None = None
+    default_backport_targets: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_null_lists(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            copied = dict(data)
+            if "default_backport_targets" in copied and copied["default_backport_targets"] is None:
+                copied["default_backport_targets"] = []
+            return copied
+        return data
+
+    @field_validator("branches")
+    @classmethod
+    def _validate_branches(cls, values: list[str]) -> list[str]:
+        if not values:
+            raise ValueError("branch policy branches cannot be empty")
+        cleaned: list[str] = []
+        for item in values:
+            if _has_control_chars(item):
+                raise ValueError(
+                    "branch policy branch pattern cannot contain ASCII control characters"
+                )
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("branch policy branch pattern cannot be empty or whitespace-only")
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator("allowed_kinds")
+    @classmethod
+    def _dedupe_allowed_kinds(cls, values: list[SpecKind] | None) -> list[SpecKind] | None:
+        if values is None:
+            return None
+        deduped: list[SpecKind] = []
+        for kind in values:
+            if kind not in deduped:
+                deduped.append(kind)
+        return deduped
+
+    @field_validator("default_backport_targets")
+    @classmethod
+    def _validate_default_backport_targets(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = validate_git_branch_name(item, field_name="default_backport_targets")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -1290,6 +1356,7 @@ class ProjectConfig(BaseModel):
     repo_path: str | None = None
     default_branch: str = Field(default="main", min_length=1)
     protected_branches: list[str] = Field(default_factory=lambda: ["main", "master", "release/*"])
+    branch_policies: list[BranchPolicyRule] = Field(default_factory=list)
     protected_paths: list[str] = Field(
         default_factory=lambda: ["tests/", ".github/", ".forgecruise/"]
     )
@@ -1375,6 +1442,8 @@ class ProjectConfig(BaseModel):
             copied.pop("verify_env_passthrough")
         if "verify_profiles" in copied and copied["verify_profiles"] is None:
             copied.pop("verify_profiles")
+        if "branch_policies" in copied and copied["branch_policies"] is None:
+            copied.pop("branch_policies")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
@@ -1495,9 +1564,54 @@ class ProjectConfig(BaseModel):
         """Return True if `branch` matches any configured protected branch pattern."""
         return any(fnmatch.fnmatchcase(branch, pattern) for pattern in self.protected_branches)
 
+    def match_branch_policy(self, target_branch: str | None) -> BranchPolicyRule | None:
+        """Return the first `BranchPolicyRule` matching `target_branch` via `fnmatchcase`."""
+        if not target_branch:
+            return None
+        for rule in self.branch_policies:
+            if any(fnmatch.fnmatchcase(target_branch, pattern) for pattern in rule.branches):
+                return rule
+        return None
+
     def resolved_host_id(self) -> str:
         """Return explicit `host_id`, falling back to the local machine hostname."""
         return self.host_id or socket.gethostname()
+
+
+def match_branch_policy(
+    config: ProjectConfig, target_branch: str | None
+) -> BranchPolicyRule | None:
+    """Return the first `BranchPolicyRule` matching `target_branch` via `fnmatchcase`."""
+    return config.match_branch_policy(target_branch)
+
+
+def requires_human_approval(config: ProjectConfig, target_branch: str) -> bool:
+    """Monotonic human-approval floor: protected_branches OR policy tightening / manual hold."""
+    if config.is_protected_branch(target_branch):
+        return True
+    rule = config.match_branch_policy(target_branch)
+    return bool(rule is not None and (rule.require_human_approval or not rule.auto_merge))
+
+
+def validate_branch_policy_for_spec(config: ProjectConfig, spec: Any) -> str | None:
+    """Return an error reason if `spec` violates `allowed_kinds` or `allow_promotion`."""
+    rule = config.match_branch_policy(spec.target_branch)
+    if rule is None:
+        return None
+    if spec.is_promotion:
+        if not rule.allow_promotion:
+            return (
+                f"Branch policy for {spec.target_branch!r} forbids Promotion Specs "
+                f"(allow_promotion: false) for {spec.id}."
+            )
+        return None
+    if rule.allowed_kinds is not None and spec.kind not in rule.allowed_kinds:
+        allowed_str = ", ".join(k.value for k in rule.allowed_kinds) or "(none)"
+        return (
+            f"Branch policy for {spec.target_branch!r} does not allow kind "
+            f"{spec.kind.value!r} for {spec.id} (allowed_kinds: {allowed_str})."
+        )
+    return None
 
 
 _ALL_PROJECT_FIELDS: frozenset[str] = frozenset(ProjectConfig.model_fields)

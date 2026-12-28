@@ -40,8 +40,10 @@ from forgecruise.engine._helpers import (
     build_verify_context,
     call_with_optional_stop_event,
     fetch_remote_ci_log,
+    format_spike_pause,
     is_pr_ready_to_merge,
     match_verify_profile,
+    requires_human_approval,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
     resolve_fast_verify_cmd,
@@ -83,6 +85,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecKind,
     SpecStatus,
     StepKind,
     StepOutcomeCode,
@@ -262,6 +265,47 @@ class EngineRuntime:
 
     def is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
         return is_pr_ready_to_merge(self.config, target_branch, pr)
+
+    def requires_human_approval(self, target_branch: str) -> bool:
+        return requires_human_approval(self.config, target_branch)
+
+    def has_stale_spike_approval(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        pr: PullRequestInfo | None = None,
+    ) -> bool:
+        """Return True when a converted SPIKE's only PR approval predates conversion."""
+        if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
+            return False
+        events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
+        spec_events = [ev for ev in events if ev.spec_id == spec.id]
+        if not spec_events:
+            return False
+        latest_conv = None
+        for ev in reversed(spec_events):
+            if ev.event_type != "spec.converted":
+                continue
+            payload = ev.payload if isinstance(ev.payload, dict) else {}
+            inv_head = payload.get("invalidated_head_sha")
+            inv_pr = payload.get("invalidated_pr_number")
+            if (
+                inv_head
+                and inv_head == run.head_sha
+                and (pr is None or inv_pr is None or inv_pr == pr.number)
+            ):
+                latest_conv = ev
+            break
+        if latest_conv is None:
+            return False
+        for ev in spec_events:
+            if ev.event_type != "pr.approved" or ev.id <= latest_conv.id:
+                continue
+            payload = ev.payload if isinstance(ev.payload, dict) else {}
+            ev_head = payload.get("head_sha")
+            if ev_head is None or ev_head == run.head_sha:
+                return False
+        return True
 
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
@@ -1462,6 +1506,21 @@ class EngineRuntime:
         boundary_check: PathBoundaryCheck | None = None,
         extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
+        if gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+            if spec.kind == SpecKind.SPIKE:
+                reason, suggested_cli = format_spike_pause(spec.id, self.cli_flag)
+            elif (
+                not self.config.is_protected_branch(spec.target_branch)
+                and self.requires_human_approval(spec.target_branch)
+                and reason.startswith("Waiting for CI checks to pass on ")
+                and "checks=passed" in reason
+            ):
+                pr_suffix = f" (PR #{run.pr_number})" if run.pr_number is not None else ""
+                reason = (
+                    f"All checks and AI review passed; awaiting human PR approval per branch "
+                    f"policy on {spec.target_branch!r}{pr_suffix}."
+                )
+                suggested_cli = f"forgecruise pr approve {spec.id}{self.cli_flag}"
         updates: dict[str, Any] = {
             "phase": RunPhase.NEEDS_HUMAN,
             "needs_human_gate": gate,

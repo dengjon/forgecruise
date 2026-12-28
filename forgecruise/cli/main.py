@@ -62,6 +62,7 @@ from forgecruise.config import (
     load_local_overrides,
     load_workspace_config,
     load_workspace_project_context,
+    match_branch_policy,
     normalize_git_url,
     project_config_path,
     project_dir_path,
@@ -74,6 +75,7 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
+from forgecruise.engine._controls import run_convert_spec
 from forgecruise.engine._helpers import resolve_stage_runner_config, run_worktree_verify
 from forgecruise.factory import (
     build_engine,
@@ -126,6 +128,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import (
+    compute_pending_backports,
     load_project_harness_data,
     open_readonly_runtime_store,
     query_project_harness_snapshot,
@@ -1125,6 +1128,34 @@ def cmd_spec_new(
         ),
     ] = None,
     depends_on: Annotated[list[str] | None, typer.Option("--depends-on")] = None,
+    merge_after: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--merge-after",
+            help="Prerequisite Spec IDs that must merge before this Spec lands (repeatable).",
+        ),
+    ] = None,
+    backport_target: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--backport-target",
+            help="Target release/maintenance branch requiring a backport (repeatable).",
+        ),
+    ] = None,
+    no_default_backports: Annotated[
+        bool,
+        typer.Option(
+            "--no-default-backports",
+            help="Do not auto-populate backport_targets from matching branch_policies.",
+        ),
+    ] = False,
+    backport_of: Annotated[
+        str | None,
+        typer.Option(
+            "--backport-of",
+            help="Source Spec ID that this Spec backports (e.g. FIX-001).",
+        ),
+    ] = None,
     allowed_path: Annotated[list[str] | None, typer.Option("--allowed-path")] = None,
     spec_review: Annotated[bool | None, typer.Option("--spec-review/--no-spec-review")] = None,
     owner: Annotated[
@@ -1169,13 +1200,28 @@ def cmd_spec_new(
     resolved_dispatch = (
         dispatch_mode if dispatch_mode is not None else ctx.config.default_dispatch_mode
     )
+    resolved_target_branch = target_branch or ctx.config.default_branch
+    if backport_target:
+        resolved_backport_targets = list(backport_target)
+    elif no_default_backports:
+        resolved_backport_targets = []
+    else:
+        matched_policy = match_branch_policy(ctx.config, resolved_target_branch)
+        if matched_policy is not None and matched_policy.default_backport_targets:
+            resolved_backport_targets = [
+                branch
+                for branch in matched_policy.default_backport_targets
+                if branch != resolved_target_branch
+            ]
+        else:
+            resolved_backport_targets = []
     with _spec_lock(ctx, mode="spec_new", json_mode=json_mode):
         try:
             created = spec_store.create_spec(
                 kind=kind,
                 slug=slug,
                 title=title,
-                target_branch=target_branch or ctx.config.default_branch,
+                target_branch=resolved_target_branch,
                 base_branch=base_branch,
                 spec_id=spec_id,
                 spec_id_strategy=ctx.config.spec_id_strategy,
@@ -1183,6 +1229,9 @@ def cmd_spec_new(
                 reviewers=reviewer,
                 dispatch_mode=resolved_dispatch,
                 depends_on=depends_on,
+                merge_after=merge_after,
+                backport_targets=resolved_backport_targets,
+                backport_of=backport_of,
                 allowed_paths=allowed_path,
                 spec_review=spec_review,
                 coding_model=coding_model,
@@ -1365,7 +1414,7 @@ def cmd_spec_promote(
                 spec_id_strategy=ctx.config.spec_id_strategy,
             )
             if ready:
-                created = spec_store.mark_ready(created.id)
+                created = spec_store.mark_ready(created.id, config=ctx.config)
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
@@ -1397,19 +1446,48 @@ def cmd_spec_check(
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
-    """Validate Spec frontmatter, markdown body, and dependency graph acyclicity."""
-    _ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    """Validate Spec frontmatter, markdown body, branch policy, and dependency graph."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
-        issues = spec_store.check_spec(spec_id)
+        issues = spec_store.check_spec(spec_id, config=ctx.config)
+        all_specs = spec_store.list_specs(include_archived=True)
     except (SpecNotFoundError, SpecValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
+    norm_id = spec_id.strip().upper()
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    pending_merge_after: list[str] = []
+    try:
+        views = query_project_spec_views(
+            ctx,
+            specs=all_specs,
+            store=store_res.store,
+            include_body=False,
+            include_archived=True,
+            redact=True,
+        )
+        matched_view = next((item for item in views if item.id == norm_id), None)
+        if matched_view is not None:
+            pending_merge_after = list(matched_view.pending_merge_after)
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
     ok = len(issues) == 0
     if json_mode:
-        _emit_json({"ok": ok, "spec_id": spec_id.strip().upper(), "issues": issues})
+        _emit_json(
+            {
+                "ok": ok,
+                "spec_id": norm_id,
+                "issues": issues,
+                "pending_merge_after": pending_merge_after,
+            }
+        )
     elif ok:
-        console.print(f"[green]Spec {rich_escape(spec_id.strip().upper())} is valid.[/green]")
+        console.print(f"[green]Spec {rich_escape(norm_id)} is valid.[/green]")
+        if pending_merge_after:
+            console.print(f"Pending merge_after: {rich_escape(', '.join(pending_merge_after))}")
     else:
         for issue in issues:
             err_console.print(f"- {rich_escape(issue)}")
@@ -1422,7 +1500,7 @@ def _run_spec_state_command(
     *,
     mode: str,
     event_type: str,
-    action_fn: Callable[[FilesystemSpecStore, str], SpecContract],
+    action_fn: Callable[[FilesystemSpecStore, WorkspaceContext, str], SpecContract],
     event_msg: Callable[[SpecContract], str],
     text_msg: Callable[[SpecContract], str],
     path: Path | None,
@@ -1432,7 +1510,7 @@ def _run_spec_state_command(
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     with _spec_lock(ctx, mode=mode, json_mode=json_mode):
         try:
-            updated = action_fn(spec_store, spec_id)
+            updated = action_fn(spec_store, ctx, spec_id)
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
@@ -1455,7 +1533,7 @@ def cmd_spec_ready(
         spec_id,
         mode="spec_ready",
         event_type="spec.updated",
-        action_fn=lambda store, sid: store.mark_ready(sid),
+        action_fn=lambda store, ctx, sid: store.mark_ready(sid, config=ctx.config),
         event_msg=lambda s: f"Spec {s.id} transitioned to {s.status.value}.",
         text_msg=lambda s: (
             f"[green]Spec {rich_escape(s.id)}[/green] status -> "
@@ -1479,7 +1557,7 @@ def cmd_spec_approve(
         spec_id,
         mode="spec_approve",
         event_type="spec.approved",
-        action_fn=lambda store, sid: store.approve_spec(sid),
+        action_fn=lambda store, ctx, sid: store.approve_spec(sid, config=ctx.config),
         event_msg=lambda s: f"Spec {s.id} approved and marked ready.",
         text_msg=lambda s: (
             f"[green]Approved {rich_escape(s.id)}[/green]; status -> "
@@ -1489,6 +1567,152 @@ def cmd_spec_approve(
         project=project,
         json_mode=json_mode,
     )
+
+
+@spec_app.command("convert")
+def cmd_spec_convert(
+    spec_id: str,
+    to: Annotated[
+        SpecKind,
+        typer.Option(
+            "--to",
+            help="Target mergeable Spec kind (feat, fix, perf, refactor).",
+        ),
+    ],
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Convert a non-mergeable `spike` Spec into a mergeable kind, invalidating prior evidence."""
+    ctx, spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    orch_lock_path = ctx.state_dir / "orchestrator.lock"
+    ws_lock_path = (
+        state_dir_path(ctx.workspace_root) / "workspace-daemon.lock"
+        if ctx.mode == WorkspaceMode.MULTI_PROJECT
+        else None
+    )
+
+    with (
+        _spec_lock(ctx, mode="spec_convert", json_mode=json_mode),
+        ProcessFileLock(
+            orch_lock_path, mode="spec_convert", skip_if_locked=True, scope=scope
+        ) as orch_lock,
+    ):
+        if orch_lock.skipped:
+            detail = f" ({orch_lock.holder_details})" if orch_lock.holder_details else ""
+            _fail(
+                f"Cannot convert {spec_id.strip().upper()}: active orchestrator/daemon holds "
+                f"{scope}{detail}. Wait for active work to finish or drain the daemon first.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        if ws_lock_path is not None:
+            with ProcessFileLock(
+                ws_lock_path,
+                mode="spec_convert",
+                skip_if_locked=True,
+                scope=f"workspace:{ctx.workspace_root.name}",
+            ) as ws_lock:
+                if ws_lock.skipped:
+                    detail = f" ({ws_lock.holder_details})" if ws_lock.holder_details else ""
+                    _fail(
+                        f"Cannot convert {spec_id.strip().upper()}: workspace daemon holds "
+                        f"active lock{detail}. Drain the workspace daemon first.",
+                        json_mode=json_mode,
+                        exit_code=1,
+                    )
+                    return
+
+        handoff_channel: GitStateChannel | None = None
+        channel_project_id: str | None = None
+        if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
+            handoff_channel = GitStateChannel(
+                ctx.workspace_root,
+                handoff_branch=ctx.config.handoff_branch,
+                single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+            )
+            channel_project_id = None if ctx.mode == WorkspaceMode.SINGLE_REPO else ctx.project_id
+        sandbox = build_sandbox(ctx) if ctx.target_repo.is_dir() else None
+        with RuntimeStore(ctx.runtime_db) as store:
+            try:
+                converted, conversion_info = run_convert_spec(
+                    spec_store=spec_store,
+                    store=store,
+                    config=ctx.config,
+                    spec_id=spec_id,
+                    to_kind=to,
+                    handoff_channel=handoff_channel,
+                    channel_project_id=channel_project_id,
+                    sandbox=sandbox,
+                )
+            except (
+                SpecNotFoundError,
+                SpecValidationError,
+                ClaimConflictError,
+                HandoffError,
+                ValueError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
+
+    if json_mode:
+        payload = converted.model_dump(mode="json")
+        payload["conversion"] = conversion_info
+        _emit_json(payload)
+    else:
+        console.print(
+            f"[green]Converted {rich_escape(converted.id)}[/green] from [bold]spike[/bold] -> "
+            f"[bold]{rich_escape(converted.kind.value)}[/bold] "
+            f"(status={rich_escape(converted.status.value)}); prior verification/approval "
+            "evidence invalidated."
+        )
+
+
+@spec_app.command("backports")
+def cmd_spec_backports(
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """List pending backports computed strictly from merged Git Spec contracts."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    try:
+        all_specs = spec_store.list_specs(include_archived=True)
+    except (SpecValidationError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    pending = compute_pending_backports(all_specs)
+    if json_mode:
+        _emit_json([item.model_dump(mode="json") for item in pending])
+        return
+
+    if not pending:
+        console.print("[green]No pending backports.[/green]")
+        return
+
+    table = Table(title=f"Pending Backports ({rich_escape(ctx.config.project_name)})")
+    table.add_column("Source Spec", style="bold cyan", no_wrap=True)
+    table.add_column("Kind")
+    table.add_column("Source Branch")
+    table.add_column("Target Branch")
+    table.add_column("In Progress")
+    table.add_column("Title")
+    for item in pending:
+        table.add_row(
+            rich_escape(item.source_spec_id),
+            rich_escape(item.source_kind.value),
+            rich_escape(item.source_branch),
+            rich_escape(item.target_branch),
+            rich_escape(", ".join(item.in_progress_spec_ids) or "-"),
+            rich_escape(item.source_title),
+        )
+    console.print(table)
 
 
 @spec_app.command("claim")
@@ -3662,6 +3886,14 @@ def cmd_pr_approve(
         )
 
     def _payload(resolved_spec_id: str) -> dict[str, Any]:
+        spec_obj = spec_store.get_spec(resolved_spec_id)
+        if spec_obj.kind == SpecKind.SPIKE:
+            raise ValueError(
+                f"Cannot approve or merge non-mergeable SPIKE {spec_obj.id}. "
+                f"Convert it first with `forgecruise spec convert {spec_obj.id} "
+                f"--to <feat|fix|perf|refactor>{ctx.cli_project_flag}` or abandon it with "
+                f"`forgecruise run abort {spec_obj.id}{ctx.cli_project_flag}`."
+            )
         with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
             run_id, head_sha = _approval_target(reader, resolved_spec_id)
         return {"approver": approver, "expected_run_id": run_id, "head_sha": head_sha}

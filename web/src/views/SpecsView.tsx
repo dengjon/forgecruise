@@ -64,7 +64,7 @@ export interface SpecsViewProps {
   onOpenRun: (runId: string, projectId?: string | null) => void;
 }
 
-const KIND_OPTIONS = ["all", "feat", "fix", "refactor", "perf", "promote"] as const;
+const KIND_OPTIONS = ["all", "feat", "fix", "refactor", "perf", "spike", "promote"] as const;
 
 export function SpecsView({
   specs,

@@ -1441,6 +1441,75 @@ class GitStateChannel:
         )
         return removed
 
+    def invalidate_envelope_for_conversion(
+        self,
+        project_id: str | None,
+        spec_id: str,
+        *,
+        expected_spec_sha: str | None = None,
+        stale_after_sec: int = 7200,
+    ) -> bool:
+        """Atomically refuse active remote claims and clear any stale SPIKE handoff envelope."""
+        clean_spec = _validate_path_component(spec_id.upper(), field_name="spec_id")
+        rel_path = self.envelope_rel_path(project_id, clean_spec)
+        commit_msg = f"fc(state): invalidate {clean_spec} on spec conversion"
+        in_flight_states = {
+            HandoffState.CLAIMING,
+            HandoffState.RUNNING,
+            HandoffState.CONVERGING,
+        }
+
+        def _eval_invalidate(
+            existing: HandoffEnvelope | None,
+            blob_oid: str | None,
+            _existing_exec_id: str | None,
+            initial_blob_oid: str | None,
+            is_retry: bool,
+        ) -> tuple[Literal["noop", "write", "delete"], Any, str, str | None]:
+            if existing is None:
+                return ("noop", is_retry, commit_msg, None)
+            if existing.state == HandoffState.MERGED:
+                raise ClaimConflictError(
+                    f"Cannot convert {clean_spec}: fc/state envelope is already MERGED.",
+                    spec_id=clean_spec,
+                    existing_envelope=existing,
+                )
+            if existing.state in in_flight_states and not _is_envelope_expired(
+                existing, stale_after_sec=stale_after_sec
+            ):
+                raise ClaimConflictError(
+                    f"Cannot convert {clean_spec}: active fc/state claim owned by "
+                    f"{existing.executor_host!r} (state={existing.state.value}).",
+                    spec_id=clean_spec,
+                    existing_envelope=existing,
+                )
+            if is_retry and blob_oid != initial_blob_oid:
+                raise ClaimConflictError(
+                    f"Concurrent modification detected while invalidating {clean_spec} on "
+                    f"fc/state (owner={existing.executor_host!r}).",
+                    spec_id=clean_spec,
+                    existing_envelope=existing,
+                )
+            if (
+                expected_spec_sha is not None
+                and existing.spec_sha
+                and existing.spec_sha != expected_spec_sha
+            ):
+                raise ClaimConflictError(
+                    f"fc/state spec_sha mismatch while invalidating {clean_spec} for conversion.",
+                    spec_id=clean_spec,
+                    existing_envelope=existing,
+                )
+            return ("delete", True, commit_msg, None)
+
+        removed: bool = self._cas_update_envelope(
+            rel_path=rel_path,
+            op_label="conversion envelope invalidation",
+            spec_id=clean_spec,
+            evaluate=_eval_invalidate,
+        )
+        return removed
+
 
 class ControlPlaneSyncer:
     """Safe control-plane fast-forward sync and ephemeral-worktree Spec archival helper."""

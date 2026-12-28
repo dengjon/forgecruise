@@ -7,7 +7,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from forgecruise.config import validate_branch_policy_for_spec
 from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
+from forgecruise.engine._helpers import (
+    check_merge_after_prerequisites,
+    format_merge_after_hold_reason,
+    format_spike_pause,
+)
 from forgecruise.engine._merge_trial import (
     MergeConflictInfo,
     evaluate_branch_freshness_in_lock,
@@ -30,6 +36,7 @@ from forgecruise.models import (
     RunPhase,
     RunRecord,
     SpecContract,
+    SpecKind,
     SpecStatus,
 )
 from forgecruise.workspace import (
@@ -79,40 +86,75 @@ class MergeQueue:
             paused_run = self.runtime.pause_cb(spec, run, message, handoff_stage=handoff_stage)
             return MergeOutcome(run=paused_run)
 
-        step_round = run.autofix_round if round_num is None else round_num
-        if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
-            return pause(reason)
-
-        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
-            self.runtime.fetch_target_origin()
-
-        by_id = {
-            item.id: item for item in self.runtime.spec_store.list_specs(include_archived=True)
-        }
-        unmet = [
-            dep
-            for dep in spec.depends_on
-            if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
-        ]
-        if unmet:
-            reason = f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)})."
+        def pause_awaiting(
+            message: str,
+            *,
+            suggested_cli: str,
+            extra_payload: dict[str, object] | None = None,
+        ) -> MergeOutcome:
             if (
                 run.phase == RunPhase.NEEDS_HUMAN
                 and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
             ):
+                if run.status_reason == message and run.suggested_cli == suggested_cli:
+                    return MergeOutcome(run=run)
                 updated = self.runtime.store.update_run(
-                    run.model_copy(update={"status_reason": reason})
+                    run.model_copy(
+                        update={"status_reason": message, "suggested_cli": suggested_cli}
+                    )
                 )
                 return MergeOutcome(run=updated)
             paused = self.runtime.pause_needs_human(
                 spec=spec,
                 run=run,
                 gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                reason=reason,
-                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+                reason=message,
+                suggested_cli=suggested_cli,
                 handoff_stage=handoff_stage,
+                extra_event_payload=extra_payload,
             )
             return MergeOutcome(run=paused)
+
+        step_round = run.autofix_round if round_num is None else round_num
+        by_id = {item.id: item for item in self.runtime.sync_specs()}
+        spec = by_id.get(spec.id, spec)
+
+        if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+            return pause(reason)
+
+        if spec.kind == SpecKind.SPIKE:
+            spike_reason, spike_cli = format_spike_pause(spec.id, self.runtime.cli_flag)
+            return pause_awaiting(
+                spike_reason,
+                suggested_cli=spike_cli,
+                extra_payload={"reason_code": "spike_non_mergeable"},
+            )
+
+        if policy_err := validate_branch_policy_for_spec(self.runtime.config, spec):
+            return pause(policy_err)
+
+        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
+            self.runtime.fetch_target_origin()
+
+        unmet = [
+            dep
+            for dep in spec.depends_on
+            if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
+        ]
+        if unmet:
+            return pause_awaiting(
+                f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)}).",
+                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+            )
+
+        closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
+        if closed_ma or pending_ma:
+            ma_reason, ma_payload = format_merge_after_hold_reason(spec.id, closed_ma, pending_ma)
+            return pause_awaiting(
+                ma_reason,
+                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+                extra_payload=ma_payload,
+            )
 
         live_pr = self.runtime.safe_get_pull_request(
             branch_name=run.branch_name,
@@ -164,22 +206,37 @@ class MergeQueue:
         head_sha_lagging = bool(
             live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
         )
-        if head_sha_lagging or not is_pr_checks_and_approval_ready(
-            self.runtime, spec.target_branch, live_pr
+        stale_spike_approval = self.runtime.has_stale_spike_approval(spec, run, live_pr)
+        if (
+            head_sha_lagging
+            or stale_spike_approval
+            or not is_pr_checks_and_approval_ready(self.runtime, spec.target_branch, live_pr)
         ):
             if run.phase.is_transient:
-                reason = (
-                    f"Waiting for host PR #{live_pr.number} head_sha to catch up "
-                    f"and CI checks to settle on {spec.target_branch!r}."
-                    if head_sha_lagging
-                    else (
+                needs_approval = self.runtime.requires_human_approval(spec.target_branch)
+                if head_sha_lagging:
+                    reason = (
+                        f"Waiting for host PR #{live_pr.number} head_sha to catch up "
+                        f"and CI checks to settle on {spec.target_branch!r}."
+                    )
+                elif stale_spike_approval:
+                    reason = (
+                        f"Prior SPIKE PR #{live_pr.number} approval was invalidated on "
+                        f"conversion; fresh human PR approval required on {spec.target_branch!r}."
+                    )
+                elif needs_approval and not live_pr.approved:
+                    reason = (
+                        f"All checks and review passed; awaiting human PR approval on "
+                        f"{spec.target_branch!r} (PR #{live_pr.number})."
+                    )
+                else:
+                    reason = (
                         f"Waiting for PR #{live_pr.number} readiness on "
                         f"{spec.target_branch!r} (checks={live_pr.checks_status.value})."
                     )
-                )
                 cli = (
                     f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-                    if self.runtime.config.is_protected_branch(spec.target_branch)
+                    if needs_approval and not head_sha_lagging
                     else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
                 )
                 return MergeOutcome(

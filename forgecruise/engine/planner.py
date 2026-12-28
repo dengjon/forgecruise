@@ -100,6 +100,7 @@ class WorkPlanner:
         deps_merged: bool,
         effective_role: WorkerRole,
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
+        by_id: dict[str, SpecContract] | None = None,
     ) -> WorkPlan | None:
         handled, phase1_plan = plan_awaiting_or_paused_phase1(
             self.runtime,
@@ -109,6 +110,7 @@ class WorkPlanner:
             deps_merged=deps_merged,
             pr_cache=pr_cache,
             make_plan=WorkPlan,
+            by_id=by_id,
         )
         if handled:
             return phase1_plan
@@ -216,6 +218,7 @@ class WorkPlanner:
                     deps_merged=self.runtime.are_dependencies_merged(spec, by_id),
                     effective_role=effective_role,
                     pr_cache=pr_cache,
+                    by_id=by_id,
                 )
                 if plan is not None:
                     plans.append(plan)

@@ -3317,3 +3317,83 @@ def test_e2e_branch_verify_profiles_launch_context_and_local_passthrough(
         assert entry["FORGECRUISE_HEAD_SHA"] == run.head_sha
         assert entry["BUILD_FLAVOR"] == "ros-noetic"
         assert entry["GH_TOKEN"] is None
+
+
+def test_e2e_spike_convert_and_merge_after_lifecycle(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """End-to-end: SPIKE pauses -> convert to fix -> fresh review + merge_after ordering."""
+    from forgecruise.config import BranchPolicyRule, save_config
+    from forgecruise.engine._controls import run_convert_spec
+    from forgecruise.models import MergeStrategy
+
+    _create_branch(temp_repo, "feat/e2e-sched")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "branch_policies": [
+                BranchPolicyRule(
+                    branches=["feat/*"],
+                    allowed_kinds=[SpecKind.FIX, SpecKind.SPIKE],
+                    merge_strategy=MergeStrategy.SQUASH,
+                )
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/base_part.py": "BASE = 1\n"}),
+            "SPIKE-001": MockScenario(initial_files={"app/exp_part.py": "EXP = 2\n"}),
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+
+    base = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="base-part",
+        title="Base prerequisite",
+        target_branch="feat/e2e-sched",
+        allowed_paths=["app/base_part.py"],
+    )
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="exp-part",
+        title="Exploratory spike ordered after base",
+        target_branch="feat/e2e-sched",
+        merge_after=[base.id],
+        allowed_paths=["app/exp_part.py"],
+    )
+    spec_store.mark_ready(base.id, config=cfg)
+    spec_store.mark_ready(spike.id, config=cfg)
+
+    # Spike executes full Coding + Verify + Review in parallel, pauses at AWAITING_PR_APPROVAL
+    r_spike = engine.tick(spec_id=spike.id)[0]
+    assert r_spike.phase == RunPhase.NEEDS_HUMAN
+    assert r_spike.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec convert" in r_spike.status_reason
+
+    # Convert SPIKE -> fix (invalidating prior evidence)
+    converted, _info = run_convert_spec(
+        spec_store=spec_store,
+        store=runtime_store,
+        config=cfg,
+        spec_id=spike.id,
+        to_kind=SpecKind.FIX,
+        sandbox=engine.sandbox,
+    )
+    assert converted.kind == SpecKind.FIX
+
+    # Converted spec undergoes fresh review + verify, then holds on merge_after=[FIX-001]
+    runner.review_calls.clear()
+    r_conv = engine.tick(spec_id=spike.id)[0]
+    assert len(runner.review_calls) >= 1
+    assert r_conv.phase == RunPhase.NEEDS_HUMAN
+    assert r_conv.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "merge_after_waiting" in r_conv.status_reason
+
+    # Once FIX-001 merges, poll_approved_prs lands the converted spec cleanly
+    assert engine.tick(spec_id=base.id)[0].phase == RunPhase.MERGED
+    polled = engine.poll_approved_prs(spec_id=spike.id)
+    assert len(polled) == 1
+    assert polled[0].phase == RunPhase.MERGED

@@ -7,7 +7,12 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
+from forgecruise.config import (
+    HandoffMode,
+    PathOverlapPolicy,
+    WorkerRole,
+    validate_branch_policy_for_spec,
+)
 from forgecruise.engine._conflict_resolve import (
     is_conflict_auto_resolve_eligible,
     is_promotion_spec,
@@ -15,7 +20,11 @@ from forgecruise.engine._conflict_resolve import (
     replay_conflict_attempts,
 )
 from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
-from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
+from forgecruise.engine._helpers import (
+    DEFAULT_CLAIM_STALE_AFTER_SEC,
+    _matches_owner,
+    check_merge_after_prerequisites,
+)
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
@@ -32,6 +41,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecKind,
     SpecStatus,
     StepKind,
     StepStatus,
@@ -318,6 +328,8 @@ def plan_ready_phase2(
     make_plan: Callable[..., Any],
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
+    if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+        return None
     if latest and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN):
         return None
     if (
@@ -478,6 +490,7 @@ def plan_awaiting_or_paused_phase1(
     deps_merged: bool,
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
     make_plan: Callable[..., Any],
+    by_id: dict[str, SpecContract] | None = None,
 ) -> tuple[bool, Any | None]:
     """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
     if spec.is_promotion and (latest is None or latest.pr_number is None):
@@ -504,6 +517,8 @@ def plan_awaiting_or_paused_phase1(
                 envelope,
                 pr.head_sha,
             )
+        if validate_branch_policy_for_spec(runtime.config, spec) is not None:
+            return True, None
         if not deps_merged:
             return True, None
         live_sha = (
@@ -546,8 +561,16 @@ def plan_awaiting_or_paused_phase1(
                 live_sha,
                 allow_resumable_needs_human=True,
             )
-        if pr.state == PullRequestState.OPEN and runtime.is_pr_ready_to_merge(
-            spec.target_branch, pr
+        merge_after_blocked = False
+        if by_id is not None and spec.merge_after:
+            closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
+            merge_after_blocked = bool(closed_ma or pending_ma)
+        if (
+            pr.state == PullRequestState.OPEN
+            and spec.kind != SpecKind.SPIKE
+            and not merge_after_blocked
+            and not runtime.has_stale_spike_approval(spec, latest, pr)
+            and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
         ):
             msg = f"PR #{pr.number} is approved and checks are green."
             return True, make_plan(
@@ -610,6 +633,7 @@ def plan_awaiting_or_paused_phase1(
             if (
                 not spec.is_promotion
                 and deps_merged
+                and validate_branch_policy_for_spec(runtime.config, spec) is None
                 and pr.state == PullRequestState.OPEN
                 and latest.head_sha
             ):
@@ -652,6 +676,8 @@ def plan_boundary_resume(
 ) -> Any | None:
     """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
     if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
+        return None
+    if validate_branch_policy_for_spec(runtime.config, spec) is not None:
         return None
     if (spec.spec_review and not spec.spec_approved) or not deps_merged:
         return None
