@@ -338,6 +338,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     garden_brief = build_lesson_garden_brief(ctx)
     unsafe_metadata = [
         {"slug": "fix-sentinel-guidance-unique-456123"},
+        {"slug": "修复-sentinel-guidance-unique-456123"},
         {"target_branch": f"feat/{sentinel_cue}"},
         {"base_branch": f"release/{sentinel_counter.lower()}"},
         {"target_branch": "feat/sentinel-candidate-guidance-334455"},
@@ -443,8 +444,43 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
         ro.store.close()
 
 
+@pytest.mark.parametrize(
+    ("cue", "guidance", "counterexample", "slug", "target_branch", "base_branch"),
+    [
+        (
+            "修改 feat 分支配置时必须检查",
+            "在 main 分支合并前运行完整测试",
+            "a = []",
+            "add-ruff-guardrail",
+            "feat/add-ruff-guardrail",
+            "main",
+        ),
+        (
+            "在 release 分支合入前必须检查",
+            "在 master 分支合并前运行完整测试",
+            "编写 pytest 用例时必须隔离临时目录",
+            "add-pytest-guardrail",
+            "release/v1.0",
+            "master",
+        ),
+        (
+            "修改 boundary_policy 配置时必须先评审",
+            "在 release 分支合入前必须检查",
+            "在 master 分支合并前运行完整测试",
+            "harden-boundary-policy",
+            "feat/checks",
+            "release/v1.0",
+        ),
+    ],
+)
 def test_graduation_ignores_short_slug_fragments_but_rejects_literal_lesson_text(
     tmp_path: Path,
+    cue: str,
+    guidance: str,
+    counterexample: str,
+    slug: str,
+    target_branch: str,
+    base_branch: str,
 ) -> None:
     repo, _, _ = _init_git_repo_with_remote(tmp_path)
     ctx = _make_context(tmp_path, target_repo=repo)
@@ -452,15 +488,15 @@ def test_graduation_ignores_short_slug_fragments_but_rejects_literal_lesson_text
         id="LES-001",
         title="Branch checks",
         status=LessonStatus.ACTIVE,
-        cue="修改 feat 分支配置时必须检查",
-        guidance="在 main 分支合并前运行完整测试",
-        counterexample="a = []",
+        cue=cue,
+        guidance=guidance,
+        counterexample=counterexample,
     )
     FilesystemLessonStore(ctx.lessons_dir).save_lesson(lesson)
     clean = SpecProposal(
-        slug="add-ruff-guardrail",
-        target_branch="feat/add-ruff-guardrail",
-        base_branch="main",
+        slug=slug,
+        target_branch=target_branch,
+        base_branch=base_branch,
         title="Enforce lint checks",
         allowed_paths=["forgecruise/core.py"],
         goal="Add a deterministic guardrail",

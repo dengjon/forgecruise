@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -980,12 +981,15 @@ def _collect_forbidden_lesson_snippets(lessons: Sequence[Lesson]) -> list[str]:
     return sorted(snippets, key=len, reverse=True)
 
 
-def _identifier_variants(text: str) -> set[str]:
-    """Match literal text and the same normalization used for Spec directory names."""
+def _identifier_variants(text: str, *, spec_field: bool = False) -> set[str]:
+    """Match literal text and slug forms that preserve the lesson's words."""
     variants = {text.casefold()}
+    # slugify drops non-ASCII characters after NFKD, sometimes leaving only "master"
+    # or "pytest". Always check the actual normalized identifier on the Spec side.
+    if not spec_field and not unicodedata.normalize("NFKD", text).isascii():
+        return variants
     with suppress(SpecValidationError):  # Punctuation-only text has no slug.
         slug = slugify(text)
-        # Dropping Unicode or punctuation can leave incidental fragments like "main" or "a".
         if len(slug) >= _MIN_LESSON_SNIPPET_CHARS:
             variants.add(slug)
     return variants
@@ -1264,7 +1268,7 @@ def garden_lessons_and_materialize(
                 snippet in variant
                 for field in (grad_prop.slug, grad_prop.target_branch, grad_prop.base_branch)
                 if field
-                for variant in _identifier_variants(field)
+                for variant in _identifier_variants(field, spec_field=True)
                 for snippet in forbidden_identifiers
             ):
                 _reject("spec", clean_title, "Graduation Spec slug or branch contains lesson text")
