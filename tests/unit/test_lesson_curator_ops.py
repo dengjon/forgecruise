@@ -336,10 +336,30 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     # 1. Run LessonCurator gardening where the model tries to echo ALL sentinels into a
     #    graduation Spec proposal. Guardrails MUST strip every sentinel from the Spec!
     garden_brief = build_lesson_garden_brief(ctx)
+    unsafe_metadata = [
+        {"slug": "fix-sentinel-guidance-unique-456123"},
+        {"target_branch": f"feat/{sentinel_cue}"},
+        {"base_branch": f"release/{sentinel_counter.lower()}"},
+        {"target_branch": "feat/sentinel-candidate-guidance-334455"},
+    ]
+    unsafe_proposals = [
+        SpecProposal(
+            slug=metadata.get("slug", f"guard-{index}"),
+            target_branch=metadata.get("target_branch"),
+            base_branch=metadata.get("base_branch"),
+            title=f"Unsafe guard {index}",
+            allowed_paths=["forgecruise/core.py"],
+            goal="Add a guardrail",
+            in_scope=["Lint check"],
+            acceptance_criteria=["Lint fails on violation"],
+        )
+        for index, metadata in enumerate(unsafe_metadata)
+    ]
     rogue_curator = _StaticCurator(
         LessonMaintenanceDecision(
             summary="Propose graduation guardrail",
             graduation_spec_proposals=[
+                *unsafe_proposals,
                 SpecProposal(
                     kind=SpecKind.FIX,
                     slug="add-ruff-guardrail",
@@ -350,7 +370,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
                     out_of_scope=[f"Do not touch {cand_guidance}"],
                     acceptance_criteria=["Lint fails on violation"],
                     rationale=f"Graduating invariant {sentinel_guidance} / {sentinel_cue}",
-                )
+                ),
             ],
         )
     )
@@ -362,8 +382,11 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
         force_garden=True,
         dry_run=False,
     )
+    assert [item.title for item in garden_res.rejected] == [p.title for p in unsafe_proposals]
+    assert all("lesson text" in item.reason for item in garden_res.rejected)
     assert len(garden_res.created_spec_ids) == 1
     grad_spec = spec_store.get_spec(garden_res.created_spec_ids[0])
+    assert grad_spec.slug == "add-ruff-guardrail"
     grad_raw = spec_store._canonical_spec_file_for(grad_spec).read_text(encoding="utf-8")
     all_sentinels = (sentinel_cue, sentinel_guidance, sentinel_counter, cand_guidance)
     for sentinel in all_sentinels:
@@ -380,6 +403,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     )
     eval_brief_json = json.dumps(eval_brief.model_dump(mode="json"))
     eval_prompt = build_evaluator_prompt(eval_brief)
+    assert any(item.slug == grad_spec.slug for item in eval_brief.active_specs)
     for sentinel in all_sentinels:
         assert sentinel not in eval_brief_json
         assert sentinel not in eval_prompt
@@ -396,6 +420,12 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     )
     review_prompt = build_review_prompt(review_req)
     review_req_json = json.dumps(review_req.model_dump(mode="json"))
+    for metadata in unsafe_metadata:
+        for value in metadata.values():
+            assert all(
+                value not in text
+                for text in (grad_raw, eval_brief_json, eval_prompt, review_req_json, review_prompt)
+            )
     for sentinel in all_sentinels:
         assert sentinel not in review_req_json
         assert sentinel not in review_prompt

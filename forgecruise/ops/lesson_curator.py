@@ -86,7 +86,7 @@ from forgecruise.runners._protocol import (
 )
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, _extract_codex_text
-from forgecruise.specs import FilesystemSpecStore
+from forgecruise.specs import FilesystemSpecStore, SpecValidationError, slugify
 
 DEFAULT_GARDEN_INTERVAL_SEC = 86400.0
 DEFAULT_MIN_MERGES_FOR_GARDEN = 5
@@ -979,6 +979,14 @@ def _collect_forbidden_lesson_snippets(lessons: Sequence[Lesson]) -> list[str]:
     return sorted(snippets, key=len, reverse=True)
 
 
+def _identifier_variants(text: str) -> set[str]:
+    """Match literal text and the same normalization used for Spec directory names."""
+    variants = {text.casefold()}
+    with suppress(SpecValidationError):  # Punctuation-only text has no slug.
+        variants.add(slugify(text))
+    return variants
+
+
 def scrub_lesson_guidance_text(text: str, forbidden_snippets: Sequence[str]) -> str:
     """Redact whole payload and strip any raw Lesson `cue`/`guidance`/`counterexample` text."""
     cleaned = redact_text(text)
@@ -1242,8 +1250,21 @@ def garden_lessons_and_materialize(
 
         # Scrub any raw Lesson cue/guidance/counterexample strings out of graduation Specs.
         sanitized_grad_specs: list[SpecProposal] = []
+        forbidden_identifiers = {
+            variant for snippet in forbidden_snippets for variant in _identifier_variants(snippet)
+        }
         for grad_prop in decision.graduation_spec_proposals:
             clean_title = scrub_lesson_guidance_text(grad_prop.title, forbidden_snippets).strip()
+            # Reject rather than silently changing the proposed Spec identity or Git refs.
+            if any(
+                snippet in variant
+                for field in (grad_prop.slug, grad_prop.target_branch, grad_prop.base_branch)
+                if field
+                for variant in _identifier_variants(field)
+                for snippet in forbidden_identifiers
+            ):
+                _reject("spec", clean_title, "Graduation Spec slug or branch contains lesson text")
+                continue
             clean_goal = scrub_lesson_guidance_text(grad_prop.goal, forbidden_snippets).strip()
             clean_in_scope = [
                 scrub_lesson_guidance_text(item, forbidden_snippets).strip()
