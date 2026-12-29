@@ -1326,6 +1326,24 @@ def run_approve_pr(
     pr = runtime.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
     if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
         return runtime.pause_cb(spec, run, reason)
+    if (
+        spec.converted_from_spike_sha
+        and pr.approved
+        and runtime.handoff_enabled()
+        and pr.number == run.pr_number
+        and pr.head_sha == run.head_sha
+    ):
+        channel = runtime.handoff_channel
+        assert channel is not None
+        env, oid = channel.get_envelope_with_oid(
+            runtime.channel_project_id(), spec.id, pull_first=True
+        )
+        key = runtime.conversion_approval_key(spec, run, env)
+        if env and oid and key:
+            channel.publish_envelope(
+                env.model_copy(update={"conversion_approval": key}),
+                expected_blob_oid=oid,
+            )
     run = runtime.store.update_run(run.model_copy(update={"pr_approved": pr.approved}))
     runtime.store.append_event(
         "pr.approved",
@@ -1388,7 +1406,7 @@ def run_convert_spec(
                 expected_spec_sha=old_spec_sha,
             )
 
-        converted = spec_store.save_spec(candidate)
+        converted = spec_store.save_conversion(candidate)
         new_spec_sha = compute_spec_sha(converted)
 
         now = utc_now_iso()
@@ -1585,24 +1603,55 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
         project = runtime.channel_project_id()
         env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
         if env is not None:
-            expected = (
-                HandoffState.READY_FOR_CONVERGE
-                if latest and latest.phase == RunPhase.HANDED_OFF
-                else HandoffState.NEEDS_HUMAN
+            # A paused remote convergence supersedes the dispatching host's local run.
+            # Only the original dispatch may withdraw a still-ready handoff.
+            paused = env.state == HandoffState.NEEDS_HUMAN
+            remote_pause = paused and env.executor_host != runtime.config.resolved_host_id()
+            local_dispatch = (
+                env.state == HandoffState.READY_FOR_CONVERGE
+                and latest is not None
+                and latest.phase == RunPhase.HANDED_OFF
             )
             if (
                 not oid
-                or env.state != expected
-                or (latest and latest.head_sha and env.head_sha != latest.head_sha)
+                or not (paused or local_dispatch)
+                or (
+                    not remote_pause
+                    and latest
+                    and latest.head_sha
+                    and env.head_sha != latest.head_sha
+                )
             ):
                 raise ValueError(f"Cannot retry {spec.id}: conflicting handoff ({env.state.value})")
+            if (
+                paused
+                and (env.pr_number is not None or env.pr_url)
+                and (
+                    latest is None
+                    or env.pr_number != latest.pr_number
+                    or env.branch_name != latest.branch_name
+                )
+            ):
+                _guard_retry_pr_state(
+                    runtime,
+                    spec,
+                    RunRecord(
+                        id="remote handoff",
+                        spec_id=spec.id,
+                        phase=RunPhase.NEEDS_HUMAN,
+                        branch_name=env.branch_name or "",
+                        target_branch=spec.target_branch,
+                        pr_number=env.pr_number,
+                        pr_url=env.pr_url,
+                    ),
+                )
             channel.clear_envelope(
                 project,
                 spec.id,
                 expected_blob_oid=oid,
-                expected_state=expected,
-                expected_host=runtime.config.resolved_host_id() if latest else env.executor_host,
-                execution_id=latest.id if latest else None,
+                expected_state=env.state,
+                expected_host=env.executor_host if paused else runtime.config.resolved_host_id(),
+                execution_id=latest.id if latest and not remote_pause else None,
             )
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:

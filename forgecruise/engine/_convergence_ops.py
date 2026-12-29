@@ -82,6 +82,7 @@ class ConvergenceConfig:
     verify_with_trial_merge: bool = False
     allow_autofix: bool = True
     skip_initial_local_checks: bool = False
+    reused_identity: str | None = None
     post_review_comments: bool = True
     pr_body: str | None = None
     pr_body_renderer: Callable[[PrReportContext], str] | None = None
@@ -619,11 +620,7 @@ def finalize_passed_convergence(
         council_plan=council_plan,
         verified_identity=outcome.verified_identity,
     )
-    # A skipped Docker execution has no newly observed image. Never relabel it
-    # with the current tag, which may have moved since the reuse decision.
-    executor = runtime.verify_executor()
-    if not skip_local or executor is None or executor.mode.value != "docker_run":
-        runtime.store.record_verification(run.id, fp)
+    runtime.store.record_verification(run.id, fp)
     pr_info = outcome.pr
     pr_head_synced = not cfg.check_remote_ci or (
         pr_info is not None and (not pr_info.head_sha or pr_info.head_sha == outcome.head_sha)
@@ -1258,7 +1255,7 @@ def execute_verify_and_ci(
             },
         )
         return "conflict", run, refreshed_pr, ""
-    if evidence is not None:
+    if evidence is not None and not skip_local:
         evidence.verified_identity = getattr(cmd_res, "runtime_identity", None)
     return "passed", run, refreshed_pr, ""
 
@@ -1712,6 +1709,7 @@ class ConvergenceSkipState:
         self.skip_fast_verify = True
         self.skip_review_and_finalize_audit = True
         self.skip_local_verify = True
+        self.verified_identity = proof.verified_identity
         self.reused_proof = proof
         self.verify_only_proof = None
 
@@ -1796,6 +1794,7 @@ def revalidate_verify_only_before_step5(
     if status == "restart":
         skips.clear_all()
         return "restart", updated_run, updated_boundary, live_head
+    skips.verified_identity = proof.verified_identity
     skips.skip_local_verify = True
     return "ok", updated_run, updated_boundary, live_head
 

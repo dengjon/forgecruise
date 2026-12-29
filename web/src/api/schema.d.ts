@@ -436,6 +436,8 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Conversion Approval */
+            conversion_approval?: string | null;
             /**
              * Dispatch Rounds
              * @default 0
@@ -1278,6 +1280,8 @@ export interface components {
              * @default true
              */
             spec_review: boolean;
+            /** Spike Converted At */
+            spike_converted_at?: string | null;
             /** @default draft */
             status: components["schemas"]["SpecStatus"];
             /** Suggested Cli */

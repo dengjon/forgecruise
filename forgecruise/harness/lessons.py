@@ -593,7 +593,7 @@ class FilesystemLessonStore:
         return True
 
     @contextlib.contextmanager
-    def _read_snapshot(self) -> Iterator[dict[Path, str]]:
+    def _read_snapshot(self) -> Iterator[dict[str, str]]:
         """Share the directory lock and project a committed journal without replaying it."""
         with self._lock:
             self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
@@ -604,7 +604,7 @@ class FilesystemLessonStore:
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH)
                 yield {
-                    path: after
+                    path.name: after
                     for directory in {self._tx_dir, self.lessons_dir}
                     if directory is not None
                     for path, _, after in self._journal_entries_locked(directory)
@@ -626,8 +626,8 @@ class FilesystemLessonStore:
             for path in sorted(self.lessons_dir.glob("*.yaml"), key=lambda p: p.name):
                 try:
                     lesson = (
-                        self._parse_lesson(path, pending[path].encode("utf-8"))
-                        if path in pending
+                        self._parse_lesson(path, pending[path.name].encode("utf-8"))
+                        if path.name in pending
                         else self._load_lesson_file_checked(path)
                     )
                 except (LessonValidationError, LessonNotFoundError) as exc:

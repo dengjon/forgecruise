@@ -1271,7 +1271,13 @@ class FilesystemSpecStore:
             candidate, old_spec_sha = self.prepare_conversion(
                 spec_id, to_kind=to_kind, config=config
             )
-            return self.save_spec(candidate), old_spec_sha
+            return self.save_conversion(candidate), old_spec_sha
+
+    def save_conversion(self, candidate: SpecContract) -> SpecContract:
+        """Date the conversion at publication, after any remote handoff invalidation."""
+        return self.save_spec(
+            candidate.model_copy(update={"spike_converted_at": datetime.now(UTC).isoformat()})
+        )
 
     def prepare_conversion(
         self,
@@ -1280,7 +1286,7 @@ class FilesystemSpecStore:
         to_kind: SpecKind,
         config: ProjectConfig | None = None,
     ) -> tuple[SpecContract, str]:
-        """Validate without writes. Hold locked() through handoff invalidation and save_spec()."""
+        """Validate only. Hold locked() through handoff invalidation and save_conversion()."""
         if to_kind == SpecKind.SPIKE:
             raise SpecValidationError(
                 "Target conversion kind must be one of: feat, fix, perf, refactor."
@@ -1305,7 +1311,10 @@ class FilesystemSpecStore:
                 )
 
             old_spec_sha = compute_spec_sha(spec)
-            updates: dict[str, Any] = {"kind": to_kind, "converted_from_spike_sha": old_spec_sha}
+            updates: dict[str, Any] = {
+                "kind": to_kind,
+                "converted_from_spike_sha": old_spec_sha,
+            }
             if to_kind == SpecKind.FEAT or spec.spec_review:
                 updates["spec_review"] = True
                 updates["spec_approved"] = False

@@ -219,16 +219,27 @@ def run_converge_stage(
         review_runner=runtime.converge_review_runner,
         skip_review=skip_review,
     )
+    # Pin the same image for proof comparison and recording on this run. A later
+    # tag change must invalidate approval, never relabel a skipped execution.
+    executor = runtime.verify_executor()
+    reused_identity = None
+    if verified and executor is not None and executor.mode.value == "docker_run":
+        reused_identity = executor.runtime_identity()
+        if not reused_identity:
+            verified = False
     expected_fp = runtime.verification_fingerprint(
         spec,
         head_sha,
         stage="converge",
         council_plan=council_plan,
+        verified_identity=reused_identity,
     )
     if verified and not runtime.verify_executor_allows_same_host_reuse():
         verified = False
     if verified and resolved_handoff is not None:
-        expected_verify_profile = runtime.resolve_verify_profile(spec, stage="converge")
+        expected_verify_profile = runtime.resolve_verify_profile(
+            spec, stage="converge", verified_identity=reused_identity
+        )
         expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
         if (
             not runtime.verify_executor_allows_reuse(source_host=resolved_handoff.executor_host)
@@ -428,6 +439,7 @@ def run_converge_stage(
         commit_round0=False,
         skip_review=skip_review,
         skip_initial_local_checks=verified,
+        reused_identity=reused_identity if verified else None,
         post_review_comments=True,
     )
     out = convergence.run(

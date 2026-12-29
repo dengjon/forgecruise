@@ -722,6 +722,30 @@ def expand_bot_identities(bot_names: Iterable[str]) -> frozenset[str]:
     return frozenset(expanded)
 
 
+def approval_time_floor(created: Any, approvals: Iterable[Any] = ()) -> datetime | None:
+    """Bound the age of a host approval without attributing an unrelated review to it.
+
+    If even one approval is undated, only PR creation is a reliable lower bound.
+    """
+
+    def parse(value: Any) -> datetime | None:
+        try:
+            if type(value) is int:  # Bitbucket Server createdDate is epoch milliseconds.
+                return datetime.fromtimestamp(value / 1000, UTC)
+            if isinstance(value, str):
+                stamp = datetime.fromisoformat(value)
+                if stamp.tzinfo is not None:
+                    return stamp.astimezone(UTC)
+        except (ValueError, OverflowError, OSError):
+            pass
+        return None
+
+    dates = [parse(value) for value in approvals]
+    if dates and None not in dates:
+        return min(date for date in dates if date is not None)
+    return parse(created)
+
+
 def evaluate_pr_approval(
     verdicts: Iterable[NormalizedReviewerVerdict],
     *,

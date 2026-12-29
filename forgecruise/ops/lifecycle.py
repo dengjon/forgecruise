@@ -417,6 +417,10 @@ def clear_quarantine(
     return removed
 
 
+class _ProjectInventoryChanged(RuntimeError):
+    """The workspace changed independently of the candidate release."""
+
+
 class WriterFence:
     """Deadlock-free lock fence across scheduler, orchestrator, spec, and lesson locks."""
 
@@ -471,8 +475,8 @@ class WriterFence:
         acquired: list[ProcessFileLock] = []
         try:
             for lock in self._locks:
-                lock.acquire()
                 acquired.append(lock)
+                lock.acquire()
         except BaseException:
             for prev in reversed(acquired):
                 prev.release()
@@ -1349,7 +1353,7 @@ class SelfHostUpgradeController:
         self, role: Literal["daemon", "serve"], argv: list[str], log_name: str
     ) -> StartedProcess:
         env = _build_child_env(self._active_python_executable)
-        if role == "daemon" and self.all_projects:
+        if role == "daemon" and self.all_projects and self._pending_target_sha is not None:
             env["FORGECRUISE_EXPECTED_PROJECTS"] = json.dumps(
                 sorted(ctx.project_id for ctx in self.project_contexts if ctx.project_id)
             )
@@ -1614,7 +1618,7 @@ class SelfHostUpgradeController:
         if self.all_projects and any(ctx.project_id for ctx in self.project_contexts):
             expected = {ctx.project_id for ctx in self.project_contexts}
             if set(list_workspace_projects(self.workspace_root)) != expected:
-                raise RuntimeError("Workspace project inventory changed during upgrade")
+                raise _ProjectInventoryChanged("Workspace project inventory changed during upgrade")
 
     def _acquire_fence_with_retry(self, fence: WriterFence, *, attempts: int = 10) -> None:
         for attempt in range(attempts):
@@ -2208,6 +2212,8 @@ class SelfHostUpgradeController:
     ) -> None:
         daemon_commit = expected_daemon_commit or lkg_commit
         self._active_python_executable = lkg_daemon_python
+        # The restored release discovers the current workspace, including new projects.
+        self._pending_target_sha = None
         lkg_daemon = self._start_daemon()
         if lkg_daemon.pid is None or isinstance(lkg_daemon.pid, bool) or lkg_daemon.pid <= 0:
             raise RuntimeError(f"LKG daemon restart did not return a valid PID: {lkg_daemon.pid!r}")
@@ -2297,8 +2303,30 @@ class SelfHostUpgradeController:
         self._pending_lkg_python = lkg_daemon_python
         self._pending_candidate_venv = None
 
+        fence = WriterFence(
+            workspace_root=self.workspace_root,
+            project_contexts=self.project_contexts,
+            all_projects=self.all_projects,
+        )
+        lkg_artifact_dir = self.artifacts_dir / lkg_commit
+        web_backup_dir = self.artifacts_dir / serve_commit
+        backups: list[ProjectDbBackup] = []
+        checked_out = False
+        python_env_sync_attempted = False
+        web_build_attempted = False
+        fence_release_attempted = False
+        candidate_daemon_pid: int | None = None
+        candidate_serve_pid: int | None = None
+
         interrupted = False
         try:
+            # Avoid stopping healthy services if the cycle inventory is already stale.
+            try:
+                self._check_project_inventory()
+            except _ProjectInventoryChanged as exc:
+                return self._record_abort(
+                    state, lkg_commit=lkg_commit, target_sha=target_sha, reason=str(exc)
+                )
             # 1. Quiesce via FEAT-055 graceful drain.
             drain_res = self._drain_daemon(self.drain_timeout_sec)
             if not drain_res.drained:
@@ -2311,31 +2339,40 @@ class SelfHostUpgradeController:
                     ),
                 )
 
-            if self._inspect_daemon().get("lock_held"):
-                return self._record_abort(
-                    state,
-                    lkg_commit=lkg_commit,
-                    target_sha=target_sha,
-                    reason=(
-                        "Daemon lock still held after drain reported completion; aborting upgrade"
-                    ),
-                )
-
-            # 2. Stop owned serve (managed mode only) & acquire writer fence across all locks.
-            if manage_serve:
-                self._stop_serve(prev_owned_serve_pid)
-            fence = WriterFence(
-                workspace_root=self.workspace_root,
-                project_contexts=self.project_contexts,
-                all_projects=self.all_projects,
-            )
             try:
+                if self._inspect_daemon().get("lock_held"):
+                    return self._record_abort(
+                        state,
+                        lkg_commit=lkg_commit,
+                        target_sha=target_sha,
+                        reason=(
+                            "Daemon lock still held after drain reported completion; "
+                            "aborting upgrade"
+                        ),
+                    )
+
+                # 2. Stop owned serve (managed mode only) & acquire writer fence across all locks.
+                if manage_serve:
+                    self._stop_serve(prev_owned_serve_pid)
                 self._acquire_fence_with_retry(fence)
-            except OrchestratorLockError as exc:
+            except (Exception, KeyboardInterrupt) as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
+                contention = isinstance(exc, OrchestratorLockError)
                 reason = _bound_diagnostic_text(
                     f"Writer fence contended prior to staging/backup; aborting upgrade: {exc}"
+                    if contention
+                    else f"Upgrade interrupted before staging: {str(exc) or type(exc).__name__}"
                 )
                 try:
+                    fence.release()
+                    # An interrupted wait may leave the owned server still shutting down.
+                    if (
+                        interrupted
+                        and manage_serve
+                        and prev_owned_serve_pid
+                        and self._owned_serve_pid(state)
+                    ):
+                        self._stop_serve(prev_owned_serve_pid)
                     self._restart_lkg_services(
                         state,
                         lkg_commit=lkg_commit,
@@ -2354,22 +2391,14 @@ class SelfHostUpgradeController:
                         target_sha=target_sha,
                         reason=_compose_diagnostic_reason(
                             reason,
-                            f"LKG restart failed after fence contention: {rollback_exc}",
+                            f"LKG restart failed after fence contention: {rollback_exc}"
+                            if contention
+                            else f"LKG restart failed: {rollback_exc}",
                         ),
                     )
                 return self._record_abort(
                     state, lkg_commit=lkg_commit, target_sha=target_sha, reason=reason
                 )
-
-            lkg_artifact_dir = self.artifacts_dir / lkg_commit
-            web_backup_dir = self.artifacts_dir / serve_commit
-            backups: list[ProjectDbBackup] = []
-            checked_out = False
-            python_env_sync_attempted = False
-            web_build_attempted = False
-            fence_release_attempted = False
-            candidate_daemon_pid: int | None = None
-            candidate_serve_pid: int | None = None
 
             try:
                 self._check_project_inventory()
@@ -2533,6 +2562,17 @@ class SelfHostUpgradeController:
                         backups=backups,
                     )
 
+                if isinstance(exc, _ProjectInventoryChanged):
+                    return self._finalize_upgrade(
+                        state,
+                        scope=RestartScope.FULL_RESTART,
+                        lkg_commit=lkg_commit,
+                        target_sha=target_sha,
+                        outcome="aborted",
+                        detail=err_msg,
+                        db_rewound=db_rewound,
+                        backups=backups,
+                    )
                 self._quarantine_commit(state, target_sha, err_msg)
                 return self._finalize_upgrade(
                     state,

@@ -981,6 +981,22 @@ def test_retry_preserves_active_convergence_claim(
         _assert_zero_destructive_side_effects(fx, before)
 
 
+@pytest.mark.parametrize("phase", [RunPhase.HANDED_OFF, RunPhase.NEEDS_HUMAN, RunPhase.ABORTED])
+def test_retry_remote_pause_supersedes_local_history(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], phase: RunPhase
+) -> None:
+    with _build_fixture(tmp_path, git_repo_factory, run_phase=phase) as fx:
+        assert fx.channel and fx.envelope
+        fx.host.pr_fn = lambda _branch, _num: _make_pr(fx, state=PullRequestState.OPEN)
+        fx.channel.clear_envelope(None, fx.spec.id)
+        fx.channel.publish_envelope(
+            fx.envelope.model_copy(update={"executor_host": "remote-b", "head_sha": "a" * 40}),
+            execution_id="run-b",
+        )
+        assert run_retry_spec(fx.engine.runtime, fx.spec.id).status == SpecStatus.READY
+        assert fx.channel.get_envelope(None, fx.spec.id) is None
+
+
 def test_retry_allows_handed_off_latest_run_when_pr_open(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],

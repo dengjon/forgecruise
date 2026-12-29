@@ -89,6 +89,8 @@ class ConvergenceLoop:
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
         skips = _ops.ConvergenceSkipState.from_initial(cfg.skip_initial_local_checks)
+        if cfg.skip_initial_local_checks:
+            skips.verified_identity = cfg.reused_identity
         last_diff, first_iter, skip_next_commit = "", True, False
         dispatch_proof = same_run_dispatch_proof
         cov_warns = _rev_ops.CoverageWarningTracker(

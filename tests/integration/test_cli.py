@@ -2885,6 +2885,14 @@ def test_cli_doctor_exit2_effective_runners_spec_model_flags_and_lock_intents(
 
     # 5b. Live daemon holder (`mode="daemon"`) -> enqueues ControlIntent, returns accepted/pending
     with ProcessFileLock(lock_path, mode="daemon"):
+        with ProcessFileLock(ctx.state_dir / "intents.lock", mode="upgrade"):
+            for command in (
+                ["retry", spec_data["id"]],
+                ["approve-boundary", spec_data["id"], "--sha", "a" * 40],
+            ):
+                busy = cli_runner.invoke(app, ["run", *command, "--path", str(repo), "--json"])
+                assert busy.exit_code == 1
+                assert "intents.lock" in json.loads(busy.stdout)["error"]
         acc_retry = cli_runner.invoke(
             app, ["run", "retry", spec_data["id"], "--path", str(repo), "--json"]
         )
@@ -3382,6 +3390,10 @@ def test_cli_run_drain_daemon_status_and_db_backup_end_to_end(
         assert live_status.get("pid") == daemon_proc.pid
         assert live_status.get("stale_state_file") is False
 
+        with ProcessFileLock(state_dir / "intents.lock", mode="upgrade"):
+            busy = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+            assert busy.exit_code == 1
+            assert "intents.lock" in json.loads(busy.stdout)["error"]
         drain_wait = cli_runner.invoke(
             app,
             [

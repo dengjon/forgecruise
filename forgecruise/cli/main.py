@@ -373,10 +373,13 @@ def _enqueue_and_maybe_wait_intent(
     spec_id: str,
     payload: dict[str, Any] | None = None,
     wait_sec: float = 0.0,
+    json_mode: bool,
 ) -> tuple[ControlIntent, bool]:
     """Persist a `ControlIntent` for a live daemon and optionally poll up to `wait_sec`."""
     with (
-        ProcessFileLock(ctx.state_dir / "intents.lock", mode="control"),
+        _resource_lock(
+            ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+        ),
         RuntimeStore(ctx.runtime_db) as store,
     ):
         intent = store.enqueue_intent(
@@ -3565,7 +3568,12 @@ def cmd_run_drain(
     intent_id: int | None = None
     if target_db is not None:
         with (
-            ProcessFileLock(target_db.parent / "intents.lock", mode="control"),
+            _resource_lock(
+                target_db.parent / "intents.lock",
+                mode="control",
+                scope="intents",
+                json_mode=json_mode,
+            ),
             RuntimeStore(target_db) as store,
         ):
             intent_id = store.enqueue_intent(
@@ -3790,7 +3798,12 @@ def _dispatch_control_intent_command(
             return
 
         intent, _still_pending = _enqueue_and_maybe_wait_intent(
-            ctx, kind=kind, spec_id=spec.id, payload=extra_payload, wait_sec=wait
+            ctx,
+            kind=kind,
+            spec_id=spec.id,
+            payload=extra_payload,
+            wait_sec=wait,
+            json_mode=json_mode,
         )
 
     if intent.status == ControlIntentStatus.FAILED:
@@ -3920,7 +3933,9 @@ def cmd_run_approve_boundary(
             daemon_locked = True
 
         with (
-            ProcessFileLock(ctx.state_dir / "intents.lock", mode="control"),
+            _resource_lock(
+                ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+            ),
             RuntimeStore(ctx.runtime_db) as store,
         ):
             engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)

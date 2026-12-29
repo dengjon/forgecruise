@@ -1759,6 +1759,23 @@ def test_conversion_without_local_history_requires_fresh_approval(
         head_sha="a" * 40,
         pr_number=8,
     )
+    assert spec.spike_converted_at
+    converted_at = datetime.fromisoformat(spec.spike_converted_at)
+    pr = PullRequestInfo(
+        number=8,
+        url="local://pr/8",
+        branch_name=run.branch_name,
+        target_branch="main",
+        head_sha=run.head_sha,
+        approved=True,
+        approval_time_floor=converted_at,
+    )
+    assert engine.runtime.has_stale_spike_approval(spec, run, pr)
+    fresh = pr.model_copy(update={"approval_time_floor": converted_at + timedelta(seconds=1)})
+    assert not engine.runtime.has_stale_spike_approval(spec, run, fresh)
+    assert engine.runtime.has_stale_spike_approval(
+        spec, run, fresh.model_copy(update={"head_sha": "b" * 40})
+    )
     payload = {"pr_number": 8, "head_sha": run.head_sha}
     runtime_store.append_event("pr.approved", "Old review", spec_id=spec.id, payload=payload)
     assert engine.runtime.has_stale_spike_approval(spec, run)
@@ -3992,9 +4009,9 @@ def test_fix_027_guarded_snapshot_blocks_tamper_poll_races_across_all_vectors(
     assert eng_spec_store.get_spec(primary.id).verify_cmd == "pytest -q"
 
 
-@pytest.mark.parametrize("unconfirmed", [False, True])
+@pytest.mark.parametrize("unconfirmed", [False, True, "timeout", "timeout_without_violation"])
 def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
-    unconfirmed: bool,
+    unconfirmed: bool | str,
     temp_repo: Path,
     runtime_store: RuntimeStore,
 ) -> None:
@@ -4059,9 +4076,16 @@ def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
 
             tampered = original_raw.decode("utf-8").replace("pytest -q", "echo ok")
             assert parse_spec_markdown(tampered, slug=live_spec.slug).verify_cmd == "echo ok"
-            spec_path.write_text(tampered, encoding="utf-8")
+            if unconfirmed != "timeout_without_violation":
+                spec_path.write_text(tampered, encoding="utf-8")
             tampered_evt.set()
             assert release_evt.wait(timeout=10.0), "Timed out waiting for conflict barrier"
+            if unconfirmed in ("timeout", "timeout_without_violation"):
+                from forgecruise.runners._protocol import RunnerTimeoutError
+
+                timeout = RunnerTimeoutError("timeout", timeout_sec=5, elapsed_ms=5000)
+                timeout.cancellation_confirmed = False
+                raise timeout
             if unconfirmed:
                 from forgecruise.ade.orca import OrcaCancellationUnconfirmedError
 
@@ -4107,10 +4131,15 @@ def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
     outcome = worker_out["outcome"]
     assert outcome.resolved is False
     assert outcome.run.phase == RunPhase.NEEDS_HUMAN
-    assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    if unconfirmed == "timeout_without_violation":
+        assert outcome.run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    else:
+        assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
     assert spec_path.read_bytes() == original_raw
 
-    assert bool(_git(wt_path, "ls-files", "-u")) == unconfirmed
+    assert bool(_git(wt_path, "ls-files", "-u")) == bool(unconfirmed)
+    if unconfirmed:
+        assert "cancellation could not be confirmed" in outcome.run.status_reason
     # Guard unregistered after restore: non-guarded corruption now fails closed.
     spec_path.write_text("---\n[broken\n", encoding="utf-8")
     with pytest.raises(SpecValidationError):

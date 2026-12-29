@@ -2397,8 +2397,11 @@ def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplica
     assert bad_web_sha in st.quarantined_commits
 
 
+@pytest.mark.parametrize("fault", ["contention", "stop", "fence", "inventory"])
 def test_lifecycle_full_restart_contended_fence_aborts_without_quarantine(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
 ) -> None:
     branch = "test/basic_func_v0.0.1"
     engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
@@ -2450,18 +2453,112 @@ def test_lifecycle_full_restart_contended_fence_aborts_without_quarantine(
         restart_scope=RestartScope.FULL_RESTART,
     )
 
-    # Simulate a concurrent CLI command holding specs.lock across the retry window
-    with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
-        res = controller.apply_upgrade(drift)
+    if fault == "inventory":
+        ws, contexts = _make_multi_project_workspace(
+            tmp_path, target_repo=engine_repo, project_ids=("proj-a",)
+        )
 
-    assert res.outcome == "aborted"
-    assert res.quarantined is False
-    assert "Writer fence contended" in res.reason
+        def register_during_drain(_timeout: float) -> DrainResult:
+            events.append("drain")
+            _make_multi_project_workspace(
+                tmp_path, target_repo=engine_repo, project_ids=("proj-b",)
+            )
+            return DrainResult(drained=True)
+
+        controller._drain_daemon = register_during_drain
+        controller.workspace_root = ws
+        controller.project_contexts = contexts
+        controller.all_projects = True
+        # Candidate must use the fenced inventory. Rollback must discover both projects.
+        spawned = []
+
+        def spawn(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            spawned.append(kwargs["env"].get("FORGECRUISE_EXPECTED_PROJECTS"))
+            return SimpleNamespace(pid=7001)
+
+        def restart() -> StartedProcess:
+            events.append("start_daemon")
+            with monkeypatch.context() as m:
+                m.setattr(subprocess, "Popen", spawn)
+                return controller._default_start_daemon()
+
+        controller._start_daemon = restart
+        res = controller.apply_upgrade(drift)
+        assert res.outcome == "aborted" and not res.quarantined
+        assert "inventory changed" in res.reason
+        assert spawned == [None]
+    elif fault in ("stop", "fence"):
+
+        def interrupt(_arg: Any) -> None:
+            if fault == "stop":
+                events.append("stop_serve")
+            else:
+                _arg.acquire()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(
+            controller, "_stop_serve" if fault == "stop" else "_acquire_fence_with_retry", interrupt
+        )
+        with pytest.raises(KeyboardInterrupt):
+            controller.apply_upgrade(drift)
+        with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
+            assert (
+                load_self_evolve_state(controller.state_path).restart_history[-1].outcome
+                == "aborted"
+            )
+    else:
+        # Simulate a concurrent CLI command holding specs.lock across the retry window
+        with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
+            res = controller.apply_upgrade(drift)
+
+        assert res.outcome == "aborted"
+        assert res.quarantined is False
+        assert "Writer fence contended" in res.reason
     assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
     assert events == ["drain", "stop_serve", "start_daemon", "start_serve"]
 
     st = load_self_evolve_state(controller.state_path)
     assert target_sha not in st.quarantined_commits
+
+
+def test_all_projects_loop_refreshes_upgrade_fence_between_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = _load_loop_script_module()
+    repo, _, _ = _init_git_repo_with_remote(tmp_path, branch="main")
+    ws, _ = _make_multi_project_workspace(tmp_path, target_repo=repo, project_ids=("proj-a",))
+    seen = []
+
+    def cycle(**kwargs: Any) -> dict[str, Any]:
+        controller = kwargs["controller"]
+        assert controller.project_contexts == kwargs["contexts"]
+        seen.append([ctx.project_id for ctx in controller.project_contexts])
+        return {"ok": True}
+
+    monkeypatch.setattr(loop, "run_single_cycle", cycle)
+    assert (
+        loop.main(
+            [
+                "--workspace-path",
+                str(ws),
+                "--all-projects",
+                "--engine-repo",
+                str(repo),
+                "--mode",
+                "loop",
+                "--max-cycles",
+                "2",
+                "--poll-interval",
+                "1",
+                "--json",
+            ],
+            sleep_fn=lambda _: _make_multi_project_workspace(
+                tmp_path, target_repo=repo, project_ids=("proj-b",)
+            ),
+        )
+        == 0
+    )
+    assert seen == [["proj-a"], ["proj-a", "proj-b"]]
 
 
 def test_self_evolve_loop_all_projects_per_project_cooldown_and_merges(

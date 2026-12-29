@@ -34,6 +34,7 @@ from forgecruise.hosts._common import (
     DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
     NormalizedReviewerVerdict,
     SubprocessFn,
+    approval_time_floor,
     bound_ci_log,
     build_host_subprocess_env,
     check_branch_arg,
@@ -75,13 +76,14 @@ _OPEN_PR_PAGE_LIMIT = 100
 _MAX_GRAPHQL_PAGES = 50
 
 GH_PR_JSON_FIELDS = (
-    "number,url,headRefName,baseRefName,headRefOid,mergeCommit,state,"
+    "number,url,createdAt,headRefName,baseRefName,headRefOid,mergeCommit,state,"
     "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
 )
 
 _PR_GRAPHQL_NODE_FIELDS = """
         number
         url
+        createdAt
         headRefName
         baseRefName
         headRefOid
@@ -97,6 +99,7 @@ _PR_GRAPHQL_NODE_FIELDS = """
           }
           nodes {
             state
+            submittedAt
             commit {
               oid
             }
@@ -864,6 +867,7 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "number": node["number"],
+        "createdAt": node.get("createdAt"),
         "url": node.get("url") or "",
         "headRefName": node.get("headRefName") or "",
         "baseRefName": node.get("baseRefName") or "",
@@ -908,6 +912,9 @@ def _parse_gh_pr_payload(
         elif isinstance(merge_commit, str) and merge_commit.strip():
             merge_sha = merge_commit.strip()
 
+    reviews = data.get("latestReviews")
+    if isinstance(reviews, Mapping):
+        reviews = reviews.get("nodes")
     return PullRequestInfo(
         number=int(data["number"]),
         url=str(data.get("url") or ""),
@@ -916,6 +923,15 @@ def _parse_gh_pr_payload(
         head_sha=str(data.get("headRefOid") or ""),
         merge_sha=merge_sha,
         state=state,
+        approval_time_floor=approval_time_floor(
+            data.get("createdAt"),
+            (
+                item.get("submittedAt")
+                for item in (reviews if isinstance(reviews, list) else [])
+                if isinstance(item, Mapping)
+                and str(item.get("state")).strip().upper() == "APPROVED"
+            ),
+        ),
         approved=_is_pr_approved(
             data,
             approval_policy=approval_policy,

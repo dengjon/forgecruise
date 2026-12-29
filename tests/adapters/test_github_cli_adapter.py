@@ -1486,6 +1486,16 @@ def test_github_approval_commit_sha_binding_and_graphql_hydration(tmp_path: Path
         "statusCheckRollup": [],
     }
 
+    review = {
+        "state": "APPROVED",
+        "commit": {"oid": "abcdef1234567890"},
+        "author": {"login": "alice", "__typename": "User"},
+        "submittedAt": "2026-12-20T13:00:00Z",
+    }
+    dated = _parse_gh_pr_payload({**base, "latestReviews": [review]})
+    assert dated.approved and dated.approval_time_floor is not None
+    assert dated.approval_time_floor.isoformat() == "2026-12-20T13:00:00+00:00"
+
     # 1. Matching commit OID (case-insensitive) via commit.oid or commit_id -> approved=True
     assert (
         _parse_gh_pr_payload(

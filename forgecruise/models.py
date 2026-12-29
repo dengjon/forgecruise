@@ -482,6 +482,7 @@ class SpecFrontmatter(BaseModel):
     base_branch: str | None = Field(default=None)
     promote_from: str | None = Field(default=None)
     converted_from_spike_sha: str | None = None
+    spike_converted_at: str | None = None
     wait_for_branch_specs: bool = Field(default=True)
     merge_strategy: MergeStrategy | None = Field(default=None)
     integration_review: bool = Field(default=True)
@@ -701,6 +702,8 @@ class SpecFrontmatter(BaseModel):
         if type(self) is SpecFrontmatter:
             if self.converted_from_spike_sha is None:
                 dumped.pop("converted_from_spike_sha", None)
+            if self.spike_converted_at is None:
+                dumped.pop("spike_converted_at", None)
             if not self.merge_after:
                 dumped.pop("merge_after", None)
             if not self.backport_targets:
@@ -729,6 +732,7 @@ class SpecContract(SpecFrontmatter):
             base_branch=self.base_branch,
             promote_from=self.promote_from,
             converted_from_spike_sha=self.converted_from_spike_sha,
+            spike_converted_at=self.spike_converted_at,
             wait_for_branch_specs=self.wait_for_branch_specs,
             merge_strategy=self.merge_strategy,
             integration_review=self.integration_review,
@@ -811,6 +815,7 @@ class HandoffEnvelope(BaseModel):
     pr_url: str | None = None
     head_sha: str | None = None
     reviewed_head_sha: str | None = None
+    conversion_approval: str | None = None
     review_profile: str | None = None
     verify_profile: str | None = None
     dispatch_rounds: int = Field(default=0, ge=0)
@@ -1222,6 +1227,7 @@ class PullRequestInfo(BaseModel):
     merge_sha: str | None = None
     state: PullRequestState = PullRequestState.OPEN
     approved: bool = False
+    approval_time_floor: datetime | None = None
     checks_status: CheckStatus = CheckStatus.PASSED
     checks_summary: str = ""
     mergeable: bool = True

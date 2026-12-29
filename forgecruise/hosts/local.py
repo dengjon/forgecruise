@@ -9,12 +9,14 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     GitHostError,
+    approval_time_floor,
     check_branch_arg,
     check_refresh_target,
 )
@@ -177,6 +179,7 @@ class LocalPrStore:
             merge_sha=merge_sha,
             state=state,
             approved=bool(row["approved"]),
+            approval_time_floor=approval_time_floor(row["created_at"]),
             checks_status=CheckStatus(row["checks_status"]),
             checks_summary=row["checks_summary"],
             mergeable=True,
@@ -194,7 +197,7 @@ class LocalPrStore:
         refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Create or update an offline simulated Pull Request record under `BEGIN IMMEDIATE`."""
-        now = utc_now_iso()
+        now = datetime.now(UTC).isoformat()
         with self._write_tx():
             existing = self._conn.execute(
                 "SELECT * FROM local_prs WHERE branch_name = ?",

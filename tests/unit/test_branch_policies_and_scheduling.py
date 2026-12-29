@@ -1342,8 +1342,28 @@ def test_spike_convert_locking_policy_handoff_and_evidence_invalidation(
         assert r2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert "invalidated" in r2.status_reason.lower() or "fresh" in r2.status_reason.lower()
 
+        # An independent polling host has no local approval event. Check the receipt
+        # while the pause still exists, before landing clears the envelope.
+        from unittest.mock import patch
+
+        original_land = engine.merge_queue.land
+
+        def land_after_remote_check(
+            spec: SpecContract, run: RunRecord, pr: PullRequestInfo, **kwargs: Any
+        ) -> Any:
+            with RuntimeStore(tmp_path / "poller.db") as other:
+                poller, _, _, _ = _make_engine(repo, other, cfg=cfg, handoff_channel=channel)
+                assert not poller.runtime.has_stale_spike_approval(spec, run, pr)
+                changed = run.model_copy(update={"head_sha": "c" * 40})
+                assert poller.runtime.has_stale_spike_approval(
+                    spec, changed, pr.model_copy(update={"head_sha": changed.head_sha})
+                )
+            return original_land(spec, run, pr, **kwargs)
+
         # Fresh post-conversion approval allows clean landing!
-        landed = engine.approve_pr(spike.id, approver="post-conv-approver")
+        with patch.object(engine.merge_queue, "land", side_effect=land_after_remote_check) as land:
+            landed = engine.approve_pr(spike.id, approver="post-conv-approver")
+            land.assert_called_once()
         assert landed.phase == RunPhase.MERGED
 
         # 6. Converting a SPIKE to `feat` enforces spec_review=True & review_required

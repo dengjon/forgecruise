@@ -386,6 +386,7 @@ class SameRunDispatchProof:
     boundary_check: PathBoundaryCheck
     review_step_id: str
     review_summary: str
+    verified_identity: str | None = None
     reuse_mode: Literal["full", "verify_only"] = "full"
     round_num: int = 0
     verify_snapshot: VerifyExecutionSnapshot | None = None
@@ -857,6 +858,7 @@ def build_same_run_dispatch_proof(
             boundary_check=boundary_check.model_copy(deep=True),
             review_step_id=rev_step.id,
             review_summary=rev_step.summary,
+            verified_identity=outcome.verified_identity,
             reuse_mode="full",
             round_num=0,
         )
@@ -902,6 +904,7 @@ def build_same_run_dispatch_proof(
         boundary_check=boundary_check.model_copy(deep=True),
         review_step_id=review_step.id,
         review_summary=review_step.summary,
+        verified_identity=outcome.verified_identity,
         reuse_mode="verify_only",
         round_num=outcome.round_num,
         verify_snapshot=pre_dispatch_snapshot,

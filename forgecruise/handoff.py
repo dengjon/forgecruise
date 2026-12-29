@@ -1325,7 +1325,12 @@ class GitStateChannel:
                     spec_id=envelope.spec_id,
                     existing_envelope=existing,
                 )
-            return ("write", envelope, commit_msg, clean_exec_id)
+            # A CAS update of the approval receipt must preserve the paused executor.
+            if existing and envelope.conversion_approval and expected_blob_oid == blob_oid:
+                clean_id = clean_exec_id or existing_exec_id
+            else:
+                clean_id = clean_exec_id
+            return ("write", envelope, commit_msg, clean_id)
 
         result: HandoffEnvelope = self._cas_update_envelope(
             rel_path=rel_path,

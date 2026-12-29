@@ -672,12 +672,17 @@ def resolve_merge_conflict(
 
     guard_violation = guard_detail[0] if guard_detail is not None else None
 
-    preserve = getattr(caught_exc, "preserve_worktree", False)
+    preserve = getattr(caught_exc, "preserve_worktree", False) or not getattr(
+        caught_exc, "cancellation_confirmed", True
+    )
+    retention = (
+        "Runner cancellation could not be confirmed. Worktree retained. " if preserve else ""
+    )
     if guard_violation is not None:
         if not preserve:
             runtime.sandbox.abort_conflict_merge(active_merge)
         else:
-            guard_violation += " Worktree retained pending runner reconciliation."
+            guard_violation = retention + guard_violation
         runtime.finish_step(
             step,
             StepStatus.FAILED,
@@ -703,7 +708,7 @@ def resolve_merge_conflict(
         if not preserve:
             runtime.sandbox.abort_conflict_merge(active_merge)
         safe_err = redact_text(str(caught_exc)) or type(caught_exc).__name__
-        msg = f"Conflict resolution runner failed: {safe_err}"
+        msg = f"{retention}Conflict resolution runner failed: {safe_err}"
         cr_ms = elapsed_ms_since(cr_started_mono)
         if isinstance(caught_exc, RunnerTimeoutError):
             cr_ms = max(caught_exc.elapsed_ms, cr_ms)

@@ -101,7 +101,7 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
-from forgecruise.projections import _sanitize_cli_project_flag, redact_text
+from forgecruise.projections import _sanitize_cli_project_flag, parse_iso_utc, redact_text
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -298,6 +298,27 @@ class EngineRuntime:
     def requires_human_approval(self, target_branch: str) -> bool:
         return requires_human_approval(self.config, target_branch)
 
+    @staticmethod
+    def conversion_approval_key(
+        spec: SpecContract, run: RunRecord, env: HandoffEnvelope | None
+    ) -> str | None:
+        """Bind a portable CLI approval to the exact paused contract, PR and head."""
+        if (
+            not spec.converted_from_spike_sha
+            or not run.head_sha
+            or not run.pr_number
+            or env is None
+            or env.state != HandoffState.NEEDS_HUMAN
+            or env.gate != NeedsHumanGate.AWAITING_PR_APPROVAL
+            or env.spec_id != spec.id
+            or env.spec_sha != compute_spec_sha(spec)
+            or env.pr_number != run.pr_number
+            or env.head_sha != run.head_sha
+            or env.branch_name != run.branch_name
+        ):
+            return None
+        return f"{env.spec_sha}:{run.pr_number}:{run.head_sha}"
+
     def has_stale_spike_approval(
         self,
         spec: SpecContract,
@@ -308,6 +329,24 @@ class EngineRuntime:
         if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
             return False
         number = pr.number if pr is not None else run.pr_number
+        if (
+            spec.converted_from_spike_sha
+            and pr
+            and pr.approved
+            and pr.head_sha == run.head_sha
+            and number == run.pr_number
+        ):
+            converted_at = parse_iso_utc(spec.spike_converted_at)
+            if converted_at and pr.approval_time_floor and pr.approval_time_floor > converted_at:
+                return False
+            if self.handoff_enabled():
+                env = self.read_handoff_envelopes(pull_first=True).get(spec.id)
+                if (
+                    env
+                    and env.conversion_approval
+                    and env.conversion_approval == self.conversion_approval_key(spec, run, env)
+                ):
+                    return False
         events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
         matching_local_approval = False
         for event in reversed(events):

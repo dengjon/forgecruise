@@ -12,6 +12,7 @@ from forgecruise.config import ApprovalPolicyConfig
 from forgecruise.hosts._common import (
     GitHostError,
     NormalizedReviewerVerdict,
+    approval_time_floor,
     bound_ci_log,
     check_refresh_target,
     evaluate_pr_approval,
@@ -330,6 +331,17 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             merge_sha=merge_sha,
             state=state,
             approved=approved,
+            approval_time_floor=approval_time_floor(
+                pr_data.get("created_on"),
+                (
+                    item.get("participated_on")
+                    for item in pr_data["participants"]
+                    if item.get("approved") is True
+                    or str(item.get("state")).strip().lower() == "approved"
+                )
+                if approved
+                else (),
+            ),
             checks_status=checks_status,
             checks_summary=checks_summary,
             mergeable=mergeable,

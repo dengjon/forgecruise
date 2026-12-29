@@ -22,6 +22,7 @@ from forgecruise.hosts._common import (
     DEFAULT_HTTP_TIMEOUT_SEC,
     NormalizedReviewerVerdict,
     SubprocessFn,
+    approval_time_floor,
     bound_ci_log,
     check_refresh_target,
     default_http_request,
@@ -694,6 +695,16 @@ class GitLabAdapter:
             merge_sha=merge_sha,
             state=state,
             approved=approved,
+            approval_time_floor=approval_time_floor(
+                mr_data.get("created_at"),
+                (
+                    item.get("approved_at")
+                    for item in ((approvals_data or {}).get("approved_by") or [])
+                    if isinstance(item, Mapping)
+                )
+                if approved
+                else (),
+            ),
             checks_status=checks_status,
             checks_summary=checks_summary,
             mergeable=_is_gitlab_mr_mergeable(mr_data),

@@ -1324,6 +1324,19 @@ def test_planner_and_converge_enforce_executor_cross_host_and_docker_exec_reuse_
     )
     res2 = has_verified_open_pr_for_resume(pinned_eng.runtime, spec2, prior2, {}, handoff=handoff2)
     assert res2 is not None and res2[2] is True
+    resumed_run = run_converge_stage(
+        pinned_eng.runtime,
+        pinned_eng.convergence,
+        pinned_eng.merge_queue,
+        spec=spec2,
+        handoff=handoff2,
+        pr=pr2,
+        resume_verified_head_sha=head2,
+    )
+    assert resumed_run.id != prior2.id and not pinned_exec.requests
+    assert pinned_eng.runtime.approval_error(spec2, resumed_run) is None
+    pinned_exec._runtime_id = "sha256:" + "e" * 64
+    assert pinned_eng.runtime.approval_error(spec2, resumed_run) is not None
     # Also verify VerifyCacheMount and helper exports
     assert VerifyCacheMount(name="pip-cache", target="/cache/pip").name == "pip-cache"
     assert (

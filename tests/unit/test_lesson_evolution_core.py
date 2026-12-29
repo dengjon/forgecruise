@@ -1126,6 +1126,12 @@ def test_supersede_interrupted_write_recovery(
     assert ro_store.get_lesson("LES-001").status == LessonStatus.ACTIVE
     assert ro_store.get_lesson("LES-001").superseded_by is None
     assert len(ro_store.list_lessons(strict=True)) == 2
+    with monkeypatch.context() as local:
+        local.chdir(tmp_path)
+        relative = FilesystemLessonStore(Path("specs/lessons"), tx_dir=tx_dir)
+        assert [item.id for item in relative.list_lessons(status=LessonStatus.ACTIVE)] == [
+            "LES-002"
+        ]
     active = ro_store.list_lessons(status=LessonStatus.ACTIVE, strict=True)
     assert [lesson.id for lesson in active] == ["LES-002"]
     assert journal_path.is_file()
