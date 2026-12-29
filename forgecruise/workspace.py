@@ -612,6 +612,203 @@ _COMMON_GITDIR_METADATA_KEYS: tuple[str, ...] = (
     "info",
     "objects/info/alternates",
 )
+_GIT_METADATA_MAX_FILE_BYTES: int = 2 * 1024 * 1024
+_COMMON_CONFIG_CANON_PREFIX: bytes = b"COMMON_CONFIG_CANON:"
+_COMMON_CONFIG_RAW_PREFIX: bytes = b"COMMON_CONFIG_RAW:"
+
+_GIT_CONFIG_SECTION_HEADER_RE = re.compile(
+    r"^[ \t]*\[(?P<section>[A-Za-z][A-Za-z0-9-]*)"
+    r'(?:(?P<dot_sub>\.[A-Za-z0-9.-]+)|[ \t]+"(?P<quoted_sub>[^"\\]*)")?'
+    r"\][ \t]*$"
+)
+_GIT_CONFIG_KEY_RE = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9-]*)(?:[ \t]*=|[ \t]*(?:[#;].*)?$)")
+_LINKED_COMMON_BRANCH_HEADER_RE = re.compile(r'^\[branch "([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"\]$')
+_LINKED_COMMON_BRANCH_BASE_RE = re.compile(
+    r"^[ \t]*base[ \t]*=[ \t]*refs/(?:heads|remotes/origin)/([A-Za-z0-9._/-]+)$"
+)
+
+
+@dataclass
+class _ParsedGitConfigSection:
+    sec_name: str
+    dot_sub: str | None
+    quoted_sub: str | None
+    header_line: str
+    header_body: str
+    body_entries: list[tuple[str, str, Literal["blank_or_comment", "entry"], str | None]] = field(
+        default_factory=list
+    )
+
+
+def _is_safe_git_ref_segments(value: str) -> bool:
+    """Return True iff `value` is a safe slash-separated Git ref/branch path without `..`."""
+    if not value or ".." in value:
+        return False
+    for part in value.split("/"):
+        if not part or part in {".", ".."}:
+            return False
+        if part.startswith(".") or part.endswith("."):
+            return False
+    return True
+
+
+def _has_forbidden_config_chars(body: str) -> bool:
+    """Return True if a config line body contains control chars or non-LF line separators."""
+    for ch in body:
+        code = ord(ch)
+        if (code < 0x20 and ch != "\t") or code == 0x7F or ch in ("\x85", "\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _has_ambiguous_config_value_syntax(body: str) -> bool:
+    """Return True if a config entry has unclosed quotes, continuations, or invalid escapes."""
+    in_quote = False
+    escaped = False
+    for ch in body:
+        if escaped:
+            if ch not in ("\\", '"', "n", "t", "b"):
+                return True
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if not in_quote and ch in ("#", ";"):
+            break
+    return escaped or in_quote
+
+
+def _digest_linked_common_git_config_bytes(raw_bytes: bytes) -> bytes:
+    """Compute a fail-closed canonical digest for linked-worktree `git-common-dir/config`.
+
+    Strips ONLY complete, simple two-line `[branch "<name>"]` +
+    `base = refs/(heads|remotes/origin)/<ref>` stanzas immediately terminated by the next
+    section header or EOF, preserving all other bytes and exact section/line order verbatim.
+    Any syntactic ambiguity, non-UTF-8 content, or unexpected/multi-key `[branch "..."]`
+    `base` stanza falls back to whole raw-byte hashing under a distinct digest mode prefix
+    (`COMMON_CONFIG_RAW:` vs `COMMON_CONFIG_CANON:`).
+    """
+    raw_digest = _COMMON_CONFIG_RAW_PREFIX + hashlib.sha256(raw_bytes).digest()
+    if b"\x00" in raw_bytes:
+        return raw_digest
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_digest
+
+    preamble: list[str] = []
+    sections: list[_ParsedGitConfigSection] = []
+    current_section: _ParsedGitConfigSection | None = None
+
+    for raw_line in _split_lf_lines(text):
+        if raw_line.endswith("\r\n"):
+            body = raw_line[:-2]
+        elif raw_line.endswith("\n"):
+            body = raw_line[:-1]
+        else:
+            body = raw_line
+        if _has_forbidden_config_chars(body):
+            return raw_digest
+
+        stripped = body.lstrip(" \t")
+        if stripped == "" or stripped.startswith("#") or stripped.startswith(";"):
+            if current_section is None:
+                preamble.append(raw_line)
+            else:
+                current_section.body_entries.append((raw_line, body, "blank_or_comment", None))
+            continue
+
+        if stripped.startswith("["):
+            sec_match = _GIT_CONFIG_SECTION_HEADER_RE.match(body)
+            if sec_match is None:
+                return raw_digest
+            dot_sub = sec_match.group("dot_sub")
+            if dot_sub is not None and (".." in dot_sub or dot_sub.endswith(".")):
+                return raw_digest
+            current_section = _ParsedGitConfigSection(
+                sec_name=sec_match.group("section"),
+                dot_sub=dot_sub,
+                quoted_sub=sec_match.group("quoted_sub"),
+                header_line=raw_line,
+                header_body=body,
+            )
+            sections.append(current_section)
+            continue
+
+        if current_section is None:
+            return raw_digest
+        key_match = _GIT_CONFIG_KEY_RE.match(body)
+        if key_match is None or _has_ambiguous_config_value_syntax(body):
+            return raw_digest
+        current_section.body_entries.append((raw_line, body, "entry", key_match.group(1).lower()))
+
+    output: list[str] = list(preamble)
+    for sec in sections:
+        if sec.sec_name.lower() == "branch":
+            if sec.dot_sub is not None:
+                return raw_digest
+            if sec.quoted_sub is None:
+                if sec.sec_name != "branch":
+                    return raw_digest
+                output.append(sec.header_line)
+                output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+                continue
+            if sec.sec_name != "branch" or sec.quoted_sub == "":
+                return raw_digest
+
+            hdr_match = _LINKED_COMMON_BRANCH_HEADER_RE.match(sec.header_body)
+            if (
+                hdr_match is not None
+                and _is_safe_git_ref_segments(hdr_match.group(1))
+                and len(sec.body_entries) == 1
+                and sec.body_entries[0][2] == "entry"
+            ):
+                base_match = _LINKED_COMMON_BRANCH_BASE_RE.match(sec.body_entries[0][1])
+                if base_match is not None and _is_safe_git_ref_segments(base_match.group(1)):
+                    continue
+
+            if len(sec.body_entries) == 0 or any(
+                key_lower == "base" for _, _, _, key_lower in sec.body_entries
+            ):
+                return raw_digest
+
+            output.append(sec.header_line)
+            output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+            continue
+
+        output.append(sec.header_line)
+        output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+
+    canonical_bytes = "".join(output).encode("utf-8")
+    return _COMMON_CONFIG_CANON_PREFIX + hashlib.sha256(canonical_bytes).digest()
+
+
+def _hash_linked_common_git_config_nofollow(
+    path: Path,
+    *,
+    rel_label: str,
+    symlink_violations: list[str],
+    entry_errors: list[str],
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> bytes:
+    """Hash linked-worktree `git-common-dir/config` fail-closed without following symlinks."""
+    data, exists, err = read_bytes_nofollow(path, max_bytes=max_file_bytes)
+    if err is not None:
+        if "Refusing to follow symlink" in err:
+            symlink_violations.append(rel_label)
+            return b"SYMLINK"
+        entry_errors.append(f"{rel_label}: {err}")
+        return b"ERR"
+    if not exists:
+        return b"ABSENT"
+    if data is None:
+        entry_errors.append(f"{rel_label}: unreadable")
+        return b"ERR"
+    return _digest_linked_common_git_config_bytes(data)
 
 
 @dataclass(frozen=True)
@@ -678,11 +875,16 @@ def _hash_git_metadata_entry_nofollow(
 
 
 def _compute_gitdir_metadata_digest(
-    gitdir: Path, *, keys: tuple[str, ...]
-) -> tuple[str, list[str]]:
+    gitdir: Path,
+    *,
+    keys: tuple[str, ...],
+    canonicalize_common_config: bool = False,
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> tuple[str, list[str], list[str]]:
     """Compute a deterministic nofollow digest over sensitive gitdir metadata entries."""
     hasher = hashlib.sha256()
     symlink_violations: list[str] = []
+    entry_errors: list[str] = []
     for rel in keys:
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
@@ -707,12 +909,24 @@ def _compute_gitdir_metadata_digest(
                 break
         if parent_symlink:
             continue
-        digest = _hash_git_metadata_entry_nofollow(
-            gitdir / rel, rel_label=rel, symlink_violations=symlink_violations
-        )
+        if canonicalize_common_config and rel == "config":
+            digest = _hash_linked_common_git_config_nofollow(
+                gitdir / rel,
+                rel_label=rel,
+                symlink_violations=symlink_violations,
+                entry_errors=entry_errors,
+                max_file_bytes=max_file_bytes,
+            )
+        else:
+            digest = _hash_git_metadata_entry_nofollow(
+                gitdir / rel,
+                rel_label=rel,
+                symlink_violations=symlink_violations,
+                max_file_bytes=max_file_bytes,
+            )
         hasher.update(digest)
         hasher.update(b"\0")
-    return hasher.hexdigest(), symlink_violations
+    return hasher.hexdigest(), symlink_violations, entry_errors
 
 
 def _group_alive(pgid: int) -> bool:
@@ -4796,7 +5010,7 @@ class GitWorktreeSandbox:
                     f"Refusing worktree .git pointer outside repo git-common-dir worktrees/ "
                     f"({resolved_gitdir} not under {expected_wt_root})."
                 )
-            gitdir_metadata_digest, wt_symlinks = _compute_gitdir_metadata_digest(
+            gitdir_metadata_digest, wt_symlinks, _ = _compute_gitdir_metadata_digest(
                 resolved_gitdir, keys=_WORKTREE_GITDIR_METADATA_KEYS
             )
             if wt_symlinks:
@@ -4805,18 +5019,27 @@ class GitWorktreeSandbox:
                     + ", ".join(wt_symlinks)
                 )
             common_dir = expected_common_dir
-            common_metadata_digest, common_symlinks = _compute_gitdir_metadata_digest(
-                common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            common_metadata_digest, common_symlinks, common_errors = (
+                _compute_gitdir_metadata_digest(
+                    common_dir,
+                    keys=_COMMON_GITDIR_METADATA_KEYS,
+                    canonicalize_common_config=True,
+                )
             )
             if common_symlinks:
                 raise WorkspaceError(
                     f"Refusing symlinked git-common-dir metadata in {common_dir}: "
                     + ", ".join(common_symlinks)
                 )
+            if common_errors:
+                raise WorkspaceError(
+                    f"Unable to read git-common-dir metadata in {common_dir}: "
+                    + "; ".join(common_errors)
+                )
         elif stat.S_ISDIR(git_st.st_mode):
             git_type = "dir"
             resolved_gitdir = git_entry.resolve(strict=True)
-            gitdir_metadata_digest, dir_symlinks = _compute_gitdir_metadata_digest(
+            gitdir_metadata_digest, dir_symlinks, _ = _compute_gitdir_metadata_digest(
                 resolved_gitdir, keys=_STANDALONE_GITDIR_METADATA_KEYS
             )
             if dir_symlinks:
@@ -4944,7 +5167,7 @@ class GitWorktreeSandbox:
             if snapshot.git_type == "file"
             else _STANDALONE_GITDIR_METADATA_KEYS
         )
-        cur_digest, cur_symlinks = _compute_gitdir_metadata_digest(
+        cur_digest, cur_symlinks, _ = _compute_gitdir_metadata_digest(
             snapshot.resolved_gitdir, keys=meta_keys
         )
         if cur_symlinks:
@@ -4960,13 +5183,23 @@ class GitWorktreeSandbox:
             )
 
         if snapshot.common_dir is not None and snapshot.common_metadata_digest is not None:
-            cur_common_digest, cur_common_symlinks = _compute_gitdir_metadata_digest(
-                snapshot.common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            cur_common_digest, cur_common_symlinks, cur_common_errors = (
+                _compute_gitdir_metadata_digest(
+                    snapshot.common_dir,
+                    keys=_COMMON_GITDIR_METADATA_KEYS,
+                    canonicalize_common_config=(snapshot.git_type == "file"),
+                )
             )
             if cur_common_symlinks:
                 return (
                     "Verification checkout .git integrity failure: symlink introduced inside "
                     f"git-common-dir ({snapshot.common_dir}): {', '.join(cur_common_symlinks)}."
+                )
+            if cur_common_errors:
+                return (
+                    "Verification checkout .git integrity failure: git-common-dir metadata "
+                    f"unavailable or invalid during verify_cmd ({snapshot.common_dir}): "
+                    f"{'; '.join(cur_common_errors)}."
                 )
             if cur_common_digest != snapshot.common_metadata_digest:
                 return (
