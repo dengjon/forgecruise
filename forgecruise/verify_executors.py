@@ -103,7 +103,7 @@ _fc_stat() {
     _r="${_s##*) }"
     set -- $_r
     [ -n "${3:-}" ] && [ -n "${20:-}" ] || return 1
-    printf '%s:%s\n' "$3" "$20"
+    printf '%s:%s\n' "$3" "${20}"
 }
 nonce="$1"
 marker_dir="$2"
@@ -219,7 +219,7 @@ _fc_stat_fields() {
     _r="${_s##*) }"
     set -- $_r
     [ -n "${1:-}" ] && [ -n "${3:-}" ] && [ -n "${20:-}" ] || return 1
-    printf '%s:%s:%s\n' "$1" "$3" "$20"
+    printf '%s:%s:%s\n' "$1" "$3" "${20}"
 }
 
 _fc_environ_nonce_status() {

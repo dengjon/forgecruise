@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -656,6 +657,37 @@ def test_docker_exec_supervised_cancellation_protocol_and_unconfirmed_failure(
         sb.cleanup_worktree(wt)
 
 
+def _read_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """Return `(state, ppid, pgid, starttime)` parsed from `/proc/<pid>/stat`, or None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    idx = raw.rfind(") ")
+    if idx == -1:
+        return None
+    fields = raw[idx + 2 :].split()
+    if len(fields) < 20:
+        return None
+    return fields[0], int(fields[1]), int(fields[2]), int(fields[19])
+
+
+def _live_pids_in_pgid(pgid: int) -> list[int]:
+    """Return all live (non-zombie) PIDs currently belonging to process group `pgid`."""
+    live: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        parsed = _read_proc_stat(pid)
+        if parsed is None:
+            continue
+        state, _ppid, proc_pgid, _starttime = parsed
+        if proc_pgid == pgid and state != "Z":
+            live.append(pid)
+    return live
+
+
 def test_posix_in_container_wrapper_real_term_kill_escalation_and_pid_reuse_guard(
     tmp_path: Path,
 ) -> None:
@@ -696,11 +728,20 @@ def test_posix_in_container_wrapper_real_term_kill_escalation_and_pid_reuse_guar
         parts = marker_file.read_text(encoding="utf-8").strip().split(":")
         assert len(parts) == 3
         recorded_pgid = int(parts[0])
+        recorded_start = int(parts[1])
         assert recorded_pgid > 1
         assert parts[2] == nonce
 
-        # Confirm process group is alive before cleanup
-        os.kill(-recorded_pgid, 0)
+        # Recorded start_marker MUST equal the real kernel starttime (not `<ppid>0`)
+        leader_stat = _read_proc_stat(recorded_pgid)
+        assert leader_stat is not None
+        _state, leader_ppid, leader_pgid, leader_starttime = leader_stat
+        assert leader_pgid == recorded_pgid
+        assert recorded_start == leader_starttime
+        assert str(recorded_start) != f"{leader_ppid}0"
+
+        # Confirm live non-zombie process group exists before cleanup
+        assert recorded_pgid in _live_pids_in_pgid(recorded_pgid)
 
         # Invoke real cleanup script (short grace_steps=2 so TERM escalates quickly to KILL)
         cleanup_env = {k: v for k, v in os.environ.items() if k != "FORGECRUISE_EXEC_NONCE"}
@@ -726,15 +767,92 @@ def test_posix_in_container_wrapper_real_term_kill_escalation_and_pid_reuse_guar
         assert "FC_CLEANUP_OK" in cleanup_res.stdout
         assert not marker_dir.exists()
         proc.wait(timeout=5)
-        with pytest.raises(ProcessLookupError):
-            os.kill(-recorded_pgid, 0)
+        # Check /proc for zero non-zombie processes (does not rely on immediate PID 1 reaping)
+        assert _live_pids_in_pgid(recorded_pgid) == []
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
         shutil.rmtree(marker_dir, ignore_errors=True)
 
-    # 2. PID-reuse guard: innocent process with different start_marker / nonce is NEVER killed!
+    # 2. Reparented leader regression: killing fc-exec-outer changes leader ppid without changing
+    #    real kernel starttime; cleanup must still match and terminate the runaway process group.
+    rep_nonce = secrets.token_hex(12)
+    rep_marker_dir = tmp_path / f"fc-exec-{rep_nonce}"
+    rep_env = dict(os.environ)
+    rep_env["FORGECRUISE_EXEC_NONCE"] = rep_nonce
+    rep_proc = subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            _DOCKER_EXEC_OUTER_SCRIPT,
+            "fc-exec-outer",
+            rep_nonce,
+            str(rep_marker_dir),
+            _DOCKER_EXEC_INNER_SCRIPT,
+            _DOCKER_EXEC_PY_SETSID,
+            "/bin/sh",
+            "-c",
+            'trap "" TERM; sleep 60 & wait',
+        ],
+        env=rep_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    rep_pgid: int | None = None
+    try:
+        rep_marker_file = rep_marker_dir / "pgid"
+        deadline = time.monotonic() + 5.0
+        while not rep_marker_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert rep_marker_file.is_file()
+        rep_parts = rep_marker_file.read_text(encoding="utf-8").strip().split(":")
+        rep_pgid = int(rep_parts[0])
+        rep_start = int(rep_parts[1])
+
+        # Kill outer shell so leader is reparented (ppid changes!)
+        rep_proc.kill()
+        rep_proc.wait(timeout=5)
+        reparented_stat = _read_proc_stat(rep_pgid)
+        assert reparented_stat is not None
+        assert reparented_stat[1] != rep_proc.pid
+        assert reparented_stat[3] == rep_start
+
+        cleanup_env = {k: v for k, v in os.environ.items() if k != "FORGECRUISE_EXEC_NONCE"}
+        rep_cleanup = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                _DOCKER_EXEC_CLEANUP_SCRIPT,
+                "fc-exec-cleanup",
+                rep_nonce,
+                str(rep_marker_dir),
+                "2",
+            ],
+            env=cleanup_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert rep_cleanup.returncode == 0, (
+            f"stdout={rep_cleanup.stdout}\nstderr={rep_cleanup.stderr}"
+        )
+        assert "FC_CLEANUP_OK" in rep_cleanup.stdout
+        assert not rep_marker_dir.exists()
+        assert _live_pids_in_pgid(rep_pgid) == []
+    finally:
+        if rep_proc.poll() is None:
+            rep_proc.kill()
+            rep_proc.wait(timeout=5)
+        if rep_pgid is not None and _live_pids_in_pgid(rep_pgid):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(rep_pgid, signal.SIGKILL)
+        shutil.rmtree(rep_marker_dir, ignore_errors=True)
+
+    # 3. PID-reuse guard: innocent process (even with same ppid and `<ppid>0` marker) is NEVER
+    #    killed because real kernel starttime differs!
     innocent = subprocess.Popen(
         ["/bin/sh", "-c", "sleep 30"],
         start_new_session=True,
@@ -744,9 +862,14 @@ def test_posix_in_container_wrapper_real_term_kill_escalation_and_pid_reuse_guar
     bad_nonce = secrets.token_hex(12)
     bad_marker_dir = tmp_path / f"fc-exec-{bad_nonce}"
     try:
+        innocent_stat = _read_proc_stat(innocent.pid)
+        assert innocent_stat is not None
+        innocent_ppid = innocent_stat[1]
         bad_marker_dir.mkdir(mode=0o700)
-        # Write innocent's real pgid but a WRONG start_marker (simulating PID reuse!)
-        (bad_marker_dir / "pgid").write_text(f"{innocent.pid}:1:{bad_nonce}\n", encoding="utf-8")
+        # Write innocent's real pgid with `<ppid>0` as start_marker (regression for unbraced $20)
+        (bad_marker_dir / "pgid").write_text(
+            f"{innocent.pid}:{innocent_ppid}0:{bad_nonce}\n", encoding="utf-8"
+        )
         cleanup_env = {k: v for k, v in os.environ.items() if k != "FORGECRUISE_EXEC_NONCE"}
         guard_res = subprocess.run(
             [
