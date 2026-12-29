@@ -31,12 +31,13 @@ From these clusters and run history, `generate_suggestions()` emits deterministi
 
 ## Git-Persisted Engineering Lessons (`specs/lessons/<LES-ID>.yaml`)
 
-Lessons capture concise, repository-specific engineering rules versioned directly in Git:
+Lessons capture concise, repository-specific engineering rules versioned directly in Git with optional causal attribution and lineage fields:
 
 ```yaml
 id: LES-001
 title: Keep FastAPI routes strictly read-only and regenerate OpenAPI schema
-status: active          # candidate | active | archived
+status: active          # candidate | active | deprecated | archived
+priority: normal        # core | normal | low
 applies_to_kinds:
   - feat
   - fix
@@ -50,22 +51,43 @@ guidance: Expose GET and SSE endpoints only, and regenerate web/src/api/schema.d
 counterexample: Updating models.py without regenerating schema.d.ts breaks frontend typechecking.
 source_run_id: run-001
 created_at: "2026-12-21T00:00:00Z"
+target_categories:
+  - correctness
+target_cluster_keys:
+  - review:correctness
 ```
 
-### Lesson Lifecycle
+### 4-State Lesson Lifecycle & Safe Dual-Signal Distillation
 
-1. **Distill (`candidate`)**: Run `forgecruise lesson distill --run <RUN_ID>` to extract a draft YAML lesson from a multi-round Auto-Fix or paused run. Candidate lessons are **never** injected automatically.
-2. **Curate & Activate (`active`)**: Review and refine the YAML file in Git, then run `forgecruise lesson activate <LES-ID>`. `LessonInjector` matches `active` lessons against each Spec's `kind` and `allowed_paths` during Coding and Auto-Fix rounds.
-3. **Retire (`archived`)**: Run `forgecruise lesson archive <LES-ID>` when an invariant is superseded by static linters or architecture changes.
+1. **Distill (`candidate`)**: Run `forgecruise lesson distill --run <RUN_ID>` to extract a draft YAML lesson from a multi-round Auto-Fix or paused run. Distillation filters out `refuted_by_verifier` and `downgraded_out_of_scope` findings before selecting the primary blocker. For local commits it redacts complete `git diff --numstat -z` records before formatting a bounded summary. It disables hooks, external diffs and text conversion, skips partial clones, and omits context when the records exceed the byte limit. Aggregate changes remain unverified. Candidate lessons are **never** injected automatically.
+2. **Curate & Activate (`active`)**: Review and refine the YAML file in Git, then run `forgecruise lesson activate <LES-ID>`. `LessonInjector` ranks `active` lessons by `priority`, glob specificity, recency, and ID, and packs them greedily within `lesson_policy.max_injected_lessons` and `lesson_policy.max_injected_bytes` during Coding and Auto-Fix rounds. Use `forgecruise lesson validate <LES-ID>` to refresh `last_validated_at` on periodic review.
+3. **Shadow-Retire (`deprecated`)**: Run `forgecruise lesson deprecate <LES-ID>` to stop injecting a lesson while observing subsequent matching runs for rebounds (`deprecated_rebound` vs. `deprecated_safe_to_archive`).
+4. **Retire (`archived` / `promote` / `supersede`)**:
+   - `forgecruise lesson archive <LES-ID>` transitions a lesson to terminal `archived`.
+   - `forgecruise lesson promote <LES-ID> --to "<guardrail-ref>"` archives a lesson after graduating its invariant into a deterministic linter, test, or CI check.
+   - `forgecruise lesson supersede <OLD-ID...> --by <NEW-ID>` atomically replaces one or more lessons using a crash-safe durable transaction journal (recording `superseded_by` and activating the replacement candidate by default).
 
-## Epistemic Isolation Invariant
+### Lesson Health Diagnostics & Web Console Badges (`forgecruise/harness/lesson_health.py`)
 
-If both the Coding Agent and the Independent Reviewer received the same dynamically accumulated lesson prompts, shared prompt framing could cause both agents to overlook the same subtle defect.
+`compute_lesson_health()` evaluates zero-subprocess read-only attribution metrics (`inject_runs_count`, `reviewed_inject_runs_count`, `recurrence_runs_count`, `recurrence_rate`, `prompt_bytes`, and post-deprecation rebound counts) paired with opt-in Git glob/churn audits (`collect_lesson_git_audit()`):
 
-ForgeCruise prevents this by construction:
+- CLI surfaces: `forgecruise lesson stats [--owner <handle|me>]` displays per-lesson health metrics and flags; `forgecruise lesson audit` adds Git glob coverage, code churn, overlapping glob pairs, and per-kind prompt budget simulation against `lesson_policy`.
+- Web Console `Harness` view: renders `LessonHealthSummary` badges directly on each lesson row (`ineffective`, `graduation_ready`, `dormant`, `review_due`, `candidate_stale`, `deprecated_rebound`, `deprecated_safe_to_archive`, `glob_zero_match`, `glob_partial_miss`, `high_code_churn`) alongside read-only `HarnessSnapshot` suggestions—all strictly over `GET` endpoints.
 
-- `AgentRunner.run_coding(request: CodingRequest, lessons: list[Lesson]) -> CodingResult` accepts scoped `active` lessons.
-- `AgentRunner.run_review(request: ReviewRequest) -> ReviewResult` **does not accept a `lessons` parameter**, `ReviewRequest` contains no lesson fields, and every `review` timeline step records `lessons_injected: []`.
+## Epistemic Isolation Invariant & Decoupled Ops `LessonCurator`
+
+If both the Coding Agent and the Independent Reviewer (or the Defect Evaluator) received the same dynamically accumulated lesson prompts, shared prompt framing could cause both agents to overlook the same subtle defect.
+
+ForgeCruise enforces strict separation across three distinct roles:
+
+- **Coding / Auto-Fix (`AgentRunner.run_coding`)**: Receives budgeted `active` lessons selected by `LessonInjector`.
+- **0-Lessons Independent Reviewer (`AgentRunner.run_review`) & 0-Lessons Defect Evaluator (`forgecruise/ops/evaluator.py`)**: Never receive Lesson `cue`, `guidance`, or `counterexample` bodies. `ReviewRequest` contains no lesson fields, every `review` timeline step records `lessons_injected: []`, and `HarnessEvaluationBrief` carries only metadata-only `LessonGlobAudit` entries (`id`, `status`, `title`, `path_globs`, match counts).
+- **Decoupled Read-Only `LessonCurator` Gardening Pass (`forgecruise/ops/lesson_curator.py`)**: An opt-in, throttled ops pass (`scripts/self_evolve_loop.py --garden-lessons`) that runs in a `0o555` isolated read-only sandbox with its own independent bounded checkpoint (`.forgecruise/state/self_evolve/garden_state.json`, <= 32 KiB, leaving `state.json` untouched). It shares locked, quota-clamped, pre-save graph-validated persistence via `forgecruise/ops/proposal_writer.py`:
+  - Refinements (`edit_proposals`) and consolidations (`merge_proposals`) materialize strictly as **new `candidate` lessons** with `proposed_replaces`—never mutating or overwriting any existing `active` Lesson YAML.
+  - Deprecation recommendations and conflict notes are **advisory-only** in redacted Markdown reports with shell-quoted `forgecruise lesson deprecate` commands.
+  - Deterministic guardrail `graduation_spec_proposals` materialize strictly as human-gated `review_required` (`spec_approved: false`) Specs, with raw Lesson `cue`/`guidance`/`counterexample` strings scrubbed out so downstream Independent Review stays free of lesson-body leakage.
+  - The evaluator saves each project's progress before gardening. A Curator failure appears in `garden_errors` and leaves that project's gardening checkpoint unchanged.
+  - `--dry-run` performs strictly zero mutations (zero locks, zero state/report/YAML/Spec writes, zero fetches).
 
 ## Blinded Offline Review Evaluation (`forgecruise/harness/review_eval.py`)
 

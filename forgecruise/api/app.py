@@ -49,6 +49,7 @@ from forgecruise.models import (
     HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
+    LessonHealthSummary,
     LessonStatus,
     OverviewResponse,
     ProjectSummary,
@@ -80,6 +81,7 @@ from forgecruise.projections import (
     redact_run_record,
     redact_runtime_event,
     redact_text,
+    resolve_lesson_evidence_scope,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
 from forgecruise.store import SSE_QUEUE_MAXSIZE, RuntimeStore
@@ -1459,6 +1461,7 @@ def _build_unified_app(
                 store=store_res.store,
                 owner=target_owner,
                 redact=True,
+                runtime_status=store_res.status,
             )
 
         all_runs: list[RunRecord] = []
@@ -1467,6 +1470,7 @@ def _build_unified_app(
         per_project_clusters: list[FailureCluster] = []
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
+        all_lesson_health: list[LessonHealthSummary] = []
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
@@ -1478,6 +1482,7 @@ def _build_unified_app(
                 project_id_override=proj_id,
                 include_steps=True,
                 include_lessons=True,
+                runtime_status=store_res.status,
             )
             all_lessons.extend(data.lessons)
             all_runs.extend(data.runs)
@@ -1486,22 +1491,31 @@ def _build_unified_app(
 
             coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
             review_identity = resolve_effective_runner_identity(ctx.config, "review")
+            evidence_scope = resolve_lesson_evidence_scope(
+                runtime_status=data.runtime_status,
+                owner=target_owner,
+            )
 
             snap = build_harness_snapshot(
                 runs=data.runs,
                 findings=data.findings,
                 lessons=data.lessons,
                 steps=data.failed_steps,
+                all_steps=data.steps,
                 events=data.events,
+                specs_by_id=data.specs_by_id,
+                lesson_policy=ctx.config.lesson_policy,
                 coding_identity=coding_identity,
                 review_identity=review_identity,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=data.resolved_spec_ids,
                 merged_spec_ids=data.merged_spec_ids,
                 project_id=proj_id,
+                evidence_scope=evidence_scope,
             )
             hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
             per_project_clusters.extend(hydrated_clusters)
+            all_lesson_health.extend(snap.lesson_health)
 
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1
@@ -1522,6 +1536,7 @@ def _build_unified_app(
                 clusters=clusters,
                 suggestions=merged_suggestions,
                 lessons=all_lessons,
+                lesson_health=all_lesson_health,
             )
         )
 

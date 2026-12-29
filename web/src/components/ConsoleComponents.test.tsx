@@ -1439,3 +1439,291 @@ describe("SpecTable: balanced column width budget, cell containment, and two-row
     expect(promoBranchPill.className).toContain("overflow-hidden");
   });
 });
+
+describe("HarnessView lesson lifecycle health badges, (project_id, lesson_id) joins, and safe CLI", () => {
+  const baseTelemetry = {
+    total_runs: 4,
+    merged_runs: 4,
+    active_runs: 0,
+    needs_human_runs: 0,
+    aborted_runs: 0,
+    first_pass_review_rate: 1,
+    avg_autofix_rounds: 0,
+    human_intervention_rate: 0,
+    findings_refuted_count: 0,
+    false_positive_filter_rate: 0,
+    blocking_findings_evaluated_count: 0,
+    human_intervened_runs_count: 0,
+    reviewed_runs_count: 4,
+    scope_downgraded_findings_count: 0,
+  };
+
+  it("joins lesson_health strictly by (project_id, lesson_id), filters deprecated lessons, and renders safe shell-quoted commands", () => {
+    const harness: HarnessSnapshot = {
+      telemetry: baseTelemetry,
+      clusters: [],
+      suggestions: [],
+      lessons: [
+        {
+          id: "LES-001",
+          project_id: "alpha proj",
+          title: "Alpha graduating rule",
+          status: "active",
+          cue: "Alpha cue",
+          guidance: "Alpha guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-001",
+          project_id: "beta proj",
+          title: "Beta ineffective rule",
+          status: "active",
+          cue: "Beta cue",
+          guidance: "Beta guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-002",
+          project_id: "alpha proj",
+          title: "Deprecated rebounding rule",
+          status: "deprecated",
+          cue: "Rebound cue",
+          guidance: "Rebound guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-003",
+          project_id: "alpha proj",
+          title: "Deprecated safe archive rule",
+          status: "deprecated",
+          cue: "Archive cue",
+          guidance: "Archive guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-004",
+          project_id: "alpha proj",
+          title: "Archived promoted & superseded rule",
+          status: "archived",
+          cue: "Archived cue",
+          guidance: "Archived guidance",
+          counterexample: "",
+          promotion_target: "ruff:S603",
+          superseded_by: "LES-009",
+        },
+        {
+          id: "LES-005",
+          project_id: "alpha proj",
+          title: "Dormant & review due rule",
+          status: "active",
+          cue: "Dormant cue",
+          guidance: "Dormant guidance",
+          counterexample: "",
+        },
+      ],
+      lesson_health: [
+        {
+          lesson_id: "LES-001",
+          project_id: "alpha proj",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 7,
+          reviewed_inject_runs_count: 7,
+          reviewed_without_recurrence_count: 7,
+          recurrence_runs_count: 0,
+          recurrence_rate: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 210,
+          flags: ["graduation_ready"],
+        },
+        {
+          lesson_id: "LES-001",
+          project_id: "beta proj",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 4,
+          reviewed_inject_runs_count: 4,
+          reviewed_without_recurrence_count: 1,
+          recurrence_runs_count: 3,
+          recurrence_rate: 0.75,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 340,
+          flags: ["ineffective"],
+        },
+        {
+          lesson_id: "LES-002",
+          project_id: "alpha proj",
+          status: "deprecated",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 2,
+          reviewed_inject_runs_count: 2,
+          post_deprecate_runs_count: 2,
+          post_deprecate_recurrences: 1,
+          prompt_bytes: 180,
+          flags: ["deprecated_rebound"],
+        },
+        {
+          lesson_id: "LES-003",
+          project_id: "alpha proj",
+          status: "deprecated",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 1,
+          reviewed_inject_runs_count: 1,
+          post_deprecate_runs_count: 5,
+          post_deprecate_recurrences: 0,
+          prompt_bytes: 150,
+          flags: ["deprecated_safe_to_archive"],
+        },
+        {
+          lesson_id: "LES-005",
+          project_id: "alpha proj",
+          status: "active",
+          attribution_mode: "unanchored",
+          evidence_scope: "project",
+          inject_runs_count: 0,
+          reviewed_inject_runs_count: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 110,
+          flags: ["dormant", "review_due"],
+        },
+      ],
+    };
+
+    const { container } = render(
+      <HarnessView
+        harness={harness}
+        activeProject={null}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    // Verify collision-free (project_id, lesson_id) health join for alpha vs beta LES-001
+    const alphaCard = container.querySelector(
+      '[data-lesson-card="LES-001"][data-lesson-project="alpha proj"]',
+    ) as HTMLElement;
+    const betaCard = container.querySelector(
+      '[data-lesson-card="LES-001"][data-lesson-project="beta proj"]',
+    ) as HTMLElement;
+    expect(alphaCard).toBeTruthy();
+    expect(betaCard).toBeTruthy();
+
+    expect(within(alphaCard).getByText("Injected 7x")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Recurred 0x")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Prompt 210 B")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Graduation Ready")).toBeInTheDocument();
+    expect(
+      within(alphaCard).getByText("forgecruise lesson audit -p 'alpha proj'"),
+    ).toBeInTheDocument();
+    // Never emit a placeholder `promote --to` command
+    expect(alphaCard.textContent).not.toContain("promote --to");
+
+    expect(within(betaCard).getByText("Injected 4x")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Recurred 3x")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Prompt 340 B")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Ineffective")).toBeInTheDocument();
+    expect(
+      within(betaCard).getByText("forgecruise lesson audit -p 'beta proj'"),
+    ).toBeInTheDocument();
+
+    // Verify deprecated rebound + safe-to-archive + promoted/superseded + dormant/review_due badges
+    const reboundCard = container.querySelector(
+      '[data-lesson-card="LES-002"]',
+    ) as HTMLElement;
+    expect(within(reboundCard).getByText("Rebound")).toBeInTheDocument();
+    expect(
+      within(reboundCard).getByText("deprecated").className,
+    ).toContain("fc-pill-rose");
+    expect(
+      within(reboundCard).getByText(
+        "forgecruise lesson activate LES-002 -p 'alpha proj'",
+      ),
+    ).toBeInTheDocument();
+
+    const archiveCard = container.querySelector(
+      '[data-lesson-card="LES-003"]',
+    ) as HTMLElement;
+    expect(within(archiveCard).getByText("Safe to Archive")).toBeInTheDocument();
+    expect(
+      within(archiveCard).getByText(
+        "forgecruise lesson archive LES-003 -p 'alpha proj'",
+      ),
+    ).toBeInTheDocument();
+
+    const lineageCard = container.querySelector(
+      '[data-lesson-card="LES-004"]',
+    ) as HTMLElement;
+    expect(within(lineageCard).getByText("Promoted -> ruff:S603")).toBeInTheDocument();
+    expect(within(lineageCard).getByText("Superseded by LES-009")).toBeInTheDocument();
+
+    const dormantCard = container.querySelector(
+      '[data-lesson-card="LES-005"]',
+    ) as HTMLElement;
+    expect(within(dormantCard).getByText("Dormant")).toBeInTheDocument();
+    expect(within(dormantCard).getByText("Review Due")).toBeInTheDocument();
+
+    // Filter strictly by `deprecated` status
+    const filterGroup = screen.getByRole("group", { name: "Filter lessons" });
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "deprecated" }));
+    expect(screen.getByText("Deprecated rebounding rule")).toBeInTheDocument();
+    expect(screen.getByText("Deprecated safe archive rule")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha graduating rule")).not.toBeInTheDocument();
+  });
+
+  it("displays explicit owner-filtered scope notice and suppresses global badges/commands", () => {
+    const harness: HarnessSnapshot = {
+      telemetry: baseTelemetry,
+      clusters: [],
+      suggestions: [],
+      lessons: [
+        {
+          id: "LES-010",
+          title: "Owner scoped lesson",
+          status: "active",
+          cue: "Cue",
+          guidance: "Guidance",
+          counterexample: "",
+        },
+      ],
+      lesson_health: [
+        {
+          lesson_id: "LES-010",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "owner_filtered",
+          inject_runs_count: 2,
+          reviewed_inject_runs_count: 2,
+          reviewed_without_recurrence_count: 2,
+          recurrence_runs_count: 0,
+          recurrence_rate: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 160,
+          flags: ["graduation_ready", "dormant"],
+        },
+      ],
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        activeOwner="alice"
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getAllByText(
+        /Owner-scoped evidence — global dormancy, graduation, and archive signals suppressed/i,
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Injected 2x")).toBeInTheDocument();
+    expect(screen.queryByText("Graduation Ready")).not.toBeInTheDocument();
+    expect(screen.queryByText("Dormant")).not.toBeInTheDocument();
+    expect(screen.queryByText(/forgecruise lesson deprecate/)).not.toBeInTheDocument();
+  });
+});

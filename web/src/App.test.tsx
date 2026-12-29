@@ -3677,4 +3677,99 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     const spikeBadge = within(table).getByText("spike");
     expect(spikeBadge.className).toContain("fc-pill-blue");
   });
+
+  it("renders deprecated lesson filter and read-only health badges in Harness view without adding a fourth view", async () => {
+    const harnessWithHealth = {
+      ...MOCK_HARNESS,
+      lessons: [
+        ...MOCK_HARNESS.lessons,
+        {
+          id: "LES-003",
+          title: "Shadow-retiring legacy rule",
+          status: "deprecated",
+          applies_to_kinds: ["fix"],
+          path_globs: ["app/**"],
+          cue: "Legacy path",
+          guidance: "Prefer new pattern.",
+          counterexample: "",
+          source_run_id: null,
+          created_at: "2026-12-20T00:00:00Z",
+          deprecated_at: "2026-12-22T00:00:00Z",
+        },
+      ],
+      lesson_health: [
+        {
+          lesson_id: "LES-001",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 6,
+          reviewed_inject_runs_count: 6,
+          reviewed_without_recurrence_count: 6,
+          recurrence_runs_count: 0,
+          recurrence_rate: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 195,
+          flags: ["graduation_ready"],
+        },
+        {
+          lesson_id: "LES-003",
+          status: "deprecated",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 2,
+          reviewed_inject_runs_count: 2,
+          post_deprecate_runs_count: 5,
+          post_deprecate_recurrences: 0,
+          prompt_bytes: 140,
+          flags: ["deprecated_safe_to_archive"],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), window.location.origin);
+        let payload: unknown = [];
+        if (url.pathname === "/api/overview") {
+          payload = MOCK_OVERVIEW;
+        } else if (url.pathname === "/api/specs") {
+          payload = MOCK_SPECS_SUMMARY;
+        } else if (url.pathname === "/api/runs") {
+          payload = MOCK_RUNS;
+        } else if (url.pathname === "/api/harness") {
+          payload = harnessWithHealth;
+        }
+        return { ok: true, status: 200, json: async () => payload } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=harness");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Injected 6x")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Graduation Ready")).toBeInTheDocument();
+    expect(screen.getByText("Safe to Archive")).toBeInTheDocument();
+    expect(screen.getByText("forgecruise lesson archive LES-003")).toBeInTheDocument();
+
+    // Still strictly three top-level navigation views (Specs, Runs, Harness)
+    const primaryNav = screen.getByRole("navigation", {
+      name: "Primary console views",
+    });
+    const navButtons = within(primaryNav).getAllByRole("button");
+    expect(navButtons).toHaveLength(3);
+    expect(navButtons[0].textContent).toContain("Specs");
+    expect(navButtons[1].textContent).toContain("Runs");
+    expect(navButtons[2].textContent).toContain("Harness");
+
+    const filterGroup = screen.getByRole("group", { name: "Filter lessons" });
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "deprecated" }));
+    expect(screen.getByText("Shadow-retiring legacy rule")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Keep FastAPI routes strictly read-only"),
+    ).not.toBeInTheDocument();
+  });
 });

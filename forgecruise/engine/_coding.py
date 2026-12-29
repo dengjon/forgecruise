@@ -20,6 +20,7 @@ from forgecruise.engine._helpers import (
     resolve_verify_cmd,
 )
 from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     BoundaryNonWaivableReason,
     CodingRequest,
@@ -33,6 +34,7 @@ from forgecruise.models import (
     StepKind,
     StepOutcomeCode,
     StepStatus,
+    TimelineStep,
     compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
@@ -41,6 +43,7 @@ from forgecruise.projections import redact_text
 from forgecruise.review import split_unified_diff_by_file
 from forgecruise.runners._protocol import RunnerTimeoutError, truncate_utf8_head_tail
 from forgecruise.specs import FilesystemSpecStore
+from forgecruise.workspace import _acquire_semaphore_cancellable
 
 _MAX_VERIFY_LOG_FILE_BYTES = 2 * 1024 * 1024
 
@@ -132,6 +135,18 @@ class SpecImmutabilityGuard:
         return detail[0] if detail is not None else None
 
 
+def record_lesson_exposure(
+    runtime: EngineRuntime, run: RunRecord, step: TimelineStep, lesson_ids: list[str]
+) -> tuple[RunRecord, TimelineStep]:
+    """Commit both records at the call boundary or leave both untouched on failure."""
+    merged = list(dict.fromkeys([*run.lessons_used, *lesson_ids]))
+    with runtime.store._write_tx():
+        step = runtime.store.update_step(step.model_copy(update={"lessons_injected": lesson_ids}))
+        if merged != run.lessons_used:
+            run = runtime.store.update_run(run.model_copy(update={"lessons_used": merged}))
+    return run, step
+
+
 class CodingExecutor:
     """Runs coding & Auto-Fix with continuation, `(model, effort)` routing, and immutability."""
 
@@ -220,7 +235,13 @@ class CodingExecutor:
     ) -> tuple[RunRecord, bool]:
         effective_runner = runner or self.runtime.runner
         active_session_ref = session_ref if session_ref is not None else run.coding_session_ref
-        lesson_ids = [lesson.id for lesson in active_lessons]
+        lp = self.runtime.config.lesson_policy
+        budgeted_lessons = select_lessons_within_budget(
+            active_lessons,
+            max_lessons=lp.max_injected_lessons,
+            max_bytes=lp.max_injected_bytes,
+        )
+        lesson_ids = [lesson.id for lesson in budgeted_lessons]
         effective_timeout = spec.coding_timeout_sec or self.runtime.config.coding_timeout_sec
         max_cont = (
             spec.max_coding_continuations
@@ -273,7 +294,7 @@ class CodingExecutor:
                     step_kind,
                     StepStatus.RUNNING,
                     summary,
-                    lessons_injected=lesson_ids,
+                    lessons_injected=[],
                     finished=False,
                     continuation_index=attempt,
                     duration_measured=False,
@@ -308,16 +329,13 @@ class CodingExecutor:
                         else ""
                     ),
                 )
-                sem_ctx = (
-                    self.runtime.agent_call_semaphore
-                    if self.runtime.agent_call_semaphore is not None
-                    else contextlib.nullcontext()
-                )
 
                 coding_res: CodingResult | None = None
                 caught_exc: Exception | None = None
                 guard_detail: tuple[str, BoundaryNonWaivableReason] | None = None
                 call_started_mono = time.monotonic()
+                sem_acquired = False
+                sem_cancelled_state: str | None = None
                 guard_ctx = (
                     immutability_guard.protect_store_reads()
                     if immutability_guard is not None
@@ -325,22 +343,68 @@ class CodingExecutor:
                 )
                 with guard_ctx:
                     try:
-                        with sem_ctx:
+                        if self.runtime.agent_call_semaphore is not None:
+                            acq_state = _acquire_semaphore_cancellable(
+                                self.runtime.agent_call_semaphore,
+                                stop_event=stop_event,
+                                deadline=None,
+                            )
+                            if acq_state != "acquired":
+                                sem_cancelled_state = acq_state
+                            else:
+                                sem_acquired = True
+                        if sem_cancelled_state is None:
+                            if lesson_ids:
+                                run, attempt_step = record_lesson_exposure(
+                                    self.runtime, run, attempt_step, lesson_ids
+                                )
                             call_started_mono = time.monotonic()
                             coding_res = call_with_optional_stop_event(
                                 effective_runner.run_coding,
                                 request,
-                                active_lessons,
+                                budgeted_lessons,
                                 stop_event=stop_event,
                             )
                     except Exception as exc:
                         caught_exc = exc
                     finally:
+                        if sem_acquired and self.runtime.agent_call_semaphore is not None:
+                            self.runtime.agent_call_semaphore.release()
                         if immutability_guard is not None:
                             guard_detail = immutability_guard.check_and_restore_detail()
 
                 guard_violation = guard_detail[0] if guard_detail is not None else None
                 guard_reason_enum = guard_detail[1] if guard_detail is not None else None
+
+                if sem_cancelled_state is not None:
+                    cancel_msg = (
+                        f"{stage_label} cancelled before acquiring agent slot "
+                        f"({sem_cancelled_state})."
+                    )
+                    self.runtime.finish_step(
+                        attempt_step,
+                        StepStatus.FAILED,
+                        cancel_msg,
+                        duration_ms=elapsed_ms_since(call_started_mono),
+                        outcome_code=StepOutcomeCode.CODING_INTERRUPTED.value,
+                        duration_measured=True,
+                    )
+                    if guard_violation is not None:
+                        return self.trip_path_violation(
+                            target_spec,
+                            run,
+                            round_num,
+                            guard_violation,
+                            handoff_stage,
+                            nonwaivable_reason=guard_reason_enum,
+                            spec_sha=effective_boundary_spec_sha,
+                        ), False
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        cancel_msg,
+                        handoff_stage=handoff_stage,
+                    ), False
 
                 if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
                     self.runtime.finish_step(

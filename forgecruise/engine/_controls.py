@@ -44,6 +44,7 @@ from forgecruise.engine.planner import (
 )
 from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import GitStateChannel, HandoffError
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryApprovalGrant,
@@ -90,15 +91,40 @@ _TERMINAL_OR_DRAFT = frozenset({SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
+def reconcile_run_lessons_from_steps(runtime: EngineRuntime, run: RunRecord) -> RunRecord:
+    """Reconcile `RunRecord.lessons_used` from recorded `TimelineStep.lessons_injected`."""
+    steps = runtime.store.list_steps(run.id)
+    step_lessons = [lid for step in steps for lid in step.lessons_injected]
+    if not step_lessons:
+        return run
+    merged = list(dict.fromkeys([*run.lessons_used, *step_lessons]))
+    if merged == run.lessons_used:
+        return run
+    return runtime.store.update_run(run.model_copy(update={"lessons_used": merged}))
+
+
 class SpikeAwareRunReconciler(RunReconciler):
-    """Route externally merged SPIKEs through the same incident audit as live polling."""
+    """Route externally merged SPIKEs through audit and reconcile step-level lesson exposure."""
 
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
     ) -> RunRecord:
+        run = reconcile_run_lessons_from_steps(self.runtime, run)
         if existing_spec is not None and existing_spec.kind == SpecKind.SPIKE:
             return record_external_merge(self.runtime, existing_spec, run, pr)
         return super()._recover_external_merge(run, existing_spec, pr)
+
+    def _recover_pre_pr_crash(
+        self, run: RunRecord, existing_spec: SpecContract | None
+    ) -> RunRecord:
+        run = reconcile_run_lessons_from_steps(self.runtime, run)
+        return super()._recover_pre_pr_crash(run, existing_spec)
+
+    def _recover_mid_pr_crash(
+        self, run: RunRecord, existing_spec: SpecContract | None, reason: str | None = None
+    ) -> RunRecord:
+        run = reconcile_run_lessons_from_steps(self.runtime, run)
+        return super()._recover_mid_pr_crash(run, existing_spec, reason=reason)
 
 
 def run_review_worktree(
@@ -1022,7 +1048,16 @@ def _claim_boundary_resume_plan(
 
     # Finish fallible preparation while the pause and intent are still retryable.
     runtime.sync_specs()
-    lessons = [] if live_spec.is_promotion else runtime.lesson_provider(live_spec)
+    lp = runtime.config.lesson_policy
+    lessons = (
+        []
+        if live_spec.is_promotion
+        else select_lessons_within_budget(
+            runtime.lesson_provider(live_spec),
+            max_lessons=lp.max_injected_lessons,
+            max_bytes=lp.max_injected_bytes,
+        )
+    )
 
     # Acquire fc/state ownership CAS BEFORE mutating local SQLite state.
     local_host = runtime.config.resolved_host_id()
@@ -1124,11 +1159,16 @@ def run_claim_spec(
         eff_stage, phase, branch = RunStage.CONVERGE, RunPhase.VERIFYING, spec.promote_from
         max_rounds = runtime.config.max_autofix_rounds if runtime.config.promotion_autofix else 0
         lessons: list[Lesson] = []
-        lesson_ids: list[str] = []
+        planned_lesson_ids: list[str] = []
     else:
         eff_stage, branch = stage, f"fc/{spec.id}-{spec.slug}"
-        lessons = runtime.lesson_provider(spec)
-        lesson_ids = [item.id for item in lessons]
+        lp = runtime.config.lesson_policy
+        lessons = select_lessons_within_budget(
+            runtime.lesson_provider(spec),
+            max_lessons=lp.max_injected_lessons,
+            max_bytes=lp.max_injected_bytes,
+        )
+        planned_lesson_ids = [item.id for item in lessons]
         phase = RunPhase.IN_REVIEW if eff_stage == RunStage.CONVERGE else RunPhase.CODING
         max_rounds = (
             runtime.config.max_dispatch_autofix_rounds
@@ -1157,7 +1197,7 @@ def run_claim_spec(
             branch_name=branch,
             target_branch=spec.target_branch,
             max_autofix_rounds=max_rounds,
-            lessons_used=lesson_ids,
+            lessons_used=[],
             stage=eff_stage,
             executor_host=host_id,
             allow_resumable_needs_human=allow_resume,
@@ -1183,7 +1223,7 @@ def run_claim_spec(
             else {
                 "stage": eff_stage.value,
                 "branch": branch,
-                "lessons": lesson_ids,
+                "planned_lessons": planned_lesson_ids,
                 "executor_host": host_id,
             }
         ),
@@ -1541,6 +1581,7 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
             summary_suffix=" (superseded by retry)",
             finished_at=retry_ts,
         )
+        latest = reconcile_run_lessons_from_steps(runtime, latest)
         runtime.store.update_run(
             latest.model_copy(
                 update={
@@ -1594,6 +1635,7 @@ def run_abort_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
             summary_suffix=" (aborted by engineer)",
             finished_at=abort_ts,
         )
+        latest = reconcile_run_lessons_from_steps(runtime, latest)
         runtime.store.update_run(
             latest.model_copy(
                 update={
@@ -1630,6 +1672,8 @@ def reconcile_worker_exception(
             finished_at=now,
         )
     latest = runtime.store.get_run(run.id) or run
+    with contextlib.suppress(Exception):
+        latest = reconcile_run_lessons_from_steps(runtime, latest)
     if not latest.phase.is_transient:
         return latest
     h_stage = HandoffStage.DISPATCH if latest.stage == RunStage.DISPATCH else HandoffStage.CONVERGE

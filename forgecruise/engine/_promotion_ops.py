@@ -18,6 +18,7 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     BaseSyncStrategy,
     HandoffEnvelope,
@@ -427,7 +428,12 @@ def converge_and_land_promotion(
     """Shared Promotion convergence, Gate #4 check, final-audit guard, and `MergeQueue.land()`."""
     h_stage = HandoffStage.CONVERGE
     target_branch = spec.target_branch
-    lessons = runtime.lesson_provider(envelope_spec)
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        runtime.lesson_provider(envelope_spec),
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
     conv_cfg = ConvergenceConfig(
         stage="converge",
         handoff_stage=h_stage,

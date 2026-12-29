@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import ProjectConfig
-from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._coding import SpecImmutabilityGuard, record_lesson_exposure
 from forgecruise.engine._helpers import (
     _excerpt,
     call_with_optional_stop_event,
@@ -20,6 +20,7 @@ from forgecruise.engine._helpers import (
     elapsed_ms_since,
 )
 from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryNonWaivableReason,
@@ -590,7 +591,13 @@ def resolve_merge_conflict(
             },
         )
 
-    lesson_ids = [item.id for item in active_lessons]
+    lp = runtime.config.lesson_policy
+    budgeted_lessons = select_lessons_within_budget(
+        active_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
+    lesson_ids = [item.id for item in budgeted_lessons]
     step = runtime.record_step(
         run.id,
         round_num,
@@ -601,7 +608,7 @@ def resolve_merge_conflict(
             f"({target_sha[:8]}, "
             f"attempt {attempt_num}/{runtime.config.max_conflict_resolve_rounds})"
         ),
-        lessons_injected=lesson_ids,
+        lessons_injected=[],
         finished=False,
         duration_measured=False,
     )
@@ -641,11 +648,13 @@ def resolve_merge_conflict(
                 _emit_result("aborted", reason=msg)
                 return _fail_outcome(msg)
             sem_acquired = runtime.agent_call_semaphore is not None
+            if lesson_ids:
+                run, step = record_lesson_exposure(runtime, run, step, lesson_ids)
             cr_started_mono = time.monotonic()
             coding_res = call_with_optional_stop_event(
                 coding_runner.run_coding,
                 request,
-                active_lessons,
+                budgeted_lessons,
                 stop_event=stop_event,
             )
         except Exception as exc:

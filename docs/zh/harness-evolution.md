@@ -37,12 +37,13 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 
 ## 三、仓内版本化经验库（`specs/lessons/<LES-ID>.yaml`）
 
-每一条经验都是存储在 Git 仓库中的标准 YAML 文件，随代码一同接受版本管理与 Code Review：
+每一条经验都是存储在 Git 仓库中的标准 YAML 文件，随代码一同接受版本管理、因果归因与 Code Review：
 
 ```yaml
 id: LES-001
 title: Keep FastAPI routes strictly read-only and regenerate OpenAPI schema
-status: active          # candidate | active | archived
+status: active          # candidate | active | deprecated | archived
+priority: normal        # core | normal | low
 applies_to_kinds:
   - feat
   - fix
@@ -56,37 +57,60 @@ guidance: Expose GET and SSE endpoints only, and regenerate web/src/api/schema.d
 counterexample: Updating models.py without regenerating schema.d.ts breaks frontend typechecking.
 source_run_id: run-001
 created_at: "2026-12-21T00:00:00Z"
+target_categories:
+  - correctness
+target_cluster_keys:
+  - review:correctness
 ```
 
-### 三态演进生命周期
+### 四态演进生命周期与安全双信号提炼
 
 1. **提炼候选（`candidate`）**：
-   当某次运行经历了 Auto-Fix 才收敛时，执行 `forgecruise lesson distill --run run-001`，系统自动从首轮阻塞审查意见或失败验证输出中提取结构化草稿，保存为 `status: candidate`。**候选态经验绝不会被自动注入任何后续运行。**
-2. **人工审校与激活（`active`）**：
-   工程师检查并润色 YAML 中的触发线索（`cue`）、正向指引（`guidance`）与反例（`counterexample`），执行 `forgecruise lesson activate LES-001`。此后，凡是 `kind` 与 `allowed_paths` 匹配该规则的任务，在初始编码与自动修复阶段都会自动加载该经验。
-3. **归档退役（`archived`）**：
-   当某条经验已被静态 Linter 或类型系统彻底固化（不再需要占用提示词上下文）时，执行 `forgecruise lesson archive LES-001` 将其退役归档，保留历史溯源。
+   执行 `forgecruise lesson distill --run run-001`，系统自动过滤已被证伪（`refuted_by_verifier`）及越界降级（`downgraded_out_of_scope`）的发现。系统仅基于本地已解析的完整提交 SHA 提取 `git diff --numstat -z` 记录，禁用 hooks/fsmonitor/ext-diff/textconv，对含完整路径的记录整体脱敏后再生成有长度限制的摘要。遇到部分克隆或记录超出字节上限时跳过摘要。系统不读取工作树，也不将聚合 diff 误标为已验证修复。**候选态经验绝不会被自动注入任何后续运行。**
+2. **人工审校、预算注入与激活（`active`）**：
+   工程师审校 YAML 并执行 `forgecruise lesson activate LES-001`。`LessonInjector` 按 `priority`、路径 glob 精确度与最近验证时间排序，并严格受 `lesson_policy`（`max_injected_lessons` / `max_injected_bytes`）预算约束，仅注入编码与自动修复阶段。定期复核可通过 `forgecruise lesson validate LES-001` 刷新 `last_validated_at`。
+3. **影子观察退役（`deprecated`）**：
+   执行 `forgecruise lesson deprecate LES-001` 停止注入该经验，同时在后续匹配运行中持续观测是否出现复发反弹（`deprecated_rebound` vs. `deprecated_safe_to_archive`）。
+4. **归档、毕业与原子替代（`archived` / `promote` / `supersede`）**：
+   - `forgecruise lesson archive LES-001`：直接归档退役（终态）；
+   - `forgecruise lesson promote LES-001 --to "<guardrail-ref>"`：当规则已固化为静态 Linter、单测或 CI 护栏时，记录 `promotion_target` 并归档；
+   - `forgecruise lesson supersede LES-001 LES-002 --by LES-005`：基于防崩溃持久化事务日志原子替代一条或多条旧经验（写入 `superseded_by` 并默认激活继任候选经验）。
+
+### 经验健康度观测与只读 Web 控制台徽章
+
+[`forgecruise/harness/lesson_health.py`](../../forgecruise/harness/lesson_health.py) 在零子进程热路径上计算每条经验的注入次数、复发率、提示词字节占用与退役反弹计数，并结合显式触发的 Git glob/代码变更频次审计（`collect_lesson_git_audit()`）：
+
+- **CLI 观测面**：`forgecruise lesson stats` 展示经验健康指标与状态标记；`forgecruise lesson audit` 进一步输出 Git 覆盖率、高变更频次（churn）、重叠 glob 对以及按任务类型模拟的 `lesson_policy` 注入预算报告。
+- **Web 控制台 `Harness` 视图**：通过纯只读 `GET /api/harness` 展示每条经验的 `LessonHealthSummary` 健康徽章（如 `ineffective`、`graduation_ready`、`dormant`、`review_due`、`candidate_stale`、`deprecated_rebound`、`deprecated_safe_to_archive`、`glob_zero_match`、`glob_partial_miss`、`high_code_churn`）与只读策展建议。
 
 ---
 
-## 四、认识论隔离（Epistemic Isolation）：守住独立审查的客观性
+## 四、认识论隔离（Epistemic Isolation）与解耦的 `LessonCurator` 园丁通道
 
-为什么不能把激活的 `Lessons` 同时塞给独立审查员（Independent Reviewer）？
+为什么不能把激活的 `Lessons` 正文塞给独立审查员（Independent Reviewer）或零经验缺陷评估器（0-Lessons Defect Evaluator）？
 
-假设某条人为编写的 `Lesson` 表述不够严密（例如“在内部辅助函数中可跳过空值检查”）。如果编码 Agent 与审查 Agent 同时注入了这条规则，两者就会在相同的提示词先验下达成“错误共识”，导致潜在缺陷毫无阻碍地滑入主干分支。
+假设某条人为编写的 `Lesson` 表述不够严密。如果编码 Agent 与独立审查/缺陷评估 Agent 同时注入了这条规则，双方就会在相同提示词先验下达成“错误共识”，导致潜在缺陷滑入主干分支。
 
-因此 ForgeCruise 从架构构造上强制实施**单向注入与审查隔离**：
+因此 ForgeCruise 从架构上严格分离三个职责面：
 
 ```mermaid
 flowchart LR
     YAML["specs/lessons/*.yaml (status: active)"] --> Injector["LessonInjector.select_for_coding()"]
-    Injector -->|"注入匹配经验"| Coding["AgentRunner.run_coding (初始编码 & Auto-Fix)"]
-    SpecOnly["Spec 契约 + Git Unified Diff"] --> Reviewer["AgentRunner.run_review (只读独立审查)"]
-    Injector -.->|"签名级物理阻断 (0 经验参数)"| Reviewer
+    Injector -->|"受预算约束单向注入"| Coding["AgentRunner.run_coding (初始编码 & Auto-Fix)"]
+    SpecOnly["Spec 契约 + Git Unified Diff"] --> Reviewer["AgentRunner.run_review & 0-Lessons Evaluator"]
+    Injector -.->|"物理隔离 (0 经验正文)"| Reviewer
+    YAML --> Curator["只读 LessonCurator 园丁通道 (opt-in)"]
+    Curator -->|"仅产出新 candidate / review_required Spec"| Writer["shared proposal_writer (加锁 + 配额 + DAG 校验)"]
 ```
 
-- `AgentRunner.run_coding(request, lessons)` 显式接收匹配的激活经验列表；
-- `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，让“独立审查零污染”在测试断言与 Web 控制台中随时可验证。
+- **单向编码注入**：`AgentRunner.run_coding(request, lessons)` 仅接收匹配且符合预算的激活经验；
+- **零经验独立审查与零经验缺陷评估**：`AgentRunner.run_review(request)`、`ReviewRequest`、`HarnessEvaluationBrief` 与 [`forgecruise/ops/evaluator.py`](../../forgecruise/ops/evaluator.py) 均**不包含任何经验正文**（`cue`/`guidance`/`counterexample`），每个 `review` 时间线步骤显式记录 `lessons_injected: []`；
+- **解耦的只读 `LessonCurator` 园丁通道**（[`forgecruise/ops/lesson_curator.py`](../../forgecruise/ops/lesson_curator.py) + 共享落盘器 [`forgecruise/ops/proposal_writer.py`](../../forgecruise/ops/proposal_writer.py)）：
+  - 在 `scripts/self_evolve_loop.py` 中通过 `--garden-lessons` 显式启用（默认关闭），使用独立有界检查点 `.forgecruise/state/self_evolve/garden_state.json`（<= 32 KiB）。评估器在每个项目进入园丁通道前保存进度。园丁失败时按项目记录 `garden_errors`，保留评估冷却期，且不推进该项目的园丁检查点。
+  - 在 `0o555` 隔离只读沙箱中运行，绝不直接改写、激活、弃用或归档任何现有 `active` 经验 YAML：精炼（`edit_proposals`）与合并（`merge_proposals`）一律以带有 `proposed_replaces` 的全新 `candidate` 经验落盘；
+  - 弃用建议与冲突分析仅作为只读建议写入脱敏 Markdown 报告并附带安全引用的 `forgecruise lesson deprecate` 命令；
+  - 经验固化毕业提案（`graduation_spec_proposals`）一律以人工审批门控的 `review_required`（`spec_approved: false`）Spec 落盘，且强制剥离所有原始经验 `cue`/`guidance`/`counterexample` 文本，防止经验正文通过 Spec 泄漏到下游独立审查中；
+  - `--dry-run` 严格保证零副作用（不创建锁文件、不拉取远端、不写入任何状态/报告/YAML/Spec）。
 
 ---
 

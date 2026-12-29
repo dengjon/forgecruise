@@ -2832,10 +2832,10 @@ def test_harness_incident_oracle_trial_merge(tmp_path: Path) -> None:
         runs_selects = [s for s in data_selects if "FROM RUNS" in s.upper()]
         assert len(runs_selects) == 1 and "SPEC_ID IN (" in runs_selects[0].upper()
         step_selects = [s for s in data_selects if "FROM TIMELINE_STEPS" in s.upper()]
-        assert len(step_selects) == 2  # 1 projected failed-steps query + 1 targeted excerpt lookup
+        assert len(step_selects) == 2  # 1 projected steps query + 1 targeted excerpt lookup
         projected_step_sql = [s for s in step_selects if "RUN_ID IN (" in s.upper()][0]
         assert "output_excerpt" not in projected_step_sql.lower()
-        assert "status in (" in projected_step_sql.lower()
+        assert "diff_excerpt" not in projected_step_sql.lower()
         excerpt_sql = [s for s in step_selects if "WHERE ID IN (" in s.upper()][0]
         assert "output_excerpt" in excerpt_sql.lower()
         assert "step-bob-" not in excerpt_sql
@@ -3287,3 +3287,149 @@ def test_harness_api_recovers_superseded_gate_reasons_single_and_multi_project(
         assert beta_only["clusters"][0]["sample_title"] == (
             "Beta boundary failure on .github/workflows/beta.yml"
         )
+
+
+def test_harness_multi_project_lesson_health_aggregation_and_redaction_parity(
+    tmp_path: Path,
+) -> None:
+    """FEAT-069: Multi-project GET /api/harness aggregates lesson_health with redaction & scope."""
+    import json
+
+    import yaml
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import (
+        HostKind,
+        RunnerKind,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import (
+        FindingSeverity,
+        Lesson,
+        LessonStatus,
+        ReviewFinding,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+    from typer.testing import CliRunner
+
+    ws = tmp_path / "multi-lesson-health-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    secret_token = "ghp_" + "LessonPromoSecret123456"
+    for pid, create_db in (("alpha", True), ("beta", False)):
+        repo_dir = tmp_path / f"{pid}-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        sp_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        sp_store.ensure_dirs()
+        sp = sp_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-fix",
+            title=f"{pid} fix",
+            target_branch="main",
+            owner="alice",
+            allowed_paths=["app/"],
+        )
+        les_store = FilesystemLessonStore(ctx.lessons_dir)
+        les_store.save_lesson(
+            Lesson(
+                id="LES-001",
+                title=f"{pid} lesson",
+                status=LessonStatus.ACTIVE,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["app/**"],
+                cue="Editing app",
+                guidance="Keep clean.",
+                target_categories=["security"],
+                promotion_target=f"tests/test_{pid}.py?token={secret_token}",
+            )
+        )
+        if create_db:
+            with RuntimeStore(ctx.runtime_db) as st:
+                st.create_run(
+                    RunRecord(
+                        id="run-001",
+                        spec_id=sp.id,
+                        phase=RunPhase.MERGED,
+                        branch_name=f"fc/{sp.id}",
+                        target_branch="main",
+                        lessons_used=["LES-001"],
+                    )
+                )
+                st.add_step(
+                    TimelineStep(
+                        id="step-a-code",
+                        run_id="run-001",
+                        round_num=0,
+                        kind=StepKind.CODING,
+                        status=StepStatus.PASSED,
+                        summary="coded",
+                        lessons_injected=["LES-001"],
+                    )
+                )
+                st.add_step(
+                    TimelineStep(
+                        id="step-a-rev",
+                        run_id="run-001",
+                        round_num=0,
+                        kind=StepKind.REVIEW,
+                        status=StepStatus.FAILED,
+                        outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                        summary="blocked",
+                    )
+                )
+                st.add_findings(
+                    [
+                        ReviewFinding(
+                            id="f-a-1",
+                            run_id="run-001",
+                            round_num=0,
+                            severity=FindingSeverity.MAJOR,
+                            category="security",
+                            title="Security issue",
+                        )
+                    ]
+                )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged_resp = client.get("/api/harness")
+        assert merged_resp.status_code == 200
+        assert secret_token not in merged_resp.text
+        merged = merged_resp.json()
+        by_proj = {item["project_id"]: item for item in merged["lesson_health"]}
+        assert set(by_proj) == {"alpha", "beta"}
+        assert by_proj["alpha"]["evidence_scope"] == "project"
+        assert by_proj["alpha"]["inject_runs_count"] == 1
+        assert by_proj["alpha"]["reviewed_inject_runs_count"] == 1
+        assert by_proj["alpha"]["recurrence_runs_count"] == 1
+        assert by_proj["alpha"]["recurrence_rate"] == 1.0
+        assert by_proj["beta"]["evidence_scope"] == "unavailable"
+        assert by_proj["beta"]["recurrence_rate"] is None
+
+        # Owner-filtered scope sets evidence_scope="owner_filtered" for alpha.
+        owner_alpha = client.get(
+            "/api/harness", params={"project": "alpha", "owner": "alice"}
+        ).json()
+        assert owner_alpha["lesson_health"][0]["evidence_scope"] == "owner_filtered"
+
+        # Single-project CLI vs API parity including lesson_health.
+        cli_alpha = CliRunner().invoke(
+            cli_app,
+            ["harness", "diagnose", "--path", str(ws), "--project", "alpha", "--json"],
+        )
+        assert cli_alpha.exit_code == 0, cli_alpha.stdout
+        api_alpha = client.get("/api/harness", params={"project": "alpha"}).json()
+        assert json.loads(cli_alpha.stdout) == api_alpha

@@ -23,6 +23,7 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError, HandoffError
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -71,7 +72,15 @@ def run_converge_stage(
     )
     guard = SpecImmutabilityGuard(runtime.spec_store, spec)
     spec_sha = compute_spec_sha(spec)
-    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    raw_lessons = (
+        list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    )
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        raw_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
     run = init_converge_run(
         runtime,
         spec=spec,

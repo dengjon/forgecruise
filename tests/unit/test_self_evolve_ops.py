@@ -4301,3 +4301,26 @@ def test_lifecycle_post_fence_owned_only_cleanup_and_fence_release_error(
     assert len(res_c.backups) == 1
     assert Path(res_c.backups[0].backup_path).is_file()
     assert load_self_evolve_state(ctrl_precheck.state_path).auto_upgrade_halted is True
+
+
+def test_evaluator_delegates_to_shared_proposal_writer_and_keeps_zero_lessons_contract() -> None:
+    """Verify FEAT-071 extraction leaves evaluator schema, re-exports, and state contract intact."""
+    from forgecruise.ops import evaluator as eval_mod
+    from forgecruise.ops import proposal_writer as pw_mod
+
+    assert eval_mod.LessonProposal is pw_mod.LessonProposal
+    assert eval_mod.SpecProposal is pw_mod.SpecProposal
+    assert eval_mod.RejectedProposal is pw_mod.RejectedProposal
+    assert eval_mod._resolve_proposal_branches is pw_mod._resolve_proposal_branches
+
+    schema = build_strict_json_schema(EvaluationDecision)
+    assert set(schema["properties"].keys()) == {
+        "summary",
+        "keep_items",
+        "stale_lesson_notes",
+        "lesson_proposals",
+        "spec_proposals",
+    }
+    # SelfEvolveState keeps extra="forbid" with zero gardening keys added
+    with pytest.raises(Exception, match="Extra inputs are not permitted"):
+        SelfEvolveState.model_validate({"garden_state": {}})

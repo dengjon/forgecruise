@@ -7,14 +7,19 @@ import shlex
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal
 
+from forgecruise.config import LessonPolicyConfig
 from forgecruise.engine._helpers import classify_runner_identity_relation
+from forgecruise.harness.lesson_health import compute_lesson_health
 from forgecruise.harness.telemetry import (
     compute_telemetry,
     filter_events_for_runs,
     filter_findings_for_runs,
 )
 from forgecruise.models import (
+    LESSON_ID_PATTERN,
     CheckStatus,
     ClusterEvidence,
     EffectiveRunnerIdentity,
@@ -22,12 +27,15 @@ from forgecruise.models import (
     FindingDisposition,
     HarnessSnapshot,
     Lesson,
+    LessonHealthFlag,
+    LessonHealthSummary,
     LessonStatus,
     NeedsHumanGate,
     ReviewFinding,
     RunPhase,
     RunRecord,
     RuntimeEvent,
+    SpecContract,
     StepKind,
     StepOutcomeCode,
     StepStatus,
@@ -928,6 +936,7 @@ def generate_suggestions(
     clusters: list[FailureCluster],
     runs: list[RunRecord],
     lessons: list[Lesson],
+    lesson_health: Sequence[LessonHealthSummary] = (),
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
     findings: Sequence[ReviewFinding] = (),
@@ -1269,16 +1278,163 @@ def generate_suggestions(
     candidates = [lesson for lesson in lessons if lesson.status == LessonStatus.CANDIDATE]
     if candidates:
         first_cand = candidates[0]
-        _add(
-            category="lessons",
-            severity=SuggestionSeverity.LOW,
-            title=f"Review pending candidate lesson(s) ({len(candidates)} awaiting curation)",
-            evidence=(
-                f"Candidate lesson {first_cand.id} ({first_cand.title!r}) is currently inactive."
-            ),
-            action_hint="Inspect the YAML guidance in specs/lessons/ and activate or archive it.",
-            cli_command=f"forgecruise lesson activate {shlex.quote(first_cand.id)}{safe_flag}",
-        )
+        cand_id = first_cand.id.strip().upper()
+        if LESSON_ID_PATTERN.fullmatch(cand_id):
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.LOW,
+                title=f"Review pending candidate lesson(s) ({len(candidates)} awaiting curation)",
+                evidence=(
+                    f"Candidate lesson {cand_id} is currently inactive ({len(candidates)} pending)."
+                ),
+                action_hint=(
+                    "Inspect the YAML guidance in specs/lessons/ and activate or archive it."
+                ),
+                cli_command=f"forgecruise lesson activate {shlex.quote(cand_id)}{safe_flag}",
+            )
+
+    # Template-only read-only lesson-health suggestions: strictly built from validated Lesson IDs,
+    # fixed templates, counts, and flags so zero lesson guidance bodies can ever leak indirectly
+    # into 0-Lessons Evaluator briefs.
+    for summary in sorted(lesson_health, key=lambda item: (item.project_id or "", item.lesson_id)):
+        lesson_id = summary.lesson_id.strip().upper()
+        if not LESSON_ID_PATTERN.fullmatch(lesson_id):
+            continue
+        quoted_id = shlex.quote(lesson_id)
+        flag_set = set(summary.flags)
+
+        if (
+            LessonHealthFlag.DEPRECATED_REBOUND in flag_set
+            and summary.evidence_scope != "unavailable"
+        ):
+            rebounds = summary.post_deprecate_recurrences or 0
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.HIGH,
+                title=f"Re-activate or refine rebounding deprecated lesson {lesson_id}",
+                evidence=(
+                    f"Deprecated lesson {lesson_id} recorded {rebounds} post-deprecation "
+                    f"recurrence(s) across {summary.post_deprecate_runs_count} scoped run(s) "
+                    f"(scope={summary.evidence_scope})."
+                ),
+                action_hint=(
+                    "Re-activate this lesson or run `forgecruise lesson audit` to inspect and "
+                    "refine its guidance."
+                ),
+                cli_command=f"forgecruise lesson activate {quoted_id}{safe_flag}",
+                resolved=False,
+            )
+
+        if LessonHealthFlag.INEFFECTIVE in flag_set and summary.evidence_scope != "unavailable":
+            recur = summary.recurrence_runs_count or 0
+            reviewed = summary.reviewed_inject_runs_count
+            rate_pct = round((summary.recurrence_rate or 0.0) * 100)
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.HIGH if recur >= 2 else SuggestionSeverity.MEDIUM,
+                title=f"Audit ineffective active lesson {lesson_id}",
+                evidence=(
+                    f"Active lesson {lesson_id} recurred in {recur}/{reviewed} observed injected "
+                    f"run(s) ({rate_pct}% recurrence rate, scope={summary.evidence_scope})."
+                ),
+                action_hint=(
+                    "Run `forgecruise lesson audit` to inspect recurrence metrics and refine, "
+                    "supersede, or graduate this lesson."
+                ),
+                cli_command=f"forgecruise lesson audit{safe_flag}",
+                resolved=False,
+            )
+
+        if LessonHealthFlag.GRADUATION_READY in flag_set and summary.evidence_scope == "project":
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.MEDIUM,
+                title=f"Audit graduation-ready lesson {lesson_id} for guardrail promotion",
+                evidence=(
+                    f"Active lesson {lesson_id} recorded 0 recurrences across "
+                    f"{summary.reviewed_inject_runs_count} observed injected run(s) "
+                    "(scope=project)."
+                ),
+                action_hint=(
+                    "Run `forgecruise lesson audit` to evaluate whether this lesson should be "
+                    "promoted into a deterministic lint, test, or CI guard."
+                ),
+                cli_command=f"forgecruise lesson audit{safe_flag}",
+                resolved=False,
+            )
+
+        if (
+            LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE in flag_set
+            and summary.evidence_scope == "project"
+        ):
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.LOW,
+                title=f"Archive shadow-retired lesson {lesson_id}",
+                evidence=(
+                    f"Deprecated lesson {lesson_id} recorded 0 recurrences across "
+                    f"{summary.post_deprecate_runs_count} post-deprecation scoped run(s) "
+                    "(scope=project)."
+                ),
+                action_hint=(
+                    "Archive this retired lesson now that shadow-retirement observation completed "
+                    "without rebound."
+                ),
+                cli_command=f"forgecruise lesson archive {quoted_id}{safe_flag}",
+                resolved=False,
+            )
+
+        if LessonHealthFlag.CANDIDATE_STALE in flag_set:
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.LOW,
+                title=f"Triage stale candidate lesson {lesson_id}",
+                evidence=(
+                    f"Candidate lesson {lesson_id} has remained uncurated beyond the configured "
+                    f"stale-candidate window (prompt={summary.prompt_bytes} B)."
+                ),
+                action_hint=(
+                    "Run `forgecruise lesson audit` and either activate or archive this stale "
+                    "candidate lesson."
+                ),
+                cli_command=f"forgecruise lesson audit{safe_flag}",
+                resolved=False,
+            )
+
+        if LessonHealthFlag.DORMANT in flag_set and summary.evidence_scope == "project":
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.LOW,
+                title=f"Review dormant active lesson {lesson_id}",
+                evidence=(
+                    f"Active lesson {lesson_id} has been dormant across recent runs "
+                    f"({summary.inject_runs_count} total injection(s), scope=project)."
+                ),
+                action_hint=(
+                    "Run `forgecruise lesson audit` to verify path globs or deprecate this "
+                    "dormant lesson for shadow retirement."
+                ),
+                cli_command=f"forgecruise lesson deprecate {quoted_id}{safe_flag}",
+                resolved=False,
+            )
+
+        if LessonHealthFlag.REVIEW_DUE in flag_set:
+            _add(
+                category="lessons",
+                severity=SuggestionSeverity.LOW,
+                title=f"Re-validate active lesson {lesson_id} due for review",
+                evidence=(
+                    f"Active lesson {lesson_id} exceeded its configured review_after_days "
+                    f"interval ({summary.inject_runs_count} injection(s), "
+                    f"prompt={summary.prompt_bytes} B)."
+                ),
+                action_hint=(
+                    "Inspect this lesson and run `forgecruise lesson validate` if still accurate, "
+                    "or deprecate/supersede it."
+                ),
+                cli_command=f"forgecruise lesson validate {quoted_id}{safe_flag}",
+                resolved=False,
+            )
 
     advisories, _min_cov = collect_review_and_coverage_advisories(
         runs=runs,
@@ -1302,22 +1458,121 @@ def generate_suggestions(
     return suggestions
 
 
+def _compute_snapshot_lesson_health(
+    *,
+    lessons: Sequence[Lesson],
+    runs: Sequence[RunRecord],
+    findings: Sequence[ReviewFinding],
+    all_steps: Sequence[TimelineStep] | None,
+    steps: Sequence[TimelineStep] | None,
+    steps_by_run: Mapping[tuple[str, str] | str, Sequence[TimelineStep]] | None,
+    specs_by_id: Mapping[str, SpecContract] | None,
+    lesson_policy: LessonPolicyConfig | None,
+    project_id: str | None,
+    evidence_scope: Literal["project", "owner_filtered", "unavailable"],
+    now: datetime | None,
+) -> list[LessonHealthSummary]:
+    """Compute zero-subprocess lesson health, isolating distinct projects when mixed."""
+    if not lessons:
+        return []
+
+    def project_key(value: str | None) -> str:
+        return (value or project_id or "").strip()
+
+    projects = {project_key(les.project_id) for les in lessons}
+    projects.update(project_key(run.project_id) for run in runs)
+    projects.update(project_key(f.project_id) for f in findings if f.project_id)
+    projects.update(project_key(k[0]) for k in steps_by_run or () if isinstance(k, tuple))
+    if len(projects) > 1:
+        summaries: list[LessonHealthSummary] = []
+        lessons_by_proj: dict[str, list[Lesson]] = defaultdict(list)
+        for les in lessons:
+            lessons_by_proj[project_key(les.project_id)].append(les)
+        run_projects: dict[str, set[str]] = defaultdict(set)
+        for run in runs:
+            run_projects[run.id].add(project_key(run.project_id))
+        for proj_key in sorted(lessons_by_proj):
+            proj_runs = [run for run in runs if project_key(run.project_id) == proj_key]
+            # Unqualified evidence is safe only when the run ID identifies one project.
+            unique_ids = {run.id for run in proj_runs if len(run_projects[run.id]) == 1}
+            proj_findings = [
+                f
+                for f in findings
+                if (
+                    project_key(f.project_id) == proj_key
+                    if f.project_id
+                    else f.run_id in unique_ids
+                )
+            ]
+            proj_steps: list[TimelineStep] = []
+            if steps_by_run is not None:
+                for raw_key, seq in steps_by_run.items():
+                    if isinstance(raw_key, tuple):
+                        if project_key(raw_key[0]) == proj_key:
+                            proj_steps.extend(seq)
+                    elif raw_key in unique_ids:
+                        proj_steps.extend(seq)
+            else:
+                flat_steps = all_steps if all_steps is not None else steps or ()
+                proj_steps.extend(step for step in flat_steps if step.run_id in unique_ids)
+            summaries.extend(
+                compute_lesson_health(
+                    lessons=lessons_by_proj[proj_key],
+                    runs=proj_runs,
+                    steps=proj_steps,
+                    findings=proj_findings,
+                    specs_by_id=specs_by_id,
+                    policy=lesson_policy,
+                    project_id=proj_key or None,
+                    evidence_scope=evidence_scope,
+                    now=now,
+                )
+            )
+        return summaries
+
+    if all_steps is not None:
+        health_steps: Sequence[TimelineStep] = all_steps
+    elif steps is not None:
+        health_steps = steps
+    elif steps_by_run is not None:
+        health_steps = [step for seq in steps_by_run.values() for step in seq]
+    else:
+        health_steps = ()
+
+    return compute_lesson_health(
+        lessons=lessons,
+        runs=runs,
+        steps=health_steps,
+        findings=findings,
+        specs_by_id=specs_by_id,
+        policy=lesson_policy,
+        project_id=project_id,
+        evidence_scope=evidence_scope,
+        now=now,
+    )
+
+
 def build_harness_snapshot(
     *,
     runs: list[RunRecord],
     findings: list[ReviewFinding],
     lessons: list[Lesson],
     steps: Sequence[TimelineStep] | None = None,
+    all_steps: Sequence[TimelineStep] | None = None,
     steps_by_run: Mapping[tuple[str, str] | str, Sequence[TimelineStep]] | None = None,
     events: Sequence[RuntimeEvent] | None = None,
+    specs_by_id: Mapping[str, SpecContract] | None = None,
+    lesson_policy: LessonPolicyConfig | None = None,
     coding_identity: EffectiveRunnerIdentity | None = None,
     review_identity: EffectiveRunnerIdentity | None = None,
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
     merged_spec_ids: set[str] | None = None,
     project_id: str | None = None,
+    evidence_scope: Literal["project", "owner_filtered", "unavailable"] = "project",
+    now: datetime | None = None,
 ) -> HarnessSnapshot:
-    """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
+    """Build complete read-only `HarnessSnapshot` with KPIs, clusters, health, and advisories."""
     telemetry = compute_telemetry(runs, findings, events=events)
     clusters = cluster_failures(
         runs,
@@ -1328,11 +1583,25 @@ def build_harness_snapshot(
         project_id=project_id,
         merged_spec_ids=merged_spec_ids,
     )
+    lesson_health = _compute_snapshot_lesson_health(
+        lessons=lessons,
+        runs=runs,
+        findings=findings,
+        all_steps=all_steps,
+        steps=steps,
+        steps_by_run=steps_by_run,
+        specs_by_id=specs_by_id,
+        lesson_policy=lesson_policy,
+        project_id=project_id,
+        evidence_scope=evidence_scope,
+        now=now,
+    )
     suggestions = generate_suggestions(
         telemetry=telemetry,
         clusters=clusters,
         runs=runs,
         lessons=lessons,
+        lesson_health=lesson_health,
         cli_project_flag=cli_project_flag,
         resolved_spec_ids=resolved_spec_ids,
         findings=findings,
@@ -1345,4 +1614,5 @@ def build_harness_snapshot(
         clusters=clusters,
         suggestions=suggestions,
         lessons=lessons,
+        lesson_health=lesson_health,
     )
