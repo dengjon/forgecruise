@@ -362,12 +362,41 @@ ForgeCruise keeps coding agents (`codex`, `agy`, `orca`) on the host while allow
 To prevent shared repository commits from hijacking local containers, mounting arbitrary host directories, or changing container UIDs, ForgeCruise enforces a strict split across tracked configs vs. gitignored `.forgecruise/local.yaml`:
 
 - **Allowed in tracked configs** (`.forgecruise/config.yaml`, `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`):
+  - `submodules`: `none` (default, zero extra Git calls) | `init` | `recursive`
   - `verify_executor.mode`: `host` (default) or `docker_run`
   - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
 - **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
   - `worktree_root`
+  - `submodule_mirrors` (canonical relative submodule path -> validated absolute local Git mirror directory; layered as a raw dict overlay with `{}` clear semantics)
   - `verify_executor.mode: docker_exec`
   - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
+
+#### Read-Only Gitlink-Pinned Submodules (`submodules` & `submodule_mirrors`)
+
+To support repositories with Git submodules without weakening sandbox boundaries or relying on untrusted `.gitmodules` remote URLs, set `submodules` (`none` | `init` | `recursive`, default `none`) in tracked workspace/project config and map each required submodule path to a trusted local Git mirror (bare or non-bare) in gitignored `.forgecruise/local.yaml`:
+
+```yaml
+# projects/cpp-core/config.yaml (tracked in Git)
+submodules: init                      # none | init | recursive (default: none)
+```
+
+```yaml
+# .forgecruise/local.yaml (gitignored, machine-local trusted mirrors)
+submodule_mirrors:
+  vendor/libA: /srv/git-mirrors/libA.git
+  vendor/libB: /srv/git-mirrors/libB.git
+projects:
+  cpp-core:
+    submodule_mirrors:
+      vendor/libB: /srv/git-mirrors/libB-custom.git
+  no-submodules-svc:
+    submodule_mirrors: {}             # explicit {} clears inherited global mirrors
+```
+
+Key guarantees:
+- **Exact Gitlink OID Pinning & Fail-Closed**: ForgeCruise discovers `160000` gitlinks via `git ls-tree -r -z` (with `max_depth=4` and ancestry-OID cycle detection in `recursive` mode), verifies every pinned OID exists as a commit in the configured local mirror with hooks and `ext::` disabled, and fails closed if a mirror or OID is missing (zero `.gitmodules` remote URL fallback).
+- **Zero Nested `.git` in Verification Containers**: Coding worktrees (`GitWorktreeSandbox` and `OrcaWorktreeSandbox`) check out each pinned OID detached locally (zero contention on shared `.git/modules`), while detached verification and trial-merge checkouts (`_verification_checkout` and `run_detached_trial_merge_verify`) export clean metadata-free trees via `git archive`—so `docker_run` sees zero nested `.git` pointers inside `/work`.
+- **Read-Only Submodule Enforcement & Readiness**: Agent-authored `160000` gitlink mutations remain non-waivable `UNSUPPORTED_GIT_ENTRY`. `submodules` mode is folded into verification fingerprints (while local mirror paths are excluded so cross-host reuse works across hosts). `forgecruise doctor` validates all configured `submodule_mirrors` paths via `git rev-parse --git-dir` whenever `submodules != "none"` (zero overhead when `none`).
 
 #### Trust Boundary Comparison
 

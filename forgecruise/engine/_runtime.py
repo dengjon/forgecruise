@@ -517,6 +517,7 @@ class EngineRuntime:
             "verify_profile": profile.name if profile is not None else None,
             "timeout_sec": timeout_sec,
             "target_branch": spec.target_branch,
+            "submodules": self.config.submodules.value,
             "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
             "verify_executor_mode": exec_mode,
             "verify_executor_config_fingerprint": exec_config_fp,
