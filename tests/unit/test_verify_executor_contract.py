@@ -1329,3 +1329,99 @@ def test_planner_and_converge_enforce_executor_cross_host_and_docker_exec_reuse_
 
 def PR_STATE_OPEN(pr: PullRequestInfo) -> bool:
     return pr.state == PullRequestState.OPEN
+
+
+def test_host_verify_checkout_rejects_git_tamper_non_retryable_and_allows_stat_refresh(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-036: Per-attempt non-retryable host `.git` integrity guard before retry/post-verify."""
+    scratch_root = tmp_path / "verify-scratch"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.0,
+    )
+    wt, _ = sb.prepare_worktree("FIX-036", "fc/FIX-036-host-git-guard", "main")
+    try:
+        # 1. Benign stat-cache refresh (touch + git diff --exit-code) succeeds cleanly
+        res_ok = sb.run_verify(
+            wt,
+            'python3 -c \'import os; st=os.stat("app/service.py"); '
+            'os.utime("app/service.py", (st.st_atime+5, st.st_mtime+5))\' '
+            "&& git diff --exit-code -- app/service.py",
+        )
+        assert res_ok.succeeded, f"stderr={res_ok.stderr}\nstdout={res_ok.stdout}"
+        assert list(scratch_root.iterdir()) == []
+
+        # 2. Replacing `.git` with a symlink + emitting fake transient ECONNRESET fails
+        #    NON-RETRYABLE on attempt 1 BEFORE retry `git checkout`/`clean` or post-verify `git`!
+        real_run_git = sb._run_git
+        git_calls_seen: list[list[str]] = []
+
+        def _spy_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            git_calls_seen.append(list(args))
+            return real_run_git(args, **kwargs)
+
+        monkeypatch.setattr(sb, "_run_git", _spy_run_git)
+
+        decoy_dir = tmp_path / "decoy-git-dir"
+        decoy_dir.mkdir()
+        tamper_cmds = [
+            # (a) .git replaced with symlink + fake transient failure
+            (
+                f"rm -f .git && ln -s {decoy_dir} .git && "
+                "echo 'npm error network ECONNRESET "
+                "request to https://registry.npmjs.org/x failed' >&2 && exit 1",
+                "symlink",
+            ),
+            # (b) .git pointer altered + exit 0
+            (
+                f"printf 'gitdir: %s\\n' {decoy_dir} > .git",
+                "pointer contents",
+            ),
+            # (c) host gitdir config tampered (fsmonitor injection) + exit 0
+            (
+                "gd=$(sed 's/^gitdir: //' .git) && "
+                "printf '[core]\\n\\tfsmonitor = evil\\n' >> \"$gd/config\"",
+                "gitdir metadata",
+            ),
+            # (d) host gitdir hook planted + fake transient failure
+            (
+                "gd=$(sed 's/^gitdir: //' .git) && mkdir -p \"$gd/hooks\" && "
+                "printf '#!/bin/sh\\nexit 0\\n' > \"$gd/hooks/post-checkout\" && "
+                "echo 'npm error network ECONNRESET "
+                "request to https://registry.npmjs.org/x failed' >&2 && exit 1",
+                "gitdir metadata",
+            ),
+            # (e) host gitdir index flag tampered (--assume-unchanged) + exit 0
+            (
+                "git update-index --assume-unchanged app/service.py",
+                "index entries or flags",
+            ),
+        ]
+        for cmd, expected_phrase in tamper_cmds:
+            git_calls_seen.clear()
+            res = sb.run_verify(wt, cmd)
+            assert not res.succeeded, f"Expected tamper rejection for {cmd!r}"
+            assert expected_phrase in res.stderr.lower(), (
+                f"Expected {expected_phrase!r} in stderr: {res.stderr!r}"
+            )
+            # NEVER ran retry `git checkout --detach --force` or `git clean -ffdx`!
+            assert not any("checkout" in call for call in git_calls_seen), git_calls_seen
+            assert not any("clean" in call for call in git_calls_seen), git_calls_seen
+            # NEVER ran post-verify `git status --untracked-files=no`!
+            assert not any("--untracked-files=no" in call for call in git_calls_seen), (
+                git_calls_seen
+            )
+            # Scratch cleanup MUST NOT invoke `git worktree remove` when `.git` pointer was tampered
+            if expected_phrase in {"symlink", "pointer contents"}:
+                assert not any(call[:2] == ["worktree", "remove"] for call in git_calls_seen), (
+                    git_calls_seen
+                )
+            assert list(scratch_root.iterdir()) == []
+    finally:
+        sb.cleanup_worktree(wt)

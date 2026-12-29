@@ -1953,7 +1953,8 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     git_repo_factory: Callable[[Path], Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from forgecruise.config import OrcaConfig, SandboxKind
+    import yaml
+    from forgecruise.config import OrcaConfig, SandboxKind, local_overrides_path
 
     repo = git_repo_factory(tmp_path / "orca-doctor-repo")
     fake_orca_bin = tmp_path / "orca-ide-mock"
@@ -1969,8 +1970,12 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
             runner=RunnerKind.ORCA,
             review_runner=RunnerKind.MOCK,
             host=HostKind.LOCAL,
-            orca=OrcaConfig(cli_bin=str(fake_orca_bin)),
+            orca=OrcaConfig(),
         ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": str(fake_orca_bin)}}),
+        encoding="utf-8",
     )
 
     seen_calls: list[list[str]] = []
@@ -2015,7 +2020,8 @@ def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import forgecruise.doctor as doctor_mod
-    from forgecruise.config import OrcaConfig, SandboxKind
+    import yaml
+    from forgecruise.config import OrcaConfig, SandboxKind, local_overrides_path
     from forgecruise.models import ReasoningEffort
 
     repo = git_repo_factory(tmp_path / "orca-doctor-hardened")
@@ -2063,9 +2069,17 @@ def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
                 converge_model=converge_model,
                 converge_effort=converge_effort,
                 host=HostKind.LOCAL,
-                orca=OrcaConfig(cli_bin=cli_bin, coding_agent=coding_agent),
+                orca=OrcaConfig(coding_agent=coding_agent),
             ),
         )
+        local_path = local_overrides_path(repo)
+        if cli_bin is not None:
+            local_path.write_text(
+                yaml.safe_dump({"orca": {"cli_bin": cli_bin}}),
+                encoding="utf-8",
+            )
+        elif local_path.exists():
+            local_path.unlink()
 
     # 1. Runtime reachable=True & state=ready + installed coding_agent -> healthy
     _save(coding_agent="codex", coding_model="gpt-5", coding_effort=ReasoningEffort.HIGH)
@@ -2206,6 +2220,9 @@ def test_cli_doctor_reports_config_error_on_orca_runner_with_terminal_surface(
         assert "orca.surface: chat" in str(data["config_error"])
 
     # sandbox: orca + headless runner + surface: terminal keeps config_valid=True
+    import yaml
+    from forgecruise.config import local_overrides_path
+
     save_config(
         repo,
         ProjectConfig(
@@ -2213,8 +2230,12 @@ def test_cli_doctor_reports_config_error_on_orca_runner_with_terminal_surface(
             default_branch="main",
             sandbox=SandboxKind.ORCA,
             runner=RunnerKind.MOCK,
-            orca=OrcaConfig(surface="terminal", cli_bin="/nonexistent/orca-ide"),
+            orca=OrcaConfig(surface="terminal"),
         ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/nonexistent/orca-ide"}}),
+        encoding="utf-8",
     )
     res_sandbox = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
     data_sandbox = json.loads(res_sandbox.stdout)

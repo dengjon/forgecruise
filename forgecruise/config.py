@@ -128,6 +128,25 @@ _VERIFY_EXECUTOR_LOCAL_ONLY_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_ORCA_LOCAL_ONLY_KEYS: frozenset[str] = frozenset({"cli_bin"})
+
+_GIT_ENV_STRIP_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_WORK_TREE",
+    }
+)
+
 _FORBIDDEN_CONTAINER_SYSTEM_PREFIXES: tuple[str, ...] = (
     "/bin/",
     "/boot/",
@@ -846,8 +865,16 @@ def validate_worktree_root(
     return normalized
 
 
+def _clean_git_env() -> dict[str, str]:
+    """Return process environment stripped of ambient `GIT_*` overrides."""
+    cleaned = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP_KEYS}
+    cleaned["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    cleaned["GIT_CONFIG_NOSYSTEM"] = "1"
+    return cleaned
+
+
 def _resolve_git_common_dir(target_repo: Path) -> Path:
-    """Resolve `git --git-common-dir` with hooks disabled, falling back to `<target_repo>/.git`."""
+    """Resolve `git --git-common-dir` with hooks/fsmonitor disabled and clean `GIT_*` env."""
     git_bin = shutil.which("git")
     if git_bin and target_repo.is_dir():
         proc = subprocess.run(
@@ -855,11 +882,14 @@ def _resolve_git_common_dir(target_repo: Path) -> Path:
                 git_bin,
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
                 "rev-parse",
                 "--path-format=absolute",
                 "--git-common-dir",
             ],
             cwd=target_repo,
+            env=_clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -867,6 +897,36 @@ def _resolve_git_common_dir(target_repo: Path) -> Path:
         if proc.returncode == 0 and proc.stdout.strip():
             return Path(proc.stdout.strip()).resolve()
     return (target_repo / ".git").resolve()
+
+
+def _is_git_tracked_file(repo_dir: Path, rel_path: str) -> bool:
+    """Return True iff `rel_path` is tracked in Git under `repo_dir` (clean env, no hooks)."""
+    git_bin = shutil.which("git")
+    if not git_bin or not repo_dir.is_dir():
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                rel_path,
+            ],
+            cwd=repo_dir,
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 def _validate_worktree_root_overlap(
@@ -947,6 +1007,18 @@ def _collect_local_only_violations(data: Any, *, prefix: str = "") -> list[str]:
                 if val is not None and val != []:
                     violations.append(f"{ve_prefix}{nested_key}")
 
+    orca = data.get("orca")
+    if orca is not None:
+        orca_prefix = f"{prefix}orca."
+        if isinstance(orca, Mapping):
+            for nested_key in sorted(_ORCA_LOCAL_ONLY_KEYS.intersection(str(k) for k in orca)):
+                violations.append(f"{orca_prefix}{nested_key}")
+        elif isinstance(orca, OrcaConfig):
+            for nested_key in sorted(_ORCA_LOCAL_ONLY_KEYS):
+                val = getattr(orca, nested_key, None)
+                if val is not None or nested_key in orca.model_fields_set:
+                    violations.append(f"{orca_prefix}{nested_key}")
+
     defaults_block = data.get("defaults")
     if isinstance(defaults_block, Mapping):
         violations.extend(
@@ -962,25 +1034,27 @@ def _collect_local_only_violations(data: Any, *, prefix: str = "") -> list[str]:
         }
         if "verify_executor" in defaults_block.model_fields_set:
             local_subset["verify_executor"] = defaults_block.verify_executor
+        if "orca" in defaults_block.model_fields_set or defaults_block.orca is not None:
+            local_subset["orca"] = defaults_block.orca
         violations.extend(_collect_local_only_violations(local_subset, prefix=f"{prefix}defaults."))
 
     return sorted(dict.fromkeys(violations))
 
 
 def _reject_local_only_keys(data: Any, *, source: str) -> None:
-    """Reject machine-local keys and nested verify_executor settings from tracked configs."""
+    """Reject machine-local keys and nested verify_executor/orca settings from tracked configs."""
     bad = _collect_local_only_violations(data)
     if bad:
         joined = ", ".join(bad)
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
-            "Configure machine-specific proxy/cache/env/worktree_root/verify_executor overrides "
-            "in gitignored `.forgecruise/local.yaml` instead."
+            "Configure machine-specific proxy/cache/env/worktree_root/verify_executor/"
+            "orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` instead."
         )
 
 
 def _strip_local_only_tracked_fields(payload: dict[str, Any]) -> dict[str, Any]:
-    """Remove top-level and nested `verify_executor` local-only keys before writing tracked YAML."""
+    """Remove top-level and nested `verify_executor`/`orca` local-only keys before writing YAML."""
     cleaned = dict(payload)
     for key in _LOCAL_ONLY_FIELDS:
         cleaned.pop(key, None)
@@ -991,6 +1065,13 @@ def _strip_local_only_tracked_fields(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             ve_copy = {k: v for k, v in ve.items() if k not in _VERIFY_EXECUTOR_LOCAL_ONLY_KEYS}
             cleaned["verify_executor"] = ve_copy
+    orca = cleaned.get("orca")
+    if isinstance(orca, dict):
+        orca_copy = {k: v for k, v in orca.items() if k not in _ORCA_LOCAL_ONLY_KEYS}
+        if orca_copy:
+            cleaned["orca"] = orca_copy
+        else:
+            cleaned.pop("orca", None)
     return cleaned
 
 
@@ -3005,12 +3086,16 @@ class WorkspaceConfig(BaseModel):
             raw_block = data["defaults"]
             if isinstance(raw_block, ProjectConfig):
                 raw_defaults = raw_block.model_dump(mode="python")
-                local_only_set = {
+                local_only_set: dict[str, Any] = {
                     k: v
                     for k, v in raw_defaults.items()
                     if k in _LOCAL_ONLY_FIELDS
                     and (bool(v) or (k in raw_block.model_fields_set and v is not None))
                 }
+                if "verify_executor" in raw_block.model_fields_set:
+                    local_only_set["verify_executor"] = raw_block.verify_executor
+                if "orca" in raw_block.model_fields_set or raw_block.orca is not None:
+                    local_only_set["orca"] = raw_block.orca
                 _reject_local_only_keys(local_only_set, source="workspace.yaml (defaults)")
                 for k in _LOCAL_ONLY_FIELDS:
                     raw_defaults.pop(k, None)
@@ -3900,10 +3985,25 @@ def save_workspace_config(workspace_root: Path, config: WorkspaceConfig) -> Path
 
 
 def load_local_overrides(workspace_root: Path) -> LocalOverridesConfig:
-    """Load optional gitignored `.forgecruise/local.yaml` overrides."""
+    """Load optional gitignored `.forgecruise/local.yaml` overrides (rejecting tracked/symlinks)."""
     local_path = local_overrides_path(workspace_root)
+    if local_path.is_symlink():
+        raise ConfigError(
+            f"Refusing symlinked local override file {local_path}: "
+            "`.forgecruise/local.yaml` must be a regular, untracked machine-local file."
+        )
+    if local_path.parent.is_symlink() and local_path.exists():
+        raise ConfigError(
+            f"Refusing local override file inside symlinked directory {local_path.parent}: "
+            "`.forgecruise/local.yaml` must be a regular, untracked machine-local file."
+        )
     if not local_path.is_file():
         return LocalOverridesConfig()
+    if _is_git_tracked_file(workspace_root, ".forgecruise/local.yaml"):
+        raise ConfigError(
+            f"Refusing Git-tracked local override file {local_path}: "
+            "`.forgecruise/local.yaml` must remain untracked and machine-local."
+        )
     raw_data = _read_yaml_mapping(local_path, required=False)
     try:
         return LocalOverridesConfig.model_validate(raw_data)

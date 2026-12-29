@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from pydantic import PrivateAttr
 
+from forgecruise._safe_files import read_bytes_nofollow
 from forgecruise.config import (
     SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
 )
@@ -379,6 +380,9 @@ _CONFLICTING_VERIFY_FAILURE_RE = re.compile(
     r"|Trial merge with\b.*\bfailed:"
     r"|Automatic merge failed"
     r"|merge conflict"
+    r"|cleanup unconfirmed\b"
+    r"|detected container-created \.git\b"
+    r"|checkout \.git integrity\b"
     r")",
     re.IGNORECASE,
 )
@@ -564,6 +568,135 @@ class BoundedSubprocessResult:
     duration_ms: int
     timed_out: bool = False
     cancelled: bool = False
+    non_retryable: bool = False
+
+
+_WORKTREE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
+    "HEAD",
+    "config",
+    "config.worktree",
+    "commondir",
+    "gitdir",
+    "hooks",
+    "info",
+    "refs",
+    "objects",
+)
+_STANDALONE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
+    "HEAD",
+    "config",
+    "config.worktree",
+    "hooks",
+    "info",
+    "objects/info/alternates",
+)
+_COMMON_GITDIR_METADATA_KEYS: tuple[str, ...] = (
+    "config",
+    "hooks",
+    "info",
+    "objects/info/alternates",
+)
+
+
+@dataclass(frozen=True)
+class _CheckoutGitSnapshot:
+    """Trusted pre-verify `.git` identity and gitdir metadata snapshot."""
+
+    checkout_real: Path
+    checkout_dev_ino: tuple[int, int]
+    git_type: Literal["file", "dir"]
+    pointer_bytes: bytes | None
+    resolved_gitdir: Path
+    common_dir: Path | None
+    gitdir_metadata_digest: str
+    common_metadata_digest: str | None
+    index_present: bool
+    index_entries_digest: str | None
+
+
+def _hash_git_metadata_entry_nofollow(
+    path: Path,
+    *,
+    rel_label: str,
+    symlink_violations: list[str],
+    max_file_bytes: int = 2 * 1024 * 1024,
+) -> bytes:
+    """Deterministically hash a gitdir metadata file or directory without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return b"ABSENT"
+    except OSError:
+        return b"UNREADABLE"
+
+    if stat.S_ISLNK(st.st_mode):
+        symlink_violations.append(rel_label)
+        return b"SYMLINK"
+    if stat.S_ISREG(st.st_mode):
+        data, exists, err = read_bytes_nofollow(path, max_bytes=max_file_bytes)
+        if err is not None or not exists or data is None:
+            return b"ERR"
+        return b"REG:" + hashlib.sha256(data).digest()
+    if stat.S_ISDIR(st.st_mode):
+        hasher = hashlib.sha256()
+        hasher.update(b"DIR\0")
+        try:
+            children = sorted(os.scandir(path), key=lambda e: e.name)
+        except OSError:
+            return b"UNREADABLE_DIR"
+        for entry in children:
+            child_rel = f"{rel_label}/{entry.name}"
+            hasher.update(entry.name.encode("utf-8", errors="surrogateescape"))
+            hasher.update(b"\0")
+            hasher.update(
+                _hash_git_metadata_entry_nofollow(
+                    Path(entry.path),
+                    rel_label=child_rel,
+                    symlink_violations=symlink_violations,
+                    max_file_bytes=max_file_bytes,
+                )
+            )
+            hasher.update(b"\0")
+        return b"DIR:" + hasher.digest()
+    return b"SPECIAL"
+
+
+def _compute_gitdir_metadata_digest(
+    gitdir: Path, *, keys: tuple[str, ...]
+) -> tuple[str, list[str]]:
+    """Compute a deterministic nofollow digest over sensitive gitdir metadata entries."""
+    hasher = hashlib.sha256()
+    symlink_violations: list[str] = []
+    for rel in keys:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        # Also reject symlinked intermediate components (e.g. `objects` or `objects/info`)
+        parts = rel.split("/")
+        cur = gitdir
+        parent_symlink = False
+        for idx, part in enumerate(parts[:-1]):
+            cur = cur / part
+            try:
+                pst = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            except OSError:
+                hasher.update(b"PARENT_ERR\0")
+                parent_symlink = True
+                break
+            if stat.S_ISLNK(pst.st_mode):
+                symlink_violations.append("/".join(parts[: idx + 1]))
+                hasher.update(b"PARENT_SYMLINK\0")
+                parent_symlink = True
+                break
+        if parent_symlink:
+            continue
+        digest = _hash_git_metadata_entry_nofollow(
+            gitdir / rel, rel_label=rel, symlink_violations=symlink_violations
+        )
+        hasher.update(digest)
+        hasher.update(b"\0")
+    return hasher.hexdigest(), symlink_violations
 
 
 def _group_alive(pgid: int) -> bool:
@@ -4477,6 +4610,10 @@ class GitWorktreeSandbox:
         # never execute and verify outputs (venv/node_modules/build/coverage) never poison
         # the retained worktree across rounds.
         root = worktree_path.resolve(strict=True)
+        if (root / ".git").is_symlink():
+            raise WorkspaceError(
+                f"Refusing symlinked .git entry in verification checkout: {root / '.git'}"
+            )
         if not (root / ".git").exists() and any(
             (parent / ".git").exists() for parent in root.parents
         ):
@@ -4556,6 +4693,330 @@ class GitWorktreeSandbox:
                 timeout_sec=timeout_sec,
             )
 
+    def _capture_checkout_git_snapshot(self, checkout: Path) -> _CheckoutGitSnapshot | None:
+        """Snapshot trusted pre-verify `.git` identity and gitdir metadata fail-closed."""
+        if checkout.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked verification checkout path: {checkout}")
+        try:
+            checkout_real = checkout.resolve(strict=True)
+            checkout_st = os.lstat(checkout_real)
+        except OSError as exc:
+            raise WorkspaceError(f"Verification checkout unavailable ({checkout}): {exc}") from exc
+        if stat.S_ISLNK(checkout_st.st_mode) or not stat.S_ISDIR(checkout_st.st_mode):
+            raise WorkspaceError(f"Verification checkout is not a directory: {checkout_real}")
+
+        git_entry = checkout_real / ".git"
+        try:
+            git_st = os.lstat(git_entry)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise WorkspaceError(f"Unable to inspect {git_entry}: {exc}") from exc
+        if stat.S_ISLNK(git_st.st_mode):
+            raise WorkspaceError(
+                f"Refusing symlinked .git entry in verification checkout: {git_entry}"
+            )
+
+        common_proc = self._run_git(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=self.repo_root,
+            check=False,
+        )
+        if common_proc.returncode == 0 and common_proc.stdout.strip():
+            expected_common_dir = Path(common_proc.stdout.strip()).resolve(strict=True)
+        else:
+            expected_common_dir = (self.repo_root / ".git").resolve()
+
+        pointer_bytes: bytes | None = None
+        common_dir: Path | None = None
+        common_metadata_digest: str | None = None
+        if stat.S_ISREG(git_st.st_mode):
+            git_type: Literal["file", "dir"] = "file"
+            raw_bytes, exists, read_err = read_bytes_nofollow(git_entry, max_bytes=64 * 1024)
+            if read_err is not None or not exists or raw_bytes is None:
+                raise WorkspaceError(
+                    f"Unable to read verification checkout .git pointer {git_entry}: "
+                    f"{read_err or 'missing'}"
+                )
+            pointer_bytes = raw_bytes
+            try:
+                raw_text = raw_bytes.decode("utf-8").rstrip("\r\n")
+            except UnicodeDecodeError as exc:
+                raise WorkspaceError(
+                    f"Non-UTF-8 .git pointer in verification checkout {git_entry}: {exc}"
+                ) from exc
+            if not raw_text.startswith("gitdir:"):
+                raise WorkspaceError(
+                    f"Malformed worktree .git pointer in verification checkout: {git_entry}"
+                )
+            raw_gitdir = raw_text[len("gitdir:") :].strip()
+            if not raw_gitdir or "\n" in raw_gitdir or "\r" in raw_gitdir or "\x00" in raw_gitdir:
+                raise WorkspaceError(
+                    f"Malformed gitdir target in verification checkout {git_entry}"
+                )
+            gitdir_path = Path(raw_gitdir)
+            if not gitdir_path.is_absolute():
+                gitdir_path = checkout_real / gitdir_path
+            if gitdir_path.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing symlinked worktree gitdir in verification checkout: {gitdir_path}"
+                )
+            try:
+                resolved_gitdir = gitdir_path.resolve(strict=True)
+                gitdir_st = os.lstat(resolved_gitdir)
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to resolve worktree gitdir {gitdir_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(gitdir_st.st_mode) or not stat.S_ISDIR(gitdir_st.st_mode):
+                raise WorkspaceError(f"Resolved worktree gitdir is not a directory: {gitdir_path}")
+
+            expected_wt_root = (expected_common_dir / "worktrees").resolve()
+            if (
+                not resolved_gitdir.is_relative_to(expected_wt_root)
+                or resolved_gitdir == expected_wt_root
+            ):
+                raise WorkspaceError(
+                    f"Refusing worktree .git pointer outside repo git-common-dir worktrees/ "
+                    f"({resolved_gitdir} not under {expected_wt_root})."
+                )
+            gitdir_metadata_digest, wt_symlinks = _compute_gitdir_metadata_digest(
+                resolved_gitdir, keys=_WORKTREE_GITDIR_METADATA_KEYS
+            )
+            if wt_symlinks:
+                raise WorkspaceError(
+                    f"Refusing symlinked gitdir metadata in {resolved_gitdir}: "
+                    + ", ".join(wt_symlinks)
+                )
+            common_dir = expected_common_dir
+            common_metadata_digest, common_symlinks = _compute_gitdir_metadata_digest(
+                common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            )
+            if common_symlinks:
+                raise WorkspaceError(
+                    f"Refusing symlinked git-common-dir metadata in {common_dir}: "
+                    + ", ".join(common_symlinks)
+                )
+        elif stat.S_ISDIR(git_st.st_mode):
+            git_type = "dir"
+            resolved_gitdir = git_entry.resolve(strict=True)
+            gitdir_metadata_digest, dir_symlinks = _compute_gitdir_metadata_digest(
+                resolved_gitdir, keys=_STANDALONE_GITDIR_METADATA_KEYS
+            )
+            if dir_symlinks:
+                raise WorkspaceError(
+                    f"Refusing symlinked .git metadata in {resolved_gitdir}: "
+                    + ", ".join(dir_symlinks)
+                )
+        else:
+            raise WorkspaceError(
+                f"Unsupported .git entry type in verification checkout: {git_entry}"
+            )
+
+        index_path = resolved_gitdir / "index"
+        try:
+            idx_st = os.lstat(index_path)
+            if stat.S_ISLNK(idx_st.st_mode):
+                raise WorkspaceError(f"Refusing symlinked git index: {index_path}")
+            if not stat.S_ISREG(idx_st.st_mode):
+                raise WorkspaceError(f"Git index is not a regular file: {index_path}")
+            index_present = True
+        except FileNotFoundError:
+            index_present = False
+        except OSError as exc:
+            raise WorkspaceError(f"Unable to inspect git index {index_path}: {exc}") from exc
+
+        ls_proc = self._run_git(
+            [
+                "--git-dir",
+                str(resolved_gitdir),
+                "--work-tree",
+                str(checkout_real),
+                "ls-files",
+                "--stage",
+                "-v",
+                "-z",
+            ],
+            cwd=checkout_real,
+            check=True,
+        )
+        index_entries_digest = hashlib.sha256(
+            ls_proc.stdout.encode("utf-8", errors="surrogateescape")
+        ).hexdigest()
+
+        return _CheckoutGitSnapshot(
+            checkout_real=checkout_real,
+            checkout_dev_ino=(checkout_st.st_dev, checkout_st.st_ino),
+            git_type=git_type,
+            pointer_bytes=pointer_bytes,
+            resolved_gitdir=resolved_gitdir,
+            common_dir=common_dir,
+            gitdir_metadata_digest=gitdir_metadata_digest,
+            common_metadata_digest=common_metadata_digest,
+            index_present=index_present,
+            index_entries_digest=index_entries_digest,
+        )
+
+    def _validate_checkout_git_snapshot(self, snapshot: _CheckoutGitSnapshot) -> str | None:
+        """Validate `checkout/.git` and host gitdir metadata against pre-verify snapshot."""
+        try:
+            cur_st = os.lstat(snapshot.checkout_real)
+        except OSError as exc:
+            return f"Verification checkout .git integrity failure: checkout unavailable ({exc})."
+        if (
+            stat.S_ISLNK(cur_st.st_mode)
+            or not stat.S_ISDIR(cur_st.st_mode)
+            or (cur_st.st_dev, cur_st.st_ino) != snapshot.checkout_dev_ino
+        ):
+            return (
+                "Verification checkout .git integrity failure: checkout directory was swapped "
+                f"or replaced ({snapshot.checkout_real})."
+            )
+
+        git_entry = snapshot.checkout_real / ".git"
+        try:
+            git_st = os.lstat(git_entry)
+        except FileNotFoundError:
+            return (
+                "Verification checkout .git integrity failure: .git entry was removed during "
+                f"verify_cmd ({git_entry})."
+            )
+        except OSError as exc:
+            return (
+                "Verification checkout .git integrity failure: unable to inspect .git "
+                f"({git_entry}): {exc}."
+            )
+        if stat.S_ISLNK(git_st.st_mode):
+            return (
+                "Verification checkout .git integrity failure: .git became a symlink during "
+                f"verify_cmd ({git_entry})."
+            )
+        if snapshot.git_type == "file":
+            if not stat.S_ISREG(git_st.st_mode):
+                return (
+                    "Verification checkout .git integrity failure: .git pointer file changed "
+                    f"entry type during verify_cmd ({git_entry})."
+                )
+            cur_bytes, exists, read_err = read_bytes_nofollow(git_entry, max_bytes=64 * 1024)
+            if read_err is not None or not exists or cur_bytes != snapshot.pointer_bytes:
+                return (
+                    "Verification checkout .git integrity failure: worktree .git pointer "
+                    f"contents were modified during verify_cmd ({git_entry})."
+                )
+        else:
+            if not stat.S_ISDIR(git_st.st_mode):
+                return (
+                    "Verification checkout .git integrity failure: .git directory changed "
+                    f"entry type during verify_cmd ({git_entry})."
+                )
+
+        try:
+            gd_st = os.lstat(snapshot.resolved_gitdir)
+        except OSError as exc:
+            return (
+                "Verification checkout .git integrity failure: host gitdir unavailable "
+                f"({snapshot.resolved_gitdir}): {exc}."
+            )
+        if stat.S_ISLNK(gd_st.st_mode) or not stat.S_ISDIR(gd_st.st_mode):
+            return (
+                "Verification checkout .git integrity failure: host gitdir replaced or "
+                f"symlinked ({snapshot.resolved_gitdir})."
+            )
+
+        meta_keys = (
+            _WORKTREE_GITDIR_METADATA_KEYS
+            if snapshot.git_type == "file"
+            else _STANDALONE_GITDIR_METADATA_KEYS
+        )
+        cur_digest, cur_symlinks = _compute_gitdir_metadata_digest(
+            snapshot.resolved_gitdir, keys=meta_keys
+        )
+        if cur_symlinks:
+            return (
+                "Verification checkout .git integrity failure: symlink introduced inside "
+                f"gitdir ({snapshot.resolved_gitdir}): {', '.join(cur_symlinks)}."
+            )
+        if cur_digest != snapshot.gitdir_metadata_digest:
+            return (
+                "Verification checkout .git integrity failure: gitdir metadata (HEAD, config, "
+                "hooks, info, or refs) was modified during verify_cmd "
+                f"({snapshot.resolved_gitdir})."
+            )
+
+        if snapshot.common_dir is not None and snapshot.common_metadata_digest is not None:
+            cur_common_digest, cur_common_symlinks = _compute_gitdir_metadata_digest(
+                snapshot.common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            )
+            if cur_common_symlinks:
+                return (
+                    "Verification checkout .git integrity failure: symlink introduced inside "
+                    f"git-common-dir ({snapshot.common_dir}): {', '.join(cur_common_symlinks)}."
+                )
+            if cur_common_digest != snapshot.common_metadata_digest:
+                return (
+                    "Verification checkout .git integrity failure: git-common-dir metadata "
+                    f"(config, hooks, or info) was modified during verify_cmd "
+                    f"({snapshot.common_dir})."
+                )
+
+        index_path = snapshot.resolved_gitdir / "index"
+        try:
+            idx_st = os.lstat(index_path)
+        except FileNotFoundError:
+            if snapshot.index_present:
+                return (
+                    "Verification checkout .git integrity failure: git index was removed "
+                    f"during verify_cmd ({index_path})."
+                )
+        except OSError as exc:
+            return (
+                "Verification checkout .git integrity failure: unable to inspect git index "
+                f"({index_path}): {exc}."
+            )
+        else:
+            if stat.S_ISLNK(idx_st.st_mode) or not stat.S_ISREG(idx_st.st_mode):
+                return (
+                    "Verification checkout .git integrity failure: git index became a symlink "
+                    f"or non-regular file during verify_cmd ({index_path})."
+                )
+            if idx_st.st_size > 0:
+                hdr, ok, err = read_bytes_nofollow(index_path, max_bytes=max(4, idx_st.st_size))
+                if err is not None or not ok or hdr is None or not hdr.startswith(b"DIRC"):
+                    return (
+                        "Verification checkout .git integrity failure: git index was corrupted "
+                        f"during verify_cmd ({index_path})."
+                    )
+
+        if snapshot.index_entries_digest is not None:
+            ls_proc = self._run_git(
+                [
+                    "--git-dir",
+                    str(snapshot.resolved_gitdir),
+                    "--work-tree",
+                    str(snapshot.checkout_real),
+                    "ls-files",
+                    "--stage",
+                    "-v",
+                    "-z",
+                ],
+                cwd=snapshot.checkout_real,
+                check=False,
+            )
+            if ls_proc.returncode != 0:
+                return (
+                    "Verification checkout .git integrity failure: git ls-files failed on "
+                    f"post-verify gitdir ({ls_proc.stderr.strip() or ls_proc.returncode})."
+                )
+            cur_idx_digest = hashlib.sha256(
+                ls_proc.stdout.encode("utf-8", errors="surrogateescape")
+            ).hexdigest()
+            if cur_idx_digest != snapshot.index_entries_digest:
+                return (
+                    "Verification checkout .git integrity failure: git index entries or flags "
+                    "were modified during verify_cmd."
+                )
+        return None
+
     def _verify_checkout(
         self,
         checkout: Path,
@@ -4568,6 +5029,11 @@ class GitWorktreeSandbox:
         timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Check the actual tested tree before the disposable checkout is removed."""
+        git_snapshot = self._capture_checkout_git_snapshot(checkout)
+        if git_snapshot is None:
+            raise WorkspaceError(
+                f"Verification checkout requires a Git checkout containing .git: {checkout}"
+            )
         result = self._run_verify_command(
             checkout,
             verify_cmd,
@@ -4576,20 +5042,53 @@ class GitWorktreeSandbox:
             reset_checkout_sha=head_sha,
             verify_context=verify_context,
             timeout_sec=timeout_sec,
+            git_snapshot=git_snapshot,
         )
         if not result.succeeded:
             return result
+        git_tamper = self._validate_checkout_git_snapshot(git_snapshot)
+        if git_tamper is not None:
+            merged_stderr = (
+                f"{result.stderr.rstrip()}\n{git_tamper}" if result.stderr.strip() else git_tamper
+            )
+            return result.model_copy(update={"exit_code": 1, "stderr": merged_stderr})
+
+        git_prefix = [
+            "--git-dir",
+            str(git_snapshot.resolved_gitdir),
+            "--work-tree",
+            str(git_snapshot.checkout_real),
+        ]
         # Porcelain reports both staged and unstaged changes. Reject index flags
         # that could hide tracked changes from status (skip-worktree, assume-unchanged).
-        entries = self._run_git(["ls-files", "-v", "-z"], cwd=checkout).stdout
+        entries = self._run_git(
+            [*git_prefix, "ls-files", "-v", "-z"], cwd=git_snapshot.checkout_real
+        ).stdout
+        head_now = self._run_git(
+            [*git_prefix, "rev-parse", "HEAD"], cwd=git_snapshot.checkout_real
+        ).stdout.strip()
+        sym_proc = self._run_git(
+            [*git_prefix, "symbolic-ref", "--quiet", "HEAD"],
+            cwd=git_snapshot.checkout_real,
+            check=False,
+        )
+        sym_ref = sym_proc.stdout.strip() or None if sym_proc.returncode == 0 else None
+        status_out = self._run_git(
+            [
+                *git_prefix,
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            ],
+            cwd=git_snapshot.checkout_real,
+        ).stdout
         if (
-            self.get_head_sha(checkout) != head_sha
-            or self.get_symbolic_head_ref(checkout) is not None
+            head_now != head_sha
+            or sym_ref is not None
             or any(entry and not entry.startswith("H ") for entry in entries.split("\0"))
-            or self._run_git(
-                ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=none"],
-                cwd=checkout,
-            ).stdout
+            or status_out
         ):
             return result.model_copy(
                 update={
@@ -4726,12 +5225,15 @@ class GitWorktreeSandbox:
         reset_checkout_sha: str | None = None,
         verify_context: VerifyContext | None = None,
         timeout_sec: int | None = None,
+        git_snapshot: _CheckoutGitSnapshot | None = None,
     ) -> CommandExecutionResult:
         if timeout_sec is not None and (
             isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1
         ):
             raise WorkspaceError("Invalid timeout_sec: expected positive integer.")
         effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
+        if git_snapshot is None:
+            git_snapshot = self._capture_checkout_git_snapshot(worktree_path)
         cache_overrides: dict[str, str] = {}
         if cache_dir is not None:
             if cache_dir.is_symlink():
@@ -4771,16 +5273,49 @@ class GitWorktreeSandbox:
         last_transient: tuple[BoundedSubprocessResult, str, int] | None = None
 
         for attempt in range(1, max_attempts + 1):
-            if attempt > 1 and (worktree_path / ".git").exists():
+            if attempt > 1 and (git_snapshot is not None or (worktree_path / ".git").exists()):
+                if git_snapshot is not None:
+                    pre_retry_tamper = self._validate_checkout_git_snapshot(git_snapshot)
+                    if pre_retry_tamper is not None:
+                        prev_out = last_transient[0].stdout if last_transient is not None else ""
+                        prev_err = last_transient[0].stderr if last_transient is not None else ""
+                        merged_err = (
+                            f"{prev_err.rstrip()}\n{pre_retry_tamper}"
+                            if prev_err.strip()
+                            else pre_retry_tamper
+                        )
+                        return _VerifyExecutionResult.create(
+                            command=verify_cmd,
+                            exit_code=1,
+                            stdout=prev_out,
+                            stderr=merged_err,
+                            duration_ms=total_duration_ms,
+                            attempts=attempt - 1,
+                            max_attempts=max_attempts,
+                        )
                 if reset_checkout_sha is not None:
                     if self._is_ephemeral_verification_checkout(worktree_path):
                         _make_scratch_tree_writable(worktree_path)
+                    retry_git_prefix = (
+                        [
+                            "--git-dir",
+                            str(git_snapshot.resolved_gitdir),
+                            "--work-tree",
+                            str(git_snapshot.checkout_real),
+                        ]
+                        if git_snapshot is not None
+                        else []
+                    )
                     self._run_git(
-                        ["checkout", "--detach", "--force", reset_checkout_sha],
+                        [*retry_git_prefix, "checkout", "--detach", "--force", reset_checkout_sha],
                         cwd=worktree_path,
                         check=True,
                     )
-                    self._run_git(["clean", "-ffdx"], cwd=worktree_path, check=True)
+                    self._run_git(
+                        [*retry_git_prefix, "clean", "-ffdx"],
+                        cwd=worktree_path,
+                        check=True,
+                    )
                     self._assert_checkout_symlinks_contained(worktree_path)
                 else:
                     if self._has_non_benign_dirty_ignored_paths(worktree_path):
@@ -4905,6 +5440,35 @@ class GitWorktreeSandbox:
                     self.verify_semaphore.release()
 
             total_duration_ms += res.duration_ms
+            if res.non_retryable:
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=res.returncode if res.returncode != 0 else 1,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    timed_out=res.timed_out,
+                    cancelled=res.cancelled,
+                )
+            if git_snapshot is not None:
+                git_tamper = self._validate_checkout_git_snapshot(git_snapshot)
+                if git_tamper is not None:
+                    merged_err = (
+                        f"{res.stderr.rstrip()}\n{git_tamper}" if res.stderr.strip() else git_tamper
+                    )
+                    return _VerifyExecutionResult.create(
+                        command=verify_cmd,
+                        exit_code=res.returncode if res.returncode != 0 else 1,
+                        stdout=res.stdout,
+                        stderr=merged_err,
+                        duration_ms=total_duration_ms,
+                        attempts=attempt,
+                        max_attempts=max_attempts,
+                        timed_out=res.timed_out,
+                        cancelled=res.cancelled,
+                    )
             if res.cancelled:
                 cancel_msg = "Verification cancelled by stop signal"
                 if res.stderr.strip():
@@ -5221,6 +5785,8 @@ class GitWorktreeSandbox:
         scratch_root = self.verify_scratch_root
         scratch_root.mkdir(parents=True, exist_ok=True)
         scratch_dir = scratch_root / uuid4().hex
+        scratch_dev_ino: tuple[int, int] | None = None
+        expected_git_bytes: bytes | None = None
 
         try:
             with self.repo_locks.git_admin():
@@ -5228,18 +5794,51 @@ class GitWorktreeSandbox:
                     ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
                     check=True,
                 )
+            scratch_st = os.lstat(scratch_dir)
+            if not stat.S_ISLNK(scratch_st.st_mode) and stat.S_ISDIR(scratch_st.st_mode):
+                scratch_dev_ino = (scratch_st.st_dev, scratch_st.st_ino)
+            raw_git, git_ok, git_err = read_bytes_nofollow(
+                scratch_dir / ".git", max_bytes=64 * 1024
+            )
+            if git_err is None and git_ok and raw_git is not None:
+                expected_git_bytes = raw_git
             self._assert_checkout_symlinks_contained(scratch_dir)
             yield scratch_dir
         finally:
             with self.repo_locks.git_admin():
-                if scratch_dir.exists() and not scratch_dir.is_symlink():
-                    _make_scratch_tree_writable(scratch_dir)
-                    proc_rm = self._run_git(
-                        ["worktree", "remove", "--force", str(scratch_dir)],
-                        check=False,
+                fin_st: os.stat_result | None = None
+                try:
+                    fin_st = os.lstat(scratch_dir)
+                except FileNotFoundError:
+                    fin_st = None
+                except OSError:
+                    fin_st = None
+                if (
+                    fin_st is not None
+                    and not stat.S_ISLNK(fin_st.st_mode)
+                    and stat.S_ISDIR(fin_st.st_mode)
+                    and (
+                        scratch_dev_ino is None or (fin_st.st_dev, fin_st.st_ino) == scratch_dev_ino
                     )
-                    if proc_rm.returncode != 0 and scratch_dir.exists():
-                        _make_scratch_tree_writable(scratch_dir)
+                ):
+                    git_pointer_intact = False
+                    if expected_git_bytes is not None:
+                        cur_git, cur_ok, cur_err = read_bytes_nofollow(
+                            scratch_dir / ".git", max_bytes=64 * 1024
+                        )
+                        git_pointer_intact = (
+                            cur_err is None and cur_ok and cur_git == expected_git_bytes
+                        )
+                    _make_scratch_tree_writable(scratch_dir)
+                    if git_pointer_intact:
+                        proc_rm = self._run_git(
+                            ["worktree", "remove", "--force", "--", str(scratch_dir)],
+                            check=False,
+                        )
+                        if proc_rm.returncode != 0 and scratch_dir.exists():
+                            _make_scratch_tree_writable(scratch_dir)
+                            shutil.rmtree(scratch_dir, ignore_errors=True)
+                    else:
                         shutil.rmtree(scratch_dir, ignore_errors=True)
                 self._run_git(["worktree", "prune"], check=False)
 

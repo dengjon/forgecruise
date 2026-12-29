@@ -117,7 +117,7 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
         converge_model="claude-opus",
         converge_effort=ReasoningEffort.MAX,
         owner_filter="team-lead",
-        orca=OrcaConfig(coding_agent="codex", cli_bin="orca-ws", setup_policy="run"),
+        orca=OrcaConfig(coding_agent="codex", repo_selector="orca-ws-repo", setup_policy="run"),
         review_policy=ReviewPolicyConfig(
             require_evidence_trace=True,
             skeptic_verifier_model="gemini-flash",
@@ -133,8 +133,8 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
             {
                 "project_name": "svc",
                 "repo_path": str(repo_dir),
-                # Explicit null clears nested orca.cli_bin while keeping orca.coding_agent
-                "orca": {"cli_bin": None, "turn_timeout_sec": 300},
+                # Explicit null clears nested orca.repo_selector while keeping orca.coding_agent
+                "orca": {"repo_selector": None, "turn_timeout_sec": 300},
             },
             sort_keys=False,
         ),
@@ -150,7 +150,7 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
     assert ctx_base.config.review_policy.skeptic_verifier_effort == ReasoningEffort.LOW
     assert ctx_base.config.orca is not None
     assert ctx_base.config.orca.coding_agent == "codex"
-    assert ctx_base.config.orca.cli_bin is None
+    assert ctx_base.config.orca.repo_selector is None
     assert ctx_base.config.orca.turn_timeout_sec == 300
     assert ctx_base.config.orca.setup_policy == "run"
 

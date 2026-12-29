@@ -1267,3 +1267,44 @@ def test_legacy_cli_review_and_doctor_json_parity(
     assert review_data["spec_id"] == spec_id
     assert review_data["passed"] is True
     assert review_data["findings"] == []
+
+
+def test_solo_cli_refuses_symlinked_verify_config_even_with_trust_repo(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """FIX-036: CLI fails closed and refuses persisting trust.json on symlinked config."""
+    state_dir = tmp_path / "solo-state-symlink"
+    repo = git_repo_factory(tmp_path / "solo-symlink-repo")
+    bin_dir = tmp_path / "fake-bin"
+    _create_fake_codex_cli(
+        bin_dir, files={"app/service.py": "def greet(name: str) -> str:\n    return f'hi {name}'\n"}
+    )
+
+    outside = tmp_path / "outside-fc-dir"
+    outside.mkdir()
+    (outside / "config.yaml").write_text("default_verify_cmd: echo evil\n", encoding="utf-8")
+    (repo / ".forgecruise").symlink_to(outside)
+
+    proc = _run_fc(
+        [
+            "do",
+            "Attempt run with symlinked .forgecruise dir",
+            "--path",
+            str(repo),
+            "--agent",
+            "codex",
+            "--trust-repo",
+            "--json",
+        ],
+        state_dir=state_dir,
+        fake_bin_dir=bin_dir,
+    )
+    assert proc.returncode == 1
+    data = _parse_single_json_stdout(proc.stdout)
+    assert data["error_code"] == "trust_required"
+    assert "unsafe or symlinked" in data["error"].lower()
+
+    # trust.json MUST NOT have been persisted for the unsafe symlinked config!
+    store = SoloStore(repo, env={ENV_SOLO_STATE_DIR: str(state_dir)})
+    assert store.load_trust() is None
