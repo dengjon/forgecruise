@@ -547,3 +547,78 @@ def test_evaluator_redacts_secrets_from_runner_failure_exceptions(runner_kind: s
     assert secret_tok not in msg
     assert bearer_tok not in msg
     assert exc_info.value.__cause__ is None
+
+
+def test_solo_timeout_constants_and_heartbeat_formatting_align_with_engine(tmp_path: Path) -> None:
+    """FEAT-074: Solo defaults align with engine constants and heartbeat handles unbounded mode."""
+    from io import StringIO
+
+    from forgecruise.cli.solo import _SoloStderrHeartbeat
+    from forgecruise.config import (
+        DEFAULT_AGENT_IDLE_TIMEOUT_SEC,
+        DEFAULT_CODING_TIMEOUT_SEC,
+        DEFAULT_REVIEW_TIMEOUT_SEC,
+        DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+        DEFAULT_VERIFY_TIMEOUT_SEC,
+    )
+    from forgecruise.solo import (
+        DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC,
+        DEFAULT_SOLO_TOTAL_TIMEOUT_SEC,
+        DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC,
+        DEFAULT_SOLO_VERIFY_TIMEOUT_SEC,
+        SoloRunOptions,
+    )
+    from forgecruise.solo_store import ENV_SOLO_STATE_DIR, SoloStore
+
+    opts = SoloRunOptions(goal="Check unified Solo timeout defaults")
+    assert opts.coding_timeout_sec == float(DEFAULT_CODING_TIMEOUT_SEC) == 14400.0
+    assert opts.review_timeout_sec == float(DEFAULT_REVIEW_TIMEOUT_SEC) == 7200.0
+    assert (
+        opts.verify_timeout_sec
+        == DEFAULT_SOLO_VERIFY_TIMEOUT_SEC
+        == float(DEFAULT_VERIFY_TIMEOUT_SEC)
+    )
+    assert (
+        opts.agent_idle_timeout_sec
+        == DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC
+        == DEFAULT_AGENT_IDLE_TIMEOUT_SEC
+    )
+    assert (
+        opts.verify_idle_timeout_sec
+        == DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC
+        == DEFAULT_VERIFY_IDLE_TIMEOUT_SEC
+    )
+    assert opts.total_timeout_sec is None
+    assert DEFAULT_SOLO_TOTAL_TIMEOUT_SEC is None
+
+    repo = tmp_path / "hb-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    store = SoloStore(repo, env={ENV_SOLO_STATE_DIR: str(tmp_path / "state")})
+
+    unbounded_hb = _SoloStderrHeartbeat(
+        store,
+        base_sha="a" * 40,
+        total_budget_sec=None,
+        json_mode=True,
+        stderr_stream=StringIO(),
+    )
+    unbounded_line = unbounded_hb._format_status_line()
+    assert "elapsed=" in unbounded_line
+    assert "rem " not in unbounded_line
+    assert "/3600s" not in unbounded_line
+
+    bounded_hb = _SoloStderrHeartbeat(
+        store,
+        base_sha="a" * 40,
+        total_budget_sec=120.0,
+        json_mode=True,
+        stderr_stream=StringIO(),
+    )
+    bounded_line = bounded_hb._format_status_line()
+    assert "/120s (rem " in bounded_line

@@ -37,6 +37,10 @@ forgecruise drop SOLO-001
    - `do` 严格从本地 `refs/heads/<base_branch>` 尖端拉出分支（即使本地已超前 `origin`），`merge` 仅本地快进且绝不私自推送 `origin`。
    - 遇到主分支前进（漂移）、切换分支或 detached HEAD、主工作区存在暂存/未暂存改动、未跟踪文件或 `.gitignore` 忽略文件碰撞（`--no-overwrite-ignore`）、或存在 `MERGE_HEAD`/`REBASE_HEAD` 时，全部 fail-closed 拒绝合入，逐字节保全主工作区并保留隔离 worktree。
    - 遇到 `SIGINT` 时通过进程组与 Linux subreaper（`_supervise.py`）清理所有后台孙进程并释放单任务 `flock`；若在 `git merge --ff-only` 推进本地分支后、清理 worktree 前发生崩溃，下次运行 `forgecruise tasks` 会依据 Git 祖先事实对账为 `MERGED`（`cleanup_pending=true`），再次执行 `forgecruise merge <ID>` 即可幂等完成清理。
+5. **双层活性超时模型与可选总预算（`--timeout`）**：
+   - L0 Solo 与全引擎统一采用“活性无输出看门狗 + 宽松阶段安全上限”模型：默认 `agent_idle_timeout_sec: 1200s`、`verify_idle_timeout_sec: 1800s`（设为 `0` 关闭），阶段安全上限默认 `coding: 14400s`、`review: 7200s`、`verify: 7200s`（最高支持 `86400s`），并移除默认的 `3600s` 总墙钟硬限制。
+   - 不传 `--timeout` 时，各阶段仅按各自活性看门狗与安全上限运行，`stderr` 心跳仅显示已耗时（`elapsed=...s`）而不展示虚假倒计时；显式传入 `--timeout <秒>` 时，各阶段上限按 `min(阶段上限, 剩余总预算)` 收敛并展示总预算倒计时。
+   - 验证阶段严格依据类型化超时标记判定超时（绝不将测试框架内部返回的退出码 `124` 误判为 ForgeCruise 验证超时），在编码、自动修复、审查与验证的 `needs_attention` 诊断中精确保留 `idle` / `ceiling` / `total_budget` 原因，且验证超时直接进入 `needs_attention` 而不消耗 Auto-Fix 轮次。
 
 ### 真实执行器烟雾基准检查清单（`codex` 0.178+ / `agy`）
 

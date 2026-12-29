@@ -128,6 +128,7 @@ def _create_fake_codex_cli(
     bin_dir: Path,
     *,
     files: Mapping[str, str] | None = None,
+    files_by_call: list[Mapping[str, str]] | None = None,
     force_stage_paths: list[str] | None = None,
     ready_file: Path | None = None,
     release_file: Path | None = None,
@@ -137,8 +138,11 @@ def _create_fake_codex_cli(
     """Create a real executable fake `codex` CLI script supporting Codex 0.178+ flags."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = bin_dir / "fake_codex_behavior.json"
+    call_counter_path = bin_dir / "fake_codex_call_count.txt"
     cfg_payload = {
         "files": dict(files or {}),
+        "files_by_call": [dict(entry) for entry in (files_by_call or [])],
+        "call_counter_path": str(call_counter_path),
         "force_stage_paths": list(force_stage_paths or []),
         "ready_file": str(ready_file) if ready_file is not None else None,
         "release_file": str(release_file) if release_file is not None else None,
@@ -242,7 +246,18 @@ def _create_fake_codex_cli(
                     time.sleep(0.02)
 
             cwd = Path.cwd()
-            for rel, content in cfg.get("files", {{}}).items():
+            files_to_write = cfg.get("files", {{}})
+            files_by_call = cfg.get("files_by_call") or []
+            if files_by_call:
+                counter_path = Path(cfg["call_counter_path"])
+                idx = (
+                    int(counter_path.read_text(encoding="utf-8").strip())
+                    if counter_path.exists()
+                    else 0
+                )
+                counter_path.write_text(str(idx + 1), encoding="utf-8")
+                files_to_write = files_by_call[min(idx, len(files_by_call) - 1)]
+            for rel, content in files_to_write.items():
                 dest = cwd / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(content, encoding="utf-8")
@@ -1308,3 +1323,91 @@ def test_solo_cli_refuses_symlinked_verify_config_even_with_trust_repo(
     # trust.json MUST NOT have been persisted for the unsafe symlinked config!
     store = SoloStore(repo, env={ENV_SOLO_STATE_DIR: str(state_dir)})
     assert store.load_trust() is None
+
+
+def test_solo_cli_exit_124_not_misattributed_and_explicit_total_timeout_enforced(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """FEAT-074 end-to-end: raw exit 124 autofixes; explicit `--timeout` caps verify cleanly."""
+    state_dir = tmp_path / "solo-state-timeout-matrix"
+    repo = git_repo_factory(tmp_path / "solo-timeout-matrix-repo")
+
+    # 1. Raw exit code 124 from verify_cmd is NOT treated as a verify timeout -> triggers Auto-Fix
+    bin_124 = tmp_path / "fake-bin-124"
+    _create_fake_codex_cli(
+        bin_124,
+        files_by_call=[
+            {
+                "app/service.py": (
+                    'def greet(name: str) -> str:\n    return f"hello {name.strip()}"\n'
+                )
+            },
+            {"app/fix_124.txt": "fixed\n"},
+        ],
+    )
+    res_124 = _run_fc(
+        [
+            "do",
+            "Recover from test suite internal exit 124",
+            "--agent",
+            "codex",
+            "--reviewer",
+            "codex",
+            "--verify",
+            "test -f app/fix_124.txt || (echo 'internal exit 124' >&2; exit 124)",
+            "--rounds",
+            "1",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+        state_dir=state_dir,
+        fake_bin_dir=bin_124,
+    )
+    assert res_124.returncode == 0, f"stdout={res_124.stdout}\nstderr={res_124.stderr}"
+    data_124 = _parse_single_json_stdout(res_124.stdout)
+    assert data_124["status"] == "ready"
+    assert data_124["autofix_rounds"] == 1
+    assert data_124["budgets"]["total_timeout_sec"] is None
+    assert data_124["budgets"]["verify_timeout_sec"] == 7200.0
+    assert data_124["budgets"]["verify_idle_timeout_sec"] == 1800
+    hb_124 = [line for line in res_124.stderr.splitlines() if line.startswith("[solo]")]
+    assert hb_124 and all("rem " not in line and "/3600s" not in line for line in hb_124)
+
+    # 2. Explicit `--timeout 2` enforces total_budget cap on slow verify without spending Auto-Fix
+    bin_slow = tmp_path / "fake-bin-slow"
+    _create_fake_codex_cli(
+        bin_slow,
+        files={"app/service.py": 'def greet(name: str) -> str:\n    return f"hi {name.strip()}"\n'},
+    )
+    res_cap = _run_fc(
+        [
+            "do",
+            "Enforce explicit total budget on slow verify",
+            "--agent",
+            "codex",
+            "--reviewer",
+            "codex",
+            "--verify",
+            "sleep 30",
+            "--rounds",
+            "2",
+            "--timeout",
+            "2",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+        state_dir=state_dir,
+        fake_bin_dir=bin_slow,
+    )
+    assert res_cap.returncode == 1, f"stdout={res_cap.stdout}\nstderr={res_cap.stderr}"
+    data_cap = _parse_single_json_stdout(res_cap.stdout)
+    assert data_cap["status"] == "needs_attention"
+    assert data_cap["gates"]["verify"] == "failed"
+    assert data_cap["autofix_rounds"] == 0
+    assert data_cap["budgets"]["total_timeout_sec"] == 2.0
+    assert "total_budget" in (data_cap["failure_reason"] or "")
+    hb_cap = [line for line in res_cap.stderr.splitlines() if line.startswith("[solo]")]
+    assert any("/2s (rem " in line for line in hb_cap)
