@@ -1409,7 +1409,6 @@ def query_project_harness_snapshot(
     """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
     from forgecruise.engine._helpers import resolve_effective_runner_identity
     from forgecruise.harness.diagnostics import build_harness_snapshot
-    from forgecruise.harness.lesson_health import compute_lesson_health
 
     data = load_project_harness_data(
         ctx,
@@ -1422,39 +1421,28 @@ def query_project_harness_snapshot(
     )
     coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
     review_identity = resolve_effective_runner_identity(ctx.config, "review")
+    evidence_scope = resolve_lesson_evidence_scope(
+        runtime_status=data.runtime_status,
+        owner=owner,
+    )
 
     snapshot = build_harness_snapshot(
         runs=data.runs,
         findings=data.findings,
         lessons=data.lessons,
         steps=data.failed_steps,
+        all_steps=data.steps,
         events=data.events,
+        specs_by_id=data.specs_by_id,
+        lesson_policy=ctx.config.lesson_policy,
         coding_identity=coding_identity,
         review_identity=review_identity,
         cli_project_flag=ctx.cli_project_flag,
         resolved_spec_ids=data.resolved_spec_ids,
         merged_spec_ids=data.merged_spec_ids,
         project_id=ctx.project_id,
-    )
-    evidence_scope = resolve_lesson_evidence_scope(
-        runtime_status=data.runtime_status,
-        owner=owner,
-    )
-    lesson_health = compute_lesson_health(
-        lessons=data.lessons,
-        runs=data.runs,
-        steps=data.steps,
-        findings=data.findings,
-        specs_by_id=data.specs_by_id,
-        policy=ctx.config.lesson_policy,
-        project_id=ctx.project_id,
         evidence_scope=evidence_scope,
     )
     hydrated_clusters = hydrate_cluster_evidence_excerpts(store, snapshot.clusters)
-    snapshot = snapshot.model_copy(
-        update={
-            "clusters": hydrated_clusters,
-            "lesson_health": lesson_health,
-        }
-    )
+    snapshot = snapshot.model_copy(update={"clusters": hydrated_clusters})
     return redact_harness_snapshot(snapshot) if redact else snapshot

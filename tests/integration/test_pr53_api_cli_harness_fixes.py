@@ -291,3 +291,206 @@ def test_projection_token_and_prose_redaction(ctx):
     with TestClient(create_app(ctx.control_root)) as client:
         response = client.get("/api/specs")
         assert response.status_code == 200 and secret not in response.text
+
+
+def test_harness_api_multi_project_lesson_health_owner_filter_db_degradation_and_zero_subprocesses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FEAT-070: Colliding LES-001/run-001, unmatched owner, missing/corrupt DB, zero subprocess."""
+    import subprocess
+
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import Lesson, LessonStatus, StepKind, StepStatus, TimelineStep
+
+    save_workspace_config(tmp_path, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid, policy_cfg in (
+        ("alpha", {"graduation_min_injections": 1, "ineffective_min_injections": 3}),
+        ("beta", {"graduation_min_injections": 6, "ineffective_min_injections": 1}),
+    ):
+        repo = tmp_path / pid
+        repo.mkdir()
+        pdir = tmp_path / "projects" / pid
+        pdir.mkdir(parents=True)
+        (pdir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": pid,
+                    "repo_path": str(repo),
+                    "lesson_policy": policy_cfg,
+                }
+            ),
+            encoding="utf-8",
+        )
+        pctx = load_workspace_project_context(tmp_path, pid)
+        spec_store = FilesystemSpecStore(pctx.specs_root, repo_root=pctx.control_root)
+        spec_store.ensure_dirs()
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-work",
+            owner="alice",
+            allowed_paths=["app/"],
+        )
+        lesson_store = FilesystemLessonStore(pctx.lessons_dir)
+        lesson_store.save_lesson(
+            Lesson(
+                id="LES-001",
+                title=f"{pid} colliding lesson",
+                status=LessonStatus.ACTIVE,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["app/**"],
+                cue=f"SENTINEL_CUE_{pid}",
+                guidance=f"SENTINEL_GUIDANCE_{pid}",
+                counterexample=f"SENTINEL_COUNTER_{pid}",
+                target_categories=["security"],
+                created_at="2026-12-01T00:00:00Z",
+            )
+        )
+        if pid == "alpha":
+            # Deprecated lesson must NEVER be counted in OverviewResponse.active_lessons_count
+            lesson_store.save_lesson(
+                Lesson(
+                    id="LES-002",
+                    title="Alpha deprecated lesson",
+                    status=LessonStatus.DEPRECATED,
+                    applies_to_kinds=[SpecKind.FIX],
+                    path_globs=["app/**"],
+                    cue="Cue",
+                    guidance="Guidance",
+                    deprecated_at="2026-12-10T00:00:00Z",
+                )
+            )
+        with RuntimeStore(pctx.runtime_db) as store:
+            store.create_run(
+                RunRecord(
+                    id="run-001",
+                    spec_id=spec.id,
+                    phase=RunPhase.MERGED,
+                    branch_name=f"fc/{spec.id}",
+                    target_branch="main",
+                    changed_files=["app/core.py"],
+                    lessons_used=["LES-001"],
+                    started_at="2026-12-15T00:00:00Z",
+                )
+            )
+            store.add_step(
+                TimelineStep(
+                    id="st-1",
+                    run_id="run-001",
+                    seq=1,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.PASSED,
+                    summary="coding",
+                    lessons_injected=["LES-001"],
+                    started_at="2026-12-15T00:01:00Z",
+                )
+            )
+            store.add_step(
+                TimelineStep(
+                    id="st-2",
+                    run_id="run-001",
+                    seq=2,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.PASSED,
+                    summary="review",
+                    started_at="2026-12-15T00:02:00Z",
+                )
+            )
+            if pid == "beta":
+                store.add_findings(
+                    [
+                        ReviewFinding(
+                            id="f-beta-sec",
+                            run_id="run-001",
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            category="security",
+                            title="Beta security recurrence",
+                        )
+                    ]
+                )
+
+    def _forbid_subprocess(*_a: object, **_kw: object) -> None:
+        raise AssertionError("GET /api/harness must never spawn subprocesses")
+
+    with TestClient(create_workspace_app(tmp_path)) as client:
+        # Overview counts strictly LessonStatus.ACTIVE (alpha has 1 active + 1 deprecated; beta 1)
+        overview = client.get("/api/overview").json()
+        assert overview["active_lessons_count"] == 2
+        alpha_overview = client.get("/api/overview?project=alpha").json()
+        assert alpha_overview["active_lessons_count"] == 1
+
+        # Prove zero subprocesses across both multi-project and single-project GET /api/harness
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", _forbid_subprocess)
+            mp.setattr(subprocess, "Popen", _forbid_subprocess)
+            merged_resp = client.get("/api/harness")
+            alpha_resp = client.get("/api/harness?project=alpha")
+            unmatched_owner_resp = client.get("/api/harness?owner=nobody")
+
+        assert merged_resp.status_code == 200
+        merged = merged_resp.json()
+        health_map = {(h["project_id"], h["lesson_id"]): h for h in merged["lesson_health"]}
+        assert ("alpha", "LES-001") in health_map
+        assert ("beta", "LES-001") in health_map
+
+        alpha_h = health_map[("alpha", "LES-001")]
+        beta_h = health_map[("beta", "LES-001")]
+        assert alpha_h["inject_runs_count"] == 1
+        assert alpha_h["recurrence_runs_count"] == 0
+        assert alpha_h["matched_files_count"] is None
+        assert alpha_h["churn_commits"] is None
+        assert "graduation_ready" in alpha_h["flags"]
+        assert "ineffective" not in alpha_h["flags"]
+
+        assert beta_h["inject_runs_count"] == 1
+        assert beta_h["recurrence_runs_count"] == 1
+        assert "ineffective" in beta_h["flags"]
+        assert "graduation_ready" not in beta_h["flags"]
+
+        # Suggestions are template-only (zero cue/guidance/counterexample leakage)
+        for sug in merged["suggestions"]:
+            blob = f"{sug['title']} {sug['evidence']} {sug['action_hint']} {sug['cli_command']}"
+            assert "SENTINEL_CUE_" not in blob
+            assert "SENTINEL_GUIDANCE_" not in blob
+            assert "SENTINEL_COUNTER_" not in blob
+            assert "--to " not in sug["cli_command"]
+        assert any(
+            "[alpha]" in s["title"] and "graduation-ready" in s["title"]
+            for s in merged["suggestions"]
+        )
+        assert any(
+            "[beta]" in s["title"] and "ineffective" in s["title"] for s in merged["suggestions"]
+        )
+
+        # Single-project route also works with zero subprocesses
+        assert alpha_resp.status_code == 200
+        assert alpha_resp.json()["lesson_health"][0]["project_id"] == "alpha"
+
+        # Unmatched owner filter sets evidence_scope="owner_filtered" and suppresses global flags
+        assert unmatched_owner_resp.status_code == 200
+        owner_data = unmatched_owner_resp.json()
+        assert all(h["evidence_scope"] == "owner_filtered" for h in owner_data["lesson_health"])
+        assert all("graduation_ready" not in h["flags"] for h in owner_data["lesson_health"])
+        assert not any("graduation-ready" in s["title"] for s in owner_data["suggestions"])
+
+    # Corrupt alpha DB and delete beta DB -> graceful evidence_scope="unavailable"
+    alpha_ctx = load_workspace_project_context(tmp_path, "alpha")
+    beta_ctx = load_workspace_project_context(tmp_path, "beta")
+    with sqlite3.connect(alpha_ctx.runtime_db) as db:
+        db.execute("UPDATE runs SET changed_files_json = 'broken-json'")
+    beta_ctx.runtime_db.unlink()
+
+    with TestClient(create_workspace_app(tmp_path)) as client:
+        degraded = client.get("/api/harness")
+        assert degraded.status_code == 200
+        degraded_data = degraded.json()
+        assert len(degraded_data["lesson_health"]) == 3
+        assert all(h["evidence_scope"] == "unavailable" for h in degraded_data["lesson_health"])
+        assert all(h["matched_files_count"] is None for h in degraded_data["lesson_health"])
+        assert all(h["churn_commits"] is None for h in degraded_data["lesson_health"])
+        assert not any("graduation-ready" in s["title"] for s in degraded_data["suggestions"])
+        assert not any("ineffective" in s["title"] for s in degraded_data["suggestions"])

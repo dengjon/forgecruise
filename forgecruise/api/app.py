@@ -41,7 +41,6 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
 from forgecruise.engine._helpers import resolve_effective_runner_identity
 from forgecruise.harness.diagnostics import build_harness_snapshot, merge_failure_clusters
-from forgecruise.harness.lesson_health import compute_lesson_health
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
@@ -1492,39 +1491,31 @@ def _build_unified_app(
 
             coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
             review_identity = resolve_effective_runner_identity(ctx.config, "review")
+            evidence_scope = resolve_lesson_evidence_scope(
+                runtime_status=data.runtime_status,
+                owner=target_owner,
+            )
 
             snap = build_harness_snapshot(
                 runs=data.runs,
                 findings=data.findings,
                 lessons=data.lessons,
                 steps=data.failed_steps,
+                all_steps=data.steps,
                 events=data.events,
+                specs_by_id=data.specs_by_id,
+                lesson_policy=ctx.config.lesson_policy,
                 coding_identity=coding_identity,
                 review_identity=review_identity,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=data.resolved_spec_ids,
                 merged_spec_ids=data.merged_spec_ids,
                 project_id=proj_id,
+                evidence_scope=evidence_scope,
             )
             hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
             per_project_clusters.extend(hydrated_clusters)
-
-            evidence_scope = resolve_lesson_evidence_scope(
-                runtime_status=data.runtime_status,
-                owner=target_owner,
-            )
-            all_lesson_health.extend(
-                compute_lesson_health(
-                    lessons=data.lessons,
-                    runs=data.runs,
-                    steps=data.steps,
-                    findings=data.findings,
-                    specs_by_id=data.specs_by_id,
-                    policy=ctx.config.lesson_policy,
-                    project_id=proj_id,
-                    evidence_scope=evidence_scope,
-                )
-            )
+            all_lesson_health.extend(snap.lesson_health)
 
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1

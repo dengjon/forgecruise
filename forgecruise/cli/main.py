@@ -47,6 +47,7 @@ from forgecruise.config import (
     ConfigError,
     HandoffMode,
     HostKind,
+    LessonPolicyConfig,
     LocalOverridesConfig,
     ReviewPolicyConfig,
     RunnerKind,
@@ -92,11 +93,16 @@ from forgecruise.factory import (
     build_webhook_wakeup_server,
 )
 from forgecruise.handoff import ClaimConflictError, GitStateChannel, HandoffError
+from forgecruise.harness.lesson_health import (
+    collect_lesson_git_audit,
+    compute_lesson_health,
+)
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
     LessonInjector,
     LessonNotFoundError,
     LessonValidationError,
+    render_lessons_prompt_section,
 )
 from forgecruise.harness.review_eval import (
     ReviewEvalBaselineDiff,
@@ -122,6 +128,7 @@ from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
+    Lesson,
     LessonStatus,
     MergeStrategy,
     NeedsHumanGate,
@@ -144,6 +151,7 @@ from forgecruise.projections import (
     redact_handoff_envelope,
     redact_ledger_resolution,
     redact_lesson,
+    redact_lesson_health_summary,
     redact_optional_text,
     redact_path_boundary_check,
     redact_payload,
@@ -151,6 +159,7 @@ from forgecruise.projections import (
     redact_review_finding,
     redact_run_record,
     redact_text,
+    resolve_lesson_evidence_scope,
 )
 from forgecruise.repos import RepoManager
 from forgecruise.review import ReadOnlyReviewViolationError, ReviewOrchestrator
@@ -167,7 +176,7 @@ from forgecruise.scheduler import (
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore, backup_runtime_db
-from forgecruise.workspace import WorkspaceError
+from forgecruise.workspace import WorkspaceError, paths_may_overlap
 from forgecruise.workspace_daemon import WorkspaceDaemon
 
 app = typer.Typer(
@@ -302,7 +311,7 @@ def _load_workspace(
         raise AssertionError("unreachable") from exc
 
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     return ctx, spec_store, lesson_store
 
 
@@ -4385,6 +4394,7 @@ def cmd_harness_diagnose(
             store=store_res.store,
             owner=resolved_owner,
             redact=True,
+            runtime_status=store_res.status,
         )
     except (SpecValidationError, OSError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -4803,6 +4813,89 @@ def cmd_harness_eval(
 # ----------------------------------------------------------------------
 
 
+_LESSON_STATUS_STYLES: dict[LessonStatus, str] = {
+    LessonStatus.ACTIVE: "green",
+    LessonStatus.CANDIDATE: "yellow",
+    LessonStatus.DEPRECATED: "magenta",
+    LessonStatus.ARCHIVED: "dim",
+}
+
+
+def _find_overlapping_lesson_globs(lessons: list[Lesson]) -> list[dict[str, Any]]:
+    """Return active/candidate lesson pairs with shared SpecKind and overlapping `path_globs`."""
+    scoped = sorted(
+        (item for item in lessons if item.status in {LessonStatus.ACTIVE, LessonStatus.CANDIDATE}),
+        key=lambda item: item.id,
+    )
+    overlaps: list[dict[str, Any]] = []
+    for idx_a, les_a in enumerate(scoped):
+        globs_a = [g.strip() for g in les_a.path_globs if g.strip()]
+        if not globs_a:
+            continue
+        kinds_a = set(les_a.applies_to_kinds)
+        for les_b in scoped[idx_a + 1 :]:
+            globs_b = [g.strip() for g in les_b.path_globs if g.strip()]
+            if not globs_b:
+                continue
+            shared_kinds = sorted(k.value for k in (kinds_a & set(les_b.applies_to_kinds)))
+            if not shared_kinds:
+                continue
+            if paths_may_overlap(globs_a, globs_b):
+                overlaps.append(
+                    {
+                        "lesson_a": les_a.id,
+                        "lesson_b": les_b.id,
+                        "shared_kinds": shared_kinds,
+                        "globs_a": [redact_text(g) for g in globs_a],
+                        "globs_b": [redact_text(g) for g in globs_b],
+                    }
+                )
+    return overlaps
+
+
+def _simulate_lesson_budget(
+    lesson_store: FilesystemLessonStore,
+    lessons: list[Lesson],
+    policy: LessonPolicyConfig,
+) -> dict[str, Any]:
+    """Simulate active lesson injection budget per `SpecKind` against `policy`."""
+    active_lessons = [item for item in lessons if item.status == LessonStatus.ACTIVE]
+    injector = LessonInjector(lesson_store, policy=policy)
+    by_kind: dict[str, dict[str, Any]] = {}
+    for kind in SpecKind:
+        eligible = [item for item in active_lessons if kind in item.applies_to_kinds]
+        if not eligible:
+            continue
+        probe_spec = SpecContract(
+            id="FIX-001",
+            slug="budget-audit",
+            title="Lesson budget audit",
+            kind=kind,
+            allowed_paths=[],
+        )
+        selected = injector.select_for_coding(probe_spec)
+        selected_ids = [item.id for item in selected]
+        selected_set = set(selected_ids)
+        dropped_ids = [item.id for item in eligible if item.id not in selected_set]
+        by_kind[kind.value] = {
+            "eligible_count": len(eligible),
+            "selected_ids": selected_ids,
+            "dropped_ids": dropped_ids,
+            "rendered_bytes": len(render_lessons_prompt_section(selected).encode("utf-8")),
+            "total_eligible_bytes": len(render_lessons_prompt_section(eligible).encode("utf-8")),
+            "within_budget": len(dropped_ids) == 0,
+        }
+    return {
+        "max_injected_lessons": policy.max_injected_lessons,
+        "max_injected_bytes": policy.max_injected_bytes,
+        "active_lessons_count": len(active_lessons),
+        "total_active_prompt_bytes": len(
+            render_lessons_prompt_section(active_lessons).encode("utf-8")
+        ),
+        "by_kind": by_kind,
+    }
+
+
 @lesson_app.command("list")
 def cmd_lesson_list(
     status: Annotated[LessonStatus | None, typer.Option("--status")] = None,
@@ -4822,18 +4915,237 @@ def cmd_lesson_list(
     table = Table(title=f"ForgeCruise Engineering Lessons ({rich_escape(ctx.config.project_name)})")
     table.add_column("ID", style="bold")
     table.add_column("Status")
+    table.add_column("Priority")
     table.add_column("Kinds")
     table.add_column("Globs")
     table.add_column("Title")
     for item in lessons:
+        st_style = _LESSON_STATUS_STYLES.get(item.status, "")
+        status_cell = (
+            f"[{st_style}]{rich_escape(item.status.value)}[/{st_style}]"
+            if st_style
+            else rich_escape(item.status.value)
+        )
         table.add_row(
             rich_escape(item.id),
-            rich_escape(item.status.value),
+            status_cell,
+            rich_escape(item.priority.value),
             rich_escape(",".join(k.value for k in item.applies_to_kinds)),
             rich_escape(",".join(item.path_globs)),
             rich_escape(item.title),
         )
     console.print(table)
+
+
+@lesson_app.command("stats")
+def cmd_lesson_stats(
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Display read-only per-lesson injection, recurrence, byte size, and health flags."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    try:
+        data = load_project_harness_data(
+            ctx,
+            specs=spec_store.list_specs(include_archived=True),
+            store=store_res.store,
+            owner=resolved_owner,
+            include_steps=True,
+            include_lessons=True,
+            runtime_status=store_res.status,
+        )
+        evidence_scope = resolve_lesson_evidence_scope(
+            runtime_status=data.runtime_status,
+            owner=resolved_owner,
+        )
+        summaries = [
+            redact_lesson_health_summary(item)
+            for item in compute_lesson_health(
+                lessons=data.lessons,
+                runs=data.runs,
+                steps=data.steps,
+                findings=data.findings,
+                specs_by_id=data.specs_by_id,
+                policy=ctx.config.lesson_policy,
+                project_id=ctx.project_id,
+                evidence_scope=evidence_scope,
+            )
+        ]
+    except (SpecValidationError, OSError) as exc:
+        _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+        return
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
+    if json_mode:
+        _emit_json([item.model_dump(mode="json") for item in summaries])
+        return
+
+    if evidence_scope != "project":
+        console.print(
+            f"[yellow]Evidence scope: {rich_escape(evidence_scope)} — "
+            "global dormancy, graduation, and archive flags are suppressed.[/yellow]"
+        )
+
+    table = Table(title=f"Lesson Health Stats ({rich_escape(ctx.config.project_name)})")
+    table.add_column("ID", style="bold")
+    table.add_column("Status")
+    table.add_column("Injected", justify="right")
+    table.add_column("Clean", justify="right")
+    table.add_column("Recurred", justify="right")
+    table.add_column("Rate", justify="right")
+    table.add_column("Bytes", justify="right")
+    table.add_column("Flags")
+    for item in summaries:
+        table.add_row(
+            rich_escape(item.lesson_id),
+            rich_escape(item.status.value),
+            str(item.inject_runs_count),
+            "-"
+            if item.reviewed_without_recurrence_count is None
+            else str(item.reviewed_without_recurrence_count),
+            "-" if item.recurrence_runs_count is None else str(item.recurrence_runs_count),
+            "-" if item.recurrence_rate is None else f"{item.recurrence_rate:.0%}",
+            f"{item.prompt_bytes} B",
+            rich_escape(", ".join(flag.value for flag in item.flags)) or "-",
+        )
+    console.print(table)
+
+
+@lesson_app.command("audit")
+def cmd_lesson_audit(
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Audit lesson health with Git glob/churn checks, overlapping globs, and budget simulation."""
+    ctx, spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    try:
+        data = load_project_harness_data(
+            ctx,
+            specs=spec_store.list_specs(include_archived=True),
+            store=store_res.store,
+            owner=resolved_owner,
+            include_steps=True,
+            include_lessons=True,
+            runtime_status=store_res.status,
+        )
+        evidence_scope = resolve_lesson_evidence_scope(
+            runtime_status=data.runtime_status,
+            owner=resolved_owner,
+        )
+        git_audit = collect_lesson_git_audit(
+            ctx.target_repo,
+            data.lessons,
+            policy=ctx.config.lesson_policy,
+        )
+        summaries = [
+            redact_lesson_health_summary(item)
+            for item in compute_lesson_health(
+                lessons=data.lessons,
+                runs=data.runs,
+                steps=data.steps,
+                findings=data.findings,
+                specs_by_id=data.specs_by_id,
+                policy=ctx.config.lesson_policy,
+                project_id=ctx.project_id,
+                evidence_scope=evidence_scope,
+                git_audit_by_lesson=git_audit,
+            )
+        ]
+        overlapping_globs = _find_overlapping_lesson_globs(data.lessons)
+        budget_simulation = _simulate_lesson_budget(
+            lesson_store,
+            data.lessons,
+            ctx.config.lesson_policy,
+        )
+    except (SpecValidationError, OSError) as exc:
+        _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+        return
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
+    payload = {
+        "project_name": ctx.config.project_name,
+        "evidence_scope": evidence_scope,
+        "runtime_status": data.runtime_status,
+        "policy": ctx.config.lesson_policy.model_dump(mode="json"),
+        "lessons": [item.model_dump(mode="json") for item in summaries],
+        "overlapping_globs": overlapping_globs,
+        "budget_simulation": budget_simulation,
+    }
+    if json_mode:
+        _emit_json(payload)
+        return
+
+    if evidence_scope != "project":
+        console.print(
+            f"[yellow]Evidence scope: {rich_escape(evidence_scope)} — "
+            "global dormancy, graduation, and archive flags are suppressed.[/yellow]"
+        )
+
+    table = Table(title=f"Lesson Audit ({rich_escape(ctx.config.project_name)})")
+    table.add_column("ID", style="bold")
+    table.add_column("Status")
+    table.add_column("Injected", justify="right")
+    table.add_column("Recurred", justify="right")
+    table.add_column("Matched", justify="right")
+    table.add_column("Churn", justify="right")
+    table.add_column("Bytes", justify="right")
+    table.add_column("Flags")
+    for item in summaries:
+        table.add_row(
+            rich_escape(item.lesson_id),
+            rich_escape(item.status.value),
+            str(item.inject_runs_count),
+            "-" if item.recurrence_runs_count is None else str(item.recurrence_runs_count),
+            "-" if item.matched_files_count is None else str(item.matched_files_count),
+            "-" if item.churn_commits is None else str(item.churn_commits),
+            f"{item.prompt_bytes} B",
+            rich_escape(", ".join(flag.value for flag in item.flags)) or "-",
+        )
+    console.print(table)
+
+    if overlapping_globs:
+        console.print(f"[bold]Overlapping Path Globs ({len(overlapping_globs)} pair(s))[/bold]")
+        for pair in overlapping_globs:
+            console.print(
+                f"  {rich_escape(pair['lesson_a'])} <-> {rich_escape(pair['lesson_b'])} "
+                f"(kinds={rich_escape(','.join(pair['shared_kinds']))})"
+            )
+
+    console.print(
+        f"[bold]Prompt Budget Simulation[/bold]: "
+        f"{budget_simulation['active_lessons_count']} active lesson(s), "
+        f"{budget_simulation['total_active_prompt_bytes']} B total "
+        f"(cap: {budget_simulation['max_injected_lessons']} lessons / "
+        f"{budget_simulation['max_injected_bytes']} B)"
+    )
+    for kind_name, kind_sim in budget_simulation["by_kind"].items():
+        status_note = (
+            "[green]within budget[/green]"
+            if kind_sim["within_budget"]
+            else f"[yellow]dropped {len(kind_sim['dropped_ids'])}[/yellow]"
+        )
+        console.print(
+            f"  {rich_escape(kind_name)}: selected {len(kind_sim['selected_ids'])}/"
+            f"{kind_sim['eligible_count']} ({kind_sim['rendered_bytes']} B) — {status_note}"
+        )
 
 
 @lesson_app.command("distill")
@@ -4968,6 +5280,166 @@ def cmd_lesson_archive(
         project=project,
         json_mode=json_mode,
     )
+
+
+@lesson_app.command("deprecate")
+def cmd_lesson_deprecate(
+    lesson_id: str,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Deprecate an active lesson to begin shadow-retirement observation."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_deprecate",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.deprecate_lesson(lesson_id)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event("lesson.updated", f"Deprecated lesson {updated.id}.")
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(f"[yellow]Deprecated lesson {rich_escape(updated.id)}.[/yellow]")
+
+
+@lesson_app.command("validate")
+def cmd_lesson_validate(
+    lesson_id: str,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Record a fresh validation timestamp on an active or deprecated lesson."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_validate",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.validate_lesson(lesson_id)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event("lesson.updated", f"Validated lesson {updated.id}.")
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(f"[green]Validated lesson {rich_escape(updated.id)}.[/green]")
+
+
+@lesson_app.command("promote")
+def cmd_lesson_promote(
+    lesson_id: str,
+    to: Annotated[
+        str,
+        typer.Option(
+            "--to",
+            help="Durable guardrail reference (e.g. lint rule, unit test, or CI workflow).",
+        ),
+    ],
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Archive an active or deprecated lesson after promoting it to a deterministic guardrail."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_promote",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.promote_lesson(lesson_id, to)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        safe_target = redact_text(updated.promotion_target or to)
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event(
+                "lesson.updated",
+                f"Promoted lesson {updated.id} to {safe_target}.",
+            )
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(
+            f"[green]Promoted lesson {rich_escape(updated.id)}[/green] -> "
+            f"{rich_escape(safe_target)}"
+        )
+
+
+@lesson_app.command("supersede")
+def cmd_lesson_supersede(
+    old_ids: Annotated[
+        list[str],
+        typer.Argument(help="One or more Lesson IDs to supersede and archive."),
+    ],
+    by: Annotated[
+        str,
+        typer.Option("--by", help="Successor Lesson ID replacing the old lesson(s)."),
+    ],
+    activate_new: Annotated[
+        bool,
+        typer.Option(
+            "--activate-new/--no-activate-new",
+            help="Activate the successor lesson if it is currently a candidate.",
+        ),
+    ] = True,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Atomically supersede one or more lessons with a replacement lesson."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_supersede",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated_new, updated_olds = lesson_store.supersede_lessons(
+                old_ids,
+                by,
+                activate_new=activate_new,
+                tx_dir=ctx.state_dir,
+            )
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        superseded_csv = ", ".join(item.id for item in updated_olds)
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event(
+                "lesson.updated",
+                f"Superseded {superseded_csv} by {updated_new.id}.",
+            )
+    redacted_new = redact_lesson(updated_new)
+    redacted_olds = [redact_lesson(item) for item in updated_olds]
+    if json_mode:
+        _emit_json(
+            {
+                "new_lesson": redacted_new.model_dump(mode="json"),
+                "superseded_lessons": [item.model_dump(mode="json") for item in redacted_olds],
+            }
+        )
+    else:
+        console.print(
+            f"[green]Superseded {rich_escape(superseded_csv)}[/green] -> "
+            f"[bold]{rich_escape(redacted_new.id)}[/bold] "
+            f"({rich_escape(redacted_new.status.value)})"
+        )
 
 
 # ----------------------------------------------------------------------
