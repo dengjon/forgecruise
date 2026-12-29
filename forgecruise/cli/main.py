@@ -58,6 +58,7 @@ from forgecruise.config import (
     WorkspaceContext,
     WorkspaceMode,
     _read_yaml_mapping,
+    authorize_control_actor,
     detect_git_origin_url,
     find_single_repo_root,
     find_workspace_root,
@@ -79,7 +80,7 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
-from forgecruise.engine._controls import run_convert_spec
+from forgecruise.engine._controls import run_convert_spec, run_hold_spec, run_unhold_spec
 from forgecruise.engine._helpers import (
     pr_approval_policy_error,
     resolve_stage_runner_config,
@@ -3899,6 +3900,27 @@ def cmd_run_approve_boundary(
             help="Optional expected paused Run ID (defaults to latest run).",
         ),
     ] = None,
+    expected_pause_digest: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-pause-digest",
+            help="Optional canonical sha256:<64-hex> BoundaryPauseSummary.pause_digest to pin.",
+        ),
+    ] = None,
+    actor: Annotated[
+        str | None,
+        typer.Option(
+            "--actor",
+            help="Operator identity validated against control_policy.boundary_approvers.",
+        ),
+    ] = None,
+    request_id: Annotated[
+        str | None,
+        typer.Option(
+            "--request-id",
+            help="Optional idempotency key for safe gateway retries.",
+        ),
+    ] = None,
     wait: Annotated[
         float,
         typer.Option(
@@ -3917,6 +3939,11 @@ def cmd_run_approve_boundary(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+    try:
+        authorize_control_actor(ctx.config, ControlIntentKind.APPROVE_BOUNDARY, actor)
+    except ValueError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{ctx.project_id or ctx.config.project_name}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
@@ -3940,7 +3967,14 @@ def cmd_run_approve_boundary(
         ):
             engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             try:
-                intent = engine.request_boundary_approval(spec_id, run_id=run_id, expected_sha=sha)
+                intent = engine.request_boundary_approval(
+                    spec_id,
+                    run_id=run_id,
+                    expected_sha=sha,
+                    expected_pause_digest=expected_pause_digest,
+                    actor=actor,
+                    request_id=request_id,
+                )
             except (
                 sqlite3.Error,
                 SpecNotFoundError,
@@ -3952,7 +3986,7 @@ def cmd_run_approve_boundary(
                 _fail(str(exc), json_mode=json_mode, exit_code=1)
                 return
 
-        if daemon_locked and wait > 0:
+        if daemon_locked and wait > 0 and intent.status == ControlIntentStatus.PENDING:
             with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
                 intent, _ = _poll_intent_until_settled(reader, intent, wait)
 
@@ -3977,6 +4011,9 @@ def cmd_run_approve_boundary(
                 "spec_id": intent.spec_id,
                 "run_id": approved_run_id,
                 "head_sha": approved_sha,
+                "pause_digest": intent.payload.get("pause_digest"),
+                "actor": intent.actor,
+                "request_id": intent.request_id,
                 "status": intent.status.value,
                 "completed": intent.status == ControlIntentStatus.APPLIED,
             }
@@ -4000,6 +4037,420 @@ def cmd_run_approve_boundary(
             f"{rich_escape(intent.spec_id)} ({ref_label}). Run "
             f"`forgecruise run once --spec {rich_escape(intent.spec_id)}{ctx.cli_project_flag}` "
             "or start the daemon to resume."
+        )
+
+
+@run_app.command("hold")
+def cmd_run_hold(
+    spec_id: str,
+    reason: Annotated[
+        str,
+        typer.Option(
+            "--reason",
+            help="Human-readable reason for holding landing of this Spec.",
+        ),
+    ],
+    actor: Annotated[
+        str | None,
+        typer.Option(
+            "--actor",
+            help="Operator identity validated against control_policy.hold_operators.",
+        ),
+    ] = None,
+    request_id: Annotated[
+        str | None,
+        typer.Option(
+            "--request-id",
+            help="Optional idempotency key for safe gateway retries.",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Durably hold landing for `spec_id` without mutating `spec.md` or verification evidence."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        authorized_actor = authorize_control_actor(ctx.config, ControlIntentKind.HOLD, actor)
+        if not reason.strip():
+            raise ValueError("Hold --reason cannot be empty or whitespace-only.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reason.strip()):
+            raise ValueError("Hold --reason cannot contain control characters.")
+        clean_reason = reason.strip()
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+    except ValueError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if not lock.skipped:
+            with (
+                _resource_lock(
+                    ctx.state_dir / "intents.lock",
+                    mode="control",
+                    scope="intents",
+                    json_mode=json_mode,
+                ),
+                RuntimeStore(ctx.runtime_db) as store,
+            ):
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                try:
+                    controls, intent = run_hold_spec(
+                        engine.runtime,
+                        normalized_spec_id,
+                        reason=clean_reason,
+                        actor=authorized_actor,
+                        request_id=request_id,
+                    )
+                except (
+                    sqlite3.Error,
+                    SpecNotFoundError,
+                    SpecValidationError,
+                    ValueError,
+                ) as exc:
+                    _fail(str(exc), json_mode=json_mode, exit_code=1)
+                    return
+
+            if intent is not None and intent.status == ControlIntentStatus.FAILED:
+                _fail(
+                    intent.error or f"Hold intent {intent.id} failed for {intent.spec_id}.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+            if json_mode:
+                _emit_json(
+                    {
+                        "ok": True,
+                        "spec_id": controls.spec_id,
+                        "held": controls.held,
+                        "hold_reason": controls.hold_reason,
+                        "held_by": controls.held_by,
+                        "updated_at": controls.updated_at,
+                        "intent_id": intent.id if intent is not None else None,
+                        "actor": intent.actor if intent is not None else authorized_actor,
+                        "request_id": intent.request_id if intent is not None else request_id,
+                        "status": (
+                            intent.status.value
+                            if intent is not None
+                            else ControlIntentStatus.APPLIED.value
+                        ),
+                        "completed": (
+                            intent.status == ControlIntentStatus.APPLIED
+                            if intent is not None
+                            else True
+                        ),
+                    }
+                )
+                return
+            console.print(
+                f"[yellow]Held {rich_escape(controls.spec_id)}[/yellow]: "
+                f"{rich_escape(controls.hold_reason or clean_reason)}"
+            )
+            return
+
+        if not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"hold {normalized_spec_id}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
+        with (
+            _resource_lock(
+                ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+            ),
+            RuntimeStore(ctx.runtime_db) as store,
+        ):
+            try:
+                existing = (
+                    store.find_intent_by_request_id_immediate(
+                        ControlIntentKind.HOLD, normalized_spec_id, request_id
+                    )
+                    if request_id is not None
+                    else None
+                )
+                if existing is not None:
+                    intent = existing
+                else:
+                    spec = spec_store.get_spec(normalized_spec_id)
+                    latest = store.get_latest_run_for_spec(spec.id)
+                    if (
+                        spec.archived
+                        or spec.status == SpecStatus.MERGED
+                        or (latest is not None and latest.phase == RunPhase.MERGED)
+                    ):
+                        raise ValueError(
+                            f"already_merged: Cannot hold {spec.id}: Spec is already merged."
+                        )
+                    if spec.status == SpecStatus.CLOSED:
+                        raise ValueError(f"Cannot hold {spec.id}: Spec is closed.")
+                    intent = store.enqueue_intent(
+                        kind=ControlIntentKind.HOLD,
+                        spec_id=spec.id,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                        payload={"reason": clean_reason},
+                        request_id=request_id,
+                        actor=authorized_actor,
+                    )
+            except (
+                sqlite3.Error,
+                OSError,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
+
+        if wait > 0 and intent.status == ControlIntentStatus.PENDING:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                intent, _ = _poll_intent_until_settled(reader, intent, wait)
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error or f"Daemon failed to apply hold intent {intent.id} for {intent.spec_id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    if json_mode:
+        _emit_json(
+            {
+                "ok": True,
+                "accepted": True,
+                "intent_id": intent.id,
+                "kind": intent.kind.value,
+                "spec_id": intent.spec_id,
+                "actor": intent.actor,
+                "request_id": intent.request_id,
+                "status": intent.status.value,
+                "completed": intent.status == ControlIntentStatus.APPLIED,
+            }
+        )
+        return
+    if intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[yellow]Applied hold intent #{intent.id}[/yellow] for {rich_escape(intent.spec_id)}."
+        )
+    else:
+        console.print(
+            f"[cyan]Accepted hold intent #{intent.id}[/cyan] for {rich_escape(intent.spec_id)} "
+            "(status: pending daemon execution)."
+        )
+
+
+@run_app.command("unhold")
+def cmd_run_unhold(
+    spec_id: str,
+    actor: Annotated[
+        str | None,
+        typer.Option(
+            "--actor",
+            help="Operator identity validated against control_policy.hold_operators.",
+        ),
+    ] = None,
+    request_id: Annotated[
+        str | None,
+        typer.Option(
+            "--request-id",
+            help="Optional idempotency key for safe gateway retries.",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Clear an orthogonal hold on `spec_id` without invalidating verification evidence."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        authorized_actor = authorize_control_actor(ctx.config, ControlIntentKind.UNHOLD, actor)
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+    except ValueError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if not lock.skipped:
+            with (
+                _resource_lock(
+                    ctx.state_dir / "intents.lock",
+                    mode="control",
+                    scope="intents",
+                    json_mode=json_mode,
+                ),
+                RuntimeStore(ctx.runtime_db) as store,
+            ):
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                try:
+                    controls, intent = run_unhold_spec(
+                        engine.runtime,
+                        normalized_spec_id,
+                        actor=authorized_actor,
+                        request_id=request_id,
+                    )
+                except (
+                    sqlite3.Error,
+                    SpecNotFoundError,
+                    SpecValidationError,
+                    ValueError,
+                ) as exc:
+                    _fail(str(exc), json_mode=json_mode, exit_code=1)
+                    return
+
+            if intent is not None and intent.status == ControlIntentStatus.FAILED:
+                _fail(
+                    intent.error or f"Unhold intent {intent.id} failed for {intent.spec_id}.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+            if json_mode:
+                _emit_json(
+                    {
+                        "ok": True,
+                        "spec_id": controls.spec_id,
+                        "held": controls.held,
+                        "hold_reason": controls.hold_reason,
+                        "held_by": controls.held_by,
+                        "updated_at": controls.updated_at,
+                        "intent_id": intent.id if intent is not None else None,
+                        "actor": intent.actor if intent is not None else authorized_actor,
+                        "request_id": intent.request_id if intent is not None else request_id,
+                        "status": (
+                            intent.status.value
+                            if intent is not None
+                            else ControlIntentStatus.APPLIED.value
+                        ),
+                        "completed": (
+                            intent.status == ControlIntentStatus.APPLIED
+                            if intent is not None
+                            else True
+                        ),
+                    }
+                )
+                return
+            console.print(f"[green]Cleared hold on {rich_escape(controls.spec_id)}.[/green]")
+            return
+
+        if not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"unhold {normalized_spec_id}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
+        with (
+            _resource_lock(
+                ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+            ),
+            RuntimeStore(ctx.runtime_db) as store,
+        ):
+            try:
+                existing = (
+                    store.find_intent_by_request_id_immediate(
+                        ControlIntentKind.UNHOLD, normalized_spec_id, request_id
+                    )
+                    if request_id is not None
+                    else None
+                )
+                if existing is not None:
+                    intent = existing
+                else:
+                    spec = spec_store.get_spec(normalized_spec_id)
+                    intent = store.enqueue_intent(
+                        kind=ControlIntentKind.UNHOLD,
+                        spec_id=spec.id,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                        payload={},
+                        request_id=request_id,
+                        actor=authorized_actor,
+                    )
+            except (
+                sqlite3.Error,
+                OSError,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
+
+        if wait > 0 and intent.status == ControlIntentStatus.PENDING:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                intent, _ = _poll_intent_until_settled(reader, intent, wait)
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error
+            or f"Daemon failed to apply unhold intent {intent.id} for {intent.spec_id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    if json_mode:
+        _emit_json(
+            {
+                "ok": True,
+                "accepted": True,
+                "intent_id": intent.id,
+                "kind": intent.kind.value,
+                "spec_id": intent.spec_id,
+                "actor": intent.actor,
+                "request_id": intent.request_id,
+                "status": intent.status.value,
+                "completed": intent.status == ControlIntentStatus.APPLIED,
+            }
+        )
+        return
+    if intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[green]Applied unhold intent #{intent.id}[/green] for {rich_escape(intent.spec_id)}."
+        )
+    else:
+        console.print(
+            f"[cyan]Accepted unhold intent #{intent.id}[/cyan] for {rich_escape(intent.spec_id)} "
+            "(status: pending daemon execution)."
         )
 
 

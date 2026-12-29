@@ -3700,3 +3700,178 @@ def test_workflow_lifecycle_opt_in_commit_status_and_same_sha_retry_clears_failu
         assert "target=main base=" in st_after_pass[0]["description"]
     finally:
         host_on.close()
+
+
+def test_spec_hold_lifecycle_verify_hold_unhold_approve_promotion_retry_and_external_merge(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end hold lifecycle: zero re-verify, pr approve, retry, Promotion, external merge."""
+    from typing import Any
+
+    from forgecruise.config import save_config
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+        }
+    )
+    save_config(temp_repo, cfg)
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+
+    verify_calls: list[str] = []
+    orig_verify = engine.sandbox.run_verify
+
+    def _counting_verify(*args: Any, **kwargs: Any) -> Any:
+        verify_calls.append(str(args[0]))
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(engine.sandbox, "run_verify", _counting_verify)
+
+    # 1. verify -> hold -> unhold -> approve lands directly with ZERO re-verification!
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="verify-hold-unhold-approve",
+        title="Verify hold unhold approve",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec1.id)
+    runs1 = engine.tick(spec_id=spec1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs1[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(verify_calls) == 1
+    spec1_path = temp_repo / spec1.file_path
+    spec1_text = spec1_path.read_text(encoding="utf-8")
+
+    held1 = engine.hold_spec(spec1.id, reason="deploy freeze", actor="ops")
+    assert held1.held is True
+    assert spec1_path.read_text(encoding="utf-8") == spec1_text
+
+    unheld1 = engine.unhold_spec(spec1.id, actor="ops")
+    assert unheld1.held is False
+
+    landed1 = engine.approve_pr(spec1.id, approver="alice")
+    assert landed1.phase == RunPhase.MERGED
+    assert len(verify_calls) == 1  # Zero re-verification!
+
+    # 2. verify -> hold -> pr approve blocked with worktree retained -> unhold -> auto-poll lands!
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="hold-blocks-approve-and-retry",
+        title="Hold blocks approve and retry",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    runs2 = engine.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    verify_count_before_hold2 = len(verify_calls)
+    engine.hold_spec(spec2.id, reason="staging issue", actor="ops")
+
+    after_approve_held = engine.approve_pr(spec2.id, approver="alice")
+    assert after_approve_held.phase == RunPhase.NEEDS_HUMAN
+    assert after_approve_held.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec_held" in after_approve_held.status_reason
+    assert after_approve_held.worktree_path is not None
+    assert Path(after_approve_held.worktree_path).is_dir()
+
+    # Auto-poll while held does NOT merge!
+    polled_held = engine.poll_approved_prs(spec_id=spec2.id)
+    assert polled_held == []
+    assert runtime_store.get_run(after_approve_held.id).phase == RunPhase.NEEDS_HUMAN  # type: ignore[union-attr]
+
+    # Retry while held preserves hold and still pauses cleanly at spec_held without merging!
+    engine.retry_spec(spec2.id)
+    assert runtime_store.get_spec_controls(spec2.id).held is True
+    retried_runs = engine.tick(spec_id=spec2.id)
+    assert len(retried_runs) == 1
+    assert retried_runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert retried_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec_held" in retried_runs[0].status_reason
+
+    # Unhold -> auto-poll lands directly with zero additional re-verification!
+    engine.unhold_spec(spec2.id, actor="ops")
+    polled_after_unhold = engine.poll_approved_prs(spec_id=spec2.id)
+    assert len(polled_after_unhold) == 1
+    assert polled_after_unhold[0].phase == RunPhase.MERGED
+    assert len(verify_calls) == verify_count_before_hold2
+
+    # 3. External merge while held is honestly recorded AND clears hold!
+    spec3 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="external-merge-while-held",
+        title="External merge while held",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec3.id)
+    runs3 = engine.tick(spec_id=spec3.id)
+    assert len(runs3) == 1 and runs3[0].pr_number is not None
+    engine.hold_spec(spec3.id, reason="manual override test", actor="ops")
+    assert runtime_store.get_spec_controls(spec3.id).held is True
+
+    # Externally merge PR directly on host while held.
+    engine.host.approve_pull_request(pr_number=runs3[0].pr_number, approver="alice")
+    engine.host.merge_pull_request(
+        pr_number=runs3[0].pr_number,
+        target_branch="main",
+        commit_title=f"fix: external merge ({spec3.id})",
+    )
+    polled_ext = engine.poll_approved_prs(spec_id=spec3.id)
+    assert len(polled_ext) == 1
+    assert polled_ext[0].phase == RunPhase.MERGED
+    assert runtime_store.get_spec_controls(spec3.id).held is False
+
+    # 4. Promotion hold: holding unmerged member keeps wait_for_branch_specs Promotion waiting,
+    #    and holding PROMOTE-XXX blocks Promotion landing until unheld.
+    _create_branch(temp_repo, "feat/hold-promo-stack")
+    member = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="promo-member-held",
+        title="Held member on stack",
+        target_branch="feat/hold-promo-stack",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(member.id)
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-stack-hold",
+        title="Promote stack to main",
+        target_branch="main",
+        promote_from="feat/hold-promo-stack",
+        wait_for_branch_specs=True,
+        spec_review=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Hold member -> member blocks before merge -> Promotion naturally stays waiting!
+    engine.hold_spec(member.id, reason="hold member", actor="ops")
+    member_runs = engine.tick(spec_id=member.id)
+    assert len(member_runs) == 1
+    assert member_runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert "spec_held" in member_runs[0].status_reason
+    assert engine.planner.inspect_pending_work(spec_id=promo.id) == []
+
+    # Unhold member -> member lands -> Promotion becomes ready!
+    engine.unhold_spec(member.id, actor="ops")
+    polled_member = engine.poll_approved_prs(spec_id=member.id)
+    assert len(polled_member) == 1 and polled_member[0].phase == RunPhase.MERGED
+
+    # Now hold PROMOTE-XXX itself -> Promotion pauses on pr approve while held -> unhold lands!
+    engine.hold_spec(promo.id, reason="hold promotion", actor="ops")
+    promo_runs = engine.tick(spec_id=promo.id)
+    assert len(promo_runs) == 1
+    assert promo_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    promo_approved_held = engine.approve_pr(promo.id, approver="alice")
+    assert promo_approved_held.phase == RunPhase.NEEDS_HUMAN
+    assert "spec_held" in promo_approved_held.status_reason
+
+    engine.unhold_spec(promo.id, actor="ops")
+    promo_landed = engine.poll_approved_prs(spec_id=promo.id)
+    assert len(promo_landed) == 1 and promo_landed[0].phase == RunPhase.MERGED
+    assert runtime_store.get_spec_controls(promo.id).held is False

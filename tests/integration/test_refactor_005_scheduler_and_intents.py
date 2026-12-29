@@ -1024,3 +1024,133 @@ def test_workspace_daemon_run_forever_fetches_managed_target_checkouts_periodica
         check=True,
     ).stdout.strip()
     assert new_commit_sha and origin_main_sha == new_commit_sha[0]
+
+
+def test_scheduler_hold_unhold_intents_control_policy_and_already_merged(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Scheduler enforces ControlPolicyConfig on HOLD/UNHOLD, replays request_id, fails merged."""
+    from forgecruise.config import ApprovalPolicyConfig, ControlPolicyConfig
+
+    _create_branch(temp_repo, "feat/hold-daemon")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 1,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "approval_policy": ApprovalPolicyConfig(
+                authorized_approvers=["pr-reviewer"],
+                bot_accounts=["fc-bot"],
+            ),
+            "control_policy": ControlPolicyConfig(
+                boundary_approvers=["sec-lead"],
+                hold_operators=["ops-oncall"],
+                require_actor=True,
+            ),
+        }
+    )
+    engine, spec_store = _build_engine(temp_repo, runtime_store, config=cfg)
+
+    spec_active = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-hold-target",
+        title="Daemon hold target",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_active.id)
+
+    spec_merged = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-already-merged",
+        title="Already merged target",
+        target_branch="feat/hold-daemon",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_merged.id)
+    merged_runs = engine.tick(spec_id=spec_merged.id)
+    assert len(merged_runs) == 1 and merged_runs[0].phase == RunPhase.MERGED
+
+    # 1. Unauthorized actor & bot inserted directly into SQLite MUST fail at daemon execution.
+    bad_actor_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "unauthorized"},
+        actor="pr-reviewer",
+        request_id="req-unauth",
+    )
+    bot_actor_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "bot attempt"},
+        actor="fc-bot[bot]",
+        request_id="req-bot",
+    )
+    # 2. Valid HOLD intent for active spec.
+    hold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "ops maintenance window"},
+        actor="ops-oncall",
+        request_id="req-hold-ok",
+    )
+    # 3. Late HOLD intent for already-merged spec MUST fail cleanly with already_merged.
+    late_hold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merged.id,
+        payload={"reason": "too late"},
+        actor="ops-oncall",
+        request_id="req-late-hold",
+    )
+
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+    scheduler.run_forever(max_cycles=1)
+
+    bad_done = runtime_store.get_intent(bad_actor_intent.id)
+    assert bad_done is not None and bad_done.status == ControlIntentStatus.FAILED
+    assert "not authorized" in (bad_done.error or "")
+
+    bot_done = runtime_store.get_intent(bot_actor_intent.id)
+    assert bot_done is not None and bot_done.status == ControlIntentStatus.FAILED
+    assert "bot_accounts" in (bot_done.error or "")
+
+    hold_done = runtime_store.get_intent(hold_intent.id)
+    assert hold_done is not None and hold_done.status == ControlIntentStatus.APPLIED
+    controls = runtime_store.get_spec_controls(spec_active.id)
+    assert controls.held is True
+    assert controls.hold_reason == "ops maintenance window"
+    assert controls.held_by == "ops-oncall"
+
+    late_done = runtime_store.get_intent(late_hold_intent.id)
+    assert late_done is not None and late_done.status == ControlIntentStatus.FAILED
+    assert "already_merged" in (late_done.error or "")
+    assert runtime_store.get_spec_controls(spec_merged.id).held is False
+
+    # Replaying the failed request_id returns the exact FAILED intent without resurrecting it.
+    replayed_late = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merged.id,
+        payload={"reason": "too late"},
+        actor="ops-oncall",
+        request_id="req-late-hold",
+    )
+    assert replayed_late.id == late_hold_intent.id
+    assert replayed_late.status == ControlIntentStatus.FAILED
+
+    # Now drain UNHOLD via daemon and verify hold clears and run.unheld is emitted.
+    unhold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_active.id,
+        payload={},
+        actor="ops-oncall",
+        request_id="req-unhold-ok",
+    )
+    scheduler_2 = ConcurrentScheduler(engine, interval=0.05)
+    scheduler_2.run_forever(max_cycles=1)
+    unhold_done = runtime_store.get_intent(unhold_intent.id)
+    assert unhold_done is not None and unhold_done.status == ControlIntentStatus.APPLIED
+    assert runtime_store.get_spec_controls(spec_active.id).held is False
+    ev_types = [ev.event_type for ev in runtime_store.list_events(limit=200)]
+    assert "run.held" in ev_types
+    assert "run.unheld" in ev_types

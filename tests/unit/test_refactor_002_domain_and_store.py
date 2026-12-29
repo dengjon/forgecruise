@@ -1860,7 +1860,7 @@ def test_v7_migration_pins_literal_version_under_simulated_future_schema_bump(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    simulated_latest = 8
+    simulated_latest = 9
     monkeypatch.setattr(store_mod, "LATEST_SCHEMA_VERSION", simulated_latest)
 
     parents: tuple[Literal["2f59664", "f029481"], ...] = ("2f59664", "f029481")
@@ -1869,36 +1869,106 @@ def test_v7_migration_pins_literal_version_under_simulated_future_schema_bump(
         _build_authentic_v6_db(db_path, parent)
 
         with RuntimeStore(db_path) as store:
-            # Must stamp literal 7 rather than LATEST_SCHEMA_VERSION (8).
-            assert store.schema_version() == 7
+            # Must stamp literal 8 rather than LATEST_SCHEMA_VERSION (9).
+            assert store.schema_version() == 8
             spec = store.get_indexed_spec("FIX-024")
             assert spec is not None and spec.verify_cmd == "pytest -q"
             assert len(store.list_steps("run-001")) == 2
 
-        # All six _V7_COLUMNS exist in their target tables.
+        # All _V7_COLUMNS exist in their target tables alongside v8 spec_controls.
         schema = _extract_logical_schema(db_path)
         for table, cols in _V7_COLUMNS.items():
             for col_name, _ in cols:
                 assert col_name in schema[table]["columns"]
+        assert "spec_controls" in schema
 
-    # Valid DB stamped at simulated latest v8 opens cleanly; v9 > v8 is rejected cleanly.
-    v8_path = tmp_path / "future_v8.db"
-    with RuntimeStore(v8_path):
-        pass
-    with sqlite3.connect(str(v8_path)) as raw:
-        raw.execute("PRAGMA user_version = 8;")
-        raw.commit()
-    with RuntimeStore(v8_path) as store_v8:
-        assert store_v8.schema_version() == 8
-
+    # Valid DB stamped at simulated latest v9 opens cleanly; v10 > v9 is rejected cleanly.
     v9_path = tmp_path / "future_v9.db"
     with RuntimeStore(v9_path):
         pass
     with sqlite3.connect(str(v9_path)) as raw:
         raw.execute("PRAGMA user_version = 9;")
         raw.commit()
+    with RuntimeStore(v9_path) as store_v9:
+        assert store_v9.schema_version() == 9
 
-    with pytest.raises(sqlite3.DatabaseError) as v9_exc:
-        RuntimeStore(v9_path)
-    assert "v9" in str(v9_exc.value)
-    assert "v8" in str(v9_exc.value)
+    v10_path = tmp_path / "future_v10.db"
+    with RuntimeStore(v10_path):
+        pass
+    with sqlite3.connect(str(v10_path)) as raw:
+        raw.execute("PRAGMA user_version = 10;")
+        raw.commit()
+
+    with pytest.raises(sqlite3.DatabaseError) as v10_exc:
+        RuntimeStore(v10_path)
+    assert "v10" in str(v10_exc.value)
+    assert "v9" in str(v10_exc.value)
+
+
+def _build_authentic_v7_db(db_path: Path) -> None:
+    """Create a real v7 database (no `spec_controls` table, no `request_id`/`actor` columns)."""
+    _build_authentic_v6_db(db_path, "f029481")
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("ALTER TABLE specs_index ADD COLUMN fast_verify_cmd TEXT")
+        raw.execute(
+            """
+            INSERT INTO control_intents (
+                kind, spec_id, payload_json, status, created_at
+            ) VALUES ('retry', 'FIX-024', '{}', 'pending', '2026-12-26T16:02:00Z')
+            """
+        )
+        raw.execute("PRAGMA user_version = 7;")
+        raw.commit()
+    finally:
+        raw.close()
+
+
+def test_v7_to_v8_migration_ro_fallback_and_schema_guards(tmp_path: Path) -> None:
+    v7_path = tmp_path / "authentic_v7.db"
+    fresh_v8_path = tmp_path / "fresh_v8.db"
+    _build_authentic_v7_db(v7_path)
+    with RuntimeStore(fresh_v8_path):
+        pass
+
+    # 1. Read-only mode=ro on v7 DB falls back cleanly without migrating or mutating schema.
+    with RuntimeStore(v7_path, read_only=True) as ro:
+        assert ro.schema_version() == 7
+        controls = ro.get_spec_controls("FIX-024")
+        assert controls.held is False
+        assert controls.hold_reason is None
+        assert controls.forced_verify_profile is None
+        assert ro.get_intent_by_request_id(ControlIntentKind.HOLD, "FIX-024", "req-1") is None
+        pending = ro.list_pending_intents()
+        assert len(pending) == 1
+        assert pending[0].spec_id == "FIX-024"
+        assert pending[0].request_id is None
+        assert pending[0].actor is None
+        assert ro.has_pending_control_intent("FIX-024", (ControlIntentKind.RETRY,)) is True
+        assert ro.has_pending_control_intent("FIX-024", (ControlIntentKind.HOLD,)) is False
+
+    with sqlite3.connect(str(v7_path)) as verify_ro:
+        assert int(verify_ro.execute("PRAGMA user_version;").fetchone()[0]) == 7
+
+    # 2. Writer upgrades v7 -> v8, preserves existing intents, and matches fresh v8 schema.
+    with RuntimeStore(v7_path) as upgraded:
+        assert upgraded.schema_version() == 8
+        pending_after = upgraded.list_pending_intents()
+        assert len(pending_after) == 1 and pending_after[0].spec_id == "FIX-024"
+        assert upgraded.get_spec_controls("FIX-024").held is False
+
+    assert _extract_logical_schema(v7_path) == _extract_logical_schema(fresh_v8_path)
+
+    # 3. Corrupt v8 DB missing `spec_controls` or `idx_control_intents_request_id` is rejected.
+    for drop_sql, expected_fragment in (
+        ("DROP TABLE spec_controls", "spec_controls"),
+        ("DROP INDEX idx_control_intents_request_id", "idx_control_intents_request_id"),
+    ):
+        corrupt_path = tmp_path / f"corrupt_{expected_fragment}.db"
+        with RuntimeStore(corrupt_path):
+            pass
+        with sqlite3.connect(str(corrupt_path)) as raw:
+            raw.execute(drop_sql)
+            raw.commit()
+        with pytest.raises(sqlite3.DatabaseError, match=expected_fragment):
+            RuntimeStore(corrupt_path)

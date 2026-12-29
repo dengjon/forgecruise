@@ -190,6 +190,8 @@ class ControlIntentKind(StrEnum):
     APPROVE_PR = "approve_pr"
     APPROVE_BOUNDARY = "approve_boundary"
     DRAIN = "drain"
+    HOLD = "hold"
+    UNHOLD = "unhold"
 
 
 class AllowedPathsMode(StrEnum):
@@ -250,6 +252,29 @@ class ControlIntent(BaseModel):
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     processed_at: str | None = None
+    request_id: str | None = None
+    actor: str | None = None
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+
+class SpecControls(BaseModel):
+    """Durable per-Spec orthogonal control state persisted in SQLite (`v8`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(min_length=1)
+    held: bool = False
+    hold_reason: str | None = None
+    held_by: str | None = None
+    forced_verify_profile: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("spec_id")
     @classmethod
@@ -926,6 +951,7 @@ class BoundaryPauseSummary(BaseModel):
     offending_paths: list[str] = Field(default_factory=list)
     offending_count: int = 0
     has_active_approval: bool = False
+    pause_digest: str | None = None
 
 
 class SpecView(SpecContract):
@@ -1190,6 +1216,42 @@ class RunRecord(BaseModel):
     def is_live(self) -> bool:
         """Return True when this run is in an active transient execution phase."""
         return self.phase.is_transient
+
+
+def compute_boundary_pause_digest(run: RunRecord | None) -> str | None:
+    """Compute canonical `sha256:<64-hex>` digest over full unredacted Gate #2 pause evidence.
+
+    Derived directly from SQLite `run.boundary_check` (never from the truncated 20-item display
+    projection). Returns `None` when the run is not paused at a waivable Gate #2 violation or
+    lacks complete `(id, pause_revision, base_sha, head_sha, offending_paths)` evidence.
+    Works identically for both pre-PR and post-PR Gate #2 pauses.
+    """
+    if run is None:
+        return None
+    if (
+        run.phase != RunPhase.NEEDS_HUMAN
+        or run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    ):
+        return None
+    bc = run.boundary_check
+    if bc is None or bc.passed or not bc.waivable or bool(bc.nonwaivable_reasons):
+        return None
+    base_sha = (run.base_sha or "").strip().lower()
+    head_sha = (run.head_sha or "").strip().lower()
+    if not run.id or not base_sha or not head_sha:
+        return None
+    all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
+    if not all_offending:
+        return None
+    payload = {
+        "run_id": run.id,
+        "pause_revision": int(run.pause_revision),
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "offending_paths": all_offending,
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
 
 class RunDetail(RunRecord):

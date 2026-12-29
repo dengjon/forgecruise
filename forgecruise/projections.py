@@ -40,6 +40,7 @@ from forgecruise.models import (
     SpecView,
     StepStatus,
     TimelineStep,
+    compute_boundary_pause_digest,
 )
 
 if TYPE_CHECKING:
@@ -222,6 +223,7 @@ def _build_boundary_pause_summary(
                 offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
                 offending_count=len(all_offending),
                 has_active_approval=has_approval,
+                pause_digest=compute_boundary_pause_digest(latest_run),
             )
         return BoundaryPauseSummary(
             run_id="",
@@ -232,6 +234,7 @@ def _build_boundary_pause_summary(
             offending_paths=[],
             offending_count=0,
             has_active_approval=False,
+            pause_digest=None,
         )
 
     if latest_run is None:
@@ -248,6 +251,7 @@ def _build_boundary_pause_summary(
             offending_paths=[],
             offending_count=0,
             has_active_approval=False,
+            pause_digest=None,
         )
 
     all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
@@ -261,6 +265,7 @@ def _build_boundary_pause_summary(
         offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
         offending_count=len(all_offending),
         has_active_approval=has_approval,
+        pause_digest=compute_boundary_pause_digest(latest_run),
     )
 
 

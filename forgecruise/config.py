@@ -37,6 +37,7 @@ from pydantic import (
 from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
     AllowedPathsMode,
+    ControlIntentKind,
     DispatchMode,
     MergeStrategy,
     ReasoningEffort,
@@ -87,6 +88,7 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "pr_report",
         "boundary_policy",
         "approval_policy",
+        "control_policy",
         "lesson_policy",
         "notifications",
         "webhook_trigger",
@@ -1353,6 +1355,139 @@ class ApprovalPolicyConfig(BaseModel):
                 seen.add(key)
                 normalized.append(cleaned)
         return normalized
+
+
+class ControlPolicyConfig(BaseModel):
+    """Per-action owner-host control authorization policy decoupled from PR approval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    boundary_approvers: list[str] = Field(default_factory=list)
+    hold_operators: list[str] = Field(default_factory=list)
+    profile_escalators: list[str] = Field(default_factory=list)
+    require_actor: bool = Field(default=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
+        return data
+
+    @field_validator("boundary_approvers", "hold_operators", "profile_escalators")
+    @classmethod
+    def _validate_control_actors(cls, values: list[str], info: Any) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError(f"{info.field_name} entries cannot be empty or whitespace-only")
+            if _has_control_chars(cleaned):
+                raise ValueError(f"{info.field_name} entries cannot contain control characters")
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(cleaned)
+        return normalized
+
+
+def _expand_bot_account_forms(bot_names: Sequence[str]) -> frozenset[str]:
+    """Expand bot account identifiers into lowercase bare, `<slug>[bot]`, and `app/<slug>` forms."""
+    expanded: set[str] = set()
+    for raw in bot_names:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        expanded.add(cleaned)
+        if cleaned.startswith("app/") and len(cleaned) > 4:
+            slug = cleaned[4:]
+            expanded.add(slug)
+            if not slug.endswith("[bot]"):
+                expanded.add(f"{slug}[bot]")
+        elif cleaned.endswith("[bot]") and len(cleaned) > 5:
+            slug = cleaned[:-5]
+            expanded.add(slug)
+            expanded.add(f"app/{slug}")
+        else:
+            expanded.add(f"{cleaned}[bot]")
+    return frozenset(expanded)
+
+
+def authorize_control_actor(
+    config: ProjectConfig,
+    action: str | ControlIntentKind,
+    actor: str | None,
+) -> str | None:
+    """Enforce per-action `ControlPolicyConfig` decoupled from `ApprovalPolicyConfig`.
+
+    Rules:
+    - Always rejects any actor matching `config.approval_policy.bot_accounts` (in bare,
+      `<slug>[bot]`, or `app/<slug>` form), even if listed in a control allowlist.
+    - Never reuses `config.approval_policy.authorized_approvers`.
+    - When the action's allowlist is non-empty, `actor` is required and must match
+      case-insensitively.
+    - When the action's allowlist is empty and `require_actor=True`, fails closed.
+    - When the action's allowlist is empty and `require_actor=False`, permits local operator
+      execution and returns the optional normalized non-bot `actor`.
+    """
+    raw_action = action.value if isinstance(action, ControlIntentKind) else str(action)
+    norm_action = raw_action.strip().lower().replace("-", "_")
+    cp = config.control_policy
+    if norm_action in {"approve_boundary", "boundary_approval", "boundary"}:
+        canonical_action = "approve_boundary"
+        allowlist_field = "boundary_approvers"
+        allowlist = cp.boundary_approvers
+    elif norm_action in {"hold", "unhold"}:
+        canonical_action = norm_action
+        allowlist_field = "hold_operators"
+        allowlist = cp.hold_operators
+    elif norm_action in {"escalate_profile", "profile_escalation", "verify_profile"}:
+        canonical_action = "escalate_profile"
+        allowlist_field = "profile_escalators"
+        allowlist = cp.profile_escalators
+    else:
+        raise ValueError(f"Unsupported control action: {action!r}")
+
+    cleaned_actor: str | None = None
+    if actor is not None:
+        if not isinstance(actor, str):
+            raise ValueError("Control --actor must be a string.")
+        cleaned_actor = actor.strip()
+        if not cleaned_actor:
+            raise ValueError("Control --actor cannot be empty or whitespace-only.")
+        if _has_control_chars(cleaned_actor):
+            raise ValueError("Control --actor cannot contain control characters.")
+        bot_forms = _expand_bot_account_forms(config.approval_policy.bot_accounts)
+        actor_forms = _expand_bot_account_forms((cleaned_actor,))
+        if bot_forms and (actor_forms & bot_forms):
+            raise ValueError(
+                f"Control actor {cleaned_actor!r} is rejected because it matches a configured "
+                "approval_policy.bot_accounts entry."
+            )
+
+    normalized_allowlist = {item.strip().lower() for item in allowlist if item.strip()}
+    if normalized_allowlist:
+        if cleaned_actor is None:
+            raise ValueError(
+                f"Control action {canonical_action!r} requires --actor matching "
+                f"control_policy.{allowlist_field}."
+            )
+        if cleaned_actor.lower() not in normalized_allowlist:
+            raise ValueError(
+                f"Control actor {cleaned_actor!r} is not authorized for {canonical_action!r} "
+                f"(not listed in control_policy.{allowlist_field})."
+            )
+        return cleaned_actor
+
+    if cp.require_actor:
+        raise ValueError(
+            f"Control action {canonical_action!r} denied: control_policy.require_actor is true "
+            f"and control_policy.{allowlist_field} is empty."
+        )
+    return cleaned_actor
 
 
 class BoundaryPolicyConfig(BaseModel):
@@ -2918,6 +3053,7 @@ class ProjectConfig(BaseModel):
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
     approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
+    control_policy: ControlPolicyConfig = Field(default_factory=ControlPolicyConfig)
     lesson_policy: LessonPolicyConfig = Field(default_factory=LessonPolicyConfig)
     notifications: NotificationConfig | None = None
     webhook_trigger: WebhookTriggerConfig | None = None
@@ -2937,6 +3073,8 @@ class ProjectConfig(BaseModel):
             copied.pop("boundary_policy")
         if "approval_policy" in copied and copied["approval_policy"] is None:
             copied.pop("approval_policy")
+        if "control_policy" in copied and copied["control_policy"] is None:
+            copied.pop("control_policy")
         if "lesson_policy" in copied and copied["lesson_policy"] is None:
             copied.pop("lesson_policy")
         if "verify_executor" in copied and copied["verify_executor"] is None:
@@ -3462,6 +3600,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "pr_report": PrReportConfig,
     "boundary_policy": BoundaryPolicyConfig,
     "approval_policy": ApprovalPolicyConfig,
+    "control_policy": ControlPolicyConfig,
     "lesson_policy": LessonPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,

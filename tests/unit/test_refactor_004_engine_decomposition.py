@@ -5519,3 +5519,92 @@ def test_merge_queue_preserves_unprotected_rules_and_publishes_trial_merge_commi
     assert len(statuses) == 1
     assert statuses[0]["context"] == "forgecruise/verify"
     assert statuses[0]["state"] == "success"
+
+
+def test_merge_queue_pre_cleanup_hold_and_pending_intent_retain_worktree(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HOLD or pending HOLD inside MergeQueue.land() pauses before MERGING & cleanup_worktrees()."""
+    from forgecruise.engine import merge_queue as mq_mod
+    from forgecruise.models import ControlIntentKind
+
+    cfg = _init_fc_repo(temp_repo, protected_branches=[], default_verify_cmd="true")
+    engine, spec_store, sandbox, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="hold-pre-cleanup",
+        title="Pre-cleanup hold refusal",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    spec_path = temp_repo / spec.file_path
+    original_spec_text = spec_path.read_text(encoding="utf-8")
+
+    # Inject a pending HOLD intent right after freshness check completes (simulating a
+    # concurrent HOLD arriving right before MERGING and cleanup_worktrees()).
+    orig_eval = mq_mod.evaluate_branch_freshness_in_lock
+    injected = False
+
+    def _inject_pending_hold(*args: Any, **kwargs: Any) -> Any:
+        nonlocal injected
+        res = orig_eval(*args, **kwargs)
+        if not injected:
+            injected = True
+            runtime_store.enqueue_intent(
+                kind=ControlIntentKind.HOLD,
+                spec_id=spec.id,
+                payload={"reason": "late freeze before merge"},
+                actor="ops-lead",
+            )
+        return res
+
+    monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", _inject_pending_hold)
+
+    seen_phases: list[RunPhase] = []
+    orig_set_phase = engine.runtime.set_run_phase
+
+    def _spy_set_phase(run: RunRecord, phase: RunPhase) -> RunRecord:
+        seen_phases.append(phase)
+        return orig_set_phase(run, phase)
+
+    monkeypatch.setattr(engine.runtime, "set_run_phase", _spy_set_phase)
+
+    cleanup_calls: list[Path] = []
+    orig_cleanup = sandbox.cleanup_worktree
+
+    def _spy_cleanup(wt: Path) -> None:
+        cleanup_calls.append(wt)
+        orig_cleanup(wt)
+
+    monkeypatch.setattr(sandbox, "cleanup_worktree", _spy_cleanup)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    paused = runs[0]
+    assert injected is True
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec_held" in paused.status_reason
+    assert RunPhase.MERGING not in seen_phases
+    assert cleanup_calls == []
+    assert paused.worktree_path is not None and Path(paused.worktree_path).is_dir()
+    assert spec_path.read_text(encoding="utf-8") == original_spec_text
+
+    # Verify reason_code="spec_held" was recorded on run.needs_human event.
+    nh_events = runtime_store.list_events_by_types(["run.needs_human"], run_ids=[paused.id])
+    assert nh_events and nh_events[-1].payload.get("reason_code") == "spec_held"
+    assert nh_events[-1].payload.get("pending_hold_intent") is True
+
+    # Verification evidence remains intact!
+    assert paused.head_sha is not None
+    assert runtime_store.verification_matches(
+        paused.id,
+        engine.runtime.verification_fingerprint(
+            spec_store.get_spec(spec.id),
+            paused.head_sha,
+            boundary_approval=paused.boundary_approval,
+        ),
+    )

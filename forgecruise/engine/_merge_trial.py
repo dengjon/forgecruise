@@ -24,7 +24,10 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    ControlIntentKind,
+    HandoffStage,
     MergeStrategy,
+    NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
@@ -399,6 +402,7 @@ class BranchFreshnessResult:
     conflict_err: str | None = None
     verify_failure: str | None = None
     verify_transient: TransientVerifyFailure | None = None
+    held: bool = False
 
 
 def evaluate_branch_freshness_in_lock(
@@ -448,6 +452,16 @@ def evaluate_branch_freshness_in_lock(
             in_lock_pr_error=pr_err,
         )
     assert in_lock_pr is not None
+
+    if runtime.store.get_spec_controls(spec.id).held or runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.HOLD,)
+    ):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            in_lock_pr=in_lock_pr,
+            held=True,
+        )
 
     cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
     trial = (
@@ -594,6 +608,53 @@ def evaluate_branch_freshness_in_lock(
         cur_target_sha=cur_target_sha,
         in_lock_pr=in_lock_pr,
         trial=trial,
+    )
+
+
+def pause_run_if_spec_held(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    current_run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Pause `current_run` at `AWAITING_PR_APPROVAL` (`spec_held`) if held or HOLD pending."""
+    controls = runtime.store.get_spec_controls(spec.id)
+    pending_hold = runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
+    if not controls.held and not pending_hold:
+        return None
+    if controls.held:
+        raw_reason = redact_text((controls.hold_reason or "").strip()) or "operator hold active"
+        actor_part = (
+            f" (by {redact_text(controls.held_by)})"
+            if controls.held_by and controls.held_by.strip()
+            else ""
+        )
+        hold_msg = f"spec_held: Landing paused for {spec.id}{actor_part}: {raw_reason}"
+    else:
+        hold_msg = f"spec_held: Landing paused for {spec.id} due to pending hold intent."
+    unhold_cli = f"forgecruise run unhold {spec.id}{runtime.cli_flag}"
+    hold_payload: dict[str, object] = {
+        "reason_code": "spec_held",
+        "hold_reason": redact_text(controls.hold_reason) if controls.hold_reason else None,
+        "held_by": redact_text(controls.held_by) if controls.held_by else None,
+        "pending_hold_intent": pending_hold,
+    }
+    if (
+        current_run.phase == RunPhase.NEEDS_HUMAN
+        and current_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        and current_run.status_reason == hold_msg
+        and current_run.suggested_cli == unhold_cli
+    ):
+        return current_run
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=current_run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason=hold_msg,
+        suggested_cli=unhold_cli,
+        handoff_stage=handoff_stage,
+        extra_event_payload=hold_payload,
     )
 
 

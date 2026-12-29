@@ -19,6 +19,7 @@ from forgecruise.engine._merge_trial import (
     execute_merge_step_in_lock,
     format_trial_merge_pause_reason,
     is_pr_checks_and_approval_ready,
+    pause_run_if_spec_held,
 )
 from forgecruise.engine._pr_guard import (
     pre_merge_error,
@@ -284,6 +285,12 @@ class MergeQueue:
             if fresh.already_merged_pr is not None:
                 updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            if fresh.held and (
+                held_run := pause_run_if_spec_held(
+                    self.runtime, spec, run, handoff_stage=handoff_stage
+                )
+            ):
+                return MergeOutcome(run=held_run)
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
             if fresh.regated_run is not None:
@@ -340,6 +347,10 @@ class MergeQueue:
                 strategy = self.runtime.resolve_merge_strategy(spec)
                 if error := self.runtime.merge_strategy_error(strategy):
                     return pause(error)
+                if held_run := pause_run_if_spec_held(
+                    self.runtime, spec, run, handoff_stage=handoff_stage
+                ):
+                    return MergeOutcome(run=held_run)
                 run = self.runtime.set_run_phase(run, RunPhase.MERGING)
                 merged_run, merged_summary, merge_err, cancelled_in_merge = (
                     execute_merge_step_in_lock(

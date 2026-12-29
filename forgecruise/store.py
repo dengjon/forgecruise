@@ -43,6 +43,7 @@ from forgecruise.models import (
     RunStage,
     RuntimeEvent,
     SpecContract,
+    SpecControls,
     SpecKind,
     SpecStatus,
     StepKind,
@@ -53,7 +54,7 @@ from forgecruise.models import (
 )
 from forgecruise.projections import parse_iso_utc, redact_text
 
-LATEST_SCHEMA_VERSION = 7
+LATEST_SCHEMA_VERSION = 8
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
 BULK_QUERY_CHUNK_SIZE = 400
@@ -384,6 +385,23 @@ _V7_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+_V8_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "control_intents": (
+        ("request_id", "TEXT"),
+        ("actor", "TEXT"),
+    ),
+    "spec_controls": (
+        ("spec_id", "TEXT PRIMARY KEY"),
+        ("held", "INTEGER NOT NULL DEFAULT 0"),
+        ("hold_reason", "TEXT"),
+        ("held_by", "TEXT"),
+        ("forced_verify_profile", "TEXT"),
+        ("updated_at", "TEXT NOT NULL"),
+    ),
+}
+
+_V8_INDEX_NAME = "idx_control_intents_request_id"
+
 
 def enable_sqlite_wal_mode(conn: sqlite3.Connection, *, timeout_sec: float = 5.0) -> None:
     """Switch a read-write SQLite connection to WAL mode with jittered retry on `SQLITE_BUSY`.
@@ -564,6 +582,41 @@ class RuntimeStore:
                 f"(v{schema_version}): {'; '.join(details)}."
             )
 
+    def _verify_v8_schema(self, schema_version: int) -> None:
+        """Verify all `_V8_COLUMNS` tables/columns and request_id index exist read-only."""
+        missing_tables: list[str] = []
+        missing_columns: list[str] = []
+        for table, columns in _V8_COLUMNS.items():
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()
+            if exists is None:
+                missing_tables.append(table)
+                continue
+            rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            existing = {str(row["name"]) for row in rows}
+            for col_name, _col_def in columns:
+                if col_name not in existing:
+                    missing_columns.append(f"{table}.{col_name}")
+        idx_exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (_V8_INDEX_NAME,),
+        ).fetchone()
+        missing_indexes = [] if idx_exists is not None else [_V8_INDEX_NAME]
+        if missing_tables or missing_columns or missing_indexes:
+            details: list[str] = []
+            if missing_tables:
+                details.append(f"missing tables: {', '.join(missing_tables)}")
+            if missing_columns:
+                details.append(f"missing columns: {', '.join(missing_columns)}")
+            if missing_indexes:
+                details.append(f"missing indexes: {', '.join(missing_indexes)}")
+            raise sqlite3.DatabaseError(
+                f"Incompatible runtime database schema for {self.db_path} "
+                f"(v{schema_version}): {'; '.join(details)}."
+            )
+
     def _migrate_schema(self) -> None:
         """Apply versioned `PRAGMA user_version` migrations atomically under `BEGIN IMMEDIATE`."""
         with self._lock:
@@ -571,6 +624,7 @@ class RuntimeStore:
             self._reject_newer_schema_version(version)
             if version == LATEST_SCHEMA_VERSION:
                 self._verify_v7_columns(version)
+                self._verify_v8_schema(version)
                 return
 
         with self._write_tx():
@@ -578,6 +632,7 @@ class RuntimeStore:
             self._reject_newer_schema_version(version)
             if version == LATEST_SCHEMA_VERSION:
                 self._verify_v7_columns(version)
+                self._verify_v8_schema(version)
                 return
 
             if version < 1:
@@ -683,8 +738,33 @@ class RuntimeStore:
                 self._verify_v7_columns(7)
                 self._conn.execute("PRAGMA user_version = 7;")
                 version = 7
+
+            if version < 8:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS spec_controls (
+                        spec_id TEXT PRIMARY KEY,
+                        held INTEGER NOT NULL DEFAULT 0,
+                        hold_reason TEXT,
+                        held_by TEXT,
+                        forced_verify_profile TEXT,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                self._ensure_columns("control_intents", _V8_COLUMNS["control_intents"])
+                self._conn.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {_V8_INDEX_NAME} "
+                    "ON control_intents (kind, spec_id, request_id) "
+                    "WHERE request_id IS NOT NULL"
+                )
+                self._verify_v7_columns(8)
+                self._verify_v8_schema(8)
+                self._conn.execute("PRAGMA user_version = 8;")
+                version = 8
             else:
                 self._verify_v7_columns(version)
+                self._verify_v8_schema(version)
 
             self._table_columns_cache.clear()
 
@@ -1511,6 +1591,8 @@ class RuntimeStore:
         expected_pause_revision: int,
         expected_head_sha: str,
         grant: BoundaryApprovalGrant,
+        actor: str | None = None,
+        request_id: str | None = None,
         lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
         lease_owner_pid: int | None = None,
     ) -> tuple[RunRecord, RuntimeEvent] | None:
@@ -1532,16 +1614,6 @@ class RuntimeStore:
         owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
         lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
         approved_paths = sorted(entry.path for entry in grant.approved_entries)
-        event_payload: dict[str, Any] = {
-            "intent_id": int(intent_id),
-            "run_id": run_id,
-            "pause_revision": int(expected_pause_revision),
-            "base_sha": grant.base_sha,
-            "head_sha": grant.head_sha,
-            "spec_sha": grant.spec_sha,
-            "policy_digest": grant.policy_digest,
-            "approved_paths": approved_paths,
-        }
         event_msg = (
             f"Boundary approval consumed for {normalized_spec_id} ({run_id}) at "
             f"{grant.head_sha[:8]} ({len(approved_paths)} literal path(s) waived)."
@@ -1549,7 +1621,8 @@ class RuntimeStore:
 
         with self._write_tx():
             intent_row = self._conn.execute(
-                "SELECT id, kind, spec_id, status, payload_json FROM control_intents WHERE id = ?",
+                "SELECT id, kind, spec_id, status, payload_json, request_id, actor "
+                "FROM control_intents WHERE id = ?",
                 (int(intent_id),),
             ).fetchone()
             if (
@@ -1561,11 +1634,29 @@ class RuntimeStore:
                 return None
 
             # An intent may expire while acquiring fc/state or waiting for the writer.
-            expires_at = json.loads(intent_row["payload_json"]).get("expires_at")
+            intent_payload = json.loads(intent_row["payload_json"] or "{}")
+            expires_at = intent_payload.get("expires_at")
             if expires_at is not None:
                 expiry = parse_iso_utc(str(expires_at))
                 if expiry is None or expiry <= datetime.now(UTC):
                     return None
+
+            resolved_actor = intent_row["actor"] if intent_row["actor"] is not None else actor
+            resolved_request_id = (
+                intent_row["request_id"] if intent_row["request_id"] is not None else request_id
+            )
+            event_payload: dict[str, Any] = {
+                "intent_id": int(intent_id),
+                "run_id": run_id,
+                "pause_revision": int(expected_pause_revision),
+                "base_sha": grant.base_sha,
+                "head_sha": grant.head_sha,
+                "spec_sha": grant.spec_sha,
+                "policy_digest": grant.policy_digest,
+                "approved_paths": approved_paths,
+                "actor": resolved_actor,
+                "request_id": resolved_request_id,
+            }
 
             latest_row = self._conn.execute(
                 "SELECT * FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",
@@ -1839,6 +1930,8 @@ class RuntimeStore:
                     updated.id,
                 ),
             )
+            if updated.phase == RunPhase.MERGED:
+                self._clear_spec_hold_in_tx(updated.spec_id, now=updated.updated_at)
         return updated.model_copy(
             update={
                 "lease_expires_at": effective_lease_expires,
@@ -2503,11 +2596,244 @@ class RuntimeStore:
         )
 
     # ------------------------------------------------------------------
+    # Orthogonal Spec Controls (`spec_controls` table, v8)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_spec_controls(row: sqlite3.Row) -> SpecControls:
+        return SpecControls(
+            spec_id=str(row["spec_id"]),
+            held=bool(row["held"]),
+            hold_reason=row["hold_reason"],
+            held_by=row["held_by"],
+            forced_verify_profile=row["forced_verify_profile"],
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _get_spec_controls_in_lock(self, spec_id: str) -> SpecControls:
+        normalized = spec_id.strip().upper()
+        if not normalized:
+            raise ValueError("spec_id cannot be empty")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM spec_controls WHERE spec_id = ?",
+                (normalized,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return SpecControls(spec_id=normalized)
+            raise
+        if row is None:
+            return SpecControls(spec_id=normalized)
+        return self._row_to_spec_controls(row)
+
+    def get_spec_controls(self, spec_id: str) -> SpecControls:
+        """Read orthogonal `spec_controls` state (graceful default on pre-v8 `mode=ro` DBs)."""
+        with self._lock:
+            return self._get_spec_controls_in_lock(spec_id)
+
+    def _clear_spec_hold_in_tx(self, spec_id: str, *, now: str | None = None) -> bool:
+        """Clear `held`/`hold_reason`/`held_by` inside an active write tx preserving other cols."""
+        normalized = spec_id.strip().upper()
+        if not normalized:
+            return False
+        ts = now or utc_now_iso()
+        cursor = self._conn.execute(
+            """
+            UPDATE spec_controls
+            SET held = 0, hold_reason = NULL, held_by = NULL, updated_at = ?
+            WHERE spec_id = ? AND held != 0
+            """,
+            (ts, normalized),
+        )
+        return int(cursor.rowcount) > 0
+
+    def apply_spec_hold(
+        self,
+        *,
+        spec_id: str,
+        held: bool,
+        reason: str | None = None,
+        actor: str | None = None,
+        request_id: str | None = None,
+        intent_id: int | None = None,
+        run_id: str | None = None,
+    ) -> tuple[SpecControls, ControlIntent | None, RuntimeEvent | None]:
+        """Atomically apply HOLD/UNHOLD updating only hold columns and emitting `run.held`/`unheld`.
+
+        - Preserves `forced_verify_profile` on conflict.
+        - When `request_id` is supplied without `intent_id`, checks `(kind, spec_id, request_id)`
+          inside `BEGIN IMMEDIATE` first and replays any existing intent idempotently.
+        - When `intent_id` is supplied, transitions the `PENDING` intent to `APPLIED` in the same
+          transaction.
+        """
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+        clean_request_id = self._normalize_optional_request_id(request_id)
+        clean_actor = actor.strip() if isinstance(actor, str) and actor.strip() else None
+        clean_reason: str | None = None
+        if held:
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError("Hold reason cannot be empty or whitespace-only.")
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reason.strip()):
+                raise ValueError("Hold reason cannot contain control characters.")
+            clean_reason = reason.strip()
+
+        kind = ControlIntentKind.HOLD if held else ControlIntentKind.UNHOLD
+        now = utc_now_iso()
+        applied_intent: ControlIntent | None = None
+        event: RuntimeEvent | None = None
+        subscribers_snapshot: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]
+        ] = []
+
+        with self._write_tx():
+            if intent_id is None and clean_request_id is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE kind = ? AND spec_id = ? "
+                    "AND request_id = ?",
+                    (kind.value, normalized_spec_id, clean_request_id),
+                ).fetchone()
+                if existing is not None:
+                    return (
+                        self._get_spec_controls_in_lock(normalized_spec_id),
+                        self._row_to_intent(existing),
+                        None,
+                    )
+
+            if intent_id is not None:
+                upd = self._conn.execute(
+                    """
+                    UPDATE control_intents
+                    SET status = ?, error = NULL, processed_at = ?
+                    WHERE id = ? AND status = ? AND kind = ? AND spec_id = ?
+                    """,
+                    (
+                        ControlIntentStatus.APPLIED.value,
+                        now,
+                        int(intent_id),
+                        ControlIntentStatus.PENDING.value,
+                        kind.value,
+                        normalized_spec_id,
+                    ),
+                )
+                if upd.rowcount != 1:
+                    return self._get_spec_controls_in_lock(normalized_spec_id), None, None
+                intent_row = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE id = ?",
+                    (int(intent_id),),
+                ).fetchone()
+                if intent_row is not None:
+                    applied_intent = self._row_to_intent(intent_row)
+                    if clean_actor is None:
+                        clean_actor = applied_intent.actor
+                    if clean_request_id is None:
+                        clean_request_id = applied_intent.request_id
+
+            self._conn.execute(
+                """
+                INSERT INTO spec_controls (
+                    spec_id, held, hold_reason, held_by, forced_verify_profile, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(spec_id) DO UPDATE SET
+                    held = excluded.held,
+                    hold_reason = excluded.hold_reason,
+                    held_by = excluded.held_by,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    normalized_spec_id,
+                    1 if held else 0,
+                    clean_reason if held else None,
+                    clean_actor if held else None,
+                    now,
+                ),
+            )
+
+            if intent_id is None and clean_request_id is not None:
+                direct_payload: dict[str, Any] = {}
+                if clean_reason is not None:
+                    direct_payload["reason"] = clean_reason
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO control_intents (
+                        kind, spec_id, payload_json, status, error, created_at, processed_at,
+                        request_id, actor
+                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                    """,
+                    (
+                        kind.value,
+                        normalized_spec_id,
+                        json.dumps(direct_payload),
+                        ControlIntentStatus.APPLIED.value,
+                        now,
+                        now,
+                        clean_request_id,
+                        clean_actor,
+                    ),
+                )
+                applied_intent = ControlIntent(
+                    id=int(cursor.lastrowid or 0),
+                    kind=kind,
+                    spec_id=normalized_spec_id,
+                    payload=direct_payload,
+                    status=ControlIntentStatus.APPLIED,
+                    error=None,
+                    created_at=now,
+                    processed_at=now,
+                    request_id=clean_request_id,
+                    actor=clean_actor,
+                )
+
+            controls = self._get_spec_controls_in_lock(normalized_spec_id)
+            event_type = "run.held" if held else "run.unheld"
+            event_msg = (
+                f"Placed hold on {normalized_spec_id}: {redact_text(clean_reason or '')}"
+                if held
+                else f"Cleared hold on {normalized_spec_id}."
+            )
+            event_payload: dict[str, Any] = {
+                "held": held,
+                "reason": redact_text(clean_reason) if clean_reason is not None else None,
+                "actor": clean_actor,
+                "request_id": clean_request_id,
+            }
+            if applied_intent is not None:
+                event_payload["intent_id"] = applied_intent.id
+            event = self._insert_event(
+                event_type,
+                event_msg,
+                normalized_spec_id,
+                run_id,
+                event_payload,
+            )
+            subscribers_snapshot = list(self._subscribers)
+
+        if event is not None:
+            self._broadcast_event(subscribers_snapshot, event)
+        return controls, applied_intent, event
+
+    # ------------------------------------------------------------------
     # Control Intents (CLI -> Daemon Safe Mutation Queue)
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _normalize_optional_request_id(request_id: str | None) -> str | None:
+        if request_id is None:
+            return None
+        if not isinstance(request_id, str):
+            raise ValueError("request_id must be a string.")
+        cleaned = request_id.strip()
+        if not cleaned:
+            raise ValueError("request_id cannot be empty or whitespace-only.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise ValueError("request_id cannot contain control characters.")
+        return cleaned
+
+    @staticmethod
     def _row_to_intent(row: sqlite3.Row) -> ControlIntent:
+        keys = set(row.keys())
         return ControlIntent(
             id=int(row["id"]),
             kind=ControlIntentKind(row["kind"]),
@@ -2517,7 +2843,78 @@ class RuntimeStore:
             error=row["error"],
             created_at=str(row["created_at"]),
             processed_at=row["processed_at"],
+            request_id=row["request_id"] if "request_id" in keys else None,
+            actor=row["actor"] if "actor" in keys else None,
         )
+
+    def find_intent_by_request_id_immediate(
+        self,
+        kind: ControlIntentKind,
+        spec_id: str,
+        request_id: str,
+    ) -> ControlIntent | None:
+        """Check `(kind, spec_id, request_id)` inside `BEGIN IMMEDIATE` before live checks."""
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+        clean_request_id = self._normalize_optional_request_id(request_id)
+        if clean_request_id is None:
+            return None
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT * FROM control_intents WHERE kind = ? AND spec_id = ? AND request_id = ?",
+                (kind.value, normalized_spec_id, clean_request_id),
+            ).fetchone()
+        return self._row_to_intent(row) if row is not None else None
+
+    def get_intent_by_request_id(
+        self,
+        kind: ControlIntentKind,
+        spec_id: str,
+        request_id: str,
+    ) -> ControlIntent | None:
+        """Read-only lookup for `(kind, spec_id, request_id)` (graceful None on pre-v8 DBs)."""
+        normalized_spec_id = spec_id.strip().upper()
+        clean_request_id = self._normalize_optional_request_id(request_id)
+        if not normalized_spec_id or clean_request_id is None:
+            return None
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE kind = ? AND spec_id = ? "
+                    "AND request_id = ?",
+                    (kind.value, normalized_spec_id, clean_request_id),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "no such table" in msg or "no such column" in msg:
+                    return None
+                raise
+        return self._row_to_intent(row) if row is not None else None
+
+    def has_pending_control_intent(
+        self,
+        spec_id: str,
+        kinds: Sequence[ControlIntentKind],
+    ) -> bool:
+        """Return True iff at least one `PENDING` control intent matches `(spec_id, kinds)`."""
+        normalized_spec_id = spec_id.strip().upper()
+        kind_values = list(dict.fromkeys(k.value for k in kinds))
+        if not normalized_spec_id or not kind_values:
+            return False
+        placeholders = ",".join("?" for _ in kind_values)
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    f"SELECT 1 FROM control_intents "
+                    f"WHERE spec_id = ? AND status = ? AND kind IN ({placeholders}) LIMIT 1",
+                    (normalized_spec_id, ControlIntentStatus.PENDING.value, *kind_values),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if self.read_only and "no such table" in str(exc).lower():
+                    return False
+                raise
+        return row is not None
 
     def enqueue_intent(
         self,
@@ -2531,11 +2928,15 @@ class RuntimeStore:
         requester: str | None = None,
         expires_at: str | None = None,
         dedupe_key: str | None = None,
+        request_id: str | None = None,
+        actor: str | None = None,
     ) -> ControlIntent:
-        """Persist a new `PENDING` control intent under `BEGIN IMMEDIATE`."""
+        """Persist a new `PENDING` intent under `BEGIN IMMEDIATE` (idempotent on `request_id`)."""
         normalized_spec_id = spec_id.strip().upper()
         if not normalized_spec_id:
             raise ValueError("spec_id cannot be empty")
+        clean_request_id = self._normalize_optional_request_id(request_id)
+        clean_actor = actor.strip() if isinstance(actor, str) and actor.strip() else None
         clean_payload = dict(payload or {})
         for key, val in (
             ("project_id", project_id),
@@ -2549,11 +2950,19 @@ class RuntimeStore:
                 clean_payload[key] = val
         created_at = utc_now_iso()
         with self._write_tx():
+            if clean_request_id is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE kind = ? AND spec_id = ? "
+                    "AND request_id = ?",
+                    (kind.value, normalized_spec_id, clean_request_id),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_intent(existing)
             cursor = self._conn.execute(
                 """
                 INSERT INTO control_intents (
-                    kind, spec_id, payload_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    kind, spec_id, payload_json, status, created_at, request_id, actor
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     kind.value,
@@ -2561,6 +2970,8 @@ class RuntimeStore:
                     json.dumps(clean_payload),
                     ControlIntentStatus.PENDING.value,
                     created_at,
+                    clean_request_id,
+                    clean_actor,
                 ),
             )
             intent_id = int(cursor.lastrowid or 0)
@@ -2573,6 +2984,8 @@ class RuntimeStore:
             error=None,
             created_at=created_at,
             processed_at=None,
+            request_id=clean_request_id,
+            actor=clean_actor,
         )
 
     def get_intent(self, intent_id: int) -> ControlIntent | None:
