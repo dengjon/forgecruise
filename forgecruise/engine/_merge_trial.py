@@ -825,6 +825,8 @@ def resolve_in_lock_control_gate(
     reevaluate: Any,
 ) -> tuple[BranchFreshnessResult, RunRecord | None]:
     """Handle `held`/`pending_verify_profile` short-circuit, re-evaluating once if cleared."""
+    if fresh.regated_run is not None or fresh.in_lock_pr_error is not None:
+        return fresh, None
     if not (fresh.held or fresh.pending_verify_profile):
         return fresh, pause_run_for_control_gate(
             runtime, spec, fresh.run, handoff_stage=handoff_stage

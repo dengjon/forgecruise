@@ -888,6 +888,7 @@ class EngineRuntime:
         boundary_approval: BoundaryApprovalGrant | None = None,
         council_plan: CouncilExecutionPlan | None = None,
         verified_identity: str | None = None,
+        resolved_verify_profile: str | None = None,
     ) -> str:
         grant_digest: str | None = None
         if boundary_approval is not None:
@@ -907,7 +908,11 @@ class EngineRuntime:
             # Lifecycle eligibility is checked against the live Spec separately.
             compute_spec_sha(spec.model_copy(update={"status": SpecStatus.READY})),
             head,
-            self.resolve_verify_profile(spec, stage=stage, verified_identity=verified_identity),
+            resolved_verify_profile
+            if resolved_verify_profile is not None
+            else self.resolve_verify_profile(
+                spec, stage=stage, verified_identity=verified_identity
+            ),
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,

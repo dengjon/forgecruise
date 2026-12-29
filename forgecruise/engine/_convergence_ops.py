@@ -629,9 +629,13 @@ def finalize_passed_convergence(
         )
         paused = runtime.pause_cb(spec, run, reason, handoff_stage=cfg.handoff_stage)
         return False, paused
+    forced_profile = runtime.get_forced_verify_profile(spec.id)
     try:
         live_vprof = runtime.resolve_verify_profile(
-            spec, stage=cfg.stage, verified_identity=outcome.verified_identity
+            spec,
+            stage=cfg.stage,
+            verified_identity=outcome.verified_identity,
+            forced_verify_profile=forced_profile,
         )
         fp = runtime.verification_fingerprint(
             spec,
@@ -639,7 +643,7 @@ def finalize_passed_convergence(
             cfg.stage,
             boundary_approval=run.boundary_approval,
             council_plan=council_plan,
-            verified_identity=outcome.verified_identity,
+            resolved_verify_profile=live_vprof,
         )
     except VerifyProfileError as exc:
         paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
@@ -649,14 +653,16 @@ def finalize_passed_convergence(
         last_verified is None
         or last_verified[0] != outcome.head_sha
         or last_verified[1] != live_vprof
+        or not runtime.store.record_verification_if_current(
+            run.id, fp, spec_id=spec.id, expected_profile=forced_profile
+        )
     ):
         reason = (
-            f"Stale verification rejected for {spec.id}: verify profile escalated before "
-            "recording verified_runs."
+            f"Stale verification rejected for {spec.id}: verify profile escalated or "
+            "escalation pending before recording verified_runs."
         )
         paused = runtime.pause_cb(spec, run, reason, handoff_stage=cfg.handoff_stage)
         return False, paused
-    runtime.store.record_verification(run.id, fp)
     pr_info = outcome.pr
     pr_head_synced = not cfg.check_remote_ci or (
         pr_info is not None and (not pr_info.head_sha or pr_info.head_sha == outcome.head_sha)
@@ -2115,16 +2121,19 @@ def evaluate_pre_round_audit_and_skips(
     skips: ConvergenceSkipState,
 ) -> RunRecord | None:
     """Run Step-4 pre-round audit guard and update split skip/proof state fail-closed."""
-    paused_audit, skips.skip_review_and_finalize_audit = evaluate_pre_round_audit_guard(
-        runtime,
-        spec=spec,
-        run=run,
-        head_sha=head_sha,
-        base_sha=base_sha,
-        cfg=cfg,
-        skip_local=skips.skip_review_and_finalize_audit,
-        council_plan=council_plan,
-    )
+    try:
+        paused_audit, skips.skip_review_and_finalize_audit = evaluate_pre_round_audit_guard(
+            runtime,
+            spec=spec,
+            run=run,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            cfg=cfg,
+            skip_local=skips.skip_review_and_finalize_audit,
+            council_plan=council_plan,
+        )
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
     if paused_audit is not None:
         return paused_audit
     if not skips.skip_review_and_finalize_audit:

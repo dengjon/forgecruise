@@ -122,6 +122,7 @@ def capture_verify_execution_snapshot(
     """Capture deterministic local verification equivalence inputs; fail closed as `None`."""
     try:
         plan = runtime.resolve_verify_plan(spec, stage=cfg.stage)
+        fast_cmd = _effective_fast_verify_cmd(runtime, spec, cfg)
     except VerifyProfileError:
         return None
     if cfg.verify_cmd != plan.display_command:
@@ -137,7 +138,7 @@ def capture_verify_execution_snapshot(
         return None
     return VerifyExecutionSnapshot(
         verify_cmd=cfg.verify_cmd,
-        fast_verify_cmd=_effective_fast_verify_cmd(runtime, spec, cfg),
+        fast_verify_cmd=fast_cmd,
         verify_with_trial_merge=bool(cfg.verify_with_trial_merge),
         boundary_policy_digest=runtime.boundary_policy_digest(),
         verify_policy_digest=_compute_verify_policy_digest(runtime),
@@ -409,6 +410,24 @@ class SameRunDispatchProof:
     fast_verify_step_id: str | None = None
     fast_verify_step_seq: int | None = None
 
+    def _matches_verification(
+        self, runtime: EngineRuntime, spec: SpecContract, cfg: ConvergenceConfig
+    ) -> bool:
+        """A missing or invalid active profile disqualifies both forms of reuse."""
+        try:
+            return (
+                cfg.verify_cmd == self.verify_cmd
+                and runtime.resolve_verify_cmd(spec, stage=cfg.stage) == self.verify_cmd
+                and runtime.resolve_verify_profile(spec, stage=cfg.stage) == self.verify_profile
+                and _effective_fast_verify_cmd(runtime, spec, cfg) == self.fast_verify_cmd
+                and not runtime.store.has_pending_control_intent(
+                    spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+                )
+                and runtime.verify_executor_allows_same_host_reuse()
+            )
+        except VerifyProfileError:
+            return False
+
     def consume(
         self,
         runtime: EngineRuntime,
@@ -465,11 +484,6 @@ class SameRunDispatchProof:
         live_council_plan = runtime.resolve_council_plan(
             spec, stage=cfg.stage, review_runner=cfg.review_runner, skip_review=cfg.skip_review
         )
-        try:
-            live_verify_cmd = runtime.resolve_verify_cmd(spec, stage=cfg.stage)
-            live_verify_profile = runtime.resolve_verify_profile(spec, stage=cfg.stage)
-        except VerifyProfileError:
-            return "fallback", run, boundary, None
         if (
             spec.is_promotion
             or eval_spec.is_promotion
@@ -488,14 +502,7 @@ class SameRunDispatchProof:
             or head_sha != self.reviewed_head_sha
             or cfg.review_runner is not self.review_runner
             or runtime.resolve_review_profile(stage=cfg.stage, spec=spec) != self.review_profile
-            or cfg.verify_cmd != self.verify_cmd
-            or live_verify_cmd != self.verify_cmd
-            or live_verify_profile != self.verify_profile
-            or runtime.store.has_pending_control_intent(
-                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
-            )
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or council_plan.is_active
             or live_council_plan.is_active
             or not _boundary_inputs_match(recheck, self.boundary_check)
@@ -525,13 +532,16 @@ class SameRunDispatchProof:
         if rev_step is None or rev_step.summary != self.review_summary:
             return "fallback", run, boundary, None
 
-        expected_fp = runtime.verification_fingerprint(
-            spec,
-            head_sha,
-            cfg.stage,
-            boundary_approval=run.boundary_approval,
-            council_plan=council_plan,
-        )
+        try:
+            expected_fp = runtime.verification_fingerprint(
+                spec,
+                head_sha,
+                cfg.stage,
+                boundary_approval=run.boundary_approval,
+                council_plan=council_plan,
+            )
+        except VerifyProfileError:
+            return "fallback", run, boundary, None
         if not runtime.store.verification_matches(run.id, expected_fp):
             return "fallback", run, boundary, None
 
@@ -622,14 +632,7 @@ class SameRunDispatchProof:
             or (run.base_sha is not None and run.base_sha != self.base_sha)
             or head_sha != self.head_sha
             or head_sha != self.reviewed_head_sha
-            or cfg.verify_cmd != self.verify_cmd
-            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
-            or runtime.store.has_pending_control_intent(
-                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
-            )
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
         ):
@@ -752,14 +755,7 @@ class SameRunDispatchProof:
             or head_sha != self.head_sha
             or live_head_sha != self.head_sha
             or live_head_sha != self.reviewed_head_sha
-            or cfg.verify_cmd != self.verify_cmd
-            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
-            or runtime.store.has_pending_control_intent(
-                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
-            )
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
             or run.boundary_check is None
@@ -837,13 +833,6 @@ def build_same_run_dispatch_proof(
     if (
         not runtime.verify_executor_allows_same_host_reuse()
         or spec.is_promotion
-        or (
-            outcome.verified_identity
-            and verify_profile
-            != runtime.resolve_verify_profile(
-                spec, stage="dispatch", verified_identity=outcome.verified_identity
-            )
-        )
         or dispatch_cfg.stage != "dispatch"
         or dispatch_cfg.skip_review
         or not outcome.passed
@@ -853,6 +842,15 @@ def build_same_run_dispatch_proof(
         or outcome.reviewed_head_sha != outcome.head_sha
     ):
         return None
+    if outcome.verified_identity:
+        try:
+            live_profile = runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=outcome.verified_identity
+            )
+        except VerifyProfileError:
+            return None
+        if verify_profile != live_profile:
+            return None
     resolved_wt = worktree_path.resolve()
     if run.worktree_path and Path(run.worktree_path).resolve() != resolved_wt:
         return None

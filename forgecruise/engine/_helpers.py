@@ -1202,19 +1202,24 @@ def run_verify_commands_supervised(
                 runtime_identity=getattr(res, "runtime_identity", None),
             )
 
-    non_null_ids = {item for item in identities if item is not None}
-    merged_identity = (
-        next(iter(non_null_ids))
-        if len(non_null_ids) == 1 and all(item is not None for item in identities)
-        else None
-    )
+    if len(set(identities)) != 1:
+        stderr_parts.append("Verification runtime identity changed between commands.")
+        return _VerifyExecutionResult.create(
+            command=label,
+            exit_code=1,
+            stdout=_join(stdout_parts),
+            stderr=_join(stderr_parts),
+            duration_ms=total_duration_ms,
+            transient_reason_code="verify_executor_error",
+            transient_exhausted=True,
+        )
     return _VerifyExecutionResult.create(
         command=label,
         exit_code=0,
         stdout=_join(stdout_parts),
         stderr=_join(stderr_parts),
         duration_ms=total_duration_ms,
-        runtime_identity=merged_identity,
+        runtime_identity=identities[0],
     )
 
 

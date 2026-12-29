@@ -42,6 +42,7 @@ from forgecruise.models import (
     CommandExecutionResult,
     ControlIntent,
     HandoffEnvelope,
+    HandoffStage,
     Lesson,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -387,9 +388,16 @@ class WorkflowEngine:
         try:
             return self.promotion.execute_promotion(spec, **kwargs)
         except VerifyProfileError as exc:
-            active = kwargs.get("claimed_run") or self.store.get_latest_run_for_spec(spec.id)
+            claimed = kwargs.get("claimed_run")
+            active = (
+                self.store.get_run(claimed.id)
+                if claimed is not None
+                else self.store.get_latest_run_for_spec(spec.id)
+            )
             if active is not None:
-                return self.runtime.pause_cb(spec, active, str(exc))
+                return self.runtime.pause_cb(
+                    spec, active, str(exc), handoff_stage=HandoffStage.CONVERGE
+                )
             raise
 
     def approve_pr(self, spec_id: str, **kwargs: Any) -> RunRecord:

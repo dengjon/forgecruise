@@ -6087,3 +6087,162 @@ def test_deleted_active_forced_profile_pauses_cleanly_in_pre_review_fast_verify(
         assert "removed-profile" in paused_run.status_reason
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_profile_change_during_final_fingerprint_rejects_write(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="false"
+            )
+        ],
+    )
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="profile-race", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    fingerprint = engine.runtime.verification_fingerprint
+    observed = []
+
+    def change_profile(*args: Any, **kwargs: Any) -> str:
+        if pending:
+            runtime_store.enqueue_intent(
+                kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+                spec_id=spec.id,
+                payload={"profile": "strict"},
+            )
+        else:
+            engine.set_verify_profile(spec.id, profile="strict")
+        observed.append(fingerprint(*args, **kwargs))
+        return observed[-1]
+
+    monkeypatch.setattr(engine.runtime, "verification_fingerprint", change_profile)
+    run = engine.dispatch_spec(spec)
+    assert len(observed) == 1
+    assert not runtime_store.verification_matches(run.id, observed[0])
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale verification rejected" in run.status_reason
+
+
+@pytest.mark.parametrize("boundary", [True, False])
+def test_late_control_cannot_replace_in_lock_failure(
+    temp_repo: Path, runtime_store: RuntimeStore, boundary: bool
+) -> None:
+    from forgecruise.engine._merge_trial import BranchFreshnessResult, resolve_in_lock_control_gate
+
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store)
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="late-control", allowed_paths=["app/"])
+    run = runtime_store.create_run(
+        RunRecord(
+            id="run-late",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/late",
+            target_branch="main",
+        )
+    )
+    regated = engine.runtime.pause_path(spec, run, "boundary failure") if boundary else None
+    fresh = BranchFreshnessResult(
+        run=run,
+        cur_target_sha="a" * 40,
+        regated_run=regated,
+        in_lock_pr_error=None if boundary else "closed PR",
+    )
+    runtime_store.enqueue_intent(kind=fc_models.ControlIntentKind.HOLD, spec_id=spec.id)
+    result, control = resolve_in_lock_control_gate(
+        engine.runtime,
+        fresh=fresh,
+        spec=spec,
+        handoff_stage=HandoffStage.CONVERGE,
+        reevaluate=lambda: pytest.fail("unexpected reevaluation"),
+    )
+    assert result == fresh and control is None
+    assert runtime_store.get_run(run.id) == (regated or run)
+
+
+def test_deleted_profile_pauses_claimed_promotion_with_live_metadata(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_branch(temp_repo, "feat/promo-profile")
+    sha = _commit_on_branch(temp_repo, "feat/promo-profile", "app/p.py", "P = 1\n", "feat: p")
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store)
+    spec = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-profile",
+        target_branch="main",
+        promote_from="feat/promo-profile",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    specs.mark_ready(spec.id)
+    claim = engine.claim_spec_run(specs.get_spec(spec.id), stage=RunStage.CONVERGE)
+    assert claim is not None
+    runtime_store.apply_spec_verify_profile(
+        spec_id=spec.id, profile_name="deleted", validator=lambda cur: (cur, -1, 50, True)
+    )
+    pause = engine.runtime.pause_cb
+    stages = []
+
+    def capture_pause(*args: Any, **kwargs: Any) -> RunRecord:
+        stages.append(kwargs.get("handoff_stage"))
+        return pause(*args, **kwargs)
+
+    monkeypatch.setattr(engine.runtime, "pause_cb", capture_pause)
+    paused = engine.execute_promotion(spec, claimed_run=claim[0])
+    assert paused.phase == RunPhase.NEEDS_HUMAN and "deleted" in paused.status_reason
+    assert paused.head_sha == sha and paused.base_sha
+    assert paused.worktree_path and Path(paused.worktree_path).is_dir()
+    assert runtime_store.get_run(claim[0].id) == paused
+    assert stages == [HandoffStage.CONVERGE]
+
+
+@pytest.mark.parametrize("point", ["reuse", "audit"])
+def test_unavailable_profile_during_converge_reuse_pauses(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    from forgecruise.engine import _convergence_ops as ops
+
+    cfg = _init_fc_repo(temp_repo, default_verify_cmd="true")
+    reviewer = MockRunner()
+    engine, specs, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        converge_runner=MockRunner(),
+        review_runner=reviewer,
+        converge_review_runner=reviewer,
+    )
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="deleted-reuse", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    fingerprint = engine.runtime.verification_fingerprint
+    guard = ops.evaluate_pre_round_audit_guard
+
+    def delete_profile() -> None:
+        runtime_store.apply_spec_verify_profile(
+            spec_id=spec.id, profile_name="removed", validator=lambda cur: (cur, -1, 50, True)
+        )
+
+    def fingerprint_at_reuse(spec: SpecContract, head: str, stage: str, **kwargs: Any) -> str:
+        if stage == "converge" and "resolved_verify_profile" not in kwargs:
+            delete_profile()
+        return fingerprint(spec, head, stage, **kwargs)
+
+    def guard_with_deleted_profile(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge" and kwargs["skip_local"]:
+            delete_profile()
+            fingerprint(spec, kwargs["head_sha"])
+        return guard(*args, **kwargs)
+
+    if point == "reuse":
+        monkeypatch.setattr(engine.runtime, "verification_fingerprint", fingerprint_at_reuse)
+    else:
+        monkeypatch.setattr(ops, "evaluate_pre_round_audit_guard", guard_with_deleted_profile)
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN and "removed" in paused.status_reason
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED

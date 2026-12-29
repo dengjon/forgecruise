@@ -136,6 +136,28 @@ def test_two_command_escalation_preserves_errexit_and_trailing_comment(temp_repo
         sandbox.cleanup_worktree(wt)
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("sha256:a", "sha256:b"), ("sha256:a", None), (None, "sha256:b"), ("sha256:a", "sha256:a")],
+)
+def test_two_commands_require_consistent_runtime_identity(
+    first: str | None, second: str | None
+) -> None:
+    def run_one(cmd: str, timeout: int | None) -> CommandExecutionResult:
+        return _VerifyExecutionResult.create(
+            command=cmd, exit_code=0, runtime_identity=first if cmd == "spec" else second
+        )
+
+    result = run_verify_commands_supervised(("spec", "profile"), run_one=run_one)
+    assert isinstance(result, _VerifyExecutionResult)
+    assert result.succeeded == (first == second)
+    if first == second:
+        assert result.runtime_identity == first
+    else:
+        assert "runtime identity" in result.stderr
+        assert result.transient_exhausted
+
+
 def test_two_command_shared_deadline_timeout_and_cancellation_between_commands() -> None:
     """Shared deadline shrinks across commands and stops/cancels before launching command 2."""
     # 1. Shared deadline expires during command 1 -> command 2 never runs, returns exit 124.
@@ -542,8 +564,18 @@ def test_direct_set_verify_profile_preserves_pending_higher_rank_intents(
         actor="sec-lead",
     )
 
+    stale = [
+        runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE, spec_id=spec.id, payload={"profile": name}
+        )
+        for name in ("fast", "removed", "audit\n")
+    ]
     # 1. Direct same-name no-op (`fast`, rank 10) must keep `strict` PENDING.
     eng.set_verify_profile(spec.id, profile="fast")
+    for intent in stale:
+        settled = runtime_store.get_intent(intent.id)
+        assert settled is not None and settled.status == ControlIntentStatus.FAILED
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile is None
     assert runtime_store.get_intent(pending_strict.id).status == ControlIntentStatus.PENDING  # type: ignore[union-attr]
 
     # 2. Direct lower-rank escalation (`medium`, rank 30 < 50) must STILL keep `strict` PENDING.

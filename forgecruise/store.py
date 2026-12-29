@@ -1012,6 +1012,20 @@ class RuntimeStore:
                 "INSERT OR REPLACE INTO verified_runs VALUES (?, ?)", (run_id, fingerprint)
             )
 
+    def record_verification_if_current(
+        self, run_id: str, fingerprint: str, *, spec_id: str, expected_profile: str | None
+    ) -> bool:
+        """Serialize qualification with both queued and directly applied escalations."""
+        with self._write_tx():
+            controls = self._get_spec_controls_in_lock(spec_id)
+            if (
+                controls.forced_verify_profile != expected_profile
+                or self.has_pending_control_intent(spec_id, (ControlIntentKind.SET_VERIFY_PROFILE,))
+            ):
+                return False
+            self.record_verification(run_id, fingerprint)
+            return True
+
     def verification_matches(self, run_id: str, fingerprint: str) -> bool:
         with self._lock:
             return (
@@ -2928,7 +2942,7 @@ class RuntimeStore:
                     if clean_request_id is None:
                         clean_request_id = applied_intent.request_id
 
-            if supersede_pending and changed:
+            if supersede_pending:
                 pending_rows = self._conn.execute(
                     """
                     SELECT id, payload_json FROM control_intents
@@ -2954,7 +2968,11 @@ class RuntimeStore:
                         except ValueError:
                             p_payload = {}
                         raw_p = p_payload.get("profile") if isinstance(p_payload, dict) else None
-                        if isinstance(raw_p, str) and raw_p.strip():
+                        if (
+                            isinstance(raw_p, str)
+                            and raw_p.strip()
+                            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_p)
+                        ):
                             p_rank = pending_rank_resolver(raw_p.strip())
                             if p_rank is not None and p_rank > target_rank:
                                 keep_pending = True
