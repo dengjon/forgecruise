@@ -116,6 +116,10 @@ export function SpecsView({
       specs.filter(
         (spec) =>
           !isNeedsYouSpec(spec) &&
+          !isArchiveSpec(spec) &&
+          !spec.archived &&
+          spec.status !== "merged" &&
+          spec.status !== "closed" &&
           (Boolean(spec.held) || Boolean(spec.forced_verify_profile?.trim())),
       ),
     [specs],

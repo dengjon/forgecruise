@@ -3949,4 +3949,117 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     expect(within(dialog).getByText("Forced verify profile:")).toBeInTheDocument();
     expect(within(dialog).getByText("full-suite")).toBeInTheDocument();
   });
+
+  it("excludes merged, closed, and archived specs from Active Spec Controls while preserving historical forced_verify_profile in SpecDrawer", async () => {
+    const specsWithTerminalControls = [
+      {
+        ...MOCK_SPECS_SUMMARY[2],
+        id: "FEAT-080-ACTIVE",
+        title: "Active ready spec with escalated profile",
+        status: "ready",
+        archived: false,
+        active_gate: null,
+        needs_you: false,
+        held: false,
+        forced_verify_profile: "strict-active",
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[6],
+        id: "MERGED-080-ARCHIVED",
+        title: "Merged archived spec with historical escalated profile",
+        status: "merged",
+        archived: true,
+        landed_on_default_branch: true,
+        active_gate: null,
+        needs_you: false,
+        held: false,
+        forced_verify_profile: "historical-audit",
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[6],
+        id: "MERGED-080-PENDING",
+        title: "Merged pending-promotion spec with escalated profile",
+        status: "merged",
+        archived: false,
+        landed_on_default_branch: false,
+        active_gate: null,
+        needs_you: false,
+        held: false,
+        forced_verify_profile: "pending-promo-audit",
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[7],
+        id: "CLOSED-080-HELD",
+        title: "Closed spec with stale hold and escalated profile",
+        status: "closed",
+        archived: true,
+        active_gate: null,
+        needs_you: false,
+        held: true,
+        hold_reason: "Stale hold before close",
+        held_by: "alice",
+        forced_verify_profile: "closed-audit",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), window.location.origin);
+        let payload: unknown = [];
+        if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, needs_you_count: 0 };
+        } else if (url.pathname === "/api/specs") {
+          payload = specsWithTerminalControls;
+        } else if (url.pathname.startsWith("/api/specs/")) {
+          const id = decodeURIComponent(url.pathname.slice("/api/specs/".length));
+          const found = specsWithTerminalControls.find((s) => s.id === id);
+          payload = found ? { ...found, body_markdown: `## Goal\nSpec ${id}` } : {};
+        } else if (url.pathname === "/api/runs") {
+          payload = [];
+        } else if (url.pathname === "/api/harness") {
+          payload = MOCK_HARNESS;
+        }
+        return { ok: true, status: 200, json: async () => payload } as Response;
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("spec-controls-section")).toBeInTheDocument();
+    });
+
+    // Only the non-terminal spec appears in Active Spec Controls; merged/closed/archived stay out
+    const controlsSection = screen.getByTestId("spec-controls-section");
+    expect(within(controlsSection).getByText("FEAT-080-ACTIVE")).toBeInTheDocument();
+    expect(
+      within(controlsSection).getByText("Verify Profile Escalated · strict-active"),
+    ).toBeInTheDocument();
+    expect(
+      within(controlsSection).queryByText("MERGED-080-ARCHIVED"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(controlsSection).queryByText("MERGED-080-PENDING"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(controlsSection).queryByText("CLOSED-080-HELD"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(controlsSection).queryByText("Stale hold before close"),
+    ).not.toBeInTheDocument();
+
+    // Opening the archived merged spec from the Archive tab still surfaces historical forced_verify_profile in SpecDrawer
+    fireEvent.click(screen.getByRole("tab", { name: /Archive/i }));
+    fireEvent.click(screen.getByText("MERGED-080-ARCHIVED"));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Spec details MERGED-080-ARCHIVED",
+    });
+    expect(within(dialog).getByTestId("spec-verify-profile-badge")).toHaveTextContent(
+      "Verify Profile Escalated · historical-audit",
+    );
+    expect(within(dialog).getByText("Forced verify profile:")).toBeInTheDocument();
+    expect(within(dialog).getByText("historical-audit")).toBeInTheDocument();
+  });
 });
