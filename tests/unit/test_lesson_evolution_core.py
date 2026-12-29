@@ -2218,3 +2218,28 @@ def test_collect_lesson_git_audit_pinned_ref_both_churn_paths_fallback_and_clean
         cli_app, ["lesson", "audit", "--path", str(repo), "--ref", "nonexistent-ref", "--json"]
     )
     assert res_bad_ref.exit_code == 2
+
+    # 5. `--ref HEAD` must resolve local HEAD even when `refs/remotes/origin/HEAD` exists.
+    import os
+
+    subprocess.run(
+        [
+            *git_base,
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            f"refs/remotes/origin/{watch_branch}",
+        ],
+        cwd=repo,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        check=True,
+    )
+    assert resolve_lesson_audit_ref(repo, watch_branch="HEAD", allow_direct_ref=True) == base_sha
+    res_head = cli_runner.invoke(
+        cli_app, ["lesson", "audit", "--path", str(repo), "--ref", "HEAD", "--json"]
+    )
+    assert res_head.exit_code == 0, res_head.stdout
+    head_lessons = {item["lesson_id"]: item for item in json.loads(res_head.stdout)["lessons"]}
+    assert head_lessons["LES-002"]["matched_files_count"] == 1
+    assert head_lessons["LES-002"]["unmatched_globs"] == ["app/watch_only.py"]
+    assert "glob_partial_miss" in head_lessons["LES-002"]["flags"]
+    assert head_lessons["LES-002"]["churn_commits"] == 1

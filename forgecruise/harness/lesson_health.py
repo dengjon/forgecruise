@@ -37,6 +37,17 @@ GitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[byt
 
 _MAX_CHURN_PATHSPECS = 200
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_DIRECT_GIT_PSEUDOREFS: frozenset[str] = frozenset(
+    {
+        "HEAD",
+        "FETCH_HEAD",
+        "ORIG_HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_HEAD",
+    }
+)
 
 _AMBIENT_GIT_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
@@ -157,7 +168,11 @@ def resolve_lesson_audit_ref(
             clean_watch = ""
         if clean_watch:
             if clean_watch.startswith("refs/") or (
-                allow_direct_ref and _HEX_SHA_RE.fullmatch(clean_watch)
+                allow_direct_ref
+                and (
+                    clean_watch in _DIRECT_GIT_PSEUDOREFS
+                    or bool(_HEX_SHA_RE.fullmatch(clean_watch))
+                )
             ):
                 _add(clean_watch)
             else:
