@@ -510,6 +510,8 @@ export interface components {
         HarnessSnapshot: {
             /** Clusters */
             clusters?: components["schemas"]["FailureCluster"][];
+            /** Lesson Health */
+            lesson_health?: components["schemas"]["LessonHealthSummary"][];
             /** Lessons */
             lessons?: components["schemas"]["Lesson"][];
             /** Suggestions */
@@ -546,27 +548,117 @@ export interface components {
             created_at?: string;
             /** Cue */
             cue: string;
+            /** Deprecated At */
+            deprecated_at?: string | null;
             /** Guidance */
             guidance: string;
             /** Id */
             id: string;
+            /** Last Validated At */
+            last_validated_at?: string | null;
             /** Path Globs */
             path_globs?: string[];
+            priority?: components["schemas"]["LessonPriority"];
             /** Project Id */
             project_id?: string | null;
+            /** Promotion Target */
+            promotion_target?: string | null;
+            /** Proposed Replaces */
+            proposed_replaces?: string[];
+            /** Review After Days */
+            review_after_days?: number | null;
             /** Source Run Id */
             source_run_id?: string | null;
             /** @default candidate */
             status: components["schemas"]["LessonStatus"];
+            /** Superseded By */
+            superseded_by?: string | null;
+            /** Target Categories */
+            target_categories?: string[];
+            /** Target Cluster Keys */
+            target_cluster_keys?: string[];
             /** Title */
             title: string;
+            /** Updated At */
+            updated_at?: string | null;
         };
+        /**
+         * LessonHealthFlag
+         * @description Read-only diagnostic health flags computed for engineering lessons.
+         * @enum {string}
+         */
+        LessonHealthFlag: "glob_zero_match" | "glob_partial_miss" | "high_code_churn" | "dormant" | "ineffective" | "candidate_stale" | "review_due" | "graduation_ready" | "deprecated_rebound" | "deprecated_safe_to_archive";
+        /**
+         * LessonHealthSummary
+         * @description Pure read-only lifecycle and effectiveness health summary for a single Lesson.
+         */
+        LessonHealthSummary: {
+            /**
+             * Attribution Mode
+             * @enum {string}
+             */
+            attribution_mode: "anchored" | "unanchored";
+            /** Churn Commits */
+            churn_commits?: number | null;
+            /**
+             * Evidence Scope
+             * @enum {string}
+             */
+            evidence_scope: "project" | "owner_filtered" | "unavailable";
+            /** Flags */
+            flags?: components["schemas"]["LessonHealthFlag"][];
+            /**
+             * Inject Runs Count
+             * @default 0
+             */
+            inject_runs_count: number;
+            /** Last Injected At */
+            last_injected_at?: string | null;
+            /** Lesson Id */
+            lesson_id: string;
+            /** Matched Files Count */
+            matched_files_count?: number | null;
+            /** Post Deprecate Recurrences */
+            post_deprecate_recurrences?: number | null;
+            /**
+             * Post Deprecate Runs Count
+             * @default 0
+             */
+            post_deprecate_runs_count: number;
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Prompt Bytes
+             * @default 0
+             */
+            prompt_bytes: number;
+            /** Recurrence Rate */
+            recurrence_rate?: number | null;
+            /** Recurrence Runs Count */
+            recurrence_runs_count?: number | null;
+            /**
+             * Reviewed Inject Runs Count
+             * @default 0
+             */
+            reviewed_inject_runs_count: number;
+            /** Reviewed Without Recurrence Count */
+            reviewed_without_recurrence_count?: number | null;
+            status: components["schemas"]["LessonStatus"];
+            /** Unmatched Globs */
+            unmatched_globs?: string[];
+        };
+        /**
+         * LessonPriority
+         * @description Injection priority tier for a Git-persisted engineering lesson.
+         * @enum {string}
+         */
+        LessonPriority: "core" | "normal" | "low";
         /**
          * LessonStatus
          * @description Lifecycle stage of a Git-persisted engineering lesson.
          * @enum {string}
          */
-        LessonStatus: "candidate" | "active" | "archived";
+        LessonStatus: "candidate" | "active" | "deprecated" | "archived";
         /**
          * MergeStrategy
          * @description Git merge strategy used when landing a Pull Request into its target branch.

@@ -1574,13 +1574,9 @@ def build_coding_prompt(
             )
 
     if lessons:
-        lines.extend(["", "## Active Engineering Lessons"])
-        for lesson in lessons:
-            lines.append(f"### {lesson.id}: {lesson.title}")
-            lines.append(f"- Cue: {lesson.cue}")
-            lines.append(f"- Guidance: {lesson.guidance}")
-            if lesson.counterexample:
-                lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
+        from forgecruise.harness.lessons import render_lessons_prompt_section
+
+        lines.extend(["", render_lessons_prompt_section(lessons)])
 
     has_verification = False
     if request.is_autofix:

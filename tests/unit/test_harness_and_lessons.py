@@ -1501,3 +1501,60 @@ def test_projections_load_project_harness_data_recovers_missing_payload_needs_hu
         )
     finally:
         ro_res.store.close()
+
+
+def test_lesson_injector_excludes_deprecated_and_enforces_policy_budget(tmp_path: Path) -> None:
+    """Deprecated lessons are excluded from coding injection and LessonPolicyConfig caps apply."""
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.models import LessonPriority, SpecContract
+
+    store = FilesystemLessonStore(tmp_path / "lessons")
+    store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Core rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Core cue",
+            guidance="Core guidance",
+        )
+    )
+    store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Normal rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.NORMAL,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Normal cue",
+            guidance="Normal guidance",
+        )
+    )
+    store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Deprecated shadow rule",
+            status=LessonStatus.DEPRECATED,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Deprecated cue",
+            guidance="Should never be injected",
+            deprecated_at="2026-12-20T00:00:00Z",
+        )
+    )
+    spec = SpecContract(
+        id="FIX-001",
+        slug="budget-check",
+        title="Budget check",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    injector = LessonInjector(
+        store, policy=LessonPolicyConfig(max_injected_lessons=1, max_injected_bytes=6144)
+    )
+    selected = injector.select_for_coding(spec)
+    assert [les.id for les in selected] == ["LES-001"]

@@ -541,7 +541,7 @@ def build_engine(
         control_plane_syncer = ControlPlaneSyncer(ctx.workspace_root, specs_root=ctx.specs_root)
 
     host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
-    injector = LessonInjector(resolved_lesson_store)
+    injector = LessonInjector(resolved_lesson_store, policy=cfg.lesson_policy)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
         config=cfg,

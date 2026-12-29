@@ -4211,3 +4211,169 @@ def test_cli_verify_and_doctor_host_vs_docker_run(
     )
     assert ver_dirty.exit_code == 1
     assert "clean committed Git checkout" in json.loads(ver_dirty.stdout)["error"]
+
+
+def test_cli_claim_applies_lesson_policy_and_handoff_preserves_provenance(
+    tmp_path: Path,
+) -> None:
+    """FEAT-069: `spec claim` obeys lesson_policy; `pr handoff` never re-selects lessons."""
+    import subprocess
+
+    from forgecruise.config import HandoffMode, LessonPolicyConfig
+    from forgecruise.handoff import GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import Lesson, LessonPriority, LessonStatus, SpecKind
+    from forgecruise.specs import FilesystemSpecStore
+
+    cli_runner = CliRunner()
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    repo = tmp_path / "claim-handoff-repo"
+    repo.mkdir()
+    subprocess.run([*git_cmd, "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git_cmd, "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run([*git_cmd, "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    (repo / "app").mkdir()
+    (repo / "app" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run([*git_cmd, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_cmd, "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git_cmd, "branch", "feat/dev"], cwd=repo, check=True)
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="claim-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            handoff_mode=HandoffMode.GIT_STATE,
+            default_verify_cmd="true",
+            lesson_policy=LessonPolicyConfig(max_injected_lessons=1, max_injected_bytes=6144),
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="claimed-fix",
+        title="Claimed fix",
+        target_branch="feat/dev",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec1.id)
+
+    lesson_store = FilesystemLessonStore(repo / "specs" / "lessons")
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Core rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Core rule guidance.",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Lower priority rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.LOW,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Low rule guidance.",
+        )
+    )
+
+    claim_res = cli_runner.invoke(app, ["spec", "claim", spec1.id, "--path", str(repo), "--json"])
+    assert claim_res.exit_code == 0, claim_res.stdout
+    claim_data = json.loads(claim_res.stdout)
+    # Policy max_injected_lessons=1 selects ONLY LES-001 (CORE).
+    assert [item["id"] for item in claim_data["lessons"]] == ["LES-001"]
+    assert claim_data["envelope"]["lessons_used"] == ["LES-001"]
+
+    # Activate LES-003 AFTER claim; handoff preserves claim provenance without re-selecting.
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Post-claim rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Added after claim.",
+        )
+    )
+    lesson_store.deprecate_lesson("LES-001")
+
+    wt1 = tmp_path / "wt1"
+    subprocess.run(
+        [*git_cmd, "worktree", "add", "-B", claim_data["branch_name"], str(wt1), "feat/dev"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        [*git_cmd, "rev-parse", "HEAD"], cwd=wt1, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (wt1 / "app" / "core.py").write_text("X = 2\n", encoding="utf-8")
+
+    ho1 = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec1.id,
+            "--worktree",
+            str(wt1),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ho1.exit_code == 0, ho1.stdout
+    ho1_data = json.loads(ho1.stdout)
+    assert ho1_data["envelope"]["lessons_used"] == ["LES-001"]
+
+    # Unclaimed spec handoff MUST leave lessons_used=[] instead of fabricating from LessonInjector!
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unclaimed-fix",
+        title="Unclaimed fix",
+        target_branch="feat/dev",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    wt2 = tmp_path / "wt2"
+    subprocess.run(
+        [*git_cmd, "worktree", "add", "-B", f"fc/{spec2.id}-{spec2.slug}", str(wt2), "feat/dev"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (wt2 / "app" / "core.py").write_text("X = 3\n", encoding="utf-8")
+    ho2 = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec2.id,
+            "--worktree",
+            str(wt2),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ho2.exit_code == 0, ho2.stdout
+    assert json.loads(ho2.stdout)["envelope"]["lessons_used"] == []
+    channel = GitStateChannel(repo, single_repo=True)
+    env2 = channel.get_envelope(None, spec2.id)
+    assert env2 is not None and env2.lessons_used == []

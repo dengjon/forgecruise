@@ -1926,7 +1926,9 @@ def cmd_spec_claim(
             if spec.is_promotion and spec.promote_from
             else f"fc/{spec.id}-{spec.slug}"
         )
-        lessons = LessonInjector(lesson_store).select_for_coding(spec)
+        lessons = LessonInjector(lesson_store, policy=ctx.config.lesson_policy).select_for_coding(
+            spec
+        )
 
         claimed_envelope: HandoffEnvelope | None = None
         if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
@@ -4130,8 +4132,6 @@ def cmd_pr_handoff(
     ctx, spec_store, lesson_store, spec, wt_path = _load_spec_and_worktree(
         spec_id, worktree, path=path, project=project, repo=repo, json_mode=json_mode
     )
-    lessons = LessonInjector(lesson_store).select_for_coding(spec)
-    lesson_ids = [item.id for item in lessons]
     resolved_branch = (
         spec.promote_from
         if spec.is_promotion and spec.promote_from
@@ -4147,6 +4147,34 @@ def cmd_pr_handoff(
         try:
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                # Never re-select lessons at handoff to fabricate usage; preserve recorded
+                # claim provenance from fc/state when available, otherwise leave empty.
+                lesson_ids: list[str] = []
+                if (
+                    ctx.config.handoff_mode == HandoffMode.GIT_STATE
+                    and engine.handoff_channel is not None
+                ):
+                    try:
+                        prior_env = engine.handoff_channel.get_envelope(
+                            engine.runtime.channel_project_id(),
+                            spec.id,
+                            pull_first=False,
+                        )
+                    except HandoffError:
+                        prior_env = None
+                    if (
+                        prior_env is not None
+                        and prior_env.state
+                        in {
+                            HandoffState.CLAIMING,
+                            HandoffState.RUNNING,
+                            HandoffState.READY_FOR_CONVERGE,
+                            HandoffState.NEEDS_HUMAN,
+                        }
+                        and (not prior_env.branch_name or prior_env.branch_name == resolved_branch)
+                        and prior_env.lessons_used
+                    ):
+                        lesson_ids = list(dict.fromkeys(prior_env.lessons_used))
                 resolved_base_sha = (
                     _resolve_worktree_base_sha(engine.sandbox, wt_path, base_sha)
                     if base_sha
