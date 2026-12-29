@@ -5239,11 +5239,16 @@ def _run_git_stdout_bounded(
     finally:
         with suppress(OSError):
             proc.stdout.close()
+        if not timed_out and not exceeded:
+            try:
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
         if timed_out or exceeded or proc.poll() is None:
             with suppress(OSError):
                 proc.kill()
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
 
     if timed_out or exceeded or proc.returncode != 0:
         return None

@@ -861,6 +861,18 @@ class SubprocessLessonCurator:
             )
         return list(caps.review_flags)
 
+    def _antigravity_review_flags(self) -> list[str]:
+        caps = self.probe_capabilities()
+        if not caps.supports_readonly_review or not caps.review_flags:
+            detail = caps.error or (
+                f"Antigravity binary {self.binary!r} does not advertise `--sandbox` "
+                "for read-only lesson curation."
+            )
+            raise RunnerExecutionError(
+                f"Antigravity read-only lesson curation unavailable for {self.binary!r}: {detail}"
+            )
+        return list(caps.review_flags)
+
     def curate(
         self,
         brief: LessonGardenBrief,
@@ -912,9 +924,10 @@ class SubprocessLessonCurator:
                     )
                 else:
                     assert self._agy_runner is not None
+                    review_flags = self._antigravity_review_flags()
                     argv = [
                         *self._agy_runner._base_flags(timeout_sec=self.timeout_sec),
-                        "--sandbox",
+                        *review_flags,
                         "--json-schema",
                         schema_json,
                     ]

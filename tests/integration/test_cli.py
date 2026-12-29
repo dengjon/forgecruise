@@ -4830,3 +4830,37 @@ def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> No
     les_fallback = json.loads(res_fallback.stdout)
     assert "Validate input range" in les_fallback["title"]
     assert "Aggregate committed change context" not in les_fallback["guidance"]
+
+
+def test_run_git_stdout_bounded_waits_after_stdout_eof_and_enforces_limits() -> None:
+    """Verify `_run_git_stdout_bounded` waits for healthy exit after EOF and bounds size/time."""
+    import os
+
+    from forgecruise.cli.main import _run_git_stdout_bounded
+
+    env = dict(os.environ)
+
+    # 1. Child closes stdout before process exit completes -> must wait and return stdout cleanly
+    eof_then_exit = [
+        sys.executable,
+        "-c",
+        "import os, time; os.write(1, b'stat-ok\\n'); os.close(1); time.sleep(0.05)",
+    ]
+    assert (
+        _run_git_stdout_bounded(eof_then_exit, env=env, timeout_sec=2.0, max_bytes=1024)
+        == b"stat-ok\n"
+    )
+
+    # 2. Oversized stdout -> discarded gracefully (returns None)
+    oversize_cmd = [sys.executable, "-c", "import sys; sys.stdout.write('X' * 500)"]
+    assert _run_git_stdout_bounded(oversize_cmd, env=env, timeout_sec=2.0, max_bytes=100) is None
+
+    # 3. Child closes stdout then hangs past timeout -> killed and returns None
+    hang_after_eof = [
+        sys.executable,
+        "-c",
+        "import os, time; os.write(1, b'late\\n'); os.close(1); time.sleep(5.0)",
+    ]
+    assert (
+        _run_git_stdout_bounded(hang_after_eof, env=env, timeout_sec=0.15, max_bytes=1024) is None
+    )

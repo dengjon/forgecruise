@@ -921,6 +921,67 @@ def test_subprocess_lesson_curator_readonly_sandbox_and_error_redaction(tmp_path
     with pytest.raises(RunnerExecutionError, match="read-only"):
         no_ro_curator.curate(brief)
 
+    # Antigravity branch: MUST fail closed when capabilities lack read-only sandbox flags
+    agy_invoked = False
+
+    def _agy_runner_fn(
+        argv: list[str],
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal agy_invoked
+        agy_invoked = True
+        captured["agy_argv"] = list(argv)
+        captured["agy_cwd_mode"] = stat.S_IMODE(Path(kwargs["cwd"]).stat().st_mode)
+        envelope = {
+            "structured_output": {
+                "summary": "Antigravity curation ok",
+                "edit_proposals": [],
+                "merge_proposals": [],
+                "deprecate_recommendations": [],
+                "conflict_notes": [],
+                "graduation_spec_proposals": [],
+            }
+        }
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=json.dumps(envelope), stderr=""
+        )
+
+    agy_no_ro_caps = RunnerCapabilities(
+        runner="antigravity",
+        available=True,
+        supports_readonly_review=False,
+        review_flags=[],
+        error="missing sandbox",
+    )
+    agy_blocked = SubprocessLessonCurator(
+        runner_kind="antigravity",
+        binary="agy",
+        runner_fn=_agy_runner_fn,
+        capabilities=agy_no_ro_caps,
+    )
+    with pytest.raises(RunnerExecutionError, match="read-only"):
+        agy_blocked.curate(brief)
+    assert agy_invoked is False
+
+    # Antigravity branch: MUST use probed review_flags via probe_capabilities_fn
+    agy_probed = SubprocessLessonCurator(
+        runner_kind="antigravity",
+        binary="agy",
+        runner_fn=_agy_runner_fn,
+        probe_capabilities_fn=lambda: RunnerCapabilities(
+            runner="antigravity",
+            available=True,
+            supports_readonly_review=True,
+            review_flags=["--sandbox", "--readonly-probe-flag"],
+        ),
+    )
+    agy_decision = agy_probed.curate(brief)
+    assert agy_invoked is True
+    assert agy_decision.summary == "Antigravity curation ok"
+    assert captured["agy_cwd_mode"] == 0o555
+    assert "--sandbox" in captured["agy_argv"]
+    assert "--readonly-probe-flag" in captured["agy_argv"]
+
 
 # ======================================================================
 # 6. Independent Bounded garden_state.json & SelfEvolveState Rollback Compat
