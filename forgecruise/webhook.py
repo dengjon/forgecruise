@@ -8,16 +8,23 @@ import hmac
 import io
 import json
 import logging
+import re
 import socket
 import threading
 import time
 import urllib.parse
 from collections.abc import Callable
+from dataclasses import dataclass
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from forgecruise.config import ConfigError, WebhookProvider, WebhookTriggerConfig
+from forgecruise.config import (
+    ConfigError,
+    WebhookProvider,
+    WebhookTriggerConfig,
+    normalize_git_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +85,245 @@ _BITBUCKET_CLOUD_WAKE_EVENTS: frozenset[str] = frozenset(
 )
 
 _READ_CHUNK_BYTES = 16384
+MAX_WAKEUP_HINTS = 64
+
+_ALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset({"http", "https", "ssh", "git"})
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]):([^\s]+)$")
+
+
+@dataclass(frozen=True)
+class WebhookWakeupHint:
+    """Signal-only repository routing hint extracted from a verified webhook payload."""
+
+    provider: WebhookProvider
+    event_name: str
+    repo_urls: tuple[str, ...] = ()
+    repo_slugs: tuple[str, ...] = ()
+
+    @property
+    def is_usable(self) -> bool:
+        """Return True if this hint carries at least one usable repository URL or slug."""
+        return bool(self.repo_urls or self.repo_slugs)
+
+
+def _has_control_or_whitespace(raw: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw)
+
+
+def _has_unsafe_path_segments(path_part: str) -> bool:
+    segments = [seg for seg in path_part.split("/") if seg]
+    return not segments or any(seg in {".", ".."} for seg in segments)
+
+
+def normalize_webhook_repo_url(raw: str) -> str | None:
+    """Validate remote-only Git URL, strip creds/query/fragment, then normalize via `config.py`.
+
+    Explicitly rejects `file://` URLs and local filesystem paths BEFORE calling
+    `normalize_git_url` so webhook payloads can never probe or match local paths.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or _has_control_or_whitespace(cleaned) or "\\" in cleaned:
+        return None
+
+    sanitized: str
+    if "://" in cleaned:
+        scheme = cleaned.split("://", 1)[0].lower()
+        if scheme not in _ALLOWED_REMOTE_SCHEMES:
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(cleaned)
+            port = parsed.port
+        except ValueError:
+            return None
+        hostname = parsed.hostname
+        if not hostname:
+            return None
+        path_part = parsed.path or ""
+        if _has_unsafe_path_segments(path_part):
+            return None
+        host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        sanitized = f"{scheme}://{netloc}{path_part}"
+    else:
+        if cleaned.startswith(("/", ".", "~")):
+            return None
+        match = _SCP_REMOTE_RE.fullmatch(cleaned)
+        if not match:
+            return None
+        host, path_part = match.group(1), match.group(2)
+        if "?" in path_part or "#" in path_part or _has_unsafe_path_segments(path_part):
+            return None
+        sanitized = f"{host}:{path_part}"
+
+    normalized = normalize_git_url(sanitized)
+    if not normalized or "/" not in normalized:
+        return None
+    host_out, path_out = normalized.split("/", 1)
+    if not host_out or _has_unsafe_path_segments(path_out):
+        return None
+    return normalized
+
+
+def canonical_repo_url_key(normalized_url: str) -> str:
+    """Strip non-default port and Bitbucket Server `/scm/` (or web) prefixes for fallback match."""
+    if "/" not in normalized_url:
+        return normalized_url
+    host_part, path_part = normalized_url.split("/", 1)
+    if host_part.startswith("["):
+        end_bracket = host_part.find("]")
+        host = host_part[: end_bracket + 1] if end_bracket != -1 else host_part
+    elif ":" in host_part:
+        host = host_part.split(":", 1)[0]
+    else:
+        host = host_part
+    segments = [seg for seg in path_part.split("/") if seg]
+    for idx, seg in enumerate(segments):
+        if seg == "scm" and len(segments[idx + 1 :]) == 2:
+            segments = segments[idx + 1 :]
+            break
+    else:
+        for idx, seg in enumerate(segments):
+            if seg == "projects" and idx + 3 < len(segments) and segments[idx + 2] == "repos":
+                segments = [segments[idx + 1], segments[idx + 3]]
+                break
+    return f"{host}/{'/'.join(segments)}"
+
+
+def normalize_webhook_repo_slug(raw: str) -> str | None:
+    """Normalize a repository slug (`owner/repo`, `group/sub/repo`, `<project>/<slug>`)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or _has_control_or_whitespace(cleaned) or "\\" in cleaned:
+        return None
+    if "://" in cleaned or cleaned.startswith((".", "~")):
+        return None
+    norm = cleaned.strip("/").lower().removesuffix(".git").strip("/")
+    segments = [seg for seg in norm.split("/") if seg]
+    if len(segments) < 2 or any(seg in {".", ".."} for seg in segments):
+        return None
+    return "/".join(segments)
+
+
+def extract_repo_slug_from_url(normalized_url: str) -> str | None:
+    """Derive a canonical lowercase `<owner>/<repo>` slug from a normalized URL key."""
+    canonical = canonical_repo_url_key(normalized_url)
+    if "/" not in canonical:
+        return None
+    _, path_part = canonical.split("/", 1)
+    return normalize_webhook_repo_slug(path_part)
+
+
+def _add_url(bucket: list[str], raw: Any) -> None:
+    if isinstance(raw, str):
+        norm = normalize_webhook_repo_url(raw)
+        if norm and norm not in bucket:
+            bucket.append(norm)
+
+
+def _add_slug(bucket: list[str], raw: Any) -> None:
+    if isinstance(raw, str):
+        norm = normalize_webhook_repo_slug(raw)
+        if norm and norm not in bucket:
+            bucket.append(norm)
+
+
+def _extract_bitbucket_server_repo(repo_obj: Any, urls: list[str], slugs: list[str]) -> None:
+    if not isinstance(repo_obj, dict):
+        return
+    links = repo_obj.get("links")
+    if isinstance(links, dict):
+        clones = links.get("clone")
+        if isinstance(clones, list):
+            for entry in clones:
+                if isinstance(entry, dict):
+                    _add_url(urls, entry.get("href"))
+    project = repo_obj.get("project")
+    raw_key = project.get("key") if isinstance(project, dict) else None
+    raw_slug = repo_obj.get("slug")
+    if (
+        isinstance(raw_key, str)
+        and isinstance(raw_slug, str)
+        and raw_key.strip()
+        and raw_slug.strip()
+        and "/" not in raw_key
+        and "/" not in raw_slug
+    ):
+        _add_slug(slugs, f"{raw_key.strip()}/{raw_slug.strip()}")
+
+
+def _extract_bitbucket_cloud_repo(repo_obj: Any, urls: list[str], slugs: list[str]) -> None:
+    if not isinstance(repo_obj, dict):
+        return
+    links = repo_obj.get("links")
+    if isinstance(links, dict):
+        html = links.get("html")
+        if isinstance(html, dict):
+            _add_url(urls, html.get("href"))
+    _add_slug(slugs, repo_obj.get("full_name"))
+
+
+def extract_webhook_wakeup_hint(
+    provider: WebhookProvider,
+    event_name: str,
+    raw_body: bytes,
+) -> WebhookWakeupHint | None:
+    """Parse already-verified, size-bounded webhook JSON into a `WebhookWakeupHint`.
+
+    Returns `None` (collapsing cleanly to wildcard full-workspace wakeup) on malformed JSON,
+    non-object payloads, or when no safe remote repository URL or slug can be extracted.
+    """
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    urls: list[str] = []
+    slugs: list[str] = []
+    norm_event = event_name.strip().lower()
+
+    if provider == "github":
+        repo_obj = payload.get("repository")
+        if isinstance(repo_obj, dict):
+            _add_url(urls, repo_obj.get("clone_url"))
+            _add_url(urls, repo_obj.get("ssh_url"))
+            _add_slug(slugs, repo_obj.get("full_name"))
+    elif provider == "gitlab":
+        proj_obj = payload.get("project")
+        if isinstance(proj_obj, dict):
+            _add_url(urls, proj_obj.get("git_http_url"))
+            _add_url(urls, proj_obj.get("git_ssh_url"))
+            _add_slug(slugs, proj_obj.get("path_with_namespace"))
+    elif provider == "bitbucket_server":
+        if norm_event.startswith("pr:"):
+            pr_obj = payload.get("pullRequest")
+            to_ref = pr_obj.get("toRef") if isinstance(pr_obj, dict) else None
+            repo_obj = to_ref.get("repository") if isinstance(to_ref, dict) else None
+            _extract_bitbucket_server_repo(repo_obj, urls, slugs)
+        elif norm_event.startswith("repo:"):
+            _extract_bitbucket_server_repo(payload.get("repository"), urls, slugs)
+    elif provider == "bitbucket_cloud":
+        repo_obj = None
+        if norm_event.startswith("pullrequest:"):
+            pr_obj = payload.get("pullrequest")
+            dest = pr_obj.get("destination") if isinstance(pr_obj, dict) else None
+            repo_obj = dest.get("repository") if isinstance(dest, dict) else None
+        if not isinstance(repo_obj, dict):
+            repo_obj = payload.get("repository")
+        _extract_bitbucket_cloud_repo(repo_obj, urls, slugs)
+
+    if not urls and not slugs:
+        return None
+    return WebhookWakeupHint(
+        provider=provider,
+        event_name=norm_event,
+        repo_urls=tuple(urls),
+        repo_slugs=tuple(slugs),
+    )
 
 
 def parse_webhook_listen(raw: str) -> tuple[str, int]:
@@ -216,7 +462,7 @@ class _BoundedWebhookHTTPServer(ThreadingHTTPServer):
         max_body_bytes: int,
         max_concurrent_requests: int,
         socket_timeout_sec: float,
-        on_verified_event: Callable[[], None],
+        on_verified_event: Callable[[WebhookWakeupHint | None], None],
     ) -> None:
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
@@ -452,7 +698,7 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
             return
 
         # 5. Event-class filtering: PR/MR/push/build-status wake; ping/irrelevant -> 204.
-        ev_status, should_wake, _ev_name = classify_webhook_event(
+        ev_status, should_wake, ev_name = classify_webhook_event(
             self.server.provider,
             self.headers,
         )
@@ -463,8 +709,9 @@ class _WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(204, None)
             return
 
-        # 6. Strictly signal-only wakeup (zero SQLite writes, zero Git calls, zero decisions).
-        self.server.on_verified_event()
+        # 6. Strictly signal-only wakeup with optional repo routing hint (zero DB/Git writes).
+        hint = extract_webhook_wakeup_hint(self.server.provider, ev_name, raw_body)
+        self.server.on_verified_event(hint)
         self._send_json(202, {"ok": True, "wakeup": True})
 
 
@@ -477,6 +724,7 @@ class WebhookWakeupServer:
         *,
         secret: str,
         on_wakeup: Callable[[], None] | None = None,
+        on_wakeup_hints: Callable[[frozenset[WebhookWakeupHint] | None], None] | None = None,
     ) -> None:
         if not config.provider:
             raise ConfigError("WebhookWakeupServer requires a configured provider.")
@@ -487,8 +735,11 @@ class WebhookWakeupServer:
         self._provider: WebhookProvider = config.provider
         self._secret = clean_secret
         self._on_wakeup = on_wakeup
+        self._on_wakeup_hints = on_wakeup_hints
         self._debounce_lock = threading.Lock()
         self._debounce_timer: threading.Timer | None = None
+        self._pending_hints: set[WebhookWakeupHint] = set()
+        self._pending_wildcard = False
         self._stopped = False
         self._started = False
         self._server: _BoundedWebhookHTTPServer | None = None
@@ -518,15 +769,43 @@ class WebhookWakeupServer:
             host = f"[{host}]"
         return f"http://{host}:{self.bound_port}{self.config.path}"
 
-    def bind_wakeup(self, on_wakeup: Callable[[], None]) -> None:
-        """Bind or replace the signal-only wakeup callback before `start()`."""
+    def bind_wakeup(
+        self,
+        on_wakeup: Callable[[], None] | None,
+        *,
+        on_wakeup_hints: Callable[[frozenset[WebhookWakeupHint] | None], None] | None = None,
+    ) -> None:
+        """Bind or replace the signal-only wakeup callback(s) before `start()`."""
         with self._debounce_lock:
             self._on_wakeup = on_wakeup
+            self._on_wakeup_hints = on_wakeup_hints
 
-    def _invoke_wakeup_locked(self) -> None:
+    def bind_wakeup_hints(
+        self,
+        on_wakeup_hints: Callable[[frozenset[WebhookWakeupHint] | None], None] | None,
+    ) -> None:
+        """Bind or replace the hint-aware wakeup callback (replacing zero-arg `on_wakeup`)."""
+        with self._debounce_lock:
+            self._on_wakeup = None
+            self._on_wakeup_hints = on_wakeup_hints
+
+    def _pop_pending_batch_locked(self) -> frozenset[WebhookWakeupHint] | None:
+        if self._pending_wildcard or not self._pending_hints:
+            batch: frozenset[WebhookWakeupHint] | None = None
+        else:
+            batch = frozenset(self._pending_hints)
+        self._pending_hints.clear()
+        self._pending_wildcard = False
+        return batch
+
+    def _invoke_wakeup_locked(self, batch: frozenset[WebhookWakeupHint] | None) -> None:
         if self._stopped:
             return
+        hints_cb = self._on_wakeup_hints
         cb = self._on_wakeup
+        if hints_cb is not None:
+            with contextlib.suppress(Exception):
+                hints_cb(batch)
         if cb is not None:
             with contextlib.suppress(Exception):
                 cb()
@@ -534,15 +813,30 @@ class WebhookWakeupServer:
     def _fire_debounced_wakeup(self) -> None:
         with self._debounce_lock:
             self._debounce_timer = None
-            self._invoke_wakeup_locked()
+            batch = self._pop_pending_batch_locked()
+            self._invoke_wakeup_locked(batch)
 
-    def _schedule_wakeup(self) -> None:
+    def _schedule_wakeup(self, hint: WebhookWakeupHint | None = None) -> None:
         with self._debounce_lock:
             if self._stopped:
                 return
+            usable_hint = hint if (hint is not None and hint.is_usable) else None
             if self.config.debounce_sec <= 0.0:
-                self._invoke_wakeup_locked()
+                batch = frozenset({usable_hint}) if usable_hint is not None else None
+                self._invoke_wakeup_locked(batch)
                 return
+            if usable_hint is None:
+                self._pending_wildcard = True
+                self._pending_hints.clear()
+            elif not self._pending_wildcard:
+                if (
+                    usable_hint not in self._pending_hints
+                    and len(self._pending_hints) >= MAX_WAKEUP_HINTS
+                ):
+                    self._pending_wildcard = True
+                    self._pending_hints.clear()
+                else:
+                    self._pending_hints.add(usable_hint)
             if self._debounce_timer is None:
                 timer = threading.Timer(self.config.debounce_sec, self._fire_debounced_wakeup)
                 timer.daemon = True
@@ -587,6 +881,8 @@ class WebhookWakeupServer:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
         with self._debounce_lock:
             self._stopped = True
+            self._pending_hints.clear()
+            self._pending_wildcard = False
             timer = self._debounce_timer
             self._debounce_timer = None
             if timer is not None:

@@ -37,6 +37,7 @@ from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
 logger = logging.getLogger(__name__)
 
 MAX_SUMMARY_CHARS = 500
+MAX_SPEC_OWNER_CHARS = 128
 MAX_WEBHOOK_RESPONSE_BYTES = 8192
 NOTIFICATION_QUEUE_MAXSIZE = 256
 
@@ -95,12 +96,37 @@ def sanitize_notification_summary(
     return f"{text[: max_chars - 3].rstrip()}..."
 
 
+def sanitize_spec_owner(
+    raw: str | None,
+    *,
+    secret_values: Sequence[str] = (),
+    max_chars: int = MAX_SPEC_OWNER_CHARS,
+) -> str | None:
+    """Redact secrets, strip control characters, normalize whitespace, and bound `spec_owner`."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw
+    for secret in secret_values:
+        if isinstance(secret, str) and len(secret) >= 4 and secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    text = redact_text(text)
+    text = _CONTROL_CHAR_RE.sub("", text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return f"{text[: max_chars - 3].rstrip()}..."
+
+
 def sanitize_notification_event(
     event: NotificationEvent,
     *,
     secret_values: Sequence[str] = (),
 ) -> NotificationEvent:
-    """Return an immutable `NotificationEvent` with bounded, redacted summary and PR URL."""
+    """Return an immutable `NotificationEvent` with bounded, redacted summary, PR URL & owner."""
     return NotificationEvent(
         event_type=event.event_type,
         project_id=event.project_id,
@@ -112,6 +138,7 @@ def sanitize_notification_event(
         pr_url=sanitize_pr_url(event.pr_url),
         timestamp=event.timestamp,
         dedupe_key=event.dedupe_key,
+        spec_owner=sanitize_spec_owner(event.spec_owner, secret_values=secret_values),
     )
 
 
@@ -120,6 +147,7 @@ def map_runtime_event_to_notification(
     event: RuntimeEvent,
     *,
     run: RunRecord | None = None,
+    spec_owner: str | None = None,
 ) -> NotificationEvent | None:
     """Map committed SQLite events (`run.needs_human`, `run.merged`, `run.aborted`) cleanly."""
     ev_type = event.event_type
@@ -176,6 +204,7 @@ def map_runtime_event_to_notification(
         pr_url=sanitize_pr_url(pr_url),
         timestamp=event.created_at or utc_now_iso(),
         dedupe_key=dedupe_key,
+        spec_owner=sanitize_spec_owner(spec_owner),
     )
 
 
@@ -205,6 +234,7 @@ def build_queue_stalled_event(
         pr_url=None,
         timestamp=timestamp or utc_now_iso(),
         dedupe_key=f"scheduler.queue_stalled:{project_id}",
+        spec_owner=None,
     )
 
 

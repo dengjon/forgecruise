@@ -69,7 +69,15 @@ from forgecruise.runners.mock import MockRunner, MockScenario
 from forgecruise.scheduler import ConcurrentScheduler, ScheduledProject
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
+from forgecruise.webhook import (
+    MAX_WAKEUP_HINTS,
+    WebhookWakeupHint,
+    WebhookWakeupServer,
+    canonical_repo_url_key,
+    extract_webhook_wakeup_hint,
+    normalize_webhook_repo_url,
+    parse_webhook_listen,
+)
 from forgecruise.workspace import GitWorktreeSandbox
 from forgecruise.workspace_daemon import WorkspaceDaemon
 from pydantic import ValidationError
@@ -1648,3 +1656,479 @@ def test_webhook_non_ascii_signature_returns_401_and_slowloris_drip_hits_cumulat
         assert drip_wakes[0] == 0
     finally:
         drip_srv.stop(timeout_sec=5.0)
+
+
+# ----------------------------------------------------------------------
+# 5. FEAT-081: WebhookWakeupHint extraction, safety, coalescing & spec_owner
+# ----------------------------------------------------------------------
+
+
+def test_webhook_hint_extraction_all_providers_file_rejection_creds_ports_and_scm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify hint extraction across all 4 providers, file:// pre-check, creds, ports, /scm/."""
+    # 1. GitHub: clone_url (with credentials + query), ssh_url, full_name
+    gh_payload = json.dumps(
+        {
+            "repository": {
+                "clone_url": "https://x-access-token:ghs_secret@GitHub.com:443/Org/Repo.git?ref=1",
+                "ssh_url": "git@github.com:Org/Repo.git",
+                "full_name": "Org/Repo",
+            }
+        }
+    ).encode("utf-8")
+    gh_hint = extract_webhook_wakeup_hint("github", "pull_request", gh_payload)
+    assert gh_hint == WebhookWakeupHint(
+        provider="github",
+        event_name="pull_request",
+        repo_urls=("github.com/org/repo",),
+        repo_slugs=("org/repo",),
+    )
+    assert "ghs_secret" not in str(gh_hint)
+
+    # 2. GitLab: project.git_http_url, git_ssh_url (custom port), path_with_namespace
+    gl_payload = json.dumps(
+        {
+            "project": {
+                "git_http_url": "https://oauth2:tok@gitlab.internal:8443/Group/Sub/Service.git",
+                "git_ssh_url": "ssh://git@gitlab.internal:2222/Group/Sub/Service.git",
+                "path_with_namespace": "Group/Sub/Service",
+            }
+        }
+    ).encode("utf-8")
+    gl_hint = extract_webhook_wakeup_hint("gitlab", "Merge Request Hook", gl_payload)
+    assert gl_hint is not None
+    assert gl_hint.provider == "gitlab"
+    assert gl_hint.event_name == "merge request hook"
+    assert gl_hint.repo_urls == (
+        "gitlab.internal:8443/group/sub/service",
+        "gitlab.internal:2222/group/sub/service",
+    )
+    assert gl_hint.repo_slugs == ("group/sub/service",)
+    assert (
+        canonical_repo_url_key(gl_hint.repo_urls[0])
+        == canonical_repo_url_key(gl_hint.repo_urls[1])
+        == "gitlab.internal/group/sub/service"
+    )
+
+    # 3. Bitbucket Server: pr:* uses pullRequest.toRef.repository (ignores fromRef fork!)
+    bbs_pr_payload = json.dumps(
+        {
+            "pullRequest": {
+                "fromRef": {
+                    "repository": {
+                        "slug": "fork-payments",
+                        "project": {"key": "FORK"},
+                        "links": {
+                            "clone": [
+                                {
+                                    "href": "https://bb.corp/scm/FORK/fork-payments.git",
+                                    "name": "http",
+                                }
+                            ]
+                        },
+                    }
+                },
+                "toRef": {
+                    "repository": {
+                        "slug": "payments",
+                        "project": {"key": "ENG"},
+                        "links": {
+                            "clone": [
+                                {
+                                    "href": "https://user:pass@bb.corp:8443/bitbucket/scm/ENG/payments.git",
+                                    "name": "http",
+                                },
+                                {
+                                    "href": "ssh://git@bb.corp:7999/eng/payments.git",
+                                    "name": "ssh",
+                                },
+                            ]
+                        },
+                    }
+                },
+            }
+        }
+    ).encode("utf-8")
+    bbs_pr_hint = extract_webhook_wakeup_hint("bitbucket_server", "pr:approved", bbs_pr_payload)
+    assert bbs_pr_hint is not None
+    assert bbs_pr_hint.repo_slugs == ("eng/payments",)
+    assert bbs_pr_hint.repo_urls == (
+        "bb.corp:8443/bitbucket/scm/eng/payments",
+        "bb.corp:7999/eng/payments",
+    )
+    assert (
+        canonical_repo_url_key(bbs_pr_hint.repo_urls[0])
+        == canonical_repo_url_key(bbs_pr_hint.repo_urls[1])
+        == "bb.corp/eng/payments"
+    )
+
+    # 4. Bitbucket Server: repo:* uses top-level repository
+    bbs_repo_payload = json.dumps(
+        {
+            "repository": {
+                "slug": "core",
+                "project": {"key": "PLAT"},
+                "links": {
+                    "clone": [
+                        {"href": "https://bb.corp/scm/PLAT/core.git", "name": "http"},
+                    ]
+                },
+            }
+        }
+    ).encode("utf-8")
+    bbs_repo_hint = extract_webhook_wakeup_hint(
+        "bitbucket_server", "repo:refs_changed", bbs_repo_payload
+    )
+    assert bbs_repo_hint == WebhookWakeupHint(
+        provider="bitbucket_server",
+        event_name="repo:refs_changed",
+        repo_urls=("bb.corp/scm/plat/core",),
+        repo_slugs=("plat/core",),
+    )
+
+    # 5. Bitbucket Cloud: pullrequest.destination.repository (pr) and top-level repository (repo)
+    bbc_pr_payload = json.dumps(
+        {
+            "pullrequest": {
+                "destination": {
+                    "repository": {
+                        "full_name": "TeamWS/Billing",
+                        "links": {"html": {"href": "https://bitbucket.org/TeamWS/Billing"}},
+                    }
+                }
+            }
+        }
+    ).encode("utf-8")
+    bbc_pr_hint = extract_webhook_wakeup_hint(
+        "bitbucket_cloud", "pullrequest:approved", bbc_pr_payload
+    )
+    assert bbc_pr_hint == WebhookWakeupHint(
+        provider="bitbucket_cloud",
+        event_name="pullrequest:approved",
+        repo_urls=("bitbucket.org/teamws/billing",),
+        repo_slugs=("teamws/billing",),
+    )
+
+    bbc_repo_payload = json.dumps(
+        {
+            "repository": {
+                "full_name": "TeamWS/Core",
+                "links": {"html": {"href": "https://bitbucket.org/TeamWS/Core"}},
+            }
+        }
+    ).encode("utf-8")
+    bbc_repo_hint = extract_webhook_wakeup_hint("bitbucket_cloud", "repo:push", bbc_repo_payload)
+    assert bbc_repo_hint == WebhookWakeupHint(
+        provider="bitbucket_cloud",
+        event_name="repo:push",
+        repo_urls=("bitbucket.org/teamws/core",),
+        repo_slugs=("teamws/core",),
+    )
+
+    # 6. Malformed JSON and non-object JSON return None (wildcard collapse)
+    assert extract_webhook_wakeup_hint("github", "push", b"{not-json") is None
+    assert extract_webhook_wakeup_hint("github", "push", b"[1, 2, 3]") is None
+    assert extract_webhook_wakeup_hint("github", "push", b"{}") is None
+
+    # 7. Reject file:// and local filesystem paths BEFORE calling normalize_git_url
+    forbidden_normalize = Mock(side_effect=AssertionError("normalize_git_url must not be called"))
+    monkeypatch.setattr("forgecruise.webhook.normalize_git_url", forbidden_normalize)
+    for bad_url in (
+        "file:///tmp/repo.git",
+        "FILE://localhost/etc/passwd",
+        "/tmp/local/repo.git",
+        "./relative/repo",
+        "../parent/repo",
+        "~/user-repo",
+        "C:/Windows/repo",
+        "C:\\Windows\\repo",
+        "ftp://example.com/org/repo.git",
+        "https://github.com/org/../../etc/passwd",
+    ):
+        assert normalize_webhook_repo_url(bad_url) is None
+    forbidden_normalize.assert_not_called()
+
+    # Payload with ONLY file:// URL and no slug returns None without calling normalize_git_url
+    file_only_payload = json.dumps({"repository": {"clone_url": "file:///tmp/repo.git"}}).encode(
+        "utf-8"
+    )
+    assert extract_webhook_wakeup_hint("github", "push", file_only_payload) is None
+    forbidden_normalize.assert_not_called()
+
+
+def test_webhook_server_hint_coalescing_malformed_json_overflow_and_pr_comment_ignored() -> None:
+    """Verify debounce coalescing, cap-64 overflow, malformed 202 wildcard & pr:comment 204."""
+    secret = "hint-secret-456"
+
+    def _sign(body: bytes) -> str:
+        return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    # 1. Bitbucket Server pr:comment:added stays strictly out of webhook.py (204, no wakeup)
+    bb_batches: list[frozenset[WebhookWakeupHint] | None] = []
+    bb_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="bitbucket_server",
+            secret_env="S",
+            bind_port=0,
+            debounce_sec=0.0,
+        ),
+        secret=secret,
+        on_wakeup_hints=bb_batches.append,
+    )
+    bb_srv.start()
+    try:
+        body = b'{"pullRequest":{"toRef":{"repository":{"slug":"app","project":{"key":"ENG"}}}}}'
+        st, _ = _post_raw(
+            bb_srv.bound_port,
+            "/webhook",
+            body,
+            {"X-Hub-Signature": _sign(body), "X-Event-Key": "pr:comment:added"},
+        )
+        assert st == 204
+        assert bb_batches == []
+    finally:
+        bb_srv.stop(timeout_sec=5.0)
+
+    # 2. Debounce coalesces distinct hints, collapses malformed JSON & cap-64 overflow to None
+    received: list[frozenset[WebhookWakeupHint] | None] = []
+    batch_ready = threading.Event()
+
+    def _on_hints(batch: frozenset[WebhookWakeupHint] | None) -> None:
+        received.append(batch)
+        batch_ready.set()
+
+    gh_srv = WebhookWakeupServer(
+        WebhookTriggerConfig(
+            enabled=True,
+            provider="github",
+            secret_env="S",
+            bind_port=0,
+            debounce_sec=0.12,
+        ),
+        secret=secret,
+        on_wakeup_hints=_on_hints,
+    )
+    gh_srv.start()
+    try:
+        port = gh_srv.bound_port
+
+        # 2a. Two distinct valid repos coalesce into a 2-element frozenset
+        for repo in ("org/alpha", "org/beta", "org/alpha"):
+            b = json.dumps({"repository": {"full_name": repo}}).encode("utf-8")
+            st, _ = _post_raw(
+                port,
+                "/webhook",
+                b,
+                {"X-Hub-Signature-256": _sign(b), "X-GitHub-Event": "push"},
+            )
+            assert st == 202
+        assert batch_ready.wait(timeout=2.0)
+        assert len(received) == 1
+        assert received[0] is not None
+        assert {h.repo_slugs for h in received[0]} == {("org/alpha",), ("org/beta",)}
+
+        # 2b. Verified wakeable event with malformed JSON -> HTTP 202 and collapses batch to None
+        received.clear()
+        batch_ready.clear()
+        valid_b = json.dumps({"repository": {"full_name": "org/alpha"}}).encode("utf-8")
+        bad_b = b"{not-valid-json"
+        st1, _ = _post_raw(
+            port,
+            "/webhook",
+            valid_b,
+            {"X-Hub-Signature-256": _sign(valid_b), "X-GitHub-Event": "push"},
+        )
+        st2, _ = _post_raw(
+            port,
+            "/webhook",
+            bad_b,
+            {"X-Hub-Signature-256": _sign(bad_b), "X-GitHub-Event": "push"},
+        )
+        assert st1 == 202 and st2 == 202
+        assert batch_ready.wait(timeout=2.0)
+        assert received == [None]
+
+        # 2c. Overflow (> MAX_WAKEUP_HINTS=64 distinct hints in one window) collapses to None
+        received.clear()
+        batch_ready.clear()
+        for idx in range(MAX_WAKEUP_HINTS + 1):
+            hint = WebhookWakeupHint(
+                provider="github",
+                event_name="push",
+                repo_slugs=(f"org/repo-{idx}",),
+            )
+            gh_srv._schedule_wakeup(hint)
+        assert batch_ready.wait(timeout=2.0)
+        assert received == [None]
+    finally:
+        gh_srv.stop(timeout_sec=5.0)
+
+
+def test_notification_event_spec_owner_serialization_redaction_and_per_event_isolation(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify spec_owner in NotificationEvent, Webhook/Command sinks, and DB lookup isolation."""
+    # 1. Default None for backward compatibility, explicit spec_owner serialized in to_dict()
+    ev_default = _sample_event()
+    assert ev_default.spec_owner is None
+    assert "spec_owner" in ev_default.to_dict()
+    assert ev_default.to_dict()["spec_owner"] is None
+
+    ev_owned = NotificationEvent(
+        event_type="run.needs_human",
+        project_id="demo",
+        spec_id="FIX-001",
+        run_id="run-001",
+        gate="awaiting_pr_approval",
+        severity="warning",
+        summary="Ready for review",
+        pr_url="https://github.com/org/repo/pull/1",
+        timestamp="2026-12-30T00:00:00Z",
+        dedupe_key="k1",
+        spec_owner="alice\r\n",
+    )
+
+    # 2. CompositeEventNotifier preserves sanitized spec_owner and redacts secrets in it
+    delivered: list[NotificationEvent] = []
+
+    class _MemSink:
+        name = "mem"
+
+        def deliver(self, event: NotificationEvent) -> None:
+            delivered.append(event)
+
+    comp = CompositeEventNotifier(
+        [SinkRegistration(sink=_MemSink(), dedupe_window_sec=0)],
+        secret_values=("SECRET_OWNER_TOK",),
+    )
+    comp.notify(ev_owned)
+    comp.notify(
+        NotificationEvent(
+            event_type="run.merged",
+            project_id="demo",
+            spec_id="FIX-002",
+            run_id="run-002",
+            gate=None,
+            severity="info",
+            summary="Merged",
+            pr_url=None,
+            timestamp="2026-12-30T00:00:01Z",
+            dedupe_key="k2",
+            spec_owner="bob-SECRET_OWNER_TOK",
+        )
+    )
+    comp.close(timeout_sec=5.0)
+    assert [e.spec_owner for e in delivered] == ["alice", "bob-[REDACTED]"]
+
+    # 3. WebhookSink POST JSON & CommandSink stdin JSON both include "spec_owner"
+    captured_http: list[dict[str, Any]] = []
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            captured_http.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HookHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        wh_sink = WebhookSink(WebhookSinkConfig(url=f"http://127.0.0.1:{port}/notify"), env={})
+        wh_sink.deliver(delivered[0])
+        assert len(captured_http) == 1
+        assert captured_http[0]["spec_owner"] == "alice"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5.0)
+
+    out_file = tmp_path / "cmd_owner.json"
+    script = tmp_path / "capture_owner.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        f"open({str(out_file)!r}, 'w', encoding='utf-8').write(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cmd_sink = CommandSink(CommandSinkConfig(argv=[str(script)], timeout_sec=5.0), cwd=tmp_path)
+    cmd_sink.deliver(delivered[0])
+    cmd_payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert cmd_payload["spec_owner"] == "alice"
+
+    # 3b. OrcaBotSink routing stays unchanged when spec_owner is populated
+    orca_calls: list[list[str]] = []
+
+    def _orca_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        orca_calls.append(list(argv))
+        if argv[1:4] == ["bot", "item", "add"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"id": 99}}), stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    orca_sink = OrcaBotSink(
+        OrcaBotSinkConfig(bot_name="forge-bot"),
+        client=OrcaCLIClient(cli_bin="/usr/local/bin/orca-fake", runner_fn=_orca_runner),
+    )
+    orca_sink.deliver(delivered[0])
+    assert len(orca_calls) == 2
+    assert orca_calls[0][:4] == ["/usr/local/bin/orca-fake", "bot", "item", "add"]
+    assert orca_calls[1][:5] == ["/usr/local/bin/orca-fake", "bot", "item", "set", "99"]
+
+    # 4. _poll_committed_events resolves spec_owner via get_indexed_spec with per-event isolation
+    engine, spec_store, store = _build_local_engine(temp_repo)
+    try:
+        s_alice = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="owned-alice",
+            title="Owned by alice",
+            owner="alice",
+        )
+        s_bob = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="owned-bob",
+            title="Owned by bob",
+            owner="bob",
+        )
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+
+        notifier = _ListNotifier()
+        sched = ConcurrentScheduler(engine, notifier=notifier)
+        sched._init_event_cursor(sched._projects[0])
+
+        orig_get_indexed = store.get_indexed_spec
+
+        def _flaky_get_indexed(spec_id: str) -> Any:
+            if spec_id == "FIX-999":
+                raise RuntimeError("transient sqlite read error")
+            return orig_get_indexed(spec_id)
+
+        monkeypatch.setattr(store, "get_indexed_spec", _flaky_get_indexed)
+
+        store.append_event("run.needs_human", "alice paused", spec_id=s_alice.id, run_id="r1")
+        store.append_event("run.aborted", "boom lookup", spec_id="FIX-999", run_id="r2")
+        store.append_event("run.merged", "unindexed spec", spec_id="FIX-888", run_id="r3")
+        store.append_event("run.merged", "bob merged", spec_id=s_bob.id, run_id="r4")
+
+        sched._poll_committed_events()
+        assert [(e.spec_id, e.spec_owner) for e in notifier.events] == [
+            (s_alice.id, "alice"),
+            ("FIX-999", None),
+            ("FIX-888", None),
+            (s_bob.id, "bob"),
+        ]
+    finally:
+        store.close()

@@ -417,6 +417,7 @@ class NotificationEvent:
     pr_url: str | None
     timestamp: str
     dedupe_key: str
+    spec_owner: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this immutable notification event into a JSON-ready dict."""
@@ -431,6 +432,7 @@ class NotificationEvent:
             "pr_url": self.pr_url,
             "timestamp": self.timestamp,
             "dedupe_key": self.dedupe_key,
+            "spec_owner": self.spec_owner,
         }
 
 
