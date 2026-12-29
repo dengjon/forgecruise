@@ -3662,3 +3662,55 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
         assert _git(wt3 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
     finally:
         sb.cleanup_worktree(wt3)
+
+    # 4. Reusing an Orca worktree after a submodule is removed/relocated cleans stale nested .git
+    sub_b = tmp_path / "orca-sub-b"
+    sub_b.mkdir()
+    _git(sub_b, "init", "-b", "main")
+    _git(sub_b, "config", "user.name", "Test")
+    _git(sub_b, "config", "user.email", "test@example.com")
+    (sub_b / "b.txt").write_text("sub-b\n", encoding="utf-8")
+    _git(sub_b, "add", "b.txt")
+    _git(sub_b, "commit", "-m", "b1")
+    oid_b = _git(sub_b, "rev-parse", "HEAD")
+
+    sb_reuse = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=_SubmoduleFakeOrcaClient(),
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/libA": str(sub_src), "vendor/libB": str(sub_b)},
+    )
+    wt_reuse, _ = sb_reuse.prepare_worktree("FEAT-075-REUSE", "fc/FEAT-075-reuse", "main")
+    try:
+        assert (wt_reuse / "vendor/libA/.git").is_dir()
+        # Add a read-only file inside the old submodule to ensure clean -ffd + chmod handles it
+        ro_file = wt_reuse / "vendor/libA/readonly.txt"
+        ro_file.write_text("ro\n", encoding="utf-8")
+        ro_file.chmod(0o444)
+
+        # Target branch drops vendor/libA and adds vendor/libB
+        _git(temp_repo, "rm", "--cached", "vendor/libA")
+        (temp_repo / "vendor/libB").mkdir(parents=True, exist_ok=True)
+        _git(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{oid_b},vendor/libB")
+        _git(temp_repo, "commit", "-m", "drop libA add libB")
+
+        # Re-run prepare_worktree reusing the existing Orca worktree
+        wt_again, _ = sb_reuse.prepare_worktree("FEAT-075-REUSE", "fc/FEAT-075-reuse", "main")
+        assert wt_again.resolve() == wt_reuse.resolve()
+        assert not (wt_again / "vendor/libA").exists()
+        assert (wt_again / "vendor/libB/b.txt").read_text(encoding="utf-8") == "sub-b\n"
+        assert _git(wt_again / "vendor/libB", "rev-parse", "HEAD") == oid_b
+        assert (
+            _git(
+                wt_again,
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            )
+            == ""
+        )
+    finally:
+        sb_reuse.cleanup_worktree(wt_reuse)

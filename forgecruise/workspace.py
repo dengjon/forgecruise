@@ -20,7 +20,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2196,40 +2196,55 @@ class GitWorktreeSandbox:
             )
         return mirror_real
 
-    def _plan_submodules(
+    def _top_level_gitlink_paths(self, rev: str, *, cwd: Path | None = None) -> set[str]:
+        """Return top-level `160000` gitlink paths present in `rev`."""
+        ls_proc = self._run_git(["ls-tree", "-r", "-z", rev], cwd=cwd or self.repo_root, check=True)
+        return {rel for rel, _oid in _parse_ls_tree_gitlinks(ls_proc.stdout)}
+
+    def _index_stage0_gitlinks(self, worktree_path: Path) -> list[tuple[str, str]]:
+        """Return sorted stage-0 `160000` `(rel_path, oid)` entries from the worktree index."""
+        ls_proc = self._run_git(["ls-files", "-s", "-z"], cwd=worktree_path, check=True)
+        gitlinks: list[tuple[str, str]] = []
+        for entry in ls_proc.stdout.split("\x00"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, raw_path = entry.split("\t", 1)
+            fields = meta.split()
+            if len(fields) != 3:
+                continue
+            mode, oid, stage = fields
+            if mode != "160000" or stage != "0":
+                continue
+            if not _GIT_OID_RE.fullmatch(oid):
+                raise WorkspaceError(f"Malformed index gitlink OID at {raw_path!r}: {oid!r}")
+            rel_path = validate_submodule_rel_path(
+                raw_path, key_name="gitlink", err_cls=WorkspaceError
+            )
+            if _is_unsafe_repo_path(rel_path):
+                raise WorkspaceError(f"Unsafe gitlink path in index: {raw_path!r}")
+            gitlinks.append((rel_path, oid.lower()))
+        gitlinks.sort(key=lambda item: item[0])
+        return gitlinks
+
+    def _plan_submodules_from_top_gitlinks(
         self,
-        rev: str,
+        top_gitlinks: Sequence[tuple[str, str]],
         *,
-        cwd: Path | None = None,
+        ancestor_oids: frozenset[str],
         max_depth: int = _SUBMODULE_MAX_DEPTH,
     ) -> list[_PlannedSubmodule]:
-        """Discover `160000` gitlinks from `rev` and validate mirrors/pinned OIDs fail-closed."""
-        if self.submodules == SubmoduleMode.NONE:
+        """Resolve mirrors/OIDs and recurse (up to `max_depth`) from top-level gitlinks."""
+        if self.submodules == SubmoduleMode.NONE or not top_gitlinks:
             return []
-        root_cwd = cwd or self.repo_root
-        root_proc = self._run_git(
-            ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
-            cwd=root_cwd,
-            check=False,
-        )
-        root_oid = root_proc.stdout.strip().lower()
-        if root_proc.returncode != 0 or not _GIT_OID_RE.fullmatch(root_oid):
-            detail = root_proc.stderr.strip() or root_proc.stdout.strip() or "invalid commit"
-            raise WorkspaceError(
-                f"Unable to resolve revision {rev!r} for submodule discovery: {detail}"
-            )
 
         planned: list[_PlannedSubmodule] = []
 
-        def _walk(
-            repo_dir: Path,
-            commit_oid: str,
+        def _process_gitlinks(
+            gitlinks: Sequence[tuple[str, str]],
             prefix: str,
             depth: int,
-            ancestor_oids: frozenset[str],
+            seen_oids: frozenset[str],
         ) -> None:
-            ls_proc = self._run_git(["ls-tree", "-r", "-z", commit_oid], cwd=repo_dir, check=True)
-            gitlinks = _parse_ls_tree_gitlinks(ls_proc.stdout)
             if not gitlinks:
                 return
             if depth > max_depth:
@@ -2242,7 +2257,7 @@ class GitWorktreeSandbox:
                 validate_submodule_rel_path(
                     full_rel, key_name="submodule_path", err_cls=WorkspaceError
                 )
-                if oid in ancestor_oids:
+                if oid in seen_oids:
                     raise WorkspaceError(
                         f"Submodule cycle detected at {full_rel!r}: commit OID {oid} already "
                         "appears in submodule ancestry."
@@ -2271,11 +2286,111 @@ class GitWorktreeSandbox:
                     )
                 )
                 if self.submodules == SubmoduleMode.RECURSIVE:
-                    _walk(mirror_dir, oid, full_rel, depth + 1, ancestor_oids | {oid})
+                    ls_proc = self._run_git(
+                        ["ls-tree", "-r", "-z", oid], cwd=mirror_dir, check=True
+                    )
+                    nested = _parse_ls_tree_gitlinks(ls_proc.stdout)
+                    if nested:
+                        _process_gitlinks(nested, full_rel, depth + 1, seen_oids | {oid})
 
-        _walk(root_cwd, root_oid, "", 1, frozenset({root_oid}))
+        _process_gitlinks(top_gitlinks, "", 1, ancestor_oids)
         planned.sort(key=lambda item: (item.depth, item.rel_path))
         return planned
+
+    def _plan_submodules(
+        self,
+        rev: str,
+        *,
+        cwd: Path | None = None,
+        max_depth: int = _SUBMODULE_MAX_DEPTH,
+    ) -> list[_PlannedSubmodule]:
+        """Discover `160000` gitlinks from `rev` and validate mirrors/pinned OIDs fail-closed."""
+        if self.submodules == SubmoduleMode.NONE:
+            return []
+        root_cwd = cwd or self.repo_root
+        root_proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=root_cwd,
+            check=False,
+        )
+        root_oid = root_proc.stdout.strip().lower()
+        if root_proc.returncode != 0 or not _GIT_OID_RE.fullmatch(root_oid):
+            detail = root_proc.stderr.strip() or root_proc.stdout.strip() or "invalid commit"
+            raise WorkspaceError(
+                f"Unable to resolve revision {rev!r} for submodule discovery: {detail}"
+            )
+        ls_proc = self._run_git(["ls-tree", "-r", "-z", root_oid], cwd=root_cwd, check=True)
+        top_gitlinks = _parse_ls_tree_gitlinks(ls_proc.stdout)
+        return self._plan_submodules_from_top_gitlinks(
+            top_gitlinks,
+            ancestor_oids=frozenset({root_oid}),
+            max_depth=max_depth,
+        )
+
+    def _plan_index_submodules(
+        self,
+        worktree_path: Path,
+        *,
+        ancestor_oids: frozenset[str],
+        max_depth: int = _SUBMODULE_MAX_DEPTH,
+    ) -> list[_PlannedSubmodule]:
+        """Discover stage-0 `160000` gitlinks from `worktree_path` index and validate mirrors."""
+        if self.submodules == SubmoduleMode.NONE:
+            return []
+        top_gitlinks = self._index_stage0_gitlinks(worktree_path)
+        return self._plan_submodules_from_top_gitlinks(
+            top_gitlinks,
+            ancestor_oids=ancestor_oids,
+            max_depth=max_depth,
+        )
+
+    def _prune_dropped_submodule_dirs(
+        self,
+        worktree_path: Path,
+        *,
+        prior_paths: Iterable[str],
+        keep_paths: set[str],
+    ) -> None:
+        """Remove untracked leftover submodule directories dropped after a merge or reset."""
+        if self.submodules == SubmoduleMode.NONE:
+            return
+        dropped = sorted(set(prior_paths) - keep_paths, reverse=True)
+        if not dropped:
+            return
+        resolved_wt = worktree_path.resolve(strict=True)
+        for rel_path in dropped:
+            # Never remove paths that are still tracked in the index (e.g. replaced by files).
+            tracked = self._run_git(
+                ["ls-files", "-z", "--", rel_path], cwd=worktree_path, check=False
+            )
+            if tracked.returncode != 0 or tracked.stdout:
+                continue
+            cur = worktree_path
+            symlink_found = False
+            for seg in rel_path.split("/"):
+                cur = cur / seg
+                if cur.is_symlink():
+                    symlink_found = True
+                    break
+            if symlink_found:
+                continue
+            target_dir = worktree_path / rel_path
+            if not target_dir.exists() or not target_dir.is_dir():
+                continue
+            resolved_target = target_dir.resolve(strict=True)
+            if resolved_target == resolved_wt or not resolved_target.is_relative_to(resolved_wt):
+                continue
+            _make_scratch_tree_writable(target_dir)
+            shutil.rmtree(target_dir)
+            parent = target_dir.parent
+            while parent != worktree_path and parent.resolve(strict=False).is_relative_to(
+                resolved_wt
+            ):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
 
     def _assemble_submodules_for_worktree(
         self,
@@ -2826,6 +2941,11 @@ class GitWorktreeSandbox:
             ).stdout.strip()
             return True, merge_base, head_sha
 
+        prior_submodule_paths = (
+            self._top_level_gitlink_paths(head_sha, cwd=worktree_path)
+            if self.submodules != SubmoduleMode.NONE
+            else set()
+        )
         merge_proc = self._run_git(
             [
                 "-c",
@@ -2848,6 +2968,23 @@ class GitWorktreeSandbox:
             return False, merge_base, head_sha
 
         new_head = self.get_head_sha(worktree_path)
+        if self.submodules != SubmoduleMode.NONE:
+            try:
+                plan = self._plan_submodules(new_head, cwd=worktree_path)
+                self._prune_dropped_submodule_dirs(
+                    worktree_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in plan},
+                )
+                if plan:
+                    self._assemble_submodules_for_worktree(worktree_path, new_head, plan=plan)
+            except Exception:
+                _make_scratch_tree_writable(worktree_path)
+                self._run_git(["reset", "--hard", head_sha], cwd=worktree_path, check=False)
+                self._run_git(["clean", "-ffd"], cwd=worktree_path, check=False)
+                with suppress(Exception):
+                    self._assemble_submodules_for_worktree(worktree_path, head_sha)
+                raise
         new_base = self._run_git(
             ["merge-base", target_sha, new_head],
             cwd=worktree_path,
@@ -3061,6 +3198,16 @@ class GitWorktreeSandbox:
             if reset.returncode != 0 or self._read_merge_head(worktree_path) is not None:
                 return False
         # The owned merge started without untracked files. Preserve ignored inputs.
+        if self.submodules != SubmoduleMode.NONE:
+            _make_scratch_tree_writable(worktree_path)
+            clean = self._run_git(["clean", "-ffd"], cwd=worktree_path, check=False)
+            if clean.returncode != 0:
+                return False
+            try:
+                self._assemble_submodules_for_worktree(worktree_path, expected_head_sha)
+            except WorkspaceError:
+                return False
+            return self._is_self_owned_clean_worktree(worktree_path) is None
         clean = self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
         return clean.returncode == 0 and self._is_self_owned_clean_worktree(worktree_path) is None
 
@@ -3129,6 +3276,11 @@ class GitWorktreeSandbox:
                 status="clean", reason="Target commit is already an ancestor of HEAD."
             )
 
+        prior_submodule_paths = (
+            self._top_level_gitlink_paths(clean_head, cwd=worktree_path)
+            if self.submodules != SubmoduleMode.NONE
+            else set()
+        )
         merge_proc = self._run_git(
             [
                 "-c",
@@ -3225,6 +3377,21 @@ class GitWorktreeSandbox:
                     raw.decode("utf-8")
                 except UnicodeDecodeError:
                     return _reject(f"Non-UTF-8 binary content in conflict file {rel_p!r}.")
+
+        if self.submodules != SubmoduleMode.NONE:
+            try:
+                idx_plan = self._plan_index_submodules(
+                    worktree_path, ancestor_oids=frozenset({clean_head, clean_target})
+                )
+                self._prune_dropped_submodule_dirs(
+                    worktree_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in idx_plan},
+                )
+                if idx_plan:
+                    self._assemble_submodules_for_worktree(worktree_path, clean_head, plan=idx_plan)
+            except WorkspaceError as exc:
+                return _reject(str(exc))
 
         return ConflictMergeStartResult(
             status="conflict",
@@ -3454,6 +3621,56 @@ class GitWorktreeSandbox:
                                 f"Unresolved or added conflict marker in {rel_p!r}: {marker_line!r}"
                             ),
                         )
+
+        # Block any agent modification to assembled submodules (dirty files or HEAD changes)
+        # before `git add -A` (which does not stage dirty files inside a submodule worktree).
+        wt_raw_diff = self._run_git(
+            [
+                "diff",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                "--",
+            ],
+            cwd=wt,
+            check=True,
+        ).stdout
+        wt_gitlink_tamper = [
+            rec
+            for rec in _parse_raw_diff_z(wt_raw_diff)
+            if "160000" in (rec.old_mode, rec.new_mode)
+        ]
+        if wt_gitlink_tamper:
+            tamper_paths = [rec.raw_path for rec in wt_gitlink_tamper]
+            tamper_boundary = evaluate_path_boundaries(
+                changed_files=tamper_paths,
+                file_statuses=[
+                    ChangedFileStatus(
+                        path=rec.raw_path,
+                        change_kind=_status_code_to_change_kind(rec.status_code),
+                    )
+                    for rec in wt_gitlink_tamper
+                ],
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=[
+                    *self._contract_violations(spec, tamper_paths),
+                    BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY,
+                ],
+                protected_paths=self.protected_paths,
+                allowed_paths=spec.allowed_paths,
+                authorized_protected_paths=spec.authorized_protected_paths,
+            )
+            return ConflictStageResult(
+                ok=False,
+                path_boundary_violation=True,
+                boundary_check=tamper_boundary,
+                reason=(
+                    f"Unsupported Git submodule modification during conflict resolution: "
+                    f"{', '.join(tamper_paths)}"
+                ),
+            )
 
         # Stage all resolved changes and verify zero unmerged entries remain.
         self._run_git(["add", "-A"], cwd=wt, check=True)

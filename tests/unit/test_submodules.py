@@ -619,3 +619,197 @@ def test_escaping_symlink_in_submodule_and_retry_rematerialization(tmp_path: Pat
         assert res.succeeded, res.stderr
     finally:
         sb_retry.cleanup_worktree(wt)
+
+
+def test_merge_target_into_worktree_syncs_updated_and_removed_submodules(tmp_path: Path) -> None:
+    """r0-f1: `merge_target_into_worktree` re-assembles updated submodules & prunes dropped ones."""
+    sub_a = tmp_path / "sub-a"
+    oid_a1 = _init_repo(sub_a, {"ver.txt": "a-v1\n"})
+    oid_a2 = _commit_files(sub_a, {"ver.txt": "a-v2\n"}, "a-v2")
+    stale_mirror_a = _make_bare_mirror(sub_a, tmp_path / "mirrors" / "a-full.git")
+    oid_a3 = _commit_files(sub_a, {"ver.txt": "a-v3-unmirrored\n"}, "a-v3")
+
+    sub_old = tmp_path / "sub-old"
+    oid_old = _init_repo(sub_old, {"old.txt": "legacy\n"})
+
+    parent = tmp_path / "parent"
+    _init_repo(parent, {"app.py": "x = 1\n"})
+    _add_gitlink(parent, "vendor/libA", oid_a1, msg="pin a1")
+    _add_gitlink(parent, "vendor/old", oid_old, msg="pin old")
+
+    sb = GitWorktreeSandbox(
+        parent,
+        protected_paths=[],
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={
+            "vendor/libA": str(stale_mirror_a),
+            "vendor/old": str(sub_old),
+        },
+    )
+    spec = SpecContract(
+        id="FEAT-075",
+        title="Allowed app edit",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app.py"],
+        body_markdown="test",
+    )
+
+    wt, _ = sb.prepare_worktree("FEAT-075-M", "fc/FEAT-075-merge", "main")
+    try:
+        # Feature branch modifies app.py
+        (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+        _git(wt, "add", "app.py")
+        _git(wt, "commit", "-m", "feat edit")
+
+        # Main advances vendor/libA -> oid_a2 and removes vendor/old
+        _git(parent, "update-index", "--cacheinfo", f"160000,{oid_a2},vendor/libA")
+        _git(parent, "rm", "--cached", "vendor/old")
+        _git(parent, "commit", "-m", "main updates libA and removes old")
+
+        merged, new_base, new_head = sb.merge_target_into_worktree(wt, "main")
+        assert merged is True
+        assert (wt / "vendor/libA/ver.txt").read_text(encoding="utf-8") == "a-v2\n"
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a2
+        assert not (wt / "vendor/old").exists()
+        assert (
+            _git(wt, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+            == ""
+        )
+
+        # Boundary check passes cleanly (zero false-positive UNSUPPORTED_GIT_ENTRY)
+        boundary = sb.check_path_boundaries(wt, new_base, spec)
+        assert boundary.passed, boundary.reason
+
+        # Subsequent allowed edit + commit_all keeps oid_a2 (never reverts to stale oid_a1)
+        (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+        head_after = sb.commit_all(wt, "follow-up edit")
+        assert head_after != new_head
+        assert oid_a2 in _git(wt, "ls-tree", head_after, "vendor/libA")
+
+        # If main advances to an OID missing from mirror, merge fails closed and rolls back cleanly
+        _git(parent, "update-index", "--cacheinfo", f"160000,{oid_a3},vendor/libA")
+        _git(parent, "commit", "-m", "main bumps to unmirrored oid_a3")
+        with pytest.raises(WorkspaceError, match=f"Pinned submodule commit OID {oid_a3}"):
+            sb.merge_target_into_worktree(wt, "main")
+        assert sb.get_head_sha(wt) == head_after
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a2
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_conflict_resolution_preserves_target_gitlink_updates_and_abort_restores(
+    tmp_path: Path,
+) -> None:
+    """r0-f2: Conflict merge syncs stage-0 submodules, blocks tamper, and restores on abort."""
+    sub_a = tmp_path / "sub-a"
+    oid_a1 = _init_repo(sub_a, {"ver.txt": "a-v1\n"})
+    oid_a2 = _commit_files(sub_a, {"ver.txt": "a-v2\n"}, "a-v2")
+
+    sub_old = tmp_path / "sub-old"
+    oid_old = _init_repo(sub_old, {"old.txt": "legacy\n"})
+
+    sub_new = tmp_path / "sub-new"
+    oid_new = _init_repo(sub_new, {"new.txt": "added\n"})
+
+    parent = tmp_path / "parent"
+    _init_repo(parent, {"app.py": "line = 'base'\n"})
+    _add_gitlink(parent, "vendor/libA", oid_a1, msg="pin a1")
+    _add_gitlink(parent, "vendor/old", oid_old, msg="pin old")
+
+    sb = GitWorktreeSandbox(
+        parent,
+        protected_paths=[],
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={
+            "vendor/libA": str(sub_a),
+            "vendor/old": str(sub_old),
+            "vendor/new": str(sub_new),
+        },
+    )
+    spec = SpecContract(
+        id="FEAT-075",
+        title="Resolve app.py conflict",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app.py"],
+        body_markdown="test",
+    )
+
+    wt, _ = sb.prepare_worktree("FEAT-075-C", "fc/FEAT-075-conflict", "main")
+    try:
+        # Feature branch modifies app.py
+        (wt / "app.py").write_text("line = 'ours'\n", encoding="utf-8")
+        _git(wt, "add", "app.py")
+        _git(wt, "commit", "-m", "ours app edit")
+        head_sha = sb.get_head_sha(wt)
+
+        # Target branch conflicts on app.py AND advances vendor/libA, removes vendor/old, adds new
+        (parent / "app.py").write_text("line = 'theirs'\n", encoding="utf-8")
+        _git(parent, "add", "app.py")
+        _git(parent, "update-index", "--cacheinfo", f"160000,{oid_a2},vendor/libA")
+        _git(parent, "rm", "--cached", "vendor/old")
+        (parent / "vendor/new").mkdir(parents=True, exist_ok=True)
+        _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{oid_new},vendor/new")
+        _git(parent, "commit", "-m", "theirs conflict + submodule updates")
+        target_sha = _git(parent, "rev-parse", "HEAD")
+
+        # 1. Start conflict merge -> submodules reflect stage-0 target updates
+        started = sb.begin_conflict_merge(wt, target_sha, head_sha)
+        assert started.status == "conflict" and started.active_merge is not None
+        active = started.active_merge
+        assert (wt / "vendor/libA/ver.txt").read_text(encoding="utf-8") == "a-v2\n"
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a2
+        assert (wt / "vendor/new/new.txt").read_text(encoding="utf-8") == "added\n"
+        assert not (wt / "vendor/old").exists()
+
+        # 2. If agent tampers with a file inside assembled submodule, staging fails closed
+        (wt / "app.py").write_text("line = 'ours+theirs'\n", encoding="utf-8")
+        (wt / "vendor/libA/ver.txt").write_text("tampered\n", encoding="utf-8")
+        tamper_res = sb.validate_and_stage_conflict_resolution(active, spec)
+        assert not tamper_res.ok
+        assert tamper_res.path_boundary_violation is True
+        assert tamper_res.boundary_check is not None
+        assert (
+            BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY
+            in tamper_res.boundary_check.nonwaivable_reasons
+        )
+
+        # 3. Abort restores head_sha's submodules (libA->oid_a1, old restored, new removed)
+        assert sb.abort_conflict_merge(active) is True
+        assert (wt / "vendor/libA/ver.txt").read_text(encoding="utf-8") == "a-v1\n"
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a1
+        assert (wt / "vendor/old/old.txt").read_text(encoding="utf-8") == "legacy\n"
+        assert not (wt / "vendor/new").exists()
+        assert (
+            _git(wt, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+            == ""
+        )
+
+        # 4. Restart conflict merge, resolve cleanly, stage, and commit -> preserves oid_a2 & new
+        started2 = sb.begin_conflict_merge(wt, target_sha, head_sha)
+        assert started2.status == "conflict" and started2.active_merge is not None
+        active2 = started2.active_merge
+        (wt / "app.py").write_text("line = 'resolved'\n", encoding="utf-8")
+        staged = sb.validate_and_stage_conflict_resolution(active2, spec)
+        assert staged.ok, staged.reason
+        assert staged.tree_oid is not None
+
+        committed = sb.commit_conflict_merge(
+            active2, expected_tree_oid=staged.tree_oid, message="resolve conflict"
+        )
+        assert committed.ok and committed.head_sha is not None
+        assert oid_a2 in _git(wt, "ls-tree", committed.head_sha, "vendor/libA")
+        assert oid_new in _git(wt, "ls-tree", committed.head_sha, "vendor/new")
+        assert _git(wt, "ls-tree", committed.head_sha, "vendor/old") == ""
+        assert not (wt / "vendor/old").exists()
+        assert (
+            _git(wt, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+            == ""
+        )
+        post_check = sb.check_path_boundaries(wt, target_sha, spec)
+        assert post_check.passed, post_check.reason
+    finally:
+        sb.cleanup_worktree(wt)
