@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import runpy
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -20,9 +22,15 @@ from forgecruise.engine._git_ops import (
 )
 from forgecruise.hosts import GitHostError, GitHubCLIAdapter, GitLabAdapter
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox, WorkspaceError
-from tests.conftest import init_git_repo
 
 _GIT_BASE = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+
+
+def test_retry_module_imports_without_tests_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pytest console script in CI has only the application package installed."""
+    monkeypatch.setitem(sys.modules, "tests", None)
+    monkeypatch.delitem(sys.modules, "tests.conftest", raising=False)
+    runpy.run_path(__file__)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -71,7 +79,15 @@ def _setup_repo_with_origin_and_worktree(
     origin.mkdir(parents=True)
     _git(origin, "init", "--bare", "-b", "main")
 
-    repo = init_git_repo(tmp_path / "repo")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "ForgeCruise Test")
+    _git(repo, "config", "user.email", "test@forgecruise.local")
+    (repo / "app").mkdir()
+    (repo / "app" / "service.py").write_text("version = 1\n", encoding="utf-8")
+    _git(repo, "add", "app/service.py")
+    _git(repo, "commit", "-m", "chore: bootstrap fixture repo")
     _git(repo, "remote", "add", "origin", str(origin))
     _git(repo, "push", "-u", "origin", "main")
     base_sha = _git(repo, "rev-parse", "HEAD")
