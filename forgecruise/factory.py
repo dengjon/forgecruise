@@ -68,7 +68,7 @@ from forgecruise.verify_executors import (
     HostVerifyExecutor,
     VerifyExecutor,
 )
-from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
+from forgecruise.webhook import WebhookWakeupHint, WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
 
@@ -662,6 +662,7 @@ def build_webhook_wakeup_server(
     config: WebhookTriggerConfig | None,
     *,
     on_wakeup: Callable[[], None] | None = None,
+    on_wakeup_hints: Callable[[frozenset[WebhookWakeupHint] | None], None] | None = None,
     listen_override: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> WebhookWakeupServer | None:
@@ -688,7 +689,12 @@ def build_webhook_wakeup_server(
     if effective is None or not effective.enabled:
         return None
     secret = effective.resolve_secret(env=env)
-    return WebhookWakeupServer(effective, secret=secret, on_wakeup=on_wakeup)
+    return WebhookWakeupServer(
+        effective,
+        secret=secret,
+        on_wakeup=on_wakeup,
+        on_wakeup_hints=on_wakeup_hints,
+    )
 
 
 class EngineFactory:

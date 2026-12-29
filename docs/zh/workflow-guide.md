@@ -122,6 +122,8 @@ forgecruise serve --host 0.0.0.0 --port 8787
 | **混合分阶段模式（Hybrid Split-Stage）** | 工程师本机运行轻量 **Dispatch 内循环**（`--role dispatch --owner me`）完成编码、路径守卫与快速验证，通过无平台锁定的孤儿分支 `fc/state` 交接；共享主机运行 **Converge 外循环**（`--role converge --all-projects`）执行独立审查、完整 CI 校验与合入。 | 本机：`forgecruise run daemon --all-projects --role dispatch --owner me`<br>服务器：`forgecruise run daemon --all-projects --role converge` |
 
 > **跨平台 `fc/state` 交接与远端归档安全**：开启 `handoff_mode: git_state` 后，每次 `fc/state` 认领与写入均受 OS 级 `fcntl.flock` + Git CAS 保护；远端控制面归档在独立临时 detached worktree 中完成推送并无条件销毁（零 `git pull --autostash`，不触碰工程师本地工作区）。本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台（SQLite `mode=ro`）与单轮询器异步 `/api/events` SSE 会直接展示该失败与恢复命令。
+>
+> **共享主机项目级 Webhook 唤醒与归属人感知通知**：在本机 `.forgecruise/local.yaml` 中启用 `webhook_trigger`（或配合 `--webhook-listen`）后，已验签且长度受限的 GitHub、GitLab、Bitbucket Server（`pr:*`/`repo:*`，不含 `pr:comment`）及 Bitbucket Cloud Webhook 会提取拒绝 `file://`/本地路径、去除凭证并兼容端口与 `/scm/` 前缀的 `WebhookWakeupHint`，使多项目守护进程即时拉取并调度命中项目，同时保持独立单调周期全量扫描时钟、保留未采样静默项目的队列停滞计时器、每次 tick 全局消费 `control_intents`，并在畸形 JSON、歧义、部分未命中或超过 64 条上限时安全回退为全工作区扫描。`notifications` 输出的 `NotificationEvent` 新增脱敏可选字段 `"spec_owner"`（按事件隔离读取 SQLite `specs_index`，缺失或查库异常时静默退化为 `null`），通过既有 `WebhookSink` HTTP JSON 与 `CommandSink` stdin JSON 投递给外部告警路由（不改变 `OrcaBotSink` 路由行为）。
 
 ### 集成分支与 Promotion Spec（多 Spec 协同交付）
 

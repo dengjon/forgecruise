@@ -1650,3 +1650,112 @@ def test_scheduler_duplicate_set_verify_profile_fails_closed_after_merge_or_inva
         merged_row = runtime_store.get_intent(dup_merged.id)
         assert merged_row is not None and merged_row.status == ControlIntentStatus.FAILED
         assert "already_merged" in (merged_row.error or "")
+
+
+def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_projects(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Control intents queued on quiet projects still drain on targeted webhook ticks."""
+    from forgecruise.webhook import WebhookWakeupHint
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    store_a = RuntimeStore(repo_a / ".forgecruise" / "state" / "runtime.db")
+    store_b = RuntimeStore(repo_b / ".forgecruise" / "state" / "runtime.db")
+    try:
+        cfg_a = ProjectConfig(
+            project_name="proj-a",
+            repo_url="https://github.com/org/alpha.git",
+            default_branch="main",
+            default_verify_cmd="true",
+            runner=RunnerKind.MOCK,
+        )
+        cfg_b = ProjectConfig(
+            project_name="proj-b",
+            repo_url="https://github.com/org/beta.git",
+            default_branch="main",
+            default_verify_cmd="true",
+            runner=RunnerKind.MOCK,
+        )
+        engine_a, _ss_a = _build_engine(repo_a, store_a, config=cfg_a)
+        engine_b, ss_b = _build_engine(repo_b, store_b, config=cfg_b)
+        engine_a.project_id = "proj-a"
+        engine_b.project_id = "proj-b"
+
+        spec_b = ss_b.create_spec(
+            kind=SpecKind.FIX,
+            slug="quiet-held",
+            title="Quiet project spec",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        ss_b.mark_ready(spec_b.id)
+
+        polled: list[str] = []
+        cycle1_done = threading.Event()
+        orig_poll_a = engine_a.poll_approved_prs
+        orig_poll_b = engine_b.poll_approved_prs
+
+        def _wrap(pid: str, fn: Any) -> Any:
+            def _inner(*args: Any, **kwargs: Any) -> Any:
+                polled.append(pid)
+                if len(polled) == 2:
+                    cycle1_done.set()
+                return fn(*args, **kwargs)
+
+            return _inner
+
+        engine_a.poll_approved_prs = _wrap("proj-a", orig_poll_a)  # type: ignore[method-assign]
+        engine_b.poll_approved_prs = _wrap("proj-b", orig_poll_b)  # type: ignore[method-assign]
+
+        now = [200.0]
+        sched = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=20.0,
+            clock=lambda: now[0],
+        )
+
+        intent_id_box: list[int] = []
+
+        def _trigger_targeted_with_quiet_intent() -> None:
+            assert cycle1_done.wait(timeout=3.0)
+            intent = store_b.enqueue_intent(
+                kind=ControlIntentKind.HOLD,
+                spec_id=spec_b.id,
+                payload={"reason": "operator freeze during targeted tick"},
+            )
+            intent_id_box.append(intent.id)
+            now[0] = 202.0
+            sched.notify_wakeup_hints(
+                frozenset(
+                    {
+                        WebhookWakeupHint(
+                            provider="github",
+                            event_name="push",
+                            repo_urls=("github.com/org/alpha",),
+                            repo_slugs=("org/alpha",),
+                        )
+                    }
+                )
+            )
+
+        t = threading.Thread(target=_trigger_targeted_with_quiet_intent, daemon=True)
+        t.start()
+        summary = sched.run_forever(max_cycles=2)
+        t.join(timeout=3.0)
+
+        assert summary.cycles == 2
+        # Cycle 2 was strictly targeted to proj-a (proj-b was NOT polled)
+        assert len(polled) == 3
+        assert polled[2] == "proj-a"
+        # Yet proj-b's HOLD control intent was drained and applied globally on Cycle 2!
+        applied = store_b.get_intent(intent_id_box[0])
+        assert applied is not None and applied.status == ControlIntentStatus.APPLIED
+        assert store_b.get_spec_controls(spec_b.id).held is True
+    finally:
+        store_a.close()
+        store_b.close()

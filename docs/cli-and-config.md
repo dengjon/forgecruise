@@ -665,14 +665,14 @@ orca-ide automations create \
 ```bash
 # Single-project or single-repo execution (protected by single-writer ProcessFileLock on <state_dir>/orchestrator.lock)
 forgecruise run once [--spec <ID>] [--drain] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
-forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--webhook-listen <host:port>] [--path .] [--json]
 
 # Drain an entire multi-wave parallel + dependent Spec DAG to completion in one batch invocation
 forgecruise run once --drain [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 # Multi-project shared-host or laptop daemon across all registered projects in workspace.yaml
 forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
-forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--webhook-listen <host:port>] [--path .] [--json]
 
 forgecruise run status [--path .] [--json]
 forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] \
@@ -693,6 +693,8 @@ forgecruise run abort <ID> [--path .] [--json]
 > **Orthogonal `run hold` / `run unhold`**: Persists hold state solely in SQLite v8 `spec_controls` (`held`, `hold_reason`, `held_by`, `updated_at`), emits `run.held` / `run.unheld`, and gates `MergeQueue.land()` inside the target-branch lock strictly before `RunPhase.MERGING` and `cleanup_worktrees()` (pausing cleanly at `awaiting_pr_approval` with `reason_code="spec_held"`, retaining the worktree, and preserving verified evidence so `verify -> hold -> unhold -> approve` lands directly with zero re-verification). External merges remain honestly recorded and atomically clear hold at `MERGED`; any `HOLD` intent drained after merge marks cleanly as failed (`already_merged`).
 >
 > **Monotonic `run set-verify-profile`**: Enforces `control_policy.profile_escalators`, validates target profile existence and non-empty `converge_verify_cmd`/`default_verify_cmd`, checks strict upward `VerifyProfileRule.rank` progression (`target.rank > baseline_rank` against the stronger of the branch-matching rule and active `forced_verify_profile`, with same-name idempotent no-op and fail-closed rejection on equal-rank different names, downgrades, or deleted/commandless active profiles), persists `forced_verify_profile` and emits `run.verify_profile_escalated` in one SQLite transaction, and executes distinct `(spec.verify_cmd, escalated_profile_cmd)` as **two independently supervised commands** under a shared `max(spec_timeout, profile_timeout)` deadline (never shell-wrapping in `(...) && (...)`). Active `forced_verify_profile` and the ordered command tuple are hashed directly into `resolve_verify_profile` / `verification_fingerprint` to automatically invalidate stale evidence across reuse, in-flight verification, `hold -> escalate -> unhold`, and pre-cleanup `MergeQueue.land()` checks. Standalone `forgecruise verify` remains strictly DB-free.
+>
+> **Machine-Local `webhook_trigger` Wakeup Hints & Owner-Aware `notifications`**: Configured strictly in gitignored `.forgecruise/local.yaml` (never in tracked configs). `webhook_trigger` (optionally overridden via `--webhook-listen <host:port>`) verifies raw-byte signatures and wakeable events across GitHub, GitLab, Bitbucket Server (`pr:*`/`repo:*`; `pr:comment` excluded), and Bitbucket Cloud, then extracts `file://`-safe `WebhookWakeupHint` repository hints (stripping credentials and normalizing ports and `/scm/` prefixes) so `--all-projects` daemons fetch and tick matched project(s) immediately while keeping periodic full-workspace scans on an independent monotonic clock, retaining stall timers for unsampled quiet projects, draining global `control_intents` on every tick, and collapsing malformed JSON, ambiguity, partial mismatches, or cap-64 overflow cleanly to a full-workspace tick. Outbound `notifications` (`WebhookSink` HTTP JSON and `CommandSink` stdin JSON) include optional sanitized `"spec_owner"` (resolved per-event from SQLite `specs_index`, degrading cleanly to `null` when missing or on lookup error) so external routers can direct alerts to the owning engineer without embedding team directories in ForgeCruise (`OrcaBotSink` routing is unchanged).
 
 ### Pull Request Approval Gate
 
