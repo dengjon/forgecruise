@@ -1558,3 +1558,587 @@ def test_lesson_injector_excludes_deprecated_and_enforces_policy_budget(tmp_path
     )
     selected = injector.select_for_coding(spec)
     assert [les.id for les in selected] == ["LES-001"]
+
+
+def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -> None:
+    """FEAT-070 M3: Lesson-health suggestions never interpolate cue/guidance/counterexample."""
+    from datetime import UTC, datetime
+
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.harness.diagnostics import generate_suggestions
+    from forgecruise.models import (
+        LessonHealthFlag,
+        LessonHealthSummary,
+        SpecContract,
+        StepStatus,
+        SuggestionSeverity,
+        TelemetryReport,
+        TimelineStep,
+    )
+
+    sentinels = (
+        "SENTINEL_TITLE_SECRET_991",
+        "SENTINEL_CUE_SECRET_992",
+        "SENTINEL_GUIDANCE_SECRET_993",
+        "SENTINEL_COUNTEREXAMPLE_SECRET_994",
+    )
+
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    lessons = [
+        Lesson(
+            id="LES-001",
+            title=f"Rebound {sentinels[0]}",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["security"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-002",
+            title=f"Ineffective {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["correctness"],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-003",
+            title=f"Graduation {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["typing"],
+            created_at="2026-10-01T00:00:00Z",
+            review_after_days=7,
+            last_validated_at="2026-11-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-004",
+            title=f"SafeArchive {sentinels[0]}",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["web/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["style"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-005",
+            title=f"StaleCandidate {sentinels[0]}",
+            status=LessonStatus.CANDIDATE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["docs/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-006",
+            title=f"Dormant {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["ops/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+    ]
+
+    spec_app = SpecContract(
+        id="FIX-001", slug="app-fix", title="App fix", kind=SpecKind.FIX, allowed_paths=["app/"]
+    )
+    spec_web = SpecContract(
+        id="FIX-002", slug="web-fix", title="Web fix", kind=SpecKind.FIX, allowed_paths=["web/"]
+    )
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001-1",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-10T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001-2",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-11T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-003",
+            spec_id="FIX-002",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-002-1",
+            target_branch="main",
+            changed_files=["web/index.ts"],
+            started_at="2026-12-12T00:00:00Z",
+        ),
+    ]
+    all_steps = [
+        # run-001: LES-002 + LES-003 injected; review blocked on correctness + security (rebound)
+        TimelineStep(
+            id="st-1a",
+            run_id="run-001",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-002", "LES-003"],
+            started_at="2026-12-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-1b",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-10T00:02:00Z",
+        ),
+        # run-002: LES-002 + LES-003 injected; correctness recurs again (recurrence == 2 -> HIGH)
+        TimelineStep(
+            id="st-2a",
+            run_id="run-002",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-002", "LES-003"],
+            started_at="2026-12-11T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-2b",
+            run_id="run-002",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-11T00:02:00Z",
+        ),
+        # run-003: clean web run after LES-004 deprecation (safe to archive)
+        TimelineStep(
+            id="st-3a",
+            run_id="run-003",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            started_at="2026-12-12T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-3b",
+            run_id="run-003",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-12T00:02:00Z",
+        ),
+    ]
+    findings = [
+        ReviewFinding(
+            id="f-sec",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Rebound security bug",
+            detail="FINDING_DETAIL_SECRET_995",
+        ),
+        ReviewFinding(
+            id="f-corr-1",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            title="Correctness issue 1",
+            detail="FINDING_DETAIL_SECRET_996",
+        ),
+        ReviewFinding(
+            id="f-corr-2",
+            run_id="run-002",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            title="Correctness issue 2",
+            detail="FINDING_DETAIL_SECRET_997",
+        ),
+    ]
+    policy = LessonPolicyConfig(
+        ineffective_min_injections=2,
+        ineffective_recurrence_rate=0.5,
+        graduation_min_injections=2,
+        deprecation_observation_runs=1,
+        candidate_stale_days=10,
+        dormant_min_runs=2,
+    )
+
+    snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=lessons,
+        steps=[],  # failed_steps empty; all_steps passed separately (B3)
+        all_steps=all_steps,
+        specs_by_id={"FIX-001": spec_app, "FIX-002": spec_web},
+        lesson_policy=policy,
+        cli_project_flag="--project my proj",
+        evidence_scope="project",
+        now=fixed_now,
+    )
+
+    health_by_id = {item.lesson_id: item for item in snap.lesson_health}
+    assert LessonHealthFlag.DEPRECATED_REBOUND in health_by_id["LES-001"].flags
+    assert LessonHealthFlag.INEFFECTIVE in health_by_id["LES-002"].flags
+    assert LessonHealthFlag.GRADUATION_READY in health_by_id["LES-003"].flags
+    assert LessonHealthFlag.REVIEW_DUE in health_by_id["LES-003"].flags
+    assert LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE in health_by_id["LES-004"].flags
+    assert LessonHealthFlag.CANDIDATE_STALE in health_by_id["LES-005"].flags
+    assert LessonHealthFlag.DORMANT in health_by_id["LES-006"].flags
+
+    lesson_suggestions = [s for s in snap.suggestions if s.category == "lessons"]
+    for sug in lesson_suggestions:
+        blob = f"{sug.title}\n{sug.evidence}\n{sug.action_hint}\n{sug.cli_command}"
+        for sentinel in (*sentinels, "FINDING_DETAIL_SECRET_"):
+            assert sentinel not in blob
+        assert "--to " not in sug.cli_command
+        assert "--project 'my proj'" in sug.cli_command
+
+    by_title = {s.title: s for s in lesson_suggestions}
+    rebound_sug = next(s for t, s in by_title.items() if "LES-001" in t and "rebounding" in t)
+    assert rebound_sug.severity == SuggestionSeverity.HIGH
+    assert rebound_sug.cli_command == "forgecruise lesson activate LES-001 --project 'my proj'"
+
+    ineff_sug = next(s for t, s in by_title.items() if "LES-002" in t and "ineffective" in t)
+    assert ineff_sug.severity == SuggestionSeverity.HIGH
+    assert ineff_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    grad_sug = next(s for t, s in by_title.items() if "LES-003" in t and "graduation-ready" in t)
+    assert grad_sug.severity == SuggestionSeverity.MEDIUM
+    assert grad_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    review_due_sug = next(s for t, s in by_title.items() if "LES-003" in t and "Re-validate" in t)
+    assert review_due_sug.severity == SuggestionSeverity.LOW
+    assert review_due_sug.cli_command == "forgecruise lesson validate LES-003 --project 'my proj'"
+
+    archive_sug = next(s for t, s in by_title.items() if "LES-004" in t and "Archive" in t)
+    assert archive_sug.severity == SuggestionSeverity.LOW
+    assert archive_sug.cli_command == "forgecruise lesson archive LES-004 --project 'my proj'"
+
+    stale_sug = next(s for t, s in by_title.items() if "LES-005" in t and "stale" in t)
+    assert stale_sug.severity == SuggestionSeverity.LOW
+    assert stale_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    dormant_sug = next(s for t, s in by_title.items() if "LES-006" in t and "dormant" in t)
+    assert dormant_sug.severity == SuggestionSeverity.LOW
+    assert dormant_sug.cli_command == "forgecruise lesson deprecate LES-006 --project 'my proj'"
+
+    # INEFFECTIVE with recurrence == 1 emits MEDIUM (not HIGH)
+    med_sugs = generate_suggestions(
+        telemetry=TelemetryReport(),
+        clusters=[],
+        runs=[],
+        lessons=[],
+        lesson_health=[
+            LessonHealthSummary(
+                lesson_id="LES-010",
+                status=LessonStatus.ACTIVE,
+                attribution_mode="anchored",
+                evidence_scope="project",
+                inject_runs_count=2,
+                reviewed_inject_runs_count=2,
+                reviewed_without_recurrence_count=1,
+                recurrence_runs_count=1,
+                recurrence_rate=0.5,
+                prompt_bytes=120,
+                flags=[LessonHealthFlag.INEFFECTIVE],
+            )
+        ],
+    )
+    assert len(med_sugs) == 1
+    assert med_sugs[0].severity == SuggestionSeverity.MEDIUM
+
+
+def test_lesson_health_suggestions_suppressed_under_owner_filtered_and_unavailable_scope() -> None:
+    """FEAT-070 M2: Partial/unavailable evidence suppresses retirement & graduation advisories."""
+    from datetime import UTC, datetime
+
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.harness.diagnostics import generate_suggestions
+    from forgecruise.models import (
+        LessonHealthFlag,
+        LessonHealthSummary,
+        SpecContract,
+        StepStatus,
+        TelemetryReport,
+        TimelineStep,
+    )
+
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    lessons = [
+        Lesson(
+            id="LES-001",
+            title="Graduating rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Cue",
+            guidance="Guidance",
+            target_categories=["typing"],
+            created_at="2026-10-01T00:00:00Z",
+            review_after_days=7,
+            last_validated_at="2026-11-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-002",
+            title="Dormant rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["ops/**"],
+            cue="Cue",
+            guidance="Guidance",
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-003",
+            title="Deprecated clean rule",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Cue",
+            guidance="Guidance",
+            target_categories=["style"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+    ]
+    spec = SpecContract(
+        id="FIX-001", slug="app-fix", title="App fix", kind=SpecKind.FIX, allowed_paths=["app/"]
+    )
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-10T00:00:00Z",
+        ),
+    ]
+    all_steps = [
+        TimelineStep(
+            id="st-1",
+            run_id="run-001",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-001"],
+            started_at="2026-12-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-2",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-10T00:02:00Z",
+        ),
+    ]
+    policy = LessonPolicyConfig(
+        graduation_min_injections=1,
+        dormant_min_runs=1,
+        deprecation_observation_runs=1,
+    )
+
+    owner_snap = build_harness_snapshot(
+        runs=runs,
+        findings=[],
+        lessons=lessons,
+        all_steps=all_steps,
+        specs_by_id={"FIX-001": spec},
+        lesson_policy=policy,
+        evidence_scope="owner_filtered",
+        now=fixed_now,
+    )
+    assert all(h.evidence_scope == "owner_filtered" for h in owner_snap.lesson_health)
+    owner_titles = [s.title for s in owner_snap.suggestions]
+    assert not any("graduation-ready" in t for t in owner_titles)
+    assert not any("dormant" in t for t in owner_titles)
+    assert not any("Archive shadow-retired" in t for t in owner_titles)
+    assert any("Re-validate active lesson LES-001" in t for t in owner_titles)
+
+    # Defense-in-depth: even synthetic non-project summaries cannot trigger global suggestions
+    synthetic_sugs = generate_suggestions(
+        telemetry=TelemetryReport(),
+        clusters=[],
+        runs=[],
+        lessons=[],
+        lesson_health=[
+            LessonHealthSummary(
+                lesson_id="LES-099",
+                status=LessonStatus.ACTIVE,
+                attribution_mode="anchored",
+                evidence_scope="unavailable",
+                inject_runs_count=10,
+                reviewed_inject_runs_count=10,
+                recurrence_runs_count=5,
+                recurrence_rate=0.5,
+                post_deprecate_runs_count=5,
+                post_deprecate_recurrences=2,
+                prompt_bytes=100,
+                flags=[
+                    LessonHealthFlag.DEPRECATED_REBOUND,
+                    LessonHealthFlag.INEFFECTIVE,
+                    LessonHealthFlag.GRADUATION_READY,
+                    LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE,
+                    LessonHealthFlag.DORMANT,
+                ],
+            )
+        ],
+    )
+    assert synthetic_sugs == []
+
+
+def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
+    """FEAT-070 M2: Colliding (project_id, lesson_id)/(project_id, run_id) stay isolated."""
+    from forgecruise.models import StepStatus, TimelineStep
+
+    lessons = [
+        Lesson(
+            id="LES-001",
+            project_id="alpha",
+            title="Alpha lesson",
+            status=LessonStatus.ACTIVE,
+            target_categories=["security"],
+            cue="Alpha cue",
+            guidance="Alpha guidance",
+        ),
+        Lesson(
+            id="LES-001",
+            project_id="beta",
+            title="Beta lesson",
+            status=LessonStatus.ACTIVE,
+            target_categories=["security"],
+            cue="Beta cue",
+            guidance="Beta guidance",
+        ),
+    ]
+    runs = [
+        RunRecord(
+            id="run-001",
+            project_id="alpha",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            started_at="2026-12-20T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-001",
+            project_id="beta",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            started_at="2026-12-20T00:00:00Z",
+        ),
+    ]
+    steps_by_run = {
+        ("alpha", "run-001"): [
+            TimelineStep(
+                id="st-a1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+            ),
+            TimelineStep(
+                id="st-a2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+            ),
+        ],
+        ("beta", "run-001"): [
+            TimelineStep(
+                id="st-b1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+            ),
+            TimelineStep(
+                id="st-b2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+            ),
+        ],
+    }
+    findings = [
+        ReviewFinding(
+            id="f-beta",
+            project_id="beta",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Beta recurrence only",
+        )
+    ]
+
+    snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=lessons,
+        steps_by_run=steps_by_run,
+    )
+    by_proj = {(h.project_id, h.lesson_id): h for h in snap.lesson_health}
+    assert by_proj[("alpha", "LES-001")].inject_runs_count == 1
+    assert by_proj[("alpha", "LES-001")].recurrence_runs_count == 0
+    assert by_proj[("beta", "LES-001")].inject_runs_count == 1
+    assert by_proj[("beta", "LES-001")].recurrence_runs_count == 1

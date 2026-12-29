@@ -45,6 +45,74 @@ interface HarnessViewProps {
 }
 
 type SuggestionScope = "unresolved" | "all";
+type LessonHealthSummary = NonNullable<
+  HarnessSnapshot["lesson_health"]
+>[number];
+type LessonHealthFlag = NonNullable<LessonHealthSummary["flags"]>[number];
+
+const LESSON_HEALTH_FLAG_META: Record<
+  LessonHealthFlag,
+  { label: string; tone: "rose" | "emerald" | "amber" | "neutral"; projectOnly?: boolean }
+> = {
+  deprecated_rebound: { label: "Rebound", tone: "rose" },
+  ineffective: { label: "Ineffective", tone: "rose" },
+  graduation_ready: {
+    label: "Graduation Ready",
+    tone: "emerald",
+    projectOnly: true,
+  },
+  deprecated_safe_to_archive: {
+    label: "Safe to Archive",
+    tone: "emerald",
+    projectOnly: true,
+  },
+  dormant: { label: "Dormant", tone: "neutral", projectOnly: true },
+  review_due: { label: "Review Due", tone: "amber" },
+  candidate_stale: { label: "Stale Candidate", tone: "amber" },
+  glob_zero_match: { label: "0 Glob Matches", tone: "rose" },
+  glob_partial_miss: { label: "Partial Glob Miss", tone: "amber" },
+  high_code_churn: { label: "High Churn", tone: "amber" },
+};
+
+function buildLessonActionCommand(
+  lesson: Lesson,
+  health: LessonHealthSummary | null,
+  lessonProjectId: string | null,
+): string | null {
+  const projFlag = lessonProjectId
+    ? ` -p ${quoteShellArg(lessonProjectId)}`
+    : "";
+  const quotedId = quoteShellArg(lesson.id);
+  const flags = new Set<LessonHealthFlag>(health?.flags ?? []);
+  const isProjectScope = health?.evidence_scope === "project";
+
+  if (
+    lesson.status === "candidate" ||
+    (lesson.status === "deprecated" && flags.has("deprecated_rebound"))
+  ) {
+    return `forgecruise lesson activate ${quotedId}${projFlag}`;
+  }
+  if (
+    lesson.status === "deprecated" &&
+    flags.has("deprecated_safe_to_archive") &&
+    isProjectScope
+  ) {
+    return `forgecruise lesson archive ${quotedId}${projFlag}`;
+  }
+  if (
+    flags.has("ineffective") ||
+    (flags.has("graduation_ready") && isProjectScope)
+  ) {
+    return `forgecruise lesson audit${projFlag}`;
+  }
+  if (flags.has("review_due")) {
+    return `forgecruise lesson validate ${quotedId}${projFlag}`;
+  }
+  if (flags.has("dormant") && isProjectScope) {
+    return `forgecruise lesson deprecate ${quotedId}${projFlag}`;
+  }
+  return null;
+}
 
 function formatPct(rate: number | undefined): string {
   return `${Math.round((rate ?? 0) * 100)}%`;
@@ -140,6 +208,23 @@ export function HarnessView({
   );
 
   const lessons = harness?.lessons ?? [];
+  const lessonHealthByKey = useMemo(() => {
+    const map = new Map<string, LessonHealthSummary>();
+    for (const item of harness?.lesson_health ?? []) {
+      const scopeProject = item.project_id ?? activeProject ?? "";
+      map.set(`${scopeProject}\0${item.lesson_id}`, item);
+    }
+    return map;
+  }, [harness?.lesson_health, activeProject]);
+  const nonProjectHealthScopes = useMemo(() => {
+    const scopes = new Set<string>();
+    for (const item of harness?.lesson_health ?? []) {
+      if (item.evidence_scope && item.evidence_scope !== "project") {
+        scopes.add(item.evidence_scope);
+      }
+    }
+    return scopes;
+  }, [harness?.lesson_health]);
   const filteredLessons = useMemo(() => {
     return lessons.filter((item) => {
       if (lessonFilter !== "all" && item.status !== lessonFilter) {
@@ -929,7 +1014,7 @@ export function HarnessView({
               role="group"
               aria-label="Filter lessons"
             >
-              {["all", "active", "candidate", "archived"].map((st) => (
+              {["all", "active", "candidate", "deprecated", "archived"].map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -947,6 +1032,26 @@ export function HarnessView({
           </div>
         </header>
 
+        {nonProjectHealthScopes.size > 0 && (
+          <div
+            data-lesson-health-scope-banner
+            className="fc-hairline-b flex flex-wrap items-center gap-2 bg-[var(--fc-surface)] px-4 py-2 text-[11px] text-[var(--fc-text-secondary)]"
+          >
+            {nonProjectHealthScopes.has("owner_filtered") ? (
+              <span className="fc-pill fc-pill-amber">
+                Owner-scoped evidence — global dormancy, graduation, and archive
+                signals suppressed
+              </span>
+            ) : null}
+            {nonProjectHealthScopes.has("unavailable") ? (
+              <span className="fc-pill fc-pill-rose">
+                Runtime DB unavailable — lesson usage and recurrence metrics
+                paused
+              </span>
+            ) : null}
+          </div>
+        )}
+
         <div className="grid gap-3 bg-[var(--fc-surface-recessed)] p-4 md:grid-cols-2">
           {filteredLessons.length === 0 ? (
             <div className="col-span-2 py-6 text-center text-xs text-[var(--fc-text-muted)]">
@@ -955,13 +1060,31 @@ export function HarnessView({
           ) : (
             filteredLessons.map((lesson, idx) => {
               const lessonProjectId = lesson.project_id ?? activeProject ?? null;
-              const activateCmd = `forgecruise lesson activate ${quoteShellArg(lesson.id)}${
-                lessonProjectId ? ` -p ${quoteShellArg(lessonProjectId)}` : ""
-              }`;
+              const healthKey = `${lessonProjectId ?? ""}\0${lesson.id}`;
+              const health = lessonHealthByKey.get(healthKey) ?? null;
+              const visibleFlags = (health?.flags ?? []).filter((flag) => {
+                const meta = LESSON_HEALTH_FLAG_META[flag];
+                if (!meta) return false;
+                if (meta.projectOnly && health?.evidence_scope !== "project") {
+                  return false;
+                }
+                return true;
+              });
+              const actionCmd = buildLessonActionCommand(
+                lesson,
+                health,
+                lessonProjectId,
+              );
+              const showHealthRow =
+                health !== null ||
+                Boolean(lesson.promotion_target) ||
+                Boolean(lesson.superseded_by);
 
               return (
               <article
                 key={`${lessonProjectId ?? "default"}:${lesson.id}-${idx}`}
+                data-lesson-card={lesson.id}
+                data-lesson-project={lessonProjectId ?? ""}
                 className="fc-card space-y-2.5 p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1003,6 +1126,69 @@ export function HarnessView({
 
                 <div className="text-xs font-semibold">{lesson.title}</div>
 
+                {showHealthRow && (
+                  <div
+                    data-lesson-health={lesson.id}
+                    className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                  >
+                    {health && health.evidence_scope !== "unavailable" ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Injected {health.inject_runs_count}x
+                      </span>
+                    ) : null}
+                    {health &&
+                    health.evidence_scope !== "unavailable" &&
+                    health.recurrence_runs_count != null ? (
+                      <span
+                        className={`fc-pill fc-mono ${
+                          health.recurrence_runs_count > 0
+                            ? "fc-pill-rose"
+                            : "fc-pill-emerald"
+                        }`}
+                      >
+                        Recurred {health.recurrence_runs_count}x
+                      </span>
+                    ) : null}
+                    {health ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Prompt {health.prompt_bytes} B
+                      </span>
+                    ) : null}
+                    {visibleFlags.map((flag) => {
+                      const meta = LESSON_HEALTH_FLAG_META[flag];
+                      return (
+                        <span
+                          key={flag}
+                          className={`fc-pill fc-pill-${meta.tone}`}
+                        >
+                          {meta.label}
+                        </span>
+                      );
+                    })}
+                    {lesson.promotion_target ? (
+                      <span className="fc-pill fc-pill-blue fc-mono">
+                        Promoted -&gt; {lesson.promotion_target}
+                      </span>
+                    ) : null}
+                    {lesson.superseded_by ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Superseded by {lesson.superseded_by}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+
+                {health && health.evidence_scope !== "project" ? (
+                  <div
+                    data-lesson-scope-note={lesson.id}
+                    className="text-[11px] text-[var(--fc-text-muted)]"
+                  >
+                    {health.evidence_scope === "owner_filtered"
+                      ? "Owner-scoped evidence — global dormancy, graduation, and archive signals suppressed."
+                      : "Runtime DB unavailable — usage and recurrence metrics paused."}
+                  </div>
+                ) : null}
+
                 <div className="flex flex-wrap gap-1.5 text-[11px]">
                   {(lesson.applies_to_kinds ?? []).map((kind) => (
                     <StatusBadge key={kind} value={kind} variant="kind" />
@@ -1042,9 +1228,7 @@ export function HarnessView({
                   ) : null}
                 </div>
 
-                {lesson.status === "candidate" && (
-                  <CopyCommand command={activateCmd} compact />
-                )}
+                {actionCmd && <CopyCommand command={actionCmd} compact />}
               </article>
               );
             })

@@ -4377,3 +4377,313 @@ def test_cli_claim_applies_lesson_policy_and_handoff_preserves_provenance(
     channel = GitStateChannel(repo, single_repo=True)
     env2 = channel.get_envelope(None, spec2.id)
     assert env2 is not None and env2.lessons_used == []
+
+
+def test_cli_lesson_lifecycle_stats_audit_and_mutations(
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FEAT-070: End-to-end lesson stats, audit, deprecate, validate, promote, and supersede."""
+    import subprocess
+
+    from forgecruise.config import LessonPolicyConfig, load_config, save_config
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import (
+        FindingSeverity,
+        Lesson,
+        LessonPriority,
+        LessonStatus,
+        ReviewFinding,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+        StepKind,
+        StepStatus,
+        TimelineStep,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    cfg = load_config(temp_repo)
+    save_config(
+        temp_repo,
+        cfg.model_copy(
+            update={
+                "lesson_policy": LessonPolicyConfig(
+                    max_injected_lessons=1,
+                    max_injected_bytes=6144,
+                    ineffective_min_injections=1,
+                    graduation_min_injections=2,
+                )
+            }
+        ),
+    )
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="lesson-cli-check",
+        title="Exercise lesson CLI",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    lesson_store = FilesystemLessonStore(temp_repo / "specs" / "lessons")
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Guard app core",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app/",
+            guidance="Keep app deterministic.",
+            target_categories=["security"],
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Missing glob rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.LOW,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**", "nonexistent/dir/**"],
+            cue="Editing missing dir",
+            guidance="Avoid dead paths.",
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Replacement unified rule",
+            status=LessonStatus.CANDIDATE,
+            priority=LessonPriority.NORMAL,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Unified cue",
+            guidance="Unified guidance.",
+            created_at="2026-12-02T00:00:00Z",
+        )
+    )
+
+    p_args = ["--path", str(temp_repo)]
+
+    # 1. `lesson stats` works read-only even when runtime.db does not exist yet (no DB created!)
+    runtime_db = temp_repo / ".forgecruise" / "state" / "runtime.db"
+    assert not runtime_db.exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("lesson stats must never invoke git subprocesses")
+            ),
+        )
+        missing_stats = cli_runner.invoke(app, ["lesson", "stats", *p_args, "--json"])
+    assert missing_stats.exit_code == 0, missing_stats.stdout
+    assert not runtime_db.exists()
+    missing_payload = json.loads(missing_stats.stdout)
+    assert len(missing_payload) == 3
+    assert all(item["evidence_scope"] == "unavailable" for item in missing_payload)
+
+    # Seed runtime DB with an injection + recurrence for LES-001
+    with RuntimeStore(runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec.id,
+                phase=RunPhase.MERGED,
+                branch_name="fc/FIX-001",
+                target_branch="main",
+                changed_files=["app/core.py"],
+                lessons_used=["LES-001"],
+                started_at="2026-12-10T00:00:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+                started_at="2026-12-10T00:01:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+                started_at="2026-12-10T00:02:00Z",
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-1",
+                    run_id="run-001",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    title="Security recurrence",
+                )
+            ]
+        )
+
+    # 2. `lesson stats` table + JSON with zero subprocesses
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("lesson stats must never invoke git subprocesses")
+            ),
+        )
+        stats_json_res = cli_runner.invoke(app, ["lesson", "stats", *p_args, "--json"])
+        stats_tbl_res = cli_runner.invoke(app, ["lesson", "stats", *p_args])
+    assert stats_json_res.exit_code == 0, stats_json_res.stdout
+    assert stats_tbl_res.exit_code == 0, stats_tbl_res.stdout
+    stats_by_id = {item["lesson_id"]: item for item in json.loads(stats_json_res.stdout)}
+    assert stats_by_id["LES-001"]["inject_runs_count"] == 1
+    assert stats_by_id["LES-001"]["recurrence_runs_count"] == 1
+    assert stats_by_id["LES-001"]["reviewed_without_recurrence_count"] == 0
+    assert stats_by_id["LES-001"]["recurrence_rate"] == 1.0
+    assert "ineffective" in stats_by_id["LES-001"]["flags"]
+    assert stats_by_id["LES-001"]["matched_files_count"] is None
+    assert "LES-001" in stats_tbl_res.stdout
+    assert "100%" in stats_tbl_res.stdout
+
+    # 3. `lesson audit` runs Git glob/churn checks, overlapping globs, and budget simulation
+    audit_json_res = cli_runner.invoke(app, ["lesson", "audit", *p_args, "--json"])
+    audit_tbl_res = cli_runner.invoke(app, ["lesson", "audit", *p_args])
+    assert audit_json_res.exit_code == 0, audit_json_res.stdout
+    assert audit_tbl_res.exit_code == 0, audit_tbl_res.stdout
+    audit_data = json.loads(audit_json_res.stdout)
+    assert audit_data["evidence_scope"] == "project"
+    audit_by_id = {item["lesson_id"]: item for item in audit_data["lessons"]}
+    assert audit_by_id["LES-001"]["matched_files_count"] >= 1
+    assert audit_by_id["LES-001"]["churn_commits"] >= 1
+    assert "glob_partial_miss" in audit_by_id["LES-002"]["flags"]
+    assert audit_by_id["LES-002"]["unmatched_globs"] == ["nonexistent/dir/**"]
+    assert any(
+        pair["lesson_a"] == "LES-001" and pair["lesson_b"] == "LES-002"
+        for pair in audit_data["overlapping_globs"]
+    )
+    fix_budget = audit_data["budget_simulation"]["by_kind"]["fix"]
+    assert fix_budget["selected_ids"] == ["LES-001"]
+    assert fix_budget["dropped_ids"] == ["LES-002"]
+    assert fix_budget["within_budget"] is False
+    assert "Prompt Budget Simulation" in audit_tbl_res.stdout
+
+    # 4. `lesson deprecate` + `lesson list` shows Priority and deprecated status
+    dep_res = cli_runner.invoke(app, ["lesson", "deprecate", "LES-002", *p_args, "--json"])
+    assert dep_res.exit_code == 0, dep_res.stdout
+    dep_data = json.loads(dep_res.stdout)
+    assert dep_data["status"] == "deprecated"
+    assert dep_data["deprecated_at"] is not None
+    # Invalid transition: cannot deprecate candidate lesson
+    bad_dep = cli_runner.invoke(app, ["lesson", "deprecate", "LES-003", *p_args, "--json"])
+    assert bad_dep.exit_code == 1
+
+    list_tbl = cli_runner.invoke(app, ["lesson", "list", *p_args])
+    assert list_tbl.exit_code == 0, list_tbl.stdout
+    assert "Priority" in list_tbl.stdout
+    assert "deprecated" in list_tbl.stdout
+    assert "core" in list_tbl.stdout
+
+    # 5. `lesson validate` on active & deprecated, rejected on candidate
+    val_res = cli_runner.invoke(app, ["lesson", "validate", "LES-001", *p_args, "--json"])
+    assert val_res.exit_code == 0, val_res.stdout
+    assert json.loads(val_res.stdout)["last_validated_at"] is not None
+    bad_val = cli_runner.invoke(app, ["lesson", "validate", "LES-003", *p_args, "--json"])
+    assert bad_val.exit_code == 1
+
+    # 6. `lesson supersede` multi-source atomic replace (LES-001 + LES-002 -> LES-003)
+    sup_res = cli_runner.invoke(
+        app,
+        ["lesson", "supersede", "LES-001", "LES-002", "--by", "LES-003", *p_args, "--json"],
+    )
+    assert sup_res.exit_code == 0, sup_res.stdout
+    sup_data = json.loads(sup_res.stdout)
+    assert sup_data["new_lesson"]["id"] == "LES-003"
+    assert sup_data["new_lesson"]["status"] == "active"
+    assert {item["id"] for item in sup_data["superseded_lessons"]} == {"LES-001", "LES-002"}
+    assert all(
+        item["status"] == "archived" and item["superseded_by"] == "LES-003"
+        for item in sup_data["superseded_lessons"]
+    )
+    # Journal file never left inside Git-tracked specs/lessons/
+    assert not (temp_repo / "specs" / "lessons" / ".supersede-tx.json").exists()
+
+    # Invalid supersede: cannot supersede already-archived lesson
+    bad_sup = cli_runner.invoke(
+        app,
+        ["lesson", "supersede", "LES-001", "--by", "LES-003", *p_args, "--json"],
+    )
+    assert bad_sup.exit_code == 1
+
+    # 7. Single-source supersede with `--no-activate-new` on an already-active successor
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-004",
+            title="Active rule to replace",
+            status=LessonStatus.ACTIVE,
+            cue="Cue",
+            guidance="Guidance",
+        )
+    )
+    single_sup = cli_runner.invoke(
+        app,
+        [
+            "lesson",
+            "supersede",
+            "LES-004",
+            "--by",
+            "LES-003",
+            "--no-activate-new",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert single_sup.exit_code == 0, single_sup.stdout
+    single_sup_data = json.loads(single_sup.stdout)
+    assert single_sup_data["new_lesson"]["status"] == "active"
+    assert single_sup_data["superseded_lessons"][0]["superseded_by"] == "LES-003"
+
+    # 8. `lesson promote` archives lesson with promotion_target; rejects archived or empty --to
+    prom_res = cli_runner.invoke(
+        app,
+        ["lesson", "promote", "LES-003", "--to", "ruff:S603", *p_args, "--json"],
+    )
+    assert prom_res.exit_code == 0, prom_res.stdout
+    prom_data = json.loads(prom_res.stdout)
+    assert prom_data["status"] == "archived"
+    assert prom_data["promotion_target"] == "ruff:S603"
+
+    bad_prom = cli_runner.invoke(
+        app,
+        ["lesson", "promote", "LES-003", "--to", "ruff:S603", *p_args, "--json"],
+    )
+    assert bad_prom.exit_code == 1
+
+    # Verify every mutation emitted `lesson.updated` events in RuntimeStore
+    with RuntimeStore(runtime_db, read_only=True) as ro_store:
+        lesson_events = [
+            ev.message for ev in ro_store.list_events() if ev.event_type == "lesson.updated"
+        ]
+    assert any("Deprecated lesson LES-002" in msg for msg in lesson_events)
+    assert any("Validated lesson LES-001" in msg for msg in lesson_events)
+    assert any("Superseded LES-001, LES-002 by LES-003" in msg for msg in lesson_events)
+    assert any("Promoted lesson LES-003 to ruff:S603" in msg for msg in lesson_events)

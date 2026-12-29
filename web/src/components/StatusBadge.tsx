@@ -40,6 +40,7 @@ function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone 
   if (variant === "lesson") {
     if (key === "active") return "emerald";
     if (key === "candidate") return "amber";
+    if (key === "deprecated") return "rose";
     return "neutral";
   }
 
