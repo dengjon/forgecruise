@@ -2165,12 +2165,14 @@ class SelfHostUpgradeController:
         state: SelfEvolveState,
         *,
         lkg_commit: str,
+        expected_daemon_commit: str | None = None,
         lkg_daemon_python: str,
         lkg_serve_python: str,
         manage_serve: bool,
         prev_serve_epoch: str | None,
         preserve_serve_commit: bool,
     ) -> None:
+        daemon_commit = expected_daemon_commit or lkg_commit
         self._active_python_executable = lkg_daemon_python
         lkg_daemon = self._start_daemon()
         if lkg_daemon.pid is None or isinstance(lkg_daemon.pid, bool) or lkg_daemon.pid <= 0:
@@ -2187,7 +2189,7 @@ class SelfHostUpgradeController:
                 )
 
         ok, lkg_daemon_info, lkg_probe, verify_detail = self._verify_full_restart_window(
-            target_sha=lkg_commit,
+            target_sha=daemon_commit,
             prev_serve_epoch=prev_serve_epoch,
             candidate_daemon_pid=lkg_daemon.pid,
             candidate_serve_pid=lkg_serve.pid if lkg_serve is not None else None,
@@ -2204,7 +2206,7 @@ class SelfHostUpgradeController:
 
         now_iso = utc_now_iso()
         state.daemon_release = DaemonReleaseState(
-            commit=lkg_commit,
+            commit=daemon_commit,
             lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
             pid=lkg_daemon_info["pid"],
             daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
@@ -2213,9 +2215,9 @@ class SelfHostUpgradeController:
         )
         if manage_serve and lkg_serve is not None:
             state.serve_release = ServeReleaseState(
-                commit=(state.serve_release.commit or lkg_commit)
+                commit=(state.serve_release.commit or daemon_commit)
                 if preserve_serve_commit
-                else lkg_commit,
+                else daemon_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
                 pid=lkg_serve.pid,
                 event_epoch=lkg_probe.event_epoch,
@@ -2300,6 +2302,7 @@ class SelfHostUpgradeController:
                     self._restart_lkg_services(
                         state,
                         lkg_commit=lkg_commit,
+                        expected_daemon_commit=current_head,
                         lkg_daemon_python=lkg_daemon_python,
                         lkg_serve_python=lkg_serve_python,
                         manage_serve=manage_serve,
@@ -2459,11 +2462,12 @@ class SelfHostUpgradeController:
                     self._restart_lkg_services(
                         state,
                         lkg_commit=lkg_commit,
+                        expected_daemon_commit=lkg_commit if checked_out else current_head,
                         lkg_daemon_python=lkg_daemon_python,
                         lkg_serve_python=lkg_serve_python,
                         manage_serve=manage_serve,
                         prev_serve_epoch=prev_serve_epoch,
-                        preserve_serve_commit=False,
+                        preserve_serve_commit=not checked_out,
                     )
                 except Exception as rollback_exc:
                     return self._escalate_upgrade(

@@ -4600,3 +4600,216 @@ def test_lifecycle_lkg_rollback_and_fence_contention_escalate_on_unverified_serv
     alive_dead, dead_detail = ctrl_default._check_spawned_child_alive(99999999, "daemon")
     assert alive_dead is False
     assert "not alive" in dead_detail
+
+
+def test_lifecycle_post_serve_only_fence_contention_and_pre_checkout_verify_checked_out_head(
+    tmp_path: Path,
+) -> None:
+    """After SERVE_ONLY advances HEAD to web_sha, fence/pre-checkout restarts verify web_sha."""
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    web_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"web/dist/index.html": "<html>web-v2</html>\n"},
+        message="serve-only web update",
+    )
+    core_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 77\n"},
+        message="core update after web_sha",
+    )
+    # Simulate completed SERVE_ONLY: engine_repo HEAD & serve_release are at web_sha while
+    # daemon_release.commit stays at base_sha.
+    _git(engine_repo, "merge", "--ff-only", web_sha)
+    assert _git(engine_repo, "rev-parse", "HEAD") == web_sha
+
+    epoch_counter = 0
+    daemon_state: dict[str, Any] = {"alive": False, "pid": None, "commit": None}
+    owned_serve_pids: set[int] = {8001}
+
+    def _start_daemon() -> StartedProcess:
+        head = _git(engine_repo, "rev-parse", "HEAD")
+        daemon_state.update({"alive": True, "pid": 8100, "commit": head})
+        return StartedProcess(pid=8100)
+
+    def _start_serve() -> StartedProcess:
+        nonlocal epoch_counter
+        epoch_counter += 1
+        pid = 8200 + epoch_counter
+        owned_serve_pids.add(pid)
+        return StartedProcess(pid=pid)
+
+    def _probe(_url: str) -> HealthProbeResult:
+        return HealthProbeResult(
+            healthy=epoch_counter > 0,
+            status="ok",
+            event_epoch=f"epoch-restored-{epoch_counter}",
+            projects_ok=True,
+        )
+
+    def _init_post_serve_only_state(ctrl: SelfHostUpgradeController) -> None:
+        save_self_evolve_state(
+            ctrl.state_path,
+            SelfEvolveState(
+                daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=8000),
+                serve_release=ServeReleaseState(
+                    commit=web_sha, lkg_commit=base_sha, pid=8001, event_epoch="epoch-web"
+                ),
+            ),
+            state_dir=ctrl.state_dir,
+        )
+
+    drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"origin/{branch}",
+        remote_head_sha=core_sha,
+        daemon_commit=base_sha,
+        serve_commit=web_sha,
+        changed_files=["forgecruise/core.py"],
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+
+    # 1. Fence contention: engine_repo stays at web_sha -> restarted daemon reports web_sha and
+    #    passes verification without false escalation or quarantining core_sha.
+    ctrl_fence = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: (
+            daemon_state.update({"alive": False, "pid": None}),
+            DrainResult(drained=True),
+        )[1],
+        inspect_daemon=lambda: {
+            "alive": daemon_state["alive"],
+            "lock_held": daemon_state["alive"],
+            "pid": daemon_state["pid"],
+            "engine_commit": daemon_state["commit"],
+            "daemon_nonce": "nonce-8100",
+            "error": None,
+        },
+        start_daemon=_start_daemon,
+        stop_daemon=lambda _pid: daemon_state.update({"alive": False, "pid": None}),
+        start_serve=_start_serve,
+        stop_serve=lambda _pid: None,
+        probe_health=_probe,
+        verify_pid_owned=lambda pid, _role: pid in owned_serve_pids,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    _init_post_serve_only_state(ctrl_fence)
+    with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
+        res_fence = ctrl_fence.apply_upgrade(drift)
+
+    assert res_fence.outcome == "aborted"
+    assert res_fence.escalated is False
+    assert res_fence.quarantined is False
+    assert _git(engine_repo, "rev-parse", "HEAD") == web_sha
+    st_fence = load_self_evolve_state(ctrl_fence.state_path)
+    assert st_fence.auto_upgrade_halted is False
+    assert core_sha not in st_fence.quarantined_commits
+    assert st_fence.daemon_release.commit == web_sha
+    assert st_fence.serve_release.commit == web_sha
+
+    # 2. Pre-checkout failure (checked_out=False): engine_repo stays at web_sha -> restarted
+    #    daemon reports web_sha and rolls back cleanly without false escalation.
+    def _fail_checkout(argv: list[str], cwd: Path | None, _timeout: float | None) -> CommandOutcome:
+        if "merge" in argv or "checkout" in argv:
+            return CommandOutcome(returncode=1, stderr="simulated checkout failure")
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    ctrl_pre_checkout = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        run_cmd=_fail_checkout,
+        drain_daemon=lambda _t: (
+            daemon_state.update({"alive": False, "pid": None}),
+            DrainResult(drained=True),
+        )[1],
+        inspect_daemon=lambda: {
+            "alive": daemon_state["alive"],
+            "lock_held": daemon_state["alive"],
+            "pid": daemon_state["pid"],
+            "engine_commit": daemon_state["commit"],
+            "daemon_nonce": "nonce-8100",
+            "error": None,
+        },
+        start_daemon=_start_daemon,
+        stop_daemon=lambda _pid: daemon_state.update({"alive": False, "pid": None}),
+        start_serve=_start_serve,
+        stop_serve=lambda _pid: None,
+        probe_health=_probe,
+        verify_pid_owned=lambda pid, _role: pid in owned_serve_pids,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    _init_post_serve_only_state(ctrl_pre_checkout)
+    res_pre = ctrl_pre_checkout.apply_upgrade(drift)
+
+    assert res_pre.outcome == "rolled_back"
+    assert res_pre.escalated is False
+    assert res_pre.quarantined is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == web_sha
+    st_pre = load_self_evolve_state(ctrl_pre_checkout.state_path)
+    assert st_pre.auto_upgrade_halted is False
+    assert st_pre.daemon_release.commit == web_sha
+    assert st_pre.serve_release.commit == web_sha
+
+    # 3. Post-checkout pre-fence failure (checked_out=True): _restore_git_commit resets HEAD to
+    #    base_sha -> restarted daemon reports base_sha and verifies base_sha cleanly.
+    ctrl_post_checkout = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: (
+            daemon_state.update({"alive": False, "pid": None}),
+            DrainResult(drained=True),
+        )[1],
+        inspect_daemon=lambda: {
+            "alive": daemon_state["alive"],
+            "lock_held": daemon_state["alive"],
+            "pid": daemon_state["pid"],
+            "engine_commit": daemon_state["commit"],
+            "daemon_nonce": "nonce-8100",
+            "error": None,
+        },
+        start_daemon=_start_daemon,
+        stop_daemon=lambda _pid: daemon_state.update({"alive": False, "pid": None}),
+        start_serve=_start_serve,
+        stop_serve=lambda _pid: None,
+        probe_health=_probe,
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=False, detail="smoke failed"),
+        build_web_assets=lambda _r, _b: None,
+        restore_web_assets=lambda _r, _b: None,
+        verify_pid_owned=lambda pid, _role: pid in owned_serve_pids,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    _init_post_serve_only_state(ctrl_post_checkout)
+    res_post = ctrl_post_checkout.apply_upgrade(drift)
+
+    assert res_post.outcome == "rolled_back"
+    assert res_post.escalated is False
+    assert res_post.quarantined is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    st_post = load_self_evolve_state(ctrl_post_checkout.state_path)
+    assert st_post.auto_upgrade_halted is False
+    assert st_post.daemon_release.commit == base_sha
+    assert st_post.serve_release.commit == base_sha
