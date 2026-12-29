@@ -359,13 +359,19 @@ def run_converge_stage(
                 )
                 if not (run_self_verified or source_verified):
                     verified = False
-            elif runtime.resolve_verify_profile(
-                spec, stage="dispatch"
-            ) != runtime.resolve_verify_profile(spec, stage="converge") or (
-                resolved_handoff is None
-                and not runtime.verify_executor_allows_reuse(source_host=None)
-            ):
-                verified = False
+            else:
+                try:
+                    dispatch_vprof = runtime.resolve_verify_profile(spec, stage="dispatch")
+                    converge_vprof = runtime.resolve_verify_profile(spec, stage="converge")
+                except VerifyProfileError as exc:
+                    return runtime.pause_cb(
+                        spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE
+                    )
+                if dispatch_vprof != converge_vprof or (
+                    resolved_handoff is None
+                    and not runtime.verify_executor_allows_reuse(source_host=None)
+                ):
+                    verified = False
 
     force_push = not has_committed_conflict_resolution(runtime, spec_id=spec.id, branch_name=branch)
     sync_after_local = False

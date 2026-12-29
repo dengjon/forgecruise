@@ -27,7 +27,9 @@ from forgecruise.engine._helpers import (
     _normalize_worker_role,
     build_handoff_envelope,
     check_merge_after_prerequisites,
+    find_verify_profile_by_name,
     format_merge_after_hold_reason,
+    profile_authoritative_verify_cmd,
     validate_verify_profile_escalation,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
@@ -1215,6 +1217,13 @@ def run_set_verify_profile(
         if isinstance(raw_pending_profile, str) and raw_pending_profile.strip()
         else clean_profile
     )
+
+    def _pending_rank_resolver(name: str) -> int | None:
+        rule = find_verify_profile_by_name(runtime.config, name)
+        if rule is None or profile_authoritative_verify_cmd(rule) is None:
+            return None
+        return rule.rank
+
     try:
         controls, applied_intent, _event, changed = runtime.store.apply_spec_verify_profile(
             spec_id=spec.id,
@@ -1230,6 +1239,7 @@ def run_set_verify_profile(
             intent_id=pending_intent.id if pending_intent is not None else None,
             run_id=latest.id if latest is not None else None,
             supersede_pending=True,
+            pending_rank_resolver=_pending_rank_resolver,
         )
     except (VerifyProfileError, ValueError) as exc:
         return _fail_or_raise(exc)

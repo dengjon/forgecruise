@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -1218,6 +1218,38 @@ def run_verify_commands_supervised(
     )
 
 
+_SCOPED_FORCED_VERIFY_PROFILE = threading.local()
+
+
+@contextlib.contextmanager
+def scoped_forced_verify_profile(spec_id: str, forced_verify_profile: str | None) -> Iterator[None]:
+    """Bind an active `forced_verify_profile` for `spec_id` on the current thread."""
+    stack: list[tuple[str, str | None]] | None = getattr(
+        _SCOPED_FORCED_VERIFY_PROFILE, "stack", None
+    )
+    if stack is None:
+        stack = []
+        _SCOPED_FORCED_VERIFY_PROFILE.stack = stack
+    stack.append((spec_id.strip().upper(), forced_verify_profile))
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _lookup_scoped_forced_verify_profile(spec_id: str) -> str | None:
+    stack: list[tuple[str, str | None]] | None = getattr(
+        _SCOPED_FORCED_VERIFY_PROFILE, "stack", None
+    )
+    if not stack:
+        return None
+    norm = spec_id.strip().upper()
+    for item_id, profile_name in reversed(stack):
+        if item_id == norm:
+            return profile_name
+    return None
+
+
 def resolve_verify_cmd(
     config: ProjectConfig,
     spec: SpecContract,
@@ -1227,11 +1259,16 @@ def resolve_verify_cmd(
     forced_verify_profile: str | None = None,
 ) -> str:
     """Resolve effective `verify_cmd` display string via `resolve_verify_plan`."""
+    effective_forced = (
+        forced_verify_profile
+        if forced_verify_profile is not None
+        else _lookup_scoped_forced_verify_profile(spec.id)
+    )
     return resolve_verify_plan(
         config,
         spec,
         stage=stage,
-        forced_verify_profile=forced_verify_profile,
+        forced_verify_profile=effective_forced,
         cli_cmd=cli_cmd,
     ).display_command
 

@@ -1039,6 +1039,38 @@ def _finalize_dispatch_handoff(
             spec_sha=spec_sha,
         )
 
+    if runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)):
+        return runtime.pause_cb(
+            spec,
+            run,
+            (
+                f"Stale dispatch verification rejected for {spec.id}: pending "
+                "set_verify_profile intent requires re-verification before handoff."
+            ),
+            handoff_stage=HandoffStage.DISPATCH,
+        )
+    try:
+        live_dispatch_vprof = runtime.resolve_verify_profile(
+            spec, stage="dispatch", verified_identity=out.verified_identity
+        )
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
+    last_verified = runtime.get_last_verified_profile(run.id)
+    if (
+        last_verified is None
+        or last_verified[0] != head_sha
+        or last_verified[1] != live_dispatch_vprof
+    ):
+        return runtime.pause_cb(
+            spec,
+            run,
+            (
+                f"Stale dispatch verification rejected for {spec.id}: verify profile "
+                "escalated before handoff publication."
+            ),
+            handoff_stage=HandoffStage.DISPATCH,
+        )
+
     dispatch_pr_ctx = build_post_convergence_pr_context(
         runtime,
         spec=spec,
@@ -1075,9 +1107,7 @@ def _finalize_dispatch_handoff(
             ade_session_ref=run.coding_session_ref,
             reviewed_head_sha=out.reviewed_head_sha,
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
-            verify_profile=runtime.resolve_verify_profile(
-                spec, stage="dispatch", verified_identity=out.verified_identity
-            ),
+            verify_profile=live_dispatch_vprof,
             publish_state=False,
             force_push=run.boundary_approval is None,
             expected_remote_sha=expected_remote_sha,
@@ -1136,6 +1166,34 @@ def _finalize_dispatch_handoff(
 
     if runtime.handoff_enabled():
         assert runtime.handoff_channel is not None
+        if runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        ):
+            return runtime.pause_cb(
+                spec,
+                run,
+                (
+                    f"Stale dispatch verification rejected for {spec.id}: pending "
+                    "set_verify_profile intent requires re-verification before handoff."
+                ),
+                handoff_stage=HandoffStage.DISPATCH,
+            )
+        try:
+            recheck_vprof = runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=out.verified_identity
+            )
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
+        if recheck_vprof != live_dispatch_vprof:
+            return runtime.pause_cb(
+                spec,
+                run,
+                (
+                    f"Stale dispatch verification rejected for {spec.id}: verify profile "
+                    "escalated before fc/state handoff publication."
+                ),
+                handoff_stage=HandoffStage.DISPATCH,
+            )
         try:
             envelope = runtime.handoff_channel.publish_envelope(envelope, execution_id=run.id)
         except Exception as exc:
@@ -1360,8 +1418,11 @@ def run_full_stage(
             post_review_comments=False,
             commit_scope="dispatch",
         )
-        d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
-        d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
+        try:
+            d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
+            d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
         pre_dispatch_snapshot = capture_verify_execution_snapshot(
             runtime, spec=spec, cfg=dispatch_cfg, worktree_path=wt
         )
@@ -1506,12 +1567,15 @@ def run_boundary_resumed_spec(
         )
     prev_head_sha = _lookup_paused_prev_head_sha(runtime, run)
     if live_spec.is_promotion:
-        return promotion.resume_promotion_after_boundary_approval(
-            live_spec,
-            run,
-            initial_prev_head_sha=prev_head_sha,
-            stop_event=stop_event,
-        )
+        try:
+            return promotion.resume_promotion_after_boundary_approval(
+                live_spec,
+                run,
+                initial_prev_head_sha=prev_head_sha,
+                stop_event=stop_event,
+            )
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(live_spec, run, str(exc), handoff_stage=h_stage)
 
     if not run.worktree_path or not run.base_sha:
         return runtime.pause_cb(

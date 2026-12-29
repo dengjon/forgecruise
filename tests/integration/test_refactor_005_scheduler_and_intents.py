@@ -1558,3 +1558,95 @@ def test_scheduler_drains_set_verify_profile_intents_with_policy_rank_and_mergin
     esc_events = runtime_store.list_events_by_types(["run.verify_profile_escalated"])
     assert len(esc_events) == 1
     assert esc_events[0].payload["profile"] == "strict"
+
+
+def test_scheduler_duplicate_set_verify_profile_fails_closed_after_merge_or_invalid_inputs(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Duplicate dedupe_key SET_VERIFY_PROFILE intents still enforce CAS, terminal & ctrl checks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from forgecruise.config import VerifyProfileRule, save_config, specs_root_path
+
+    cfg = ProjectConfig(
+        project_name="sched-dup-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        protected_branches=[],
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            )
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="sched-dup-esc",
+        title="Scheduler duplicate fail-closed",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        assert runtime_store.get_intent(first.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+
+        # Duplicate with control char or stale expected_run_id must FAIL (never converge APPLIED!).
+        dup_ctrl = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict\n"},
+            dedupe_key="dup-strict",
+        )
+        dup_cas = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            expected_run_id="run-does-not-exist",
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        assert runtime_store.get_intent(dup_ctrl.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+        assert runtime_store.get_intent(dup_cas.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+
+        # After Spec reaches MERGED, duplicate dedupe_key must FAIL with already_merged!
+        runtime_store.create_run(
+            RunRecord(
+                id="run-merged-dup",
+                spec_id=spec.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{spec.id}-{spec.slug}",
+                target_branch="main",
+                max_autofix_rounds=1,
+            )
+        )
+        dup_merged = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        merged_row = runtime_store.get_intent(dup_merged.id)
+        assert merged_row is not None and merged_row.status == ControlIntentStatus.FAILED
+        assert "already_merged" in (merged_row.error or "")

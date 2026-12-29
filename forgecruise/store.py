@@ -2849,6 +2849,7 @@ class RuntimeStore:
         intent_id: int | None = None,
         run_id: str | None = None,
         supersede_pending: bool = False,
+        pending_rank_resolver: Callable[[str], int | None] | None = None,
     ) -> tuple[SpecControls, ControlIntent | None, RuntimeEvent | None, bool]:
         """Atomically persist `forced_verify_profile` and emit `run.verify_profile_escalated`.
 
@@ -2927,27 +2928,56 @@ class RuntimeStore:
                     if clean_request_id is None:
                         clean_request_id = applied_intent.request_id
 
-            if supersede_pending:
-                self._conn.execute(
+            if supersede_pending and changed:
+                pending_rows = self._conn.execute(
                     """
-                    UPDATE control_intents
-                    SET status = ?, error = ?, processed_at = ?
+                    SELECT id, payload_json FROM control_intents
                     WHERE spec_id = ?
                       AND status = ?
                       AND kind = ?
                       AND (? IS NULL OR id != ?)
                     """,
                     (
-                        ControlIntentStatus.FAILED.value,
-                        ("superseded_by_direct_control: Superseded by direct set-verify-profile."),
-                        now,
                         normalized_spec_id,
                         ControlIntentStatus.PENDING.value,
                         kind.value,
                         int(intent_id) if intent_id is not None else None,
                         int(intent_id) if intent_id is not None else None,
                     ),
-                )
+                ).fetchall()
+                ids_to_supersede: list[int] = []
+                for prow in pending_rows:
+                    keep_pending = False
+                    if pending_rank_resolver is not None:
+                        try:
+                            p_payload = json.loads(prow["payload_json"] or "{}")
+                        except ValueError:
+                            p_payload = {}
+                        raw_p = p_payload.get("profile") if isinstance(p_payload, dict) else None
+                        if isinstance(raw_p, str) and raw_p.strip():
+                            p_rank = pending_rank_resolver(raw_p.strip())
+                            if p_rank is not None and p_rank > target_rank:
+                                keep_pending = True
+                    if not keep_pending:
+                        ids_to_supersede.append(int(prow["id"]))
+                if ids_to_supersede:
+                    placeholders = ",".join("?" for _ in ids_to_supersede)
+                    self._conn.execute(
+                        f"""
+                        UPDATE control_intents
+                        SET status = ?, error = ?, processed_at = ?
+                        WHERE id IN ({placeholders})
+                        """,
+                        (
+                            ControlIntentStatus.FAILED.value,
+                            (
+                                "superseded_by_direct_control: "
+                                "Superseded by direct set-verify-profile."
+                            ),
+                            now,
+                            *ids_to_supersede,
+                        ),
+                    )
 
             if changed:
                 self._conn.execute(

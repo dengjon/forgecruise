@@ -24,7 +24,7 @@ from forgecruise.engine._controls import (
     run_set_verify_profile_checked,
     run_unhold_spec_checked,
 )
-from forgecruise.engine._helpers import LessonProvider
+from forgecruise.engine._helpers import LessonProvider, VerifyProfileError
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine._stages import (
     dispatch_claimed_spec,
@@ -384,7 +384,13 @@ class WorkflowEngine:
         )
 
     def execute_promotion(self, spec: SpecContract, **kwargs: Any) -> RunRecord:
-        return self.promotion.execute_promotion(spec, **kwargs)
+        try:
+            return self.promotion.execute_promotion(spec, **kwargs)
+        except VerifyProfileError as exc:
+            active = kwargs.get("claimed_run") or self.store.get_latest_run_for_spec(spec.id)
+            if active is not None:
+                return self.runtime.pause_cb(spec, active, str(exc))
+            raise
 
     def approve_pr(self, spec_id: str, **kwargs: Any) -> RunRecord:
         return run_approve_pr(self.runtime, self.merge_queue, spec_id, **kwargs)

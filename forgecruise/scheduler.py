@@ -1710,12 +1710,6 @@ class ConcurrentScheduler:
                 kind == ControlIntentKind.UNHOLD
                 and not proj.engine.store.get_spec_controls(spec.id).held
             )
-            or (
-                kind == ControlIntentKind.SET_VERIFY_PROFILE
-                and isinstance(intent.payload.get("profile"), str)
-                and proj.engine.store.get_spec_controls(spec.id).forced_verify_profile
-                == intent.payload.get("profile", "").strip()
-            )
         )
         if converged:
             self._apply_intent_done(proj, intent)

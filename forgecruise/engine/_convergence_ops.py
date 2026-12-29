@@ -28,6 +28,7 @@ from forgecruise.engine._helpers import (
     format_verify_commands,
     render_pr_body,
     run_verify_commands_supervised,
+    scoped_forced_verify_profile,
 )
 from forgecruise.engine._review_ops import (
     evaluate_pre_round_audit_guard,
@@ -645,9 +646,9 @@ def finalize_passed_convergence(
         return False, paused
     last_verified = runtime.get_last_verified_profile(run.id)
     if (
-        last_verified is not None
-        and last_verified[0] == outcome.head_sha
-        and last_verified[1] != live_vprof
+        last_verified is None
+        or last_verified[0] != outcome.head_sha
+        or last_verified[1] != live_vprof
     ):
         reason = (
             f"Stale verification rejected for {spec.id}: verify profile escalated before "
@@ -956,20 +957,29 @@ def execute_verify_and_ci(
     )
     verify_profile_name = verify_plan.profile_name or "default"
     status_target_sha = runtime.resolve_verify_target_sha(spec.target_branch) or base_sha
+    reused_identity = (
+        evidence.verified_identity
+        if (evidence is not None and evidence.verified_identity is not None)
+        else getattr(cfg, "reused_identity", None)
+    )
+    expected_reused_prof = (
+        evidence.reused_verify_profile
+        if (evidence is not None and evidence.reused_verify_profile is not None)
+        else getattr(cfg, "reused_verify_profile", None)
+    )
     if skip_local:
         pending_escalation = runtime.store.has_pending_control_intent(
             spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
         )
-        reused_mismatch = False
-        reused_prof = getattr(cfg, "reused_verify_profile", None)
-        if reused_prof is not None:
-            live_reused_prof = runtime.resolve_verify_profile(
-                spec,
-                stage=cfg.stage,
-                verified_identity=getattr(cfg, "reused_identity", None),
-                forced_verify_profile=pre_forced_profile,
-            )
-            reused_mismatch = live_reused_prof != reused_prof
+        attested_vprof = runtime.resolve_verify_profile(
+            spec,
+            stage=cfg.stage,
+            verified_identity=reused_identity,
+            forced_verify_profile=pre_forced_profile,
+        )
+        reused_mismatch = (
+            expected_reused_prof is not None and attested_vprof != expected_reused_prof
+        )
         if pending_escalation or reused_mismatch:
             reason = (
                 f"Stale reused verification rejected for {spec.id}: verify profile escalated "
@@ -1298,6 +1308,39 @@ def execute_verify_and_ci(
             evidence.pushed_head_sha = head_sha
 
     if is_pushed:
+        pre_status_forced = runtime.get_forced_verify_profile(spec.id)
+        pre_status_pending = runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        )
+        if pre_status_forced != pre_forced_profile or pre_status_pending:
+            escalated_label = pre_status_forced or "pending"
+            stale_reason = (
+                f"Stale verification rejected for {spec.id}: verify profile escalated "
+                f"before status publication ({pre_forced_profile or 'default'} -> "
+                f"{escalated_label}); re-verification under the escalated profile is required."
+            )
+            if verify_step is not None:
+                runtime.finish_step(
+                    verify_step,
+                    StepStatus.FAILED,
+                    stale_reason,
+                    duration_ms=step_duration_ms,
+                    output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
+                )
+            run = runtime.store.update_run(
+                run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+            )
+            paused = runtime.pause_cb(
+                spec,
+                run,
+                stale_reason,
+                handoff_stage=cfg.handoff_stage,
+                error_excerpt=stale_reason,
+            )
+            return "paused", paused, current_pr, ""
         status_state = "success" if cmd_res.succeeded else "failure"
         status_detail = (
             f"Local verification passed ({verify_cmd})"
@@ -1440,19 +1483,42 @@ def execute_verify_and_ci(
             },
         )
         return "conflict", run, refreshed_pr, ""
+    post_ci_forced = runtime.get_forced_verify_profile(spec.id)
+    post_ci_pending = runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+    )
+    if post_ci_forced != pre_forced_profile or post_ci_pending:
+        escalated_label = post_ci_forced or "pending"
+        stale_reason = (
+            f"Stale verification rejected for {spec.id}: verify profile escalated "
+            f"before verification completion ({pre_forced_profile or 'default'} -> "
+            f"{escalated_label}); re-verification under the escalated profile is required."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            stale_reason,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=stale_reason,
+        )
+        return "paused", paused, refreshed_pr, ""
+
     if evidence is not None and not skip_local:
         evidence.verified_identity = getattr(cmd_res, "runtime_identity", None)
-    if not skip_local:
-        runtime.record_last_verified_profile(
-            run.id,
-            head_sha,
-            runtime.resolve_verify_profile(
-                spec,
-                stage=cfg.stage,
-                verified_identity=getattr(cmd_res, "runtime_identity", None),
-                forced_verify_profile=pre_forced_profile,
-            ),
+    eff_verified_identity = (
+        reused_identity if skip_local else getattr(cmd_res, "runtime_identity", None)
+    )
+    try:
+        recorded_vprof = runtime.resolve_verify_profile(
+            spec,
+            stage=cfg.stage,
+            verified_identity=eff_verified_identity,
+            forced_verify_profile=pre_forced_profile,
         )
+    except VerifyProfileError as exc:
+        paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+        return "paused", paused, refreshed_pr, ""
+    runtime.record_last_verified_profile(run.id, head_sha, recorded_vprof)
     return "passed", run, refreshed_pr, ""
 
 
@@ -1770,9 +1836,15 @@ def run_pre_review_fast_verify(
 ) -> tuple[str, RunRecord, int]:
     """Run opt-in `fast_verify_cmd` before PR sync & Review, routing failures to Auto-Fix."""
     raw_cmd = cfg.fast_verify_cmd
-    fast_cmd = (
-        (raw_cmd.strip() or None) if raw_cmd is not None else runtime.resolve_fast_verify_cmd(spec)
-    )
+    try:
+        fast_cmd = (
+            (raw_cmd.strip() or None)
+            if raw_cmd is not None
+            else runtime.resolve_fast_verify_cmd(spec)
+        )
+    except VerifyProfileError as exc:
+        paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+        return "paused", paused, round_num
     if not fast_cmd or skip_local:
         return "passed", run, round_num
 
@@ -1911,6 +1983,7 @@ class ConvergenceSkipState:
     reused_proof: Any | None = None
     verify_only_proof: Any | None = None
     verified_identity: str | None = None
+    reused_verify_profile: str | None = None
     pushed_head_sha: str | None = None
 
     @classmethod
@@ -1929,6 +2002,7 @@ class ConvergenceSkipState:
         self.reused_proof = None
         self.verify_only_proof = None
         self.verified_identity = None
+        self.reused_verify_profile = None
 
     def clear_with_push(self) -> None:
         self.clear_all()
@@ -1939,6 +2013,7 @@ class ConvergenceSkipState:
         self.skip_review_and_finalize_audit = True
         self.skip_local_verify = True
         self.verified_identity = proof.verified_identity
+        self.reused_verify_profile = getattr(proof, "verify_profile", None)
         self.reused_proof = proof
         self.verify_only_proof = None
 
@@ -2024,6 +2099,7 @@ def revalidate_verify_only_before_step5(
         skips.clear_all()
         return "restart", updated_run, updated_boundary, live_head
     skips.verified_identity = proof.verified_identity
+    skips.reused_verify_profile = getattr(proof, "verify_profile", None)
     skips.skip_local_verify = True
     return "ok", updated_run, updated_boundary, live_head
 
@@ -2091,6 +2167,11 @@ def run_step5_verify_with_revalidation(
     if v_reval in {"paused", "restart"}:
         if v_reval == "restart":
             skips.pushed_head_sha = None
+            try:
+                runtime.resolve_verify_plan(spec, stage=cfg.stage)
+            except VerifyProfileError as exc:
+                paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+                return "paused", paused, boundary, head_sha, current_pr, ""
         return v_reval, run, boundary, head_sha, current_pr, ""
     effective_pushed = (
         head_pushed if head_pushed is not None else (skips.pushed_head_sha == head_sha)
@@ -2380,30 +2461,37 @@ def execute_autofix_round(
         run_id=run.id,
         payload={"phase": RunPhase.AUTO_FIXING.value, "round": round_num},
     )
+    active_forced = runtime.get_forced_verify_profile(spec.id)
+    try:
+        runtime.resolve_verify_plan(spec, stage=cfg.stage, forced_verify_profile=active_forced)
+    except VerifyProfileError as exc:
+        paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+        return paused, False
     before_snap = (
         runtime.sandbox.snapshot_worktree_state(worktree_path)
         if zero_change_msg is not None
         else None
     )
-    run, ok = coding_executor.run_coding(
-        spec=eval_spec,
-        run=run,
-        worktree_path=worktree_path,
-        base_sha=base_sha,
-        round_num=round_num,
-        is_autofix=True,
-        active_lessons=active_lessons,
-        prior_findings=prior_findings,
-        verify_failure_output=verify_failure_output,
-        immutability_guard=guard,
-        immutability_spec=spec,
-        runner=cfg.coding_runner,
-        stage=cfg.stage,
-        session_ref=run.coding_session_ref,
-        handoff_stage=cfg.handoff_stage,
-        boundary_spec_sha=boundary_spec_sha,
-        stop_event=stop_event,
-    )
+    with scoped_forced_verify_profile(spec.id, active_forced):
+        run, ok = coding_executor.run_coding(
+            spec=eval_spec,
+            run=run,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            round_num=round_num,
+            is_autofix=True,
+            active_lessons=active_lessons,
+            prior_findings=prior_findings,
+            verify_failure_output=verify_failure_output,
+            immutability_guard=guard,
+            immutability_spec=spec,
+            runner=cfg.coding_runner,
+            stage=cfg.stage,
+            session_ref=run.coding_session_ref,
+            handoff_stage=cfg.handoff_stage,
+            boundary_spec_sha=boundary_spec_sha,
+            stop_event=stop_event,
+        )
     if not ok:
         return run, False
     if (

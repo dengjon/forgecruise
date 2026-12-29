@@ -1051,20 +1051,26 @@ class EngineRuntime:
             ),
             verify_profile=verify_context.verify_profile if verify_context is not None else None,
         )
-        with self.sandbox._verification_checkout(trial.checkout_sha) as checkout:
-            return run_verify_commands_supervised(
-                commands,
-                run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
-                    self.sandbox.run_verify,
+
+        git_sandbox = self.sandbox
+
+        def _run_one(cmd: str, step_timeout: int | None) -> CommandExecutionResult:
+            with git_sandbox._verification_checkout(trial.checkout_sha) as checkout:
+                return call_with_optional_stop_event(
+                    git_sandbox.run_verify,
                     checkout,
                     cmd,
                     stop_event=stop_event,
                     verify_context=pinned_ctx,
                     timeout_sec=step_timeout,
-                ),
-                timeout_sec=timeout_sec,
-                stop_event=stop_event,
-            )
+                )
+
+        return run_verify_commands_supervised(
+            commands,
+            run_one=_run_one,
+            timeout_sec=timeout_sec,
+            stop_event=stop_event,
+        )
 
     def _snapshot_tree_entries(
         self, checkout: Path, ref: str, paths: Sequence[str]

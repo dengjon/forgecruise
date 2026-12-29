@@ -639,6 +639,7 @@ def evaluate_branch_freshness_in_lock(
                 trial=trial,
                 in_lock_pr_error=reason,
             )
+        pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
         try:
             run, passed, trial_fail, trial_transient = run_trial_merge_verify(
                 runtime,
@@ -661,6 +662,28 @@ def evaluate_branch_freshness_in_lock(
                 in_lock_pr_error=str(exc),
             )
         if not passed:
+            post_trial_forced = runtime.get_forced_verify_profile(spec.id)
+            pending_after_trial = runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+            )
+            if pending_after_trial:
+                return BranchFreshnessResult(
+                    run=run,
+                    cur_target_sha=cur_target_sha,
+                    in_lock_pr=in_lock_pr,
+                    trial=trial,
+                    trial_verify_ran=True,
+                    pending_verify_profile=True,
+                )
+            if post_trial_forced != pre_trial_forced:
+                return BranchFreshnessResult(
+                    run=run,
+                    cur_target_sha=cur_target_sha,
+                    in_lock_pr=in_lock_pr,
+                    trial=trial,
+                    trial_verify_ran=True,
+                    in_lock_pr_error=trial_fail,
+                )
             return BranchFreshnessResult(
                 run=run,
                 cur_target_sha=cur_target_sha,

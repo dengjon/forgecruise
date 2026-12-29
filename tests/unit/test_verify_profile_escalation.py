@@ -456,3 +456,164 @@ def test_fingerprint_invalidation_for_forced_profile_and_ordered_command_tuple(
     )
     fp_escalated = eng.runtime.verification_fingerprint(spec_ab, "a" * 40, stage="converge")
     assert fp_escalated != fp_base
+
+
+def test_verify_merge_trial_uses_fresh_isolated_checkout_per_command(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`verify_merge_trial` gives each command its own clean checkout (no cmd1 artifact leak)."""
+    from forgecruise.engine._runtime import MergeTrial
+
+    cfg = ProjectConfig(default_verify_cmd="true")
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=[])
+    eng = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    head_sha = eng.runtime.resolve_target_branch_sha("main")
+    trial = MergeTrial(
+        target_sha=head_sha,
+        head_sha=head_sha,
+        checkout_sha=head_sha,
+        envelope_digest="digest",
+    )
+    cmd1 = 'python3 -c \'open("junit.xml", "w").write("<ok/>")\''
+    cmd2 = (
+        "python3 -c 'import pathlib, sys; "
+        'sys.exit(0 if not pathlib.Path("junit.xml").exists() else 9)\''
+    )
+    res = eng.runtime.verify_merge_trial(trial, (cmd1, cmd2), stop_event=None, timeout_sec=60)
+    assert res.succeeded, f"stdout={res.stdout!r} stderr={res.stderr!r}"
+
+
+def test_direct_set_verify_profile_preserves_pending_higher_rank_intents(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Direct same-name no-op or lower-rank escalation never kills higher-rank pending intents."""
+    from forgecruise.models import ControlIntentKind
+
+    cfg = ProjectConfig(
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(name="fast", branches=["main"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="medium", branches=["dev/*"], rank=30, default_verify_cmd="true"
+            ),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            ),
+            VerifyProfileRule(
+                name="audit", branches=["audit/*"], rank=80, default_verify_cmd="true"
+            ),
+        ],
+    )
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="preserve-higher-intent",
+        title="Preserve higher pending intent",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    eng = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=[]),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+
+    # Queue high-rank `strict` (rank 50) as PENDING.
+    pending_strict = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="sec-lead",
+    )
+
+    # 1. Direct same-name no-op (`fast`, rank 10) must keep `strict` PENDING.
+    eng.set_verify_profile(spec.id, profile="fast")
+    assert runtime_store.get_intent(pending_strict.id).status == ControlIntentStatus.PENDING  # type: ignore[union-attr]
+
+    # 2. Direct lower-rank escalation (`medium`, rank 30 < 50) must STILL keep `strict` PENDING.
+    eng.set_verify_profile(spec.id, profile="medium")
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "medium"
+    assert runtime_store.get_intent(pending_strict.id).status == ControlIntentStatus.PENDING  # type: ignore[union-attr]
+
+    # 3. Direct higher-rank escalation (`audit`, rank 80 > 50) supersedes lower-rank `strict`.
+    eng.set_verify_profile(spec.id, profile="audit")
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "audit"
+    assert runtime_store.get_intent(pending_strict.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+
+
+def test_autofix_receives_active_escalated_verify_cmd_plan(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """When escalated verify triggers Auto-Fix, CodingRequest.verify_cmd gets escalated plan."""
+    from forgecruise.models import CodingRequest, CodingResult, RunPhase
+
+    cfg = ProjectConfig(
+        default_branch="main",
+        protected_branches=[],
+        default_verify_cmd="true",
+        max_autofix_rounds=1,
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="test -f app/strict_ok.txt",
+            )
+        ],
+    )
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="autofix-escalated-cmd",
+        title="Auto-Fix receives escalated verify cmd",
+        target_branch="main",
+        allowed_paths=["app/"],
+        verify_cmd="echo spec_check_ok",
+    )
+    spec_store.mark_ready(spec.id)
+
+    seen_autofix_cmds: list[str | None] = []
+
+    class _RecordingRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: list) -> CodingResult:  # type: ignore[type-arg]
+            if request.is_autofix:
+                seen_autofix_cmds.append(request.verify_cmd)
+                (request.worktree_path / "app" / "strict_ok.txt").write_text(
+                    "ok\n", encoding="utf-8"
+                )
+                return CodingResult(summary="created strict marker", duration_ms=5)
+            return super().run_coding(request, active_lessons)
+
+    eng = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_RecordingRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    eng.set_verify_profile(spec.id, profile="strict")
+    run = eng.execute_spec(spec)
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert len(seen_autofix_cmds) == 1
+    assert seen_autofix_cmds[0] is not None
+    assert "echo spec_check_ok" in seen_autofix_cmds[0]
+    assert "test -f app/strict_ok.txt" in seen_autofix_cmds[0]

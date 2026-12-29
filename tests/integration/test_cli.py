@@ -5383,8 +5383,33 @@ def test_cli_run_set_verify_profile_direct_daemon_and_db_free_verify(
     assert res_dev.exit_code == 0, res_dev.stdout
     dev_data = json.loads(res_dev.stdout)
     assert dev_data["ok"] is True
+    assert dev_data["profile"] == "dev"
     assert dev_data["forced_verify_profile"] == "dev"
     assert dev_data["changed"] is True
+
+    # Replaying the same --request-id with a DIFFERENT --profile must report the actual
+    # replayed intent profile ("dev"), never falsely confirming "strict"!
+    replay_direct = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict",
+            "--actor",
+            "sec-lead",
+            "--request-id",
+            "req-cli-dev",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert replay_direct.exit_code == 0, replay_direct.stdout
+    replay_direct_data = json.loads(replay_direct.stdout)
+    assert replay_direct_data["profile"] == "dev"
+    assert replay_direct_data["forced_verify_profile"] == "dev"
+    assert replay_direct_data["changed"] is False
 
     # 3. Same-name idempotent no-op succeeds with changed=False.
     res_noop = cli_runner.invoke(
@@ -5485,7 +5510,30 @@ def test_cli_run_set_verify_profile_direct_daemon_and_db_free_verify(
         enq_data = json.loads(enq.stdout)
         assert enq_data["accepted"] is True
         assert enq_data["kind"] == ControlIntentKind.SET_VERIFY_PROFILE.value
+        assert enq_data["profile"] == "strict"
         assert enq_data["status"] == ControlIntentStatus.PENDING.value
+
+        # Replaying daemon --request-id with a different --profile reports actual queued profile!
+        replay_enq = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "set-verify-profile",
+                spec2.id,
+                "--profile",
+                "dev",
+                "--actor",
+                "sec-lead",
+                "--request-id",
+                "req-cli-daemon-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert replay_enq.exit_code == 0, replay_enq.stdout
+        replay_enq_data = json.loads(replay_enq.stdout)
+        assert replay_enq_data["intent_id"] == enq_data["intent_id"]
+        assert replay_enq_data["profile"] == "strict"
 
     # 6. Standalone `forgecruise verify` stays strictly DB-free (never creates runtime.db).
     db_path = runtime_db_path(temp_repo)

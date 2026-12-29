@@ -4560,12 +4560,21 @@ def cmd_run_set_verify_profile(
                 )
                 return
 
+            reported_profile = (
+                str(intent.payload["profile"]).strip()
+                if (
+                    intent is not None
+                    and isinstance(intent.payload.get("profile"), str)
+                    and str(intent.payload["profile"]).strip()
+                )
+                else (controls.forced_verify_profile or clean_profile)
+            )
             if json_mode:
                 _emit_json(
                     {
                         "ok": True,
                         "spec_id": controls.spec_id,
-                        "profile": clean_profile,
+                        "profile": reported_profile,
                         "forced_verify_profile": controls.forced_verify_profile,
                         "changed": changed,
                         "updated_at": controls.updated_at,
@@ -4588,12 +4597,12 @@ def cmd_run_set_verify_profile(
             if changed:
                 console.print(
                     f"[green]Escalated verify profile for {rich_escape(controls.spec_id)}[/green] "
-                    f"to [bold]{rich_escape(clean_profile)}[/bold]."
+                    f"to [bold]{rich_escape(reported_profile)}[/bold]."
                 )
             else:
                 console.print(
                     f"[cyan]Verify profile for {rich_escape(controls.spec_id)} already at "
-                    f"[bold]{rich_escape(clean_profile)}[/bold] (idempotent no-op).[/cyan]"
+                    f"[bold]{rich_escape(reported_profile)}[/bold] (idempotent no-op).[/cyan]"
                 )
             return
 
@@ -4678,6 +4687,11 @@ def cmd_run_set_verify_profile(
         )
         return
 
+    queued_profile = (
+        str(intent.payload["profile"]).strip()
+        if isinstance(intent.payload.get("profile"), str) and str(intent.payload["profile"]).strip()
+        else clean_profile
+    )
     if json_mode:
         _emit_json(
             {
@@ -4686,7 +4700,7 @@ def cmd_run_set_verify_profile(
                 "intent_id": intent.id,
                 "kind": intent.kind.value,
                 "spec_id": intent.spec_id,
-                "profile": clean_profile,
+                "profile": queued_profile,
                 "actor": intent.actor,
                 "request_id": intent.request_id,
                 "status": intent.status.value,
@@ -4697,12 +4711,12 @@ def cmd_run_set_verify_profile(
     if intent.status == ControlIntentStatus.APPLIED:
         console.print(
             f"[green]Applied set-verify-profile intent #{intent.id}[/green] for "
-            f"{rich_escape(intent.spec_id)} ({rich_escape(clean_profile)})."
+            f"{rich_escape(intent.spec_id)} ({rich_escape(queued_profile)})."
         )
     else:
         console.print(
             f"[cyan]Accepted set-verify-profile intent #{intent.id}[/cyan] for "
-            f"{rich_escape(intent.spec_id)} ({rich_escape(clean_profile)}; "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(queued_profile)}; "
             "status: pending daemon execution)."
         )
 
