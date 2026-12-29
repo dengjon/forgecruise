@@ -802,4 +802,165 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
       "/api/specs",
     ]);
   });
+
+  it("subscribes to run.held, run.unheld, and run.verify_profile_escalated and refreshes live console state without reconnect loops", async () => {
+    vi.useFakeTimers();
+
+    for (const evtName of [
+      "run.held",
+      "run.unheld",
+      "run.verify_profile_escalated",
+    ]) {
+      expect(SSE_EVENT_NAMES).toContain(evtName);
+      expect(scopeForEventType(evtName)).toEqual({
+        projects: true,
+        overview: true,
+        specs: true,
+        runs: true,
+        harness: false,
+      });
+    }
+
+    let currentSpec: Record<string, unknown> = {
+      id: "FEAT-080",
+      project_id: "alpha",
+      title: "Live control SSE spec",
+      kind: "feat",
+      status: "ready",
+      target_branch: "main",
+      owner: "alice",
+      held: false,
+      hold_reason: null,
+      held_by: null,
+      forced_verify_profile: null,
+    };
+
+    const fetchedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        fetchedPaths.push(url.pathname);
+        if (url.pathname === "/api/overview") return jsonResponse(BASE_OVERVIEW);
+        if (url.pathname === "/api/specs") return jsonResponse([currentSpec]);
+        if (url.pathname === "/api/harness") return jsonResponse(BASE_HARNESS);
+        return jsonResponse([]);
+      }),
+    );
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    const stream = ControllableEventSource.instances[0];
+    expect(stream.listeners.get("run.held")?.size).toBe(1);
+    expect(stream.listeners.get("run.unheld")?.size).toBe(1);
+    expect(stream.listeners.get("run.verify_profile_escalated")?.size).toBe(1);
+
+    // 1. run.held refreshes specs/overview/runs/projects and surfaces Held badge & unhold CLI
+    fetchedPaths.length = 0;
+    currentSpec = {
+      ...currentSpec,
+      held: true,
+      hold_reason: "Freeze during rollout",
+      held_by: "alice",
+    };
+    act(() => {
+      stream.emit("run.held", {
+        id: 43,
+        event_type: "run.held",
+        project_id: "alpha",
+        spec_id: "FEAT-080",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths.sort()).toEqual([
+      "/api/overview",
+      "/api/projects",
+      "/api/runs",
+      "/api/specs",
+    ]);
+    expect(screen.getByText("Freeze during rollout")).toBeInTheDocument();
+    expect(
+      screen.getByText("forgecruise run unhold FEAT-080 --project alpha"),
+    ).toBeInTheDocument();
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    expect(stream.closed).toBe(false);
+
+    // 2. run.verify_profile_escalated refreshes without recreating EventSource
+    fetchedPaths.length = 0;
+    currentSpec = {
+      ...currentSpec,
+      forced_verify_profile: "full-suite",
+    };
+    act(() => {
+      stream.emit("run.verify_profile_escalated", {
+        id: 44,
+        event_type: "run.verify_profile_escalated",
+        project_id: "alpha",
+        spec_id: "FEAT-080",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths.sort()).toEqual([
+      "/api/overview",
+      "/api/projects",
+      "/api/runs",
+      "/api/specs",
+    ]);
+    expect(
+      screen.getByText("Verify Profile Escalated · full-suite"),
+    ).toBeInTheDocument();
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    expect(stream.closed).toBe(false);
+
+    // 3. run.unheld clears Held callout while keeping forced_verify_profile and zero reconnects
+    fetchedPaths.length = 0;
+    currentSpec = {
+      ...currentSpec,
+      held: false,
+      hold_reason: null,
+      held_by: null,
+    };
+    act(() => {
+      stream.emit("run.unheld", {
+        id: 45,
+        event_type: "run.unheld",
+        project_id: "alpha",
+        spec_id: "FEAT-080",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths.sort()).toEqual([
+      "/api/overview",
+      "/api/projects",
+      "/api/runs",
+      "/api/specs",
+    ]);
+    expect(screen.queryByText("Freeze during rollout")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Verify Profile Escalated · full-suite"),
+    ).toBeInTheDocument();
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    expect(stream.closed).toBe(false);
+  });
 });

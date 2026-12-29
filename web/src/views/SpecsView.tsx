@@ -10,12 +10,18 @@ import {
   Play,
   RotateCcw,
   Search,
+  ShieldCheck,
   Table2,
   User,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { RunRecord, SpecView } from "../api/client";
-import { BoundaryPausePanel } from "../components/BoundarySignals";
+import {
+  BoundaryPausePanel,
+  SpecControlBadges,
+  SpecHoldCallout,
+  formatSuggestedBoundaryCli,
+} from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { SpecTable } from "../components/SpecTable";
 import { StacksDagView } from "../components/StacksDagView";
@@ -102,6 +108,20 @@ export function SpecsView({
 
   const needsYouSpecs = useMemo(
     () => specs.filter(isNeedsYouSpec),
+    [specs],
+  );
+
+  const standaloneControlledSpecs = useMemo(
+    () =>
+      specs.filter(
+        (spec) =>
+          !isNeedsYouSpec(spec) &&
+          !isArchiveSpec(spec) &&
+          !spec.archived &&
+          spec.status !== "merged" &&
+          spec.status !== "closed" &&
+          (Boolean(spec.held) || Boolean(spec.forced_verify_profile?.trim())),
+      ),
     [specs],
   );
 
@@ -261,7 +281,12 @@ export function SpecsView({
         (spec.owner?.toLowerCase().includes(q) ?? false) ||
         (spec.executor_host?.toLowerCase().includes(q) ?? false) ||
         (spec.boundary_pause?.executor_host?.toLowerCase().includes(q) ?? false) ||
+        (spec.boundary_pause?.pause_digest?.toLowerCase().includes(q) ?? false) ||
         (spec.gate_reason?.toLowerCase().includes(q) ?? false) ||
+        (spec.hold_reason?.toLowerCase().includes(q) ?? false) ||
+        (spec.held_by?.toLowerCase().includes(q) ?? false) ||
+        (spec.forced_verify_profile?.toLowerCase().includes(q) ?? false) ||
+        (Boolean(spec.held) && "held".includes(q)) ||
         allowedPathsText.includes(q) ||
         boundaryPathsText.includes(q) ||
         boundaryReasonsText.includes(q) ||
@@ -445,6 +470,10 @@ export function SpecsView({
                 item.dispatch_error_excerpt ??
                 item.handoff?.error_excerpt ??
                 null;
+              const effectiveSuggestedCli = formatSuggestedBoundaryCli(
+                item.suggested_cli,
+                item.boundary_pause,
+              );
               return (
                 <div
                   key={specKey(item)}
@@ -476,6 +505,7 @@ export function SpecsView({
                           <StatusBadge value={item.active_gate} variant="gate" />
                         ) : null}
                         <SpecStageBadge spec={item} />
+                        <SpecControlBadges spec={item} compact />
                         {item.owner ? (
                           <span className="fc-pill fc-pill-neutral fc-mono">
                             <User className="h-3 w-3 opacity-70" />@{item.owner}
@@ -499,6 +529,9 @@ export function SpecsView({
                       <div className="text-xs text-[var(--fc-text-secondary)]">
                         {item.gate_reason}
                       </div>
+                    ) : null}
+                    {item.held ? (
+                      <SpecHoldCallout spec={item} compact />
                     ) : null}
                     {item.boundary_pause ? (
                       <BoundaryPausePanel
@@ -526,12 +559,78 @@ export function SpecsView({
                     ) : null}
                   </div>
 
-                  {item.suggested_cli ? (
-                    <CopyCommand command={item.suggested_cli} compact />
+                  {effectiveSuggestedCli ? (
+                    <CopyCommand command={effectiveSuggestedCli} compact />
                   ) : null}
                 </div>
               );
             })}
+          </div>
+        </section>
+      )}
+
+      {/* Read-Only Active Spec Controls (Holds & Escalated Verify Profiles outside Needs You) */}
+      {standaloneControlledSpecs.length > 0 && (
+        <section
+          aria-label="Active spec controls"
+          data-testid="spec-controls-section"
+          className="fc-panel overflow-hidden border-[var(--fc-border-strong)]"
+        >
+          <div className="fc-hairline-b flex flex-wrap items-center justify-between gap-2 bg-[var(--fc-surface-recessed)] px-4 py-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[var(--fc-accent)]" />
+              <h2 className="m-0 text-xs font-semibold uppercase tracking-wider text-[var(--fc-text)]">
+                Active Spec Controls ({standaloneControlledSpecs.length})
+              </h2>
+            </div>
+            <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+              Read-Only State
+            </span>
+          </div>
+
+          <div className="grid gap-3 bg-[var(--fc-surface-recessed)] p-3 md:grid-cols-2">
+            {standaloneControlledSpecs.map((item) => (
+              <div
+                key={specKey(item)}
+                className="fc-card flex flex-col justify-between gap-2 p-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {showProjectBadge && item.project_id ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono">
+                          <FolderGit2 className="h-3 w-3 opacity-70" />
+                          {item.project_id}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => onSelectSpec(item.id, item.project_id)}
+                        className="fc-mono cursor-pointer border-0 bg-transparent p-0 text-xs font-semibold text-[var(--fc-text)] underline-offset-2 hover:underline"
+                      >
+                        {item.id}
+                      </button>
+                      <SpecControlBadges spec={item} compact />
+                    </div>
+                    {item.latest_run_id ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenRun(item.latest_run_id!, item.project_id)
+                        }
+                        className="fc-btn fc-mono !px-2 !py-0.5 !text-[11px]"
+                      >
+                        {item.latest_run_id}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="text-xs font-medium">{item.title}</div>
+                  {item.held ? (
+                    <SpecHoldCallout spec={item} compact />
+                  ) : null}
+                </div>
+              </div>
+            ))}
           </div>
         </section>
       )}

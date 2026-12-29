@@ -879,7 +879,8 @@ def test_batched_spec_views_lightweight_projections_run_filters_and_resolved_har
             store._conn.set_trace_callback(None)
 
         assert len(all_specs) >= 15
-        assert len(executed_sql) <= 2, f"Expected O(1) SQL queries, saw {len(executed_sql)}"
+        # Bounded O(1) batch queries: runs, specs_index, and spec_controls (zero N+1).
+        assert len(executed_sql) <= 3, f"Expected O(1) SQL queries, saw {len(executed_sql)}"
         assert all(v.body_markdown == "" for v in compact_views)
 
         compact_by_id = {v.id: v for v in compact_views}
@@ -3498,3 +3499,308 @@ def test_api_exposes_boundary_pause_digest_and_ro_v7_fallback(temp_repo: Path) -
         assert bp["offending_count"] == 25
         assert len(bp["offending_paths"]) == 20
         assert bp["pause_digest"] == expected_digest
+
+
+def test_api_spec_controls_projection_v7_ro_fallback_and_control_sse(
+    tmp_path: Path,
+) -> None:
+    """FEAT-080: SpecView control fields, redaction, v7 mode=ro fallback, and control SSE events."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import ProjectConfig, save_config
+    from forgecruise.models import PathBoundaryCheck, compute_boundary_pause_digest
+    from forgecruise.projections import build_spec_views
+
+    # 1. v8 repo: live spec_controls projection, redaction, zero RunRecord mutation, SSE, OpenAPI
+    repo = tmp_path / "ctrl-v8-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="ctrl-v8", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="control-visibility",
+        title="Control visibility spec",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    other_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="other-owner",
+        title="Other owner spec",
+        target_branch="main",
+        owner="bob",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(other_spec.id)
+
+    db_path = runtime_db_path(repo)
+    secret_reason = "Freeze pending token ghp_HoldSecretToken1234567890"
+    secret_actor = "ops-Bearer superSecretActorToken99"
+    with RuntimeStore(db_path) as writer:
+        writer.sync_specs(spec_store.list_specs(include_archived=True))
+        paused_run = writer.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{spec.id}-control-visibility",
+                target_branch="main",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                pr_number=42,
+                pr_url="https://github.com/org/repo/pull/42",
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                status_reason="Outside allowed paths",
+                pause_revision=1,
+                boundary_check=PathBoundaryCheck(
+                    passed=False,
+                    changed_files=["extra/unauthorized.py"],
+                    outside_allowed=["extra/unauthorized.py"],
+                    reason="Outside allowed paths",
+                ),
+            )
+        )
+        expected_digest = compute_boundary_pause_digest(paused_run)
+        assert expected_digest is not None
+        run_before = writer.get_run("run-001")
+
+        writer.apply_spec_hold(
+            spec_id=spec.id,
+            held=True,
+            reason=secret_reason,
+            actor=secret_actor,
+            run_id="run-001",
+        )
+        writer.apply_spec_verify_profile(
+            spec_id=spec.id,
+            profile_name="full-suite",
+            validator=lambda _cur: (None, -1, 50, True),
+            actor="alice",
+            run_id="run-001",
+        )
+        # Ensure historical RunRecord row was NOT mutated by control operations.
+        assert writer.get_run("run-001") == run_before
+
+    ro_store = RuntimeStore(db_path, read_only=True)
+    write_attempts: list[tuple[int, str | None, str | None]] = []
+    disallowed_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_DROP_TABLE,
+    }
+
+    def _ro_authorizer(
+        action: int,
+        arg1: str | None,
+        arg2: str | None,
+        _db: str | None,
+        _trigger: str | None,
+    ) -> int:
+        if action in disallowed_actions:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA and arg1 and arg2 is not None:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    ro_store._conn.set_authorizer(_ro_authorizer)  # noqa: SLF001
+    try:
+        app = create_app(repo, store=ro_store, web_dist_dir=tmp_path / "no-dist")
+        schema = app.openapi()
+        for route_path, methods_map in schema.get("paths", {}).items():
+            assert {m.lower() for m in methods_map} == {"get"}, route_path
+        spec_view_props = schema["components"]["schemas"]["SpecView"]["properties"]
+        for field_name in ("held", "hold_reason", "held_by", "forced_verify_profile"):
+            assert field_name in spec_view_props
+        pause_props = schema["components"]["schemas"]["BoundaryPauseSummary"]["properties"]
+        assert "pause_digest" in pause_props
+
+        with TestClient(app) as client:
+            specs_resp = client.get("/api/specs")
+            assert specs_resp.status_code == 200
+            assert "ghp_HoldSecretToken1234567890" not in specs_resp.text
+            assert "superSecretActorToken99" not in specs_resp.text
+            by_id = {item["id"]: item for item in specs_resp.json()}
+
+            held_view = by_id[spec.id]
+            assert held_view["held"] is True
+            assert "[REDACTED]" in held_view["hold_reason"]
+            assert "[REDACTED]" in held_view["held_by"]
+            assert held_view["forced_verify_profile"] == "full-suite"
+            assert held_view["boundary_pause"]["pause_digest"] == expected_digest
+
+            other_view = by_id[other_spec.id]
+            assert other_view["held"] is False
+            assert other_view["hold_reason"] is None
+            assert other_view["held_by"] is None
+            assert other_view["forced_verify_profile"] is None
+
+            single_resp = client.get(f"/api/specs/{spec.id}")
+            assert single_resp.status_code == 200
+            assert single_resp.json()["held"] is True
+            assert single_resp.json()["forced_verify_profile"] == "full-suite"
+
+            # Emit run.held, run.verify_profile_escalated, and run.unheld externally and
+            # verify /api/events streams all three strictly in mode=ro with owner filtering.
+            watermark = client.get("/api/overview").json()["latest_event_id"]
+            with RuntimeStore(db_path) as ext_writer:
+                ext_writer.apply_spec_hold(
+                    spec_id=spec.id,
+                    held=False,
+                    actor="alice",
+                    run_id="run-001",
+                )
+                ext_writer.apply_spec_hold(
+                    spec_id=spec.id,
+                    held=True,
+                    reason="Second freeze",
+                    actor="alice",
+                    run_id="run-001",
+                )
+                ext_writer.apply_spec_verify_profile(
+                    spec_id=spec.id,
+                    profile_name="release-gate",
+                    validator=lambda _cur: ("full-suite", 50, 90, True),
+                    actor="alice",
+                    run_id="run-001",
+                )
+
+            app.state.runtime.poll_once()
+            with client.stream(
+                "GET",
+                "/api/events",
+                params={"since_id": watermark, "max_events": 3, "owner": "alice"},
+            ) as sse_resp:
+                assert sse_resp.status_code == 200
+                body = "".join(sse_resp.iter_text())
+            assert "event: run.unheld" in body
+            assert "event: run.held" in body
+            assert "event: run.verify_profile_escalated" in body
+
+            after_unhold_check = client.get(f"/api/specs/{spec.id}").json()
+            assert after_unhold_check["held"] is True
+            assert after_unhold_check["hold_reason"] == "Second freeze"
+            assert after_unhold_check["held_by"] == "alice"
+            assert after_unhold_check["forced_verify_profile"] == "release-gate"
+
+        assert write_attempts == [], f"Unexpected write attempts on mode=ro: {write_attempts}"
+    finally:
+        ro_store._conn.set_authorizer(None)  # noqa: SLF001
+        ro_store.close()
+
+    # 2. Authentic v7 SQLite DB (no spec_controls table): clean mode=ro degradation with zero writes
+    v7_repo = tmp_path / "ctrl-v7-repo"
+    v7_repo.mkdir()
+    save_config(v7_repo, ProjectConfig(project_name="ctrl-v7", default_branch="main"))
+    v7_spec_store = FilesystemSpecStore(v7_repo / "specs", repo_root=v7_repo)
+    v7_spec_store.ensure_dirs()
+    v7_spec = v7_spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="v7-fallback",
+        title="v7 fallback spec",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    v7_spec_store.mark_ready(v7_spec.id)
+
+    v7_db = runtime_db_path(v7_repo)
+    with RuntimeStore(v7_db) as seed_store:
+        seed_store.sync_specs(v7_spec_store.list_specs(include_archived=True))
+        seed_store.create_run(
+            RunRecord(
+                id="run-v7-001",
+                spec_id=v7_spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{v7_spec.id}-v7-fallback",
+                target_branch="main",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                status_reason="Outside allowed paths",
+                pause_revision=1,
+                boundary_check=PathBoundaryCheck(
+                    passed=False,
+                    changed_files=["other/file.py"],
+                    outside_allowed=["other/file.py"],
+                    reason="Outside allowed paths",
+                ),
+            )
+        )
+    # Downgrade DB to authentic v7 state (drop spec_controls + v8 index, set user_version = 7).
+    raw_v7 = sqlite3.connect(str(v7_db))
+    try:
+        raw_v7.execute("DROP TABLE spec_controls")
+        raw_v7.execute("DROP INDEX IF EXISTS idx_control_intents_request_id")
+        raw_v7.execute("PRAGMA user_version = 7;")
+        raw_v7.commit()
+    finally:
+        raw_v7.close()
+
+    # 2a. Default create_app(v7_repo) reports migration_required and degrades SpecView cleanly.
+    with TestClient(create_app(v7_repo, web_dist_dir=tmp_path / "no-dist")) as client:
+        ov_v7 = client.get("/api/overview").json()
+        assert ov_v7["runtime_status"] == "migration_required"
+        v7_specs = client.get("/api/specs").json()
+        assert len(v7_specs) == 1
+        assert v7_specs[0]["held"] is False
+        assert v7_specs[0]["hold_reason"] is None
+        assert v7_specs[0]["held_by"] is None
+        assert v7_specs[0]["forced_verify_profile"] is None
+
+    # 2b. Direct mode=ro RuntimeStore on v7 DB degrades build_spec_views & API without writes.
+    v7_ro = RuntimeStore(v7_db, read_only=True)
+    v7_writes: list[tuple[int, str | None, str | None]] = []
+
+    def _v7_authorizer(
+        action: int,
+        arg1: str | None,
+        arg2: str | None,
+        _db: str | None,
+        _trigger: str | None,
+    ) -> int:
+        if action in disallowed_actions:
+            v7_writes.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    v7_ro._conn.set_authorizer(_v7_authorizer)  # noqa: SLF001
+    try:
+        direct_views = build_spec_views(v7_ro, v7_spec_store.list_specs(include_archived=True))
+        assert len(direct_views) == 1
+        assert direct_views[0].held is False
+        assert direct_views[0].hold_reason is None
+        assert direct_views[0].held_by is None
+        assert direct_views[0].forced_verify_profile is None
+        assert direct_views[0].boundary_pause is not None
+        assert direct_views[0].boundary_pause.pause_digest is not None
+
+        with TestClient(
+            create_app(v7_repo, store=v7_ro, web_dist_dir=tmp_path / "no-dist")
+        ) as client:
+            resp = client.get(f"/api/specs/{v7_spec.id}")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["held"] is False
+            assert data["hold_reason"] is None
+            assert data["held_by"] is None
+            assert data["forced_verify_profile"] is None
+            assert data["boundary_pause"]["pause_digest"] == (
+                direct_views[0].boundary_pause.pause_digest
+            )
+
+        assert v7_writes == []
+    finally:
+        v7_ro._conn.set_authorizer(None)  # noqa: SLF001
+        v7_ro.close()
+
+    with sqlite3.connect(str(v7_db)) as verify_v7:
+        assert int(verify_v7.execute("PRAGMA user_version;").fetchone()[0]) == 7

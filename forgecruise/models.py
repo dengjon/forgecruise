@@ -988,6 +988,10 @@ class SpecView(SpecContract):
     needs_you: bool = Field(default_factory=lambda: False)
     project_default_branch: str | None = None
     boundary_pause: BoundaryPauseSummary | None = None
+    held: bool = Field(default_factory=lambda: False)
+    hold_reason: str | None = None
+    held_by: str | None = None
+    forced_verify_profile: str | None = None
 
 
 class PendingBackport(BaseModel):

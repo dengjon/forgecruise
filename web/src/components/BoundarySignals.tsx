@@ -6,6 +6,7 @@ import {
   History,
   Laptop,
   Lock,
+  PauseCircle,
   Scale,
   Server,
   ShieldAlert,
@@ -16,8 +17,10 @@ import type {
   BoundaryPauseSummary,
   OverviewResponse,
   RunRecord,
+  SpecView,
 } from "../api/client";
 import { isLiveRun } from "../utils/specPartitions";
+import { CopyCommand } from "./CopyCommand";
 
 const NONWAIVABLE_DESCRIPTIONS: Record<BoundaryNonWaivableReason, string> = {
   spec_tampered: "Spec contract was modified mid-run; never waivable.",
@@ -150,6 +153,132 @@ export function isRemoteBoundaryPause(pause: BoundaryPauseSummary): boolean {
   if (typeof pause.remote_owned === "boolean") return pause.remote_owned;
   if (!pause.executor_host) return false;
   return !pause.run_id?.trim();
+}
+
+function quoteCliToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^[A-Za-z0-9._:@/+=-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  return `'${trimmed.replaceAll("'", "'\"'\"'")}'`;
+}
+
+export function buildUnholdCli(
+  spec: Pick<SpecView, "id" | "project_id">,
+): string {
+  const projectFlag = spec.project_id?.trim()
+    ? ` --project ${quoteCliToken(spec.project_id)}`
+    : "";
+  return `forgecruise run unhold ${quoteCliToken(spec.id)}${projectFlag}`;
+}
+
+export function formatSuggestedBoundaryCli(
+  suggestedCli: string | null | undefined,
+  pause: BoundaryPauseSummary | null | undefined,
+): string | null {
+  const trimmed = suggestedCli?.trim() ?? "";
+  if (!trimmed) return null;
+  const digest = pause?.pause_digest?.trim() ?? "";
+  if (
+    digest &&
+    pause &&
+    pause.waivable &&
+    !isRemoteBoundaryPause(pause) &&
+    trimmed.startsWith("forgecruise run approve-boundary ") &&
+    !trimmed.includes("--expected-pause-digest")
+  ) {
+    return `${trimmed} --expected-pause-digest ${quoteCliToken(digest)}`;
+  }
+  return trimmed;
+}
+
+interface SpecControlBadgesProps {
+  spec: Pick<
+    SpecView,
+    "held" | "hold_reason" | "held_by" | "forced_verify_profile"
+  >;
+  compact?: boolean;
+}
+
+export function SpecControlBadges({
+  spec,
+  compact = false,
+}: SpecControlBadgesProps) {
+  const isHeld = Boolean(spec.held);
+  const forcedProfile = spec.forced_verify_profile?.trim() ?? "";
+  if (!isHeld && !forcedProfile) return null;
+  const sizeClass = compact ? "!text-[10px]" : "";
+
+  return (
+    <>
+      {isHeld ? (
+        <span
+          data-testid="spec-held-badge"
+          className={`fc-pill fc-pill-amber ${sizeClass}`}
+          title={
+            spec.hold_reason
+              ? `Held${spec.held_by ? ` by @${spec.held_by}` : ""}: ${spec.hold_reason}`
+              : `Merge held${spec.held_by ? ` by @${spec.held_by}` : ""}`
+          }
+        >
+          <PauseCircle className="h-3 w-3 shrink-0" />
+          <span>Held</span>
+        </span>
+      ) : null}
+      {forcedProfile ? (
+        <span
+          data-testid="spec-verify-profile-badge"
+          className={`fc-pill fc-pill-accent fc-mono ${sizeClass}`}
+          title={`Verify profile monotonically escalated to ${forcedProfile}`}
+        >
+          <ShieldCheck className="h-3 w-3 shrink-0" />
+          <span>Verify Profile Escalated · {forcedProfile}</span>
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+interface SpecHoldCalloutProps {
+  spec: Pick<
+    SpecView,
+    "id" | "project_id" | "held" | "hold_reason" | "held_by"
+  >;
+  compact?: boolean;
+}
+
+export function SpecHoldCallout({
+  spec,
+  compact = false,
+}: SpecHoldCalloutProps) {
+  if (!spec.held) return null;
+  const unholdCli = buildUnholdCli(spec);
+
+  return (
+    <div
+      data-testid="spec-hold-callout"
+      className={`space-y-1.5 rounded-md border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] text-xs ${
+        compact ? "p-2.5" : "p-3"
+      }`}
+    >
+      <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--fc-amber)]">
+        <PauseCircle className="h-3.5 w-3.5 shrink-0" />
+        <span>Held</span>
+        {spec.held_by ? (
+          <span className="fc-mono text-[11px] font-normal text-[var(--fc-text-secondary)]">
+            by @{spec.held_by}
+          </span>
+        ) : null}
+      </div>
+      <div
+        data-testid="spec-hold-reason"
+        className="text-xs text-[var(--fc-text-secondary)]"
+      >
+        {spec.hold_reason?.trim() || "Merge held pending operator unhold."}
+      </div>
+      <CopyCommand command={unholdCli} compact={compact} />
+    </div>
+  );
 }
 
 export function BoundaryPausePanel({
@@ -289,6 +418,15 @@ export function BoundaryPausePanel({
               </span>
             ) : null}
           </div>
+        </div>
+      ) : null}
+
+      {pause.pause_digest?.trim() ? (
+        <div data-testid="boundary-pause-digest" className="space-y-1">
+          <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+            Pause Digest
+          </div>
+          <CopyCommand command={pause.pause_digest.trim()} compact={compact} />
         </div>
       ) : null}
     </div>
