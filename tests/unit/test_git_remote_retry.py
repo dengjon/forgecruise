@@ -298,6 +298,12 @@ def test_publish_candidate_retries_transient_tls_and_releases_git_admin_during_b
         wait_fn=wait_fn,
     )
 
+    # A concurrent verification checkout shares the publisher's Git config.
+    verification = tmp_path / "verification"
+    _git(repo, "worktree", "add", "--detach", str(verification), base_sha)
+    snapshot = sandbox._capture_checkout_git_snapshot(verification)
+    assert snapshot is not None and snapshot.common_dir == repo / ".git"
+
     pub_host = ops.publish_candidate(
         wt,
         branch,
@@ -314,6 +320,7 @@ def test_publish_candidate_retries_transient_tls_and_releases_git_admin_during_b
     assert push_attempts == 3
     assert backoff_calls == [0.25, 0.5]
     assert _git(origin, "rev-parse", f"refs/heads/{branch}") == head_sha
+    assert sandbox._validate_checkout_git_snapshot(snapshot) is None
 
     push_cmds = [cmd for cmd in seen_cmds if _subcommand_of(cmd) == "push"]
     assert len(push_cmds) == 3
