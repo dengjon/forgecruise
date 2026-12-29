@@ -2165,6 +2165,9 @@ def cmd_verify(
             verify_cmd=cmd,
             verify_stage="cli",
         )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -2180,6 +2183,7 @@ def cmd_verify(
         "spec_id": spec.id,
         "stage": stage.value,
         "worktree": str(wt_path),
+        "verify_executor_mode": ctx.config.verify_executor.mode.value,
         **redacted_result.model_dump(mode="json"),
     }
     if json_mode:

@@ -57,6 +57,7 @@ from forgecruise.runners.mock import MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.verify_executors import (
+    DockerRunVerifyExecutor,
     HostVerifyExecutor,
     config_allows_cross_host_reuse,
     config_allows_same_host_reuse,
@@ -574,7 +575,7 @@ def test_workspace_context_backward_compat_and_factory_wiring(tmp_path: Path) ->
     assert sb.verify_scratch_root == state_dir / "trial-merge-scratch"
     assert isinstance(sb.verify_executor, HostVerifyExecutor)
 
-    # Unimplemented docker_run / docker_exec fail closed in build_verify_executor & build_sandbox
+    # docker_run wires DockerRunVerifyExecutor; unimplemented docker_exec stays fail-closed
     ctx_run = ctx.model_copy(
         update={
             "config": ProjectConfig(
@@ -584,10 +585,13 @@ def test_workspace_context_backward_compat_and_factory_wiring(tmp_path: Path) ->
             )
         }
     )
-    with pytest.raises(ConfigError, match="docker_run"):
-        EngineFactory.build_verify_executor(ctx_run)
-    with pytest.raises(ConfigError, match="docker_run"):
-        build_sandbox(ctx_run)
+    run_executor = EngineFactory.build_verify_executor(ctx_run)
+    assert isinstance(run_executor, DockerRunVerifyExecutor)
+    assert isinstance(run_executor, VerifyExecutor)
+    assert run_executor.requires_clean_detached_checkout is True
+    run_sb = build_sandbox(ctx_run)
+    assert isinstance(run_sb, GitWorktreeSandbox)
+    assert isinstance(run_sb.verify_executor, DockerRunVerifyExecutor)
 
     ctx_exec = ctx.model_copy(
         update={
@@ -604,6 +608,8 @@ def test_workspace_context_backward_compat_and_factory_wiring(tmp_path: Path) ->
     )
     with pytest.raises(ConfigError, match="docker_exec"):
         EngineFactory.build_verify_executor(ctx_exec)
+    with pytest.raises(ConfigError, match="docker_exec"):
+        build_sandbox(ctx_exec)
 
 
 def test_verify_scratch_root_placement_and_orca_separation(temp_repo: Path, tmp_path: Path) -> None:

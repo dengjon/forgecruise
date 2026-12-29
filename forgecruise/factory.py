@@ -62,7 +62,11 @@ from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.verify_executors import HostVerifyExecutor, VerifyExecutor
+from forgecruise.verify_executors import (
+    DockerRunVerifyExecutor,
+    HostVerifyExecutor,
+    VerifyExecutor,
+)
 from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
@@ -80,9 +84,11 @@ def build_verify_executor(ctx: WorkspaceContext) -> VerifyExecutor:
     if exec_cfg.mode == VerifyExecutorMode.HOST:
         return HostVerifyExecutor(exec_cfg)
     if exec_cfg.mode == VerifyExecutorMode.DOCKER_RUN:
-        raise ConfigError(
-            "Verify executor mode 'docker_run' is configured, but Docker run execution "
-            "is not yet implemented in this engine version (deferred to FEAT-067)."
+        return DockerRunVerifyExecutor(
+            exec_cfg,
+            state_dir=ctx.state_dir,
+            verify_cache_dir=ctx.config.verify_cache_dir,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
         )
     if exec_cfg.mode == VerifyExecutorMode.DOCKER_EXEC:
         raise ConfigError(

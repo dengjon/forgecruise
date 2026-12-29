@@ -25,10 +25,12 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyExecutorMode,
     WorkspaceContext,
     is_engine_version_compatible,
     resolve_workspace,
     validate_orca_surface_compatibility,
+    validate_worktree_root,
 )
 from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.engine._helpers import (
@@ -46,6 +48,15 @@ from forgecruise.projections import (
     open_readonly_runtime_store,
     redact_text,
 )
+from forgecruise.verify_executors import (
+    inspect_docker_image_id,
+    is_digest_pinned_image,
+    probe_docker_daemon_version,
+    resolve_cache_mount_host_dir,
+    resolve_docker_bin,
+    validate_extra_ro_mount_host_path,
+)
+from forgecruise.workspace import WorkspaceError
 
 
 @dataclass(frozen=True)
@@ -316,6 +327,236 @@ def _evaluate_council_readiness(
             f"unavailable_seat_policy={policy.unavailable_seat_policy!r}."
         ),
     )
+
+
+def _evaluate_verify_executor_readiness(
+    ctx: WorkspaceContext | None,
+    cfg: ProjectConfig | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Run read-only readiness diagnostics for `verify_executor` (zero-overhead in `host` mode)."""
+    if cfg is None:
+        return True, None
+
+    ve = cfg.verify_executor
+    orca_worktree_root_note: str | None = (
+        "Orca owns task worktrees; `worktree_root` governs verification checkouts."
+        if (cfg.sandbox == SandboxKind.ORCA and cfg.worktree_root)
+        else None
+    )
+
+    if ve.mode == VerifyExecutorMode.HOST:
+        return True, {
+            "mode": VerifyExecutorMode.HOST.value,
+            "ok": True,
+            "ready": True,
+            "docker_checked": False,
+            "worktree_root": cfg.worktree_root,
+            "worktree_root_ok": True,
+            "orca_worktree_root_note": orca_worktree_root_note,
+            "warnings": [],
+            "errors": [],
+        }
+
+    if ve.mode == VerifyExecutorMode.DOCKER_EXEC:
+        err = (
+            "Verify executor mode 'docker_exec' is configured, but Docker exec execution "
+            "is not yet implemented in this engine version (deferred to FEAT-068)."
+        )
+        return False, {
+            "mode": VerifyExecutorMode.DOCKER_EXEC.value,
+            "ok": False,
+            "ready": False,
+            "docker_checked": False,
+            "container": ve.container,
+            "worktree_root": cfg.worktree_root,
+            "worktree_root_ok": True,
+            "orca_worktree_root_note": orca_worktree_root_note,
+            "warnings": [],
+            "errors": [err],
+        }
+
+    # mode == docker_run: strictly read-only bounded checks (never pull images or mutate state)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    configured_docker_bin = ve.docker_bin or "docker"
+    resolved_docker_bin = resolve_docker_bin(ve.docker_bin)
+    docker_available = resolved_docker_bin is not None
+    daemon_reachable = False
+    docker_server_version: str | None = None
+    daemon_error: str | None = None
+
+    image = ve.image or ""
+    image_digest_pinned = is_digest_pinned_image(image)
+    image_pin_status = "digest-pinned" if image_digest_pinned else "floating"
+    image_present = False
+    image_id: str | None = None
+    image_error: str | None = None
+
+    if not docker_available:
+        daemon_error = f"Docker executable not found: {configured_docker_bin}"
+        errors.append(daemon_error)
+    else:
+        assert resolved_docker_bin is not None
+        server_ver, ver_err = probe_docker_daemon_version(resolved_docker_bin)
+        if server_ver is not None:
+            daemon_reachable = True
+            docker_server_version = redact_text(server_ver)
+        else:
+            daemon_error = redact_text(ver_err or "Docker daemon unreachable")
+            errors.append(f"Docker daemon unreachable: {daemon_error}")
+
+        if daemon_reachable:
+            resolved_id, inspect_err, _cancelled = inspect_docker_image_id(
+                resolved_docker_bin, image
+            )
+            if resolved_id is not None:
+                image_present = True
+                image_id = resolved_id
+            else:
+                image_error = redact_text(
+                    inspect_err or f"Docker image {image!r} is not present locally"
+                )
+                errors.append(
+                    f"Docker image {image!r} not found locally (doctor never pulls images): "
+                    f"{image_error}"
+                )
+
+    if not image_digest_pinned:
+        warnings.append(
+            f"Docker image {image!r} uses a floating tag (not `@sha256:` pinned); "
+            "cross-host verification evidence reuse is disabled."
+        )
+
+    worktree_root_ok = True
+    worktree_root_exists: bool | None = None
+    worktree_root_error: str | None = None
+    if cfg.worktree_root:
+        try:
+            normalized_wt = validate_worktree_root(
+                cfg.worktree_root, key_name="worktree_root", err_cls=ConfigError
+            )
+            wt_path = Path(normalized_wt)
+            worktree_root_exists = wt_path.exists()
+            if not worktree_root_exists:
+                worktree_root_ok = False
+                worktree_root_error = f"Configured worktree_root does not exist: {normalized_wt}"
+                errors.append(worktree_root_error)
+            elif not wt_path.is_dir():
+                worktree_root_ok = False
+                worktree_root_error = (
+                    f"Configured worktree_root is not a directory: {normalized_wt}"
+                )
+                errors.append(worktree_root_error)
+        except ConfigError as exc:
+            worktree_root_ok = False
+            worktree_root_error = redact_text(str(exc))
+            errors.append(worktree_root_error)
+
+    extra_ro_mounts_ok = True
+    extra_ro_mount_checks: list[dict[str, Any]] = []
+    for ro in ve.extra_ro_mounts:
+        try:
+            resolved_ro = validate_extra_ro_mount_host_path(ro, workdir=ve.workdir)
+            extra_ro_mount_checks.append(
+                {
+                    "host_path": ro.host_path,
+                    "resolved_path": str(resolved_ro),
+                    "container_path": ro.container_path,
+                    "ok": True,
+                    "error": None,
+                }
+            )
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            err_msg = redact_text(str(exc))
+            extra_ro_mounts_ok = False
+            errors.append(err_msg)
+            extra_ro_mount_checks.append(
+                {
+                    "host_path": ro.host_path,
+                    "resolved_path": None,
+                    "container_path": ro.container_path,
+                    "ok": False,
+                    "error": err_msg,
+                }
+            )
+
+    cache_mounts_ok = True
+    cache_mount_checks: list[dict[str, Any]] = []
+    for cm in ve.cache_mounts:
+        try:
+            host_cache = resolve_cache_mount_host_dir(
+                cm,
+                verify_cache_dir=cfg.verify_cache_dir,
+                state_dir=ctx.state_dir if ctx is not None else None,
+                workdir=ve.workdir,
+                create=False,
+            )
+            cache_mount_checks.append(
+                {
+                    "name": cm.name,
+                    "target": cm.target,
+                    "host_path": str(host_cache),
+                    "exists": host_cache.exists(),
+                    "ok": True,
+                    "error": None,
+                }
+            )
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            err_msg = redact_text(str(exc))
+            cache_mounts_ok = False
+            errors.append(err_msg)
+            cache_mount_checks.append(
+                {
+                    "name": cm.name,
+                    "target": cm.target,
+                    "host_path": None,
+                    "exists": False,
+                    "ok": False,
+                    "error": err_msg,
+                }
+            )
+
+    ok = (
+        docker_available
+        and daemon_reachable
+        and image_present
+        and worktree_root_ok
+        and extra_ro_mounts_ok
+        and cache_mounts_ok
+        and not errors
+    )
+    return ok, {
+        "mode": VerifyExecutorMode.DOCKER_RUN.value,
+        "ok": ok,
+        "ready": ok,
+        "docker_checked": True,
+        "docker_bin": resolved_docker_bin or configured_docker_bin,
+        "docker_available": docker_available,
+        "daemon_reachable": daemon_reachable,
+        "docker_server_version": docker_server_version,
+        "daemon_error": daemon_error,
+        "image": image,
+        "image_present": image_present,
+        "image_id": image_id,
+        "image_digest_pinned": image_digest_pinned,
+        "image_pin_status": image_pin_status,
+        "image_error": image_error,
+        "network": ve.network,
+        "read_only_rootfs": ve.read_only_rootfs,
+        "workdir": ve.workdir,
+        "worktree_root": cfg.worktree_root,
+        "worktree_root_exists": worktree_root_exists,
+        "worktree_root_ok": worktree_root_ok,
+        "worktree_root_error": worktree_root_error,
+        "orca_worktree_root_note": orca_worktree_root_note,
+        "extra_ro_mounts_ok": extra_ro_mounts_ok,
+        "extra_ro_mounts": extra_ro_mount_checks,
+        "cache_mounts_ok": cache_mounts_ok,
+        "cache_mounts": cache_mount_checks,
+        "warnings": warnings,
+        "errors": errors,
+    }
 
 
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
@@ -713,6 +954,8 @@ def run_doctor(
                 github_app_verified = False
                 github_app_verify_error = redact_text(str(exc))
 
+    verify_executor_ok, verify_executor_report = _evaluate_verify_executor_readiness(ctx, cfg)
+
     healthy = (
         py_ok
         and git_ok
@@ -725,6 +968,7 @@ def run_doctor(
         and skeptic_verifier_runner_bin_ok
         and council_ok
         and orca_ok
+        and verify_executor_ok
         and host_bin_ok
         and host_auth_ok
         and github_app_key_ok
@@ -788,6 +1032,8 @@ def run_doctor(
         "skeptic_verifier_runner_bin_ok": skeptic_verifier_runner_bin_ok,
         "council_ok": council_ok,
         "council_readiness": council_readiness,
+        "verify_executor_ok": verify_executor_ok,
+        "verify_executor": verify_executor_report,
         "effective_runners": effective_runners,
         "coding_review_relation": coding_review_relation,
         "review_skeptic_relation": review_skeptic_relation,
@@ -914,6 +1160,87 @@ def render_doctor_table(
         else:
             c_cell = f"FAIL ({council_info.get('error') or 'unavailable'})"
         table.add_row("Council Review", rich_escape(c_cell))
+
+    ve_info = rep.get("verify_executor")
+    if isinstance(ve_info, dict):
+        ve_mode = str(ve_info.get("mode") or "host")
+        if ve_mode == VerifyExecutorMode.HOST.value:
+            table.add_row("Verify Executor", "OK (host)")
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+        elif ve_mode == VerifyExecutorMode.DOCKER_RUN.value:
+            if ve_info.get("docker_available") and ve_info.get("daemon_reachable"):
+                srv_ver = str(ve_info.get("docker_server_version") or "ready")
+                ve_cell = (
+                    f"OK (docker_run, server={srv_ver}, network={ve_info.get('network')})"
+                    if ve_info.get("ok")
+                    else f"FAIL (docker_run, server={srv_ver}; check image/mounts below)"
+                )
+            else:
+                ve_err = str(ve_info.get("daemon_error") or "Docker unavailable")
+                ve_cell = f"FAIL (docker_run: {ve_err})"
+            table.add_row("Verify Executor", rich_escape(ve_cell))
+
+            img_name = str(ve_info.get("image") or "")
+            pin_status = str(ve_info.get("image_pin_status") or "floating")
+            if ve_info.get("image_present"):
+                img_id = str(ve_info.get("image_id") or "")
+                short_id = img_id[:19] if img_id else "unknown"
+                img_cell = f"OK ({img_name}, {pin_status}, id={short_id})"
+            elif not ve_info.get("daemon_reachable"):
+                img_cell = f"SKIP ({img_name}, {pin_status}; daemon unreachable)"
+            else:
+                img_err = str(ve_info.get("image_error") or "not found locally")
+                img_cell = f"FAIL ({img_name}, {pin_status}: {img_err})"
+            table.add_row("Docker Verify Image", rich_escape(img_cell))
+
+            if ve_info.get("worktree_root"):
+                wt_root = str(ve_info["worktree_root"])
+                if ve_info.get("worktree_root_ok"):
+                    wt_cell = f"OK ({wt_root})"
+                else:
+                    wt_err = str(ve_info.get("worktree_root_error") or "invalid")
+                    wt_cell = f"FAIL ({wt_err})"
+                table.add_row("Verify Worktree Root", rich_escape(wt_cell))
+
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+
+            ro_checks = ve_info.get("extra_ro_mounts")
+            if isinstance(ro_checks, list) and ro_checks:
+                if ve_info.get("extra_ro_mounts_ok"):
+                    ro_cell = f"OK ({len(ro_checks)} validated)"
+                else:
+                    bad_ro = [
+                        str(item.get("error") or item.get("host_path"))
+                        for item in ro_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    ro_cell = f"FAIL ({'; '.join(bad_ro)})"
+                table.add_row("Extra RO Mounts", rich_escape(ro_cell))
+
+            cm_checks = ve_info.get("cache_mounts")
+            if isinstance(cm_checks, list) and cm_checks:
+                if ve_info.get("cache_mounts_ok"):
+                    cm_cell = f"OK ({len(cm_checks)} validated)"
+                else:
+                    bad_cm = [
+                        str(item.get("error") or item.get("name"))
+                        for item in cm_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    cm_cell = f"FAIL ({'; '.join(bad_cm)})"
+                table.add_row("Verify Cache Mounts", rich_escape(cm_cell))
+        else:
+            errs = ve_info.get("errors")
+            err_msg = str(errs[0]) if isinstance(errs, list) and errs else f"{ve_mode} unavailable"
+            table.add_row("Verify Executor", rich_escape(f"FAIL ({err_msg})"))
 
     advisories = rep.get("advisories")
     if isinstance(advisories, list) and advisories:
