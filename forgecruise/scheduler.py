@@ -1907,6 +1907,9 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Preserve strict FIFO ordering with HOLD while a merge RPC is in flight.
+            return
         try:
             _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
                 spec_id=spec.id,
@@ -2043,6 +2046,7 @@ class ConcurrentScheduler:
                         self._fail_intent(proj, intent, str(exc))
 
         # Pass 2: Non-DRAIN intents in FIFO order per project.
+        deferred_hold_specs: set[tuple[str, str]] = set()
         for proj, pending in pending_by_project:
             for intent in pending:
                 if intent.kind == ControlIntentKind.DRAIN:
@@ -2103,6 +2107,13 @@ class ConcurrentScheduler:
                         except ValueError as exc:
                             self._fail_intent(proj, intent, str(exc))
                             continue
+
+                    if intent.kind in {ControlIntentKind.HOLD, ControlIntentKind.UNHOLD} and (
+                        (proj.project_id, spec.id) in deferred_hold_specs
+                        or (latest is not None and latest.phase == RunPhase.MERGING)
+                    ):
+                        deferred_hold_specs.add((proj.project_id, spec.id))
+                        continue
 
                     dedupe_key = self._dedupe_tuple(proj.project_id, intent)
                     if (

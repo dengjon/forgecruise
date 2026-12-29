@@ -1162,7 +1162,7 @@ def test_scheduler_hold_defers_during_merging_and_duplicate_dedupe_enforces_poli
 ) -> None:
     """HOLD defers while MERGING; duplicate dedupe_key still enforces actor policy and digest."""
     from forgecruise.config import ApprovalPolicyConfig, ControlPolicyConfig
-    from forgecruise.models import BoundaryApprovalGrant, PathBoundaryCheck
+    from forgecruise.models import BoundaryApprovalGrant, NeedsHumanGate, PathBoundaryCheck
 
     cfg = load_config(temp_repo).model_copy(
         update={
@@ -1350,3 +1350,88 @@ def test_scheduler_hold_defers_during_merging_and_duplicate_dedupe_enforces_poli
 
     ok_row = runtime_store.get_intent(ok_dup_ab.id)
     assert ok_row is not None and ok_row.status == ControlIntentStatus.APPLIED
+
+    # 3. HOLD #1 + UNHOLD #2 (plus duplicate-dedupe UNHOLD #3) queued while MERGING must ALL
+    #    defer together so UNHOLD never overtakes HOLD and inverts FIFO order if merge fails.
+    spec_fifo = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="merging-fifo-order",
+        title="Merging FIFO hold/unhold order",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_fifo.id)
+    fifo_run = runtime_store.create_run(
+        RunRecord(
+            id="run-012",
+            spec_id=spec_fifo.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec_fifo.id}-merging-fifo-order",
+            target_branch="main",
+            head_sha="e" * 40,
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+    fifo_sched = ConcurrentScheduler(engine, interval=0.05)
+    fifo_proj_id = fifo_sched._projects[0].project_id  # noqa: SLF001
+    # Seed a previously applied UNHOLD dedupe key so duplicate convergence is also tested!
+    prev_unhold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        dedupe_key="dup-unhold-merging",
+        actor="ops-oncall",
+    )
+    runtime_store.complete_intent(prev_unhold.id, status=ControlIntentStatus.APPLIED)
+    fifo_sched._remember_dedupe(fifo_proj_id, prev_unhold)  # noqa: SLF001
+
+    hold_1 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_fifo.id,
+        payload={"reason": "freeze during merge"},
+        actor="ops-oncall",
+        request_id="req-fifo-hold-1",
+    )
+    unhold_2 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        actor="ops-oncall",
+        request_id="req-fifo-unhold-2",
+    )
+    dup_unhold_3 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        dedupe_key="dup-unhold-merging",
+        actor="ops-oncall",
+        request_id="req-fifo-unhold-3",
+    )
+
+    fifo_sched.run_forever(max_cycles=1)
+    for deferred_id in (hold_1.id, unhold_2.id, dup_unhold_3.id):
+        deferred_row = runtime_store.get_intent(deferred_id)
+        assert deferred_row is not None
+        assert deferred_row.status == ControlIntentStatus.PENDING
+    assert runtime_store.get_spec_controls(spec_fifo.id).held is False
+
+    # Now the in-flight merge fails back to NEEDS_HUMAN: next cycle drains strictly in FIFO
+    # order (HOLD #1 -> UNHOLD #2 -> UNHOLD #3), leaving held=False (never inverted to True!).
+    runtime_store.update_run(
+        fifo_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                "status_reason": "Simulated merge failure",
+            }
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    for applied_id in (hold_1.id, unhold_2.id, dup_unhold_3.id):
+        applied_row = runtime_store.get_intent(applied_id)
+        assert applied_row is not None
+        assert applied_row.status == ControlIntentStatus.APPLIED
+    assert runtime_store.get_spec_controls(spec_fifo.id).held is False
+    assert (
+        runtime_store.has_pending_control_intent(spec_fifo.id, (ControlIntentKind.HOLD,)) is False
+    )
