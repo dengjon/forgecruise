@@ -158,6 +158,14 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
 
+### 只读 Gitlink 锚定 Submodule 装配与本机可信镜像（`submodules` / `submodule_mirrors`）
+
+若目标仓库包含 Git submodule，可在受跟踪配置（`workspace.yaml` / `config.yaml`）中设置 `submodules: init` 或 `submodules: recursive`（默认 `none`，零额外 Git 调用），并在 gitignored 的 `.forgecruise/local.yaml` 中通过 `submodule_mirrors` 将规范相对子模块路径映射为本机绝对路径 Git 镜像（支持普通仓或 bare 仓，拒绝相对路径、`..`、符号链接与控制字符，且禁止写入受跟踪配置；多项目层级叠加支持用 `{}` 显式清空继承映射）：
+
+- **严格按 `160000` Gitlink OID 锚定且 Fail-Closed**：控制面通过 `git ls-tree -r -z` 发现子模块（`recursive` 模式限定最大深度 `max_depth=4` 并校验祖先 OID 环路），全程禁用 Git hooks 与 `ext::` 协议，仅从 `submodule_mirrors` 解析且绝不回退到 `.gitmodules` 远端 URL；缺失镜像或缺失目标 OID 时立即 fail-closed。
+- **编码工作区与无 `.git` 隔离验证双形态**：编码 worktree（含 `GitWorktreeSandbox` 与 `OrcaWorktreeSandbox`）在工作区内部独立 detached 检出目标 OID（避免竞争共享 `.git/modules`）；独立验证与试合并检出（`_verification_checkout`、`run_detached_trial_merge_verify`，并在目标分支推进 gitlink 时于试合并提交后重新装配）则通过 `git archive` 导出零嵌套 `.git` 的纯净源码树，确保 `docker_run` 容器验证零 `.git` 泄漏。
+- **守卫、指纹与环境诊断**：Agent 对子模块或 `160000` gitlink 的任何修改仍被非豁免守卫 `UNSUPPORTED_GIT_ENTRY` 阻断；`submodules` 模式计入验证指纹（本机镜像路径不影响跨主机复用）；开启后运行 `forgecruise doctor` 会自动校验每个 `submodule_mirrors` 路径是否存在且为有效 Git 仓库。
+
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：

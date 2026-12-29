@@ -802,3 +802,71 @@ def test_docker_run_live_smoke(temp_repo: Path, tmp_path: Path) -> None:
         assert "cleanup unconfirmed" not in res_timeout.stderr.lower()
     finally:
         sb.cleanup_worktree(wt)
+
+
+def test_docker_run_detached_verify_has_zero_nested_git_in_exported_submodules(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-075: `docker_run` sees exported submodule files with zero nested `.git` entries."""
+    from forgecruise.config import SubmoduleMode
+    from forgecruise.workspace import run_subprocess_bounded
+
+    sub_src = tmp_path / "sub-src"
+    sub_src.mkdir()
+    _git(sub_src, "init", "-b", "main")
+    _git(sub_src, "config", "user.name", "Test")
+    _git(sub_src, "config", "user.email", "test@example.com")
+    (sub_src / "header.h").write_text("#define PINNED_VER 42\n", encoding="utf-8")
+    _git(sub_src, "add", "header.h")
+    _git(sub_src, "commit", "-m", "v1")
+    sub_oid = _git(sub_src, "rev-parse", "HEAD")
+
+    _git(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{sub_oid},vendor/libA")
+    _git(temp_repo, "commit", "-m", "pin vendor/libA")
+
+    scratch_root = tmp_path / "docker-sub-scratch"
+    cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+    executor = DockerRunVerifyExecutor(cfg, state_dir=tmp_path / "state")
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/libA": str(sub_src)},
+    )
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+    )
+    real_run = run_subprocess_bounded
+    observed_nested_git: list[Path] = []
+    observed_header: list[str] = []
+
+    def _fake_docker_run(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        checkout_dir = Path(kwargs["cwd"])
+        sub_dir = checkout_dir / "vendor" / "libA"
+        observed_header.append((sub_dir / "header.h").read_text(encoding="utf-8"))
+        # Verify zero nested `.git` files or dirs anywhere below the checkout root
+        for candidate in checkout_dir.rglob(".git"):
+            if candidate != checkout_dir / ".git":
+                observed_nested_git.append(candidate)
+        # Ensure only the root `/work/.git` mask is needed (no nested submodule mount masks)
+        git_mounts = [arg for arg in cmd if ":/work/" in arg and ".git" in arg]
+        assert git_mounts == [f"{git_mounts[0].split(':')[0]}:/work/.git:ro"]
+        return BoundedSubprocessResult(0, "ok\n", "", 5)
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _fake_docker_run)
+    wt, _ = sb.prepare_worktree("FEAT-075-DR", "fc/FEAT-075-dr", "main")
+    try:
+        res = sb.run_verify(wt, "cat vendor/libA/header.h")
+        assert res.succeeded, res.stderr
+        assert observed_header == ["#define PINNED_VER 42\n"]
+        assert observed_nested_git == []
+        assert list(scratch_root.iterdir()) == []
+    finally:
+        sb.cleanup_worktree(wt)

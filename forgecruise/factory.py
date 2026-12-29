@@ -147,6 +147,8 @@ def build_sandbox(
             verify_cache_dir=cfg.verify_cache_dir,
             verify_transient_retries=cfg.verify_transient_retries,
             verify_total_budget_sec=cfg.verify_total_budget_sec,
+            submodules=cfg.submodules,
+            submodule_mirrors=cfg.submodule_mirrors,
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
@@ -175,6 +177,8 @@ def build_sandbox(
         verify_cache_dir=cfg.verify_cache_dir,
         verify_transient_retries=cfg.verify_transient_retries,
         verify_total_budget_sec=cfg.verify_total_budget_sec,
+        submodules=cfg.submodules,
+        submodule_mirrors=cfg.submodule_mirrors,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
         repo_locks=repo_locks,

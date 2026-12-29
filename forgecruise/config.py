@@ -113,6 +113,7 @@ _LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
         "verify_cache_dir",
         "verify_env_passthrough",
         "worktree_root",
+        "submodule_mirrors",
         "notifications",
         "webhook_trigger",
     }
@@ -406,6 +407,14 @@ class MergeFreshnessPolicy(StrEnum):
 
     TRIAL_MERGE_VERIFY = "trial_merge_verify"
     MERGE_IF_CLEAN = "merge_if_clean"
+
+
+class SubmoduleMode(StrEnum):
+    """Read-only gitlink-pinned Git submodule assembly modes."""
+
+    NONE = "none"
+    INIT = "init"
+    RECURSIVE = "recursive"
 
 
 DEPRECATED_REVIEW_POLICY_SHARDING_KEYS: frozenset[str] = frozenset(
@@ -866,6 +875,127 @@ def validate_worktree_root(
     return normalized
 
 
+def validate_submodule_rel_path(
+    value: Any,
+    *,
+    key_name: str = "submodule_mirrors",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a canonical relative POSIX submodule path (preserving dotfiles/dotdirs)."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid submodule path key in {key_name!r}: must be a canonical relative POSIX "
+            "path without leading/trailing '/', '.', '..', backslashes, or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: must not contain control "
+            "characters, backslashes, or surrounding whitespace."
+        )
+    if value.startswith("/") or value.endswith("/"):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: must be a canonical "
+            "relative path without leading or trailing '/'."
+        )
+    segments = value.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: empty, '.', and '..' "
+            "path segments are forbidden."
+        )
+    if any(seg.casefold() == ".git" for seg in segments):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: '.git' path segment "
+            "is forbidden."
+        )
+    return value
+
+
+def validate_submodule_mirror_path(
+    value: Any,
+    *,
+    key_name: str = "submodule_mirrors",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a machine-local absolute Git mirror directory path fail-closed."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    if not value.startswith("/") or value.startswith("//") or value == "/":
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    raw_segments = value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    normalized = "/" + "/".join(seg for seg in raw_segments if seg)
+    lowered = normalized.lower()
+    if (
+        normalized in _NON_DEDICATED_CACHE_ROOTS
+        or any(normalized.startswith(prefix) for prefix in _FORBIDDEN_CONTAINER_SYSTEM_PREFIXES)
+        or "docker.sock" in lowered
+        or normalized in {"/var/run", "/run"}
+    ):
+        raise err_cls(f"Invalid mirror path for {key_name!r}: system root paths are forbidden.")
+
+    candidate = Path(normalized)
+    cur = Path("/")
+    for part in candidate.parts[1:]:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise err_cls(
+                    f"Invalid mirror path for {key_name!r}: symlinked path component is "
+                    f"forbidden ({cur})."
+                )
+        except OSError as exc:
+            raise err_cls(
+                f"Invalid mirror path for {key_name!r}: unable to inspect path {cur}: {exc}"
+            ) from exc
+    if candidate.exists() and not candidate.is_dir():
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: path exists and is not a directory "
+            f"({candidate})."
+        )
+    return normalized
+
+
+def validate_submodule_mirrors(
+    values: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+) -> dict[str, str]:
+    """Validate machine-local `submodule_mirrors` mapping canonical rel paths to local dirs."""
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise err_cls(
+            "Invalid 'submodule_mirrors': expected a mapping of canonical relative submodule "
+            "paths to absolute local Git directories."
+        )
+    validated: dict[str, str] = {}
+    for raw_rel, raw_mirror in values.items():
+        rel_path = validate_submodule_rel_path(
+            raw_rel, key_name="submodule_mirrors", err_cls=err_cls
+        )
+        mirror_path = validate_submodule_mirror_path(
+            raw_mirror, key_name=f"submodule_mirrors[{rel_path!r}]", err_cls=err_cls
+        )
+        validated[rel_path] = mirror_path
+    return validated
+
+
 def _clean_git_env() -> dict[str, str]:
     """Return process environment stripped of ambient `GIT_*` overrides."""
     cleaned = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP_KEYS}
@@ -1099,8 +1229,9 @@ def _reject_local_only_keys(data: Any, *, source: str) -> None:
         joined = ", ".join(bad)
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
-            "Configure machine-specific proxy/cache/env/worktree_root/verify_executor/"
-            "orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` instead."
+            "Configure machine-specific proxy/cache/env/worktree_root/submodule_mirrors/"
+            "verify_executor/orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` "
+            "instead."
         )
 
 
@@ -1154,6 +1285,18 @@ def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> N
 def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None:
     """Run nested-type and `review_runner` checks on a single config mapping."""
     _validate_nested_mapping_types(data, source=source)
+    if "submodule_mirrors" in data:
+        sm_val = data["submodule_mirrors"]
+        if sm_val is not None:
+            if not isinstance(sm_val, Mapping):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` must be a YAML "
+                    f"mapping or null, got {type(sm_val).__name__}."
+                )
+            if any(not isinstance(k, str) for k in sm_val):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` keys must be strings."
+                )
     if "review_runner" in data:
         _reject_orca_review_runner(data["review_runner"], source=source)
     rp = data.get("review_policy")
@@ -2700,6 +2843,8 @@ class ProjectConfig(BaseModel):
     verify_proxy_url: str | None = None
     verify_cache_dir: str | None = None
     worktree_root: str | None = None
+    submodules: SubmoduleMode = Field(default=SubmoduleMode.NONE)
+    submodule_mirrors: dict[str, str] = Field(default_factory=dict)
     verify_executor: VerifyExecutorConfig = Field(default_factory=VerifyExecutorConfig)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
@@ -2781,6 +2926,10 @@ class ProjectConfig(BaseModel):
             copied.pop("verify_profiles")
         if "branch_policies" in copied and copied["branch_policies"] is None:
             copied.pop("branch_policies")
+        if "submodules" in copied and copied["submodules"] is None:
+            copied.pop("submodules")
+        if "submodule_mirrors" in copied and copied["submodule_mirrors"] is None:
+            copied.pop("submodule_mirrors")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
@@ -2861,6 +3010,11 @@ class ProjectConfig(BaseModel):
         if value is None:
             return None
         return validate_worktree_root(value, key_name="worktree_root", err_cls=ConfigError)
+
+    @field_validator("submodule_mirrors", mode="before")
+    @classmethod
+    def _validate_submodule_mirrors(cls, value: Any) -> dict[str, str]:
+        return validate_submodule_mirrors(value, err_cls=ConfigError)
 
     @field_validator(
         "verify_timeout_sec",
@@ -3047,6 +3201,20 @@ def deep_merge_config_dicts(
 
         if isinstance(val, BaseModel):
             val = val.model_dump(mode="python", exclude_unset=True)
+
+        if key == "submodule_mirrors":
+            if not isinstance(val, Mapping):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` must be a YAML "
+                    f"mapping or null, got {type(val).__name__}."
+                )
+            if not val:
+                merged[key] = {}
+            elif isinstance(merged.get(key), Mapping):
+                merged[key] = {**merged[key], **val}
+            else:
+                merged[key] = dict(val)
+            continue
 
         if key in _NESTED_MAPPING_FIELDS:
             if not isinstance(val, Mapping):

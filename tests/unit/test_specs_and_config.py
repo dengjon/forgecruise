@@ -4000,3 +4000,185 @@ def test_invalid_git_metadata_is_config_error(tmp_path: Path, pointer: bytes) ->
         _resolve_git_common_dir(tmp_path)
     with pytest.raises(ConfigError):
         load_local_overrides(tmp_path)
+
+
+def test_submodules_trust_split_validation_layering_and_writeback(tmp_path: Path) -> None:
+    """FEAT-075: `submodules` is tracked/inheritable; `submodule_mirrors` is strictly local.yaml."""
+    from forgecruise.config import (
+        SubmoduleMode,
+        WorkspaceConfig,
+        load_config,
+        load_workspace_project_context,
+        local_overrides_path,
+        project_config_path,
+        save_config,
+        save_project_config,
+        save_workspace_config,
+        workspace_config_path,
+    )
+
+    mirror_a = tmp_path / "mirrors" / "libA.git"
+    mirror_b = tmp_path / "mirrors" / "libB.git"
+    mirror_c = tmp_path / "mirrors" / "libC.git"
+    for d in (mirror_a, mirror_b, mirror_c):
+        d.mkdir(parents=True)
+
+    # 1. Single-repo tracked config rejects `submodule_mirrors` (even empty dict)
+    repo = tmp_path / "single-repo"
+    (repo / ".forgecruise").mkdir(parents=True)
+    (repo / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "submodules": "init",
+                "submodule_mirrors": {"vendor/libA": str(mirror_a)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="submodule_mirrors"):
+        load_config(repo)
+
+    # 2. Tracked write-back (`save_config`) strips `submodule_mirrors` while keeping `submodules`
+    cfg = ProjectConfig(
+        project_name="demo",
+        submodules=SubmoduleMode.RECURSIVE,
+        submodule_mirrors={"vendor/libA": str(mirror_a)},
+    )
+    saved_path = save_config(repo, cfg)
+    saved_raw = yaml.safe_load(saved_path.read_text(encoding="utf-8"))
+    assert saved_raw["submodules"] == "recursive"
+    assert "submodule_mirrors" not in saved_raw
+
+    # 3. `local.yaml` supplies `submodule_mirrors` cleanly
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"submodule_mirrors": {"vendor/libA": str(mirror_a)}}, sort_keys=False),
+        encoding="utf-8",
+    )
+    loaded = load_config(repo)
+    assert loaded.submodules == SubmoduleMode.RECURSIVE
+    assert loaded.submodule_mirrors == {"vendor/libA": str(mirror_a)}
+
+    # 4. Multi-project workspace: `submodules` auto-derived in defaults; `submodule_mirrors`
+    #    rejected in workspace.yaml and project config.yaml, layered in local.yaml with `{}` clear
+    ws = tmp_path / "ws"
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            defaults=ProjectConfig(submodules=SubmoduleMode.INIT),
+        ),
+    )
+    ws_raw = yaml.safe_load(workspace_config_path(ws).read_text(encoding="utf-8"))
+    assert ws_raw["submodules"] == "init"
+    assert "submodule_mirrors" not in ws_raw
+
+    proj_dir = ws / "projects" / "svc"
+    repo_svc = tmp_path / "svc-repo"
+    repo_svc.mkdir()
+    save_project_config(
+        proj_dir,
+        ProjectConfig(
+            project_name="svc",
+            repo_path=str(repo_svc),
+            submodule_mirrors={"vendor/libA": str(mirror_a)},
+        ),
+    )
+    proj_raw = yaml.safe_load(project_config_path(proj_dir).read_text(encoding="utf-8"))
+    assert "submodule_mirrors" not in proj_raw
+    # Remove explicit default `submodules: none` so `svc` inherits `workspace.yaml`'s `init`
+    proj_raw.pop("submodules", None)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(proj_raw, sort_keys=False), encoding="utf-8"
+    )
+
+    # Reject tracked submodule_mirrors in workspace.yaml
+    ws_bad = dict(ws_raw)
+    ws_bad["submodule_mirrors"] = {"vendor/libA": str(mirror_a)}
+    workspace_config_path(ws).write_text(yaml.safe_dump(ws_bad, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError, match="submodule_mirrors"):
+        load_workspace_project_context(ws, "svc")
+    workspace_config_path(ws).write_text(yaml.safe_dump(ws_raw, sort_keys=False), encoding="utf-8")
+
+    # Reject tracked submodule_mirrors in projects/<id>/config.yaml
+    proj_bad = dict(proj_raw)
+    proj_bad["submodule_mirrors"] = {}
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(proj_bad, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="submodule_mirrors"):
+        load_workspace_project_context(ws, "svc")
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(proj_raw, sort_keys=False), encoding="utf-8"
+    )
+
+    # Layering in local.yaml: dict overlay between global and projects.<id>
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "submodule_mirrors": {
+                    "vendor/libA": str(mirror_a),
+                    "vendor/libB": str(mirror_b),
+                },
+                "projects": {
+                    "svc": {
+                        "submodule_mirrors": {
+                            "vendor/libB": str(mirror_c),
+                            "vendor/libC": str(mirror_c),
+                        }
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ctx_overlay = load_workspace_project_context(ws, "svc")
+    assert ctx_overlay.config.submodules == SubmoduleMode.INIT
+    assert ctx_overlay.config.submodule_mirrors == {
+        "vendor/libA": str(mirror_a),
+        "vendor/libB": str(mirror_c),
+        "vendor/libC": str(mirror_c),
+    }
+
+    # Explicit `{}` clears inherited global `submodule_mirrors`
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "submodule_mirrors": {"vendor/libA": str(mirror_a)},
+                "projects": {"svc": {"submodule_mirrors": {}}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ctx_cleared = load_workspace_project_context(ws, "svc")
+    assert ctx_cleared.config.submodule_mirrors == {}
+
+    # 5. Path validation rejects relative paths, `..`, symlinks, control chars, NUL, and `.git`
+    symlink_mirror = tmp_path / "mirrors" / "symlink-libA"
+    symlink_mirror.symlink_to(mirror_a)
+    not_a_dir = tmp_path / "mirrors" / "file.txt"
+    not_a_dir.write_text("x\n", encoding="utf-8")
+
+    bad_cases: list[dict[str, str]] = [
+        {"vendor/libA": "relative/path"},
+        {"vendor/libA": f"{tmp_path}/mirrors/../mirrors/libA.git"},
+        {"vendor/libA": str(symlink_mirror)},
+        {"vendor/libA": f"{mirror_a}\x00evil"},
+        {"vendor/libA": f"{mirror_a}\nevil"},
+        {"vendor/libA": str(not_a_dir)},
+        {"vendor/libA": "/etc"},
+        {"/abs/key": str(mirror_a)},
+        {"vendor/../libA": str(mirror_a)},
+        {"vendor/libA/": str(mirror_a)},
+        {"vendor/.git/libA": str(mirror_a)},
+        {"vendor/libA\x00": str(mirror_a)},
+    ]
+    for bad_map in bad_cases:
+        with pytest.raises(ConfigError):
+            ProjectConfig(submodule_mirrors=bad_map)
+
+    # Dotfile/dotdir submodule paths are preserved and accepted (LES-004)
+    dot_cfg = ProjectConfig(submodule_mirrors={".vendor/libA": str(mirror_a)})
+    assert dot_cfg.submodule_mirrors == {".vendor/libA": str(mirror_a)}

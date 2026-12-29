@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from forgecruise.config import BoundaryPolicyConfig, ConfigError, OrcaConfig
+from forgecruise.config import BoundaryPolicyConfig, ConfigError, OrcaConfig, SubmoduleMode
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -1522,6 +1522,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         verify_transient_retries: int = 0,
         verify_total_budget_sec: int | None = None,
         verify_retry_backoff_sec: float = 2.0,
+        submodules: SubmoduleMode | str = SubmoduleMode.NONE,
+        submodule_mirrors: Mapping[str, str] | None = None,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
     ) -> None:
@@ -1546,6 +1548,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             verify_transient_retries=verify_transient_retries,
             verify_total_budget_sec=verify_total_budget_sec,
             verify_retry_backoff_sec=verify_retry_backoff_sec,
+            submodules=submodules,
+            submodule_mirrors=submodule_mirrors,
             author_name=author_name,
             author_email=author_email,
         )
@@ -2018,6 +2022,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         pass_branch_if_new: bool = False,
         create_error_context: str,
     ) -> Path:
+        submodule_plan = self._plan_submodules(align_sha)
         repo_selector = self._resolve_repo_selector()
         clean_name = spec_id.strip().upper()
         normalized_branch = _normalize_branch_name(branch_name)
@@ -2057,6 +2062,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             reset_if_on_branch=reset_if_on_branch,
             clean_untracked=clean_untracked,
         )
+        if submodule_plan:
+            self._assemble_submodules_for_worktree(wt_path, align_sha, plan=submodule_plan)
         with self._orca_state_lock:
             self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
         return wt_path
