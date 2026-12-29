@@ -95,6 +95,7 @@ DEFAULT_MAX_NEW_SPECS_PER_GARDEN = DEFAULT_MAX_NEW_SPECS_PER_EVAL
 MAX_GARDEN_STATE_BYTES = 32 * 1024  # 32 KiB hard bound for garden_state.json
 MAX_INEFFECTIVE_EXCERPTS = 20
 MAX_REPORT_PATH_CHARS = 512
+_MIN_LESSON_SNIPPET_CHARS = 6
 
 GardenGitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[Any]]
 
@@ -970,7 +971,7 @@ def _collect_forbidden_lesson_snippets(lessons: Sequence[Lesson]) -> list[str]:
         for raw_val in (lesson.cue, lesson.guidance, lesson.counterexample):
             for variant in (raw_val, redact_text(raw_val)):
                 stripped = variant.strip()
-                if len(stripped) >= 6:
+                if len(stripped) >= _MIN_LESSON_SNIPPET_CHARS:
                     snippets.add(stripped)
                 for line in stripped.splitlines():
                     line_clean = line.strip()
@@ -983,7 +984,10 @@ def _identifier_variants(text: str) -> set[str]:
     """Match literal text and the same normalization used for Spec directory names."""
     variants = {text.casefold()}
     with suppress(SpecValidationError):  # Punctuation-only text has no slug.
-        variants.add(slugify(text))
+        slug = slugify(text)
+        # Dropping Unicode or punctuation can leave incidental fragments like "main" or "a".
+        if len(slug) >= _MIN_LESSON_SNIPPET_CHARS:
+            variants.add(slug)
     return variants
 
 

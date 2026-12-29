@@ -443,6 +443,51 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
         ro.store.close()
 
 
+def test_graduation_ignores_short_slug_fragments_but_rejects_literal_lesson_text(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _init_git_repo_with_remote(tmp_path)
+    ctx = _make_context(tmp_path, target_repo=repo)
+    lesson = Lesson(
+        id="LES-001",
+        title="Branch checks",
+        status=LessonStatus.ACTIVE,
+        cue="修改 feat 分支配置时必须检查",
+        guidance="在 main 分支合并前运行完整测试",
+        counterexample="a = []",
+    )
+    FilesystemLessonStore(ctx.lessons_dir).save_lesson(lesson)
+    clean = SpecProposal(
+        slug="add-ruff-guardrail",
+        target_branch="feat/add-ruff-guardrail",
+        base_branch="main",
+        title="Enforce lint checks",
+        allowed_paths=["forgecruise/core.py"],
+        goal="Add a deterministic guardrail",
+        in_scope=["Lint check"],
+        acceptance_criteria=["Lint fails on violation"],
+    )
+    unsafe = clean.model_copy(update={"slug": lesson.counterexample, "title": "Literal echo"})
+    decision = LessonMaintenanceDecision(
+        summary="Propose lint checks", graduation_spec_proposals=[unsafe, clean]
+    )
+    result = garden_lessons_and_materialize(
+        ctx,
+        build_lesson_garden_brief(ctx),
+        _StaticCurator(decision),
+        watch_branch="main",
+        force_garden=True,
+    )
+    assert [item.title for item in result.rejected] == [unsafe.title]
+    assert "lesson text" in result.rejected[0].reason
+    (spec_id,) = result.created_spec_ids
+    spec = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).get_spec(spec_id)
+    assert spec.slug == clean.slug
+    assert spec.target_branch == clean.target_branch
+    assert spec.base_branch == clean.base_branch
+    assert spec.status == SpecStatus.REVIEW_REQUIRED
+
+
 # ======================================================================
 # 2. Strict Zero-Mutation `--dry-run` Filesystem Snapshot Test
 # ======================================================================
