@@ -687,6 +687,8 @@ class _RecordingRunner:
                 timeout_sec=30,
                 elapsed_ms=30000,
                 partial_output="halfway",
+                timeout_reason="idle",
+                cancellation_confirmed=True,
             )
         return CodingResult(summary="ok", output_log="done", duration_ms=10)
 

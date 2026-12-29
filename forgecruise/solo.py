@@ -728,7 +728,7 @@ def _resolve_verify_timeout_reason(
         return None
     if res_timed_out and getattr(cmd_res, "timeout_reason", None) == "idle":
         return "idle"
-    return "total_budget" if capped_by_total else "ceiling"
+    return "total_budget" if guard_timed_out and capped_by_total else "ceiling"
 
 
 def _format_timeout_reason_label(
@@ -1912,12 +1912,13 @@ class SoloTaskRunner:
 
         assert cmd_res is not None
         cancelled = st.is_stopped()
+        guard_expired = verify_timed_out.is_set() or (capped_by_total and st.total_expired())
         timeout_reason = (
             None
             if cancelled
             else _resolve_verify_timeout_reason(
                 cmd_res,
-                guard_timed_out=verify_timed_out.is_set(),
+                guard_timed_out=guard_expired,
                 capped_by_total=capped_by_total,
             )
         )
@@ -1960,6 +1961,8 @@ class SoloTaskRunner:
                 idle_timeout_sec=raw_idle_sec if isinstance(raw_idle_sec, int) else None,
                 total_timeout_sec=st.options.total_timeout_sec,
             )
+            if timeout_reason == "ceiling" and not guard_expired:
+                reason_label = "executor ceiling"
             return st.finish_attention(
                 f"Verification timed out ({reason_label}): {st.verify_cmd}",
                 verify_status=SoloGateStatus.FAILED,

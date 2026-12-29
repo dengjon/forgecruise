@@ -598,6 +598,8 @@ def finalize_passed_convergence(
     prev_head_sha: str | None = None,
 ) -> tuple[bool, RunRecord]:
     """Run optional Advisory Council, record verification fingerprint, and refresh PR body."""
+    # Reused verification can reach advisory seats without starting a local step.
+    runtime.ensure_claim_heartbeat(outcome.run.id)
     adv_status, run = maybe_execute_advisory_council(
         runtime,
         spec,

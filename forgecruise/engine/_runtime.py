@@ -11,7 +11,6 @@ import re
 import shlex
 import subprocess
 import threading
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -163,6 +162,18 @@ class EngineRuntime:
         worktree_observer: WorktreeObserver | None = None,
         council_member_runners: Sequence[AgentRunner] | None = None,
     ) -> None:
+        from forgecruise.ade.orca import OrcaAgentRunner
+        from forgecruise.runners.antigravity import AntigravityRunner
+        from forgecruise.runners.codex import CodexRunner
+
+        # Direct Orca engines synthesize a headless reviewer before runtime binding.
+        if (
+            isinstance(runner, OrcaAgentRunner)
+            and isinstance(review_runner, (AntigravityRunner, CodexRunner))
+            and not review_runner.agent_idle_timeout_explicit
+        ):
+            review_runner.agent_idle_timeout_sec = config.agent_idle_timeout_sec
+
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store, self.sandbox = spec_store, store, sandbox
         self.worktree_observer = worktree_observer
@@ -176,7 +187,7 @@ class EngineRuntime:
         self.project_id, self.cli_flag = project_id, cli_flag
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
         self._claim_stops: dict[str, threading.Event] = {}
-        self._claim_epoch = time.monotonic()
+        self._claim_lock = threading.Lock()
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
@@ -234,44 +245,40 @@ class EngineRuntime:
             is not None
         )
 
-    def _start_claim_heartbeat(self, step: TimelineStep) -> None:
-        stopped = threading.Event()
-        self._claim_stops[step.id] = stopped
+    def ensure_claim_heartbeat(self, run_id: str) -> None:
+        """Keep one renewal loop across steps and unrecorded work such as advisory review."""
+        if not self.handoff_enabled():
+            return
+        with self._claim_lock:
+            if run_id in self._claim_stops:
+                return
+            stopped = self._claim_stops[run_id] = threading.Event()
         worker = threading.current_thread()
-
-        def heartbeat() -> None:
-            # Keep a common cadence across short steps as well as multi-hour calls.
-            interval = _CLAIM_RENEW_INTERVAL_SEC
-            delay = interval - (time.monotonic() - self._claim_epoch) % interval
-            while not stopped.wait(delay):
-                delay = interval
-                if not worker.is_alive():
-                    return
-                run = self.store.get_run(step.run_id)
-                if (
-                    run is None
-                    or not run.phase.is_transient
-                    or not any(
-                        s.id == step.id and s.status == StepStatus.RUNNING
-                        for s in self.store.list_steps(step.run_id)
-                    )
-                ):
-                    return
-                try:
-                    if not self._renew_active_claim(run, stopped):
-                        return
-                except (HandoffError, OSError):
-                    logging.getLogger(__name__).exception(
-                        "Cannot renew fc/state claim for %s", run.id
-                    )
 
         def monitor() -> None:
             try:
-                heartbeat()
+                while not stopped.wait(_CLAIM_RENEW_INTERVAL_SEC) and worker.is_alive():
+                    run = self.store.get_run(run_id)
+                    if run is None or not run.phase.is_transient:
+                        return
+                    try:
+                        if not self._renew_active_claim(run, stopped):
+                            return
+                    except (HandoffError, OSError):
+                        logging.getLogger(__name__).exception(
+                            "Cannot renew fc/state claim for %s", run.id
+                        )
             finally:
-                self._claim_stops.pop(step.id, None)
+                with self._claim_lock:
+                    if self._claim_stops.get(run_id) is stopped:
+                        del self._claim_stops[run_id]
 
-        threading.Thread(target=monitor, name=f"claim-{step.run_id}", daemon=True).start()
+        threading.Thread(target=monitor, name=f"claim-{run_id}", daemon=True).start()
+
+    def _stop_claim_heartbeat(self, run_id: str) -> None:
+        with self._claim_lock:
+            if stopped := self._claim_stops.pop(run_id, None):
+                stopped.set()
 
     def channel_project_id(self) -> str | None:
         if self.handoff_channel is not None and self.handoff_channel.single_repo:
@@ -1714,6 +1721,8 @@ class EngineRuntime:
         visible until remote archival succeeds; records `archive.pending_compensation` on
         archival failure or version mismatch rather than dropping state.
         """
+        if run is not None:
+            self._stop_claim_heartbeat(run.id)
         resolved_spec = spec
         if resolved_spec is None:
             with contextlib.suppress(Exception):
@@ -1854,8 +1863,8 @@ class EngineRuntime:
                 duration_measured=resolved_measured,
             )
         )
-        if not finished and status == StepStatus.RUNNING and self.handoff_enabled():
-            self._start_claim_heartbeat(step)
+        if not finished and status == StepStatus.RUNNING:
+            self.ensure_claim_heartbeat(run_id)
         return step
 
     def finish_step(
@@ -1873,8 +1882,6 @@ class EngineRuntime:
         remote_checks_status: CheckStatus | None = None,
         duration_measured: bool | None = None,
     ) -> TimelineStep:
-        if stopped := self._claim_stops.pop(step.id, None):
-            stopped.set()
         resolved_outcome = outcome_code
         if resolved_outcome is None and status == StepStatus.PASSED:
             resolved_outcome = StepOutcomeCode.PASSED.value
@@ -1976,6 +1983,7 @@ class EngineRuntime:
         if boundary_check is not None:
             updates["boundary_check"] = boundary_check
         payload = dict(extra_event_payload or {})
+        self._stop_claim_heartbeat(run.id)
         paused = self.store.pause_run(run.model_copy(update=updates), payload)
         self.safe_report_worktree_status(
             paused.worktree_path,
@@ -2102,7 +2110,9 @@ class EngineRuntime:
             )
             extra_payload["handoff_stage"] = handoff_stage.value
             extra_payload["contract_sha"] = compute_spec_sha(spec)
-            # Persist the same CAS condition used by initial publication and startup replay.
+            # Renewal checks the stop event inside the same fc/state lock as this read.
+            # An in-flight write must finish before we pin the predecessor for pause and replay.
+            self._stop_claim_heartbeat(run.id)
             try:
                 _, extra_payload["handoff_predecessor"] = (
                     self.handoff_channel.get_envelope_with_oid(self.channel_project_id(), spec.id)

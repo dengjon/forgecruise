@@ -4928,6 +4928,58 @@ def test_fix_021_policy_refusal_is_terminal_no_peer_replacement_and_preserves_pe
     assert any(f.title == "Preserved sibling seat finding" for f in res.merged_result.findings)
 
 
+@pytest.mark.parametrize("idle", [0, 90])
+def test_implicit_council_peer_uses_project_idle_with_mock_primary(
+    tmp_path: Path, idle: int
+) -> None:
+    cfg = ProjectConfig(
+        agent_idle_timeout_sec=idle,
+        review_runner=RunnerKind.MOCK,
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                seats=1, members=[CouncilMemberConfig(runner=RunnerKind.CODEX)]
+            )
+        ),
+    )
+    engine, specs, store, _, _ = _make_engine(
+        _init_repo(tmp_path),
+        config=cfg,
+        council_member_runners=[
+            CodexRunner(codex_bin="missing-codex", agent_idle_timeout_sec=idle)
+        ],
+    )
+    spec = _ready_spec(specs)
+    plan = engine.runtime.resolve_council_plan(spec, stage="converge")
+    targets, primary = engine.runtime.build_council_bound_targets(
+        plan, primary_runner=engine.review_runner
+    )
+    seen = []
+
+    def invoke(runner: Any, request: ReviewRequest, **kwargs: Any) -> ReviewResult:
+        seen.append((runner.runner_kind, runner.agent_idle_timeout_sec))
+        return ReviewResult(summary="clean", findings=[])
+
+    result = execute_council_seats(
+        plan=plan,
+        run_id="run-peer",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda *_: spec,
+        member_targets=targets,
+        primary_target=primary,
+        which_fn=lambda name: "/bin/true" if name == "agy" else None,
+        invoke_fn=invoke,
+    )
+    store.close()
+    assert result.complete
+    assert seen == [(RunnerKind.ANTIGRAVITY, idle)]
+
+
 def test_bind_runner_without_ctor_leakage_preserves_agent_idle_timeout_sec() -> None:
     """FEAT-073: Council runner clones preserve agent_idle_timeout_sec including 0 (disabled)."""
     from forgecruise.council import _bind_runner_without_ctor_leakage

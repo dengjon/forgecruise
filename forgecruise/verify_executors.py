@@ -1306,7 +1306,6 @@ class VerifyExecutionRequest:
     verify_cmd: str
     env: Mapping[str, str]
     timeout_sec: float
-    idle_timeout_sec: float | None = None
     stop_event: threading.Event | None = None
     verify_context: VerifyContext | None = None
     cache_dir: Path | None = None
@@ -1316,6 +1315,7 @@ class VerifyExecutionRequest:
     project_id: str | None = None
     verify_cache_dir: str | None = None
     prepend_worktree_pythonpath: bool | None = None
+    idle_timeout_sec: float | None = None
 
 
 @runtime_checkable

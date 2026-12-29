@@ -546,6 +546,7 @@ class CodexRunner:
             else (timeout_sec if timeout_sec is not None else DEFAULT_REVIEW_TIMEOUT_SEC)
         )
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
+        self.agent_idle_timeout_explicit = agent_idle_timeout_sec is not None
         self.agent_idle_timeout_sec: int = (
             agent_idle_timeout_sec
             if agent_idle_timeout_sec is not None

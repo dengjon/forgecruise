@@ -188,6 +188,7 @@ class CouncilExecutionPlan:
     members: tuple[ResolvedCouncilMember, ...]
     unavailable_seat_policy: UnavailableSeatPolicy = "peer_runner"
     auto_detect_peer_runner: bool = True
+    agent_idle_timeout_sec: int | None = None
 
     @property
     def is_active(self) -> bool:
@@ -659,6 +660,7 @@ def resolve_council_execution_plan(
         members=tuple(resolved_members),
         unavailable_seat_policy=policy.unavailable_seat_policy,
         auto_detect_peer_runner=policy.auto_detect_peer_runner,
+        agent_idle_timeout_sec=config.agent_idle_timeout_sec,
     )
 
 
@@ -1474,19 +1476,16 @@ def execute_council_seats(
         )
         if not ready:
             return None
-        primary_idle = (
-            getattr(normalized_primary_target.runner, "agent_idle_timeout_sec", None)
-            if normalized_primary_target is not None
-            and normalized_primary_target.runner is not None
-            else None
-        )
+        peer_idle = plan.agent_idle_timeout_sec
+        if peer_idle is None and normalized_primary_target is not None:
+            peer_idle = getattr(normalized_primary_target.runner, "agent_idle_timeout_sec", None)
         if peer_kind == RunnerKind.CODEX.value:
             peer_runner: Any = CodexRunner(
                 codex_bin=peer_bin or "codex",
                 model=None,
                 effort=None,
                 review_timeout_sec=timeout_sec,
-                agent_idle_timeout_sec=primary_idle,
+                agent_idle_timeout_sec=peer_idle,
             )
             if peer_bin:
                 peer_runner.codex_bin = peer_bin
@@ -1496,7 +1495,7 @@ def execute_council_seats(
                 model=None,
                 effort=None,
                 review_timeout_sec=timeout_sec,
-                agent_idle_timeout_sec=primary_idle,
+                agent_idle_timeout_sec=peer_idle,
             )
             if peer_bin:
                 peer_runner.agy_bin = peer_bin

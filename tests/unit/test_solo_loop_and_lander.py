@@ -2333,6 +2333,23 @@ def test_solo_verify_timeout_typed_detection_no_autofix_and_raw_exit_124_not_con
     assert "Verification timed out" in (rec_v_ceil.failure_reason or "")
     assert "ceiling" in (rec_v_ceil.failure_reason or "")
 
+    # An executor can hit its own ceiling while the outer Solo budget is still ample.
+    early = SoloTaskRunner(
+        store, sandbox=ceil_sb, coding_runner=ceil_runner, review_runner=ceil_runner
+    ).run(
+        SoloRunOptions(
+            goal="Verify executor ceiling precedes the Solo deadline",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            total_timeout_sec=120,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert early.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert early.autofix_rounds == 0
+    assert "ceiling" in (early.failure_reason or "")
+    assert "total_budget" not in (early.failure_reason or "")
+
     # 4. Real verify total_budget timeout -> NEEDS_ATTENTION with `total_budget`, 0 Auto-Fix
     tb_runner = _FakeRunner()
     rec_v_total = SoloTaskRunner(
