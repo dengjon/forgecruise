@@ -1871,3 +1871,475 @@ def test_pinned_discovery_skips_irrelevant_and_unreadable_manifests(tmp_path: Pa
     _git(repo, "add", "-f", ".forgecruise/config.yaml")
     _git(repo, "commit", "-m", "unsafe pinned configuration")
     assert detect_solo_environment(repo, explicit_branch="main").precondition_error
+
+
+def test_solo_timeout_defaults_clamp_and_idle_watchdog_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-074: Solo adopts FEAT-073 ceilings, idle watchdogs, 86400 clamp, and optional total."""
+    import forgecruise.solo as solo_mod
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+
+    # 1. Default values & _clamp_request_timeout upper bound (86400)
+    opts = SoloRunOptions(goal="Check defaults")
+    assert opts.coding_timeout_sec == 14400.0
+    assert opts.review_timeout_sec == 7200.0
+    assert opts.verify_timeout_sec == 7200.0
+    assert opts.agent_idle_timeout_sec == 1200
+    assert opts.verify_idle_timeout_sec == 1800
+    assert opts.total_timeout_sec is None
+    assert solo_mod.DEFAULT_SOLO_TOTAL_TIMEOUT_SEC is None
+    assert solo_mod._clamp_request_timeout(None) is None
+    assert solo_mod._clamp_request_timeout(10) == 30
+    assert solo_mod._clamp_request_timeout(14400) == 14400
+    assert solo_mod._clamp_request_timeout(86400) == 86400
+    assert solo_mod._clamp_request_timeout(100000) == 86400
+
+    # 2. Idle watchdog & ceiling propagation into CodexRunner and AntigravityRunner
+    repo = tmp_path / "repo-prop"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    env = DetectedSoloEnvironment(
+        repo_root=repo,
+        base_branch="main",
+        base_sha=base_sha,
+        runner_capabilities={
+            "codex": RunnerCapabilities(
+                runner="codex",
+                available=True,
+                binary="/usr/bin/codex",
+                supports_readonly_review=True,
+            ),
+            "antigravity": RunnerCapabilities(
+                runner="antigravity",
+                available=True,
+                binary="/usr/bin/agy",
+                supports_readonly_review=True,
+                requires_explicit_consent=True,
+            ),
+        },
+        recommended_runner="codex",
+        recommended_review_runner="codex",
+    )
+
+    task_runner = SoloTaskRunner(store)
+    coding_inst, review_inst = task_runner._instantiate_runners(
+        options=SoloRunOptions(goal="Default propagation"),
+        env=env,
+        coding_runner_name="codex",
+        review_runner_name="antigravity",
+        explicit_consent=True,
+    )
+    assert isinstance(coding_inst, CodexRunner)
+    assert coding_inst.coding_timeout_sec == 14400
+    assert coding_inst.review_timeout_sec == 7200
+    assert coding_inst.agent_idle_timeout_sec == 1200
+    assert isinstance(review_inst, AntigravityRunner)
+    assert review_inst.coding_timeout_sec == 14400
+    assert review_inst.review_timeout_sec == 7200
+    assert review_inst.agent_idle_timeout_sec == 1200
+
+    # Setting agent_idle_timeout_sec=0 disables idle kill cleanly (never falls back to 1200)
+    disabled_coding, disabled_review = task_runner._instantiate_runners(
+        options=SoloRunOptions(
+            goal="Disable idle kill",
+            coding_timeout_sec=28800,
+            review_timeout_sec=10800,
+            agent_idle_timeout_sec=0,
+        ),
+        env=env,
+        coding_runner_name="codex",
+        review_runner_name="antigravity",
+        explicit_consent=True,
+    )
+    assert isinstance(disabled_coding, CodexRunner)
+    assert disabled_coding.coding_timeout_sec == 28800
+    assert disabled_coding.agent_idle_timeout_sec == 0
+    assert isinstance(disabled_review, AntigravityRunner)
+    assert disabled_review.review_timeout_sec == 10800
+    assert disabled_review.agent_idle_timeout_sec == 0
+
+    # 3. GitWorktreeSandbox receives verify_timeout_sec=7200 and verify_idle_timeout_sec
+    created_sandboxes: list[GitWorktreeSandbox] = []
+
+    class _CapturingSandbox(GitWorktreeSandbox):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created_sandboxes.append(self)
+
+    monkeypatch.setattr(solo_mod, "GitWorktreeSandbox", _CapturingSandbox)
+    fake_runner = _FakeRunner()
+    rec = SoloTaskRunner(store, coding_runner=fake_runner, review_runner=fake_runner).run(
+        SoloRunOptions(
+            goal="Propagate verify idle watchdog",
+            skip_verify=True,
+            verify_idle_timeout_sec=0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY_UNVERIFIED
+    assert len(created_sandboxes) == 1
+    assert created_sandboxes[0].verify_timeout_sec == 7200
+    assert created_sandboxes[0].verify_idle_timeout_sec == 0
+    assert rec.budgets == {
+        "coding_timeout_sec": 14400.0,
+        "review_timeout_sec": 7200.0,
+        "verify_timeout_sec": 7200.0,
+        "agent_idle_timeout_sec": 1200,
+        "verify_idle_timeout_sec": 0,
+        "total_timeout_sec": None,
+    }
+    assert fake_runner.coding_calls[0][0].timeout_sec == 14400
+    assert fake_runner.review_calls[0].timeout_sec == 7200
+
+    # 4. Invalid negative or boolean idle timeout fails closed
+    with pytest.raises(SoloPreconditionError, match="agent_idle_timeout_sec"):
+        SoloTaskRunner(store, coding_runner=fake_runner, review_runner=fake_runner).run(
+            SoloRunOptions(goal="Bad idle", agent_idle_timeout_sec=-1, skip_verify=True)
+        )
+    with pytest.raises(SoloPreconditionError, match="verify_idle_timeout_sec"):
+        SoloTaskRunner(store, coding_runner=fake_runner, review_runner=fake_runner).run(
+            SoloRunOptions(goal="Bad verify idle", verify_idle_timeout_sec=-5, skip_verify=True)
+        )
+
+
+def test_solo_timeout_reasons_coding_autofix_review_and_total_budget_clamping(
+    tmp_path: Path,
+) -> None:
+    """Surface exact `idle`, `ceiling`, and `total_budget` reasons across coding/autofix/review."""
+    from forgecruise.runners._protocol import RunnerTimeoutError
+
+    repo = tmp_path / "repo-reasons"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    fast_env = DetectedSoloEnvironment(repo_root=repo, base_branch="main", base_sha=base_sha)
+
+    # 1. Coding idle timeout (even when total_timeout_sec is set -> still `idle`, not total_budget)
+    def _coding_idle(
+        _req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        raise RunnerTimeoutError(
+            "codex exec timed out after 1200s of inactivity (idle watchdog)",
+            timeout_sec=1200,
+            elapsed_ms=1200_000,
+            timeout_reason="idle",
+        )
+
+    rec_c_idle = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(coding_fn=_coding_idle),
+        review_runner=_FakeRunner(),
+    ).run(
+        SoloRunOptions(
+            goal="Coding idle timeout",
+            skip_verify=True,
+            total_timeout_sec=3600.0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_c_idle.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_c_idle.autofix_rounds == 0
+    assert "Coding timed out" in (rec_c_idle.failure_reason or "")
+    assert "idle" in (rec_c_idle.failure_reason or "")
+    assert "total_budget" not in (rec_c_idle.failure_reason or "")
+
+    # 2. Coding ceiling timeout when total_timeout_sec=None
+    def _coding_ceiling(
+        _req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        raise RunnerTimeoutError(
+            "codex exec timed out after 14400s",
+            timeout_sec=14400,
+            elapsed_ms=14400_000,
+            timeout_reason="ceiling",
+        )
+
+    rec_c_ceil = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(coding_fn=_coding_ceiling),
+        review_runner=_FakeRunner(),
+    ).run(
+        SoloRunOptions(
+            goal="Coding ceiling timeout",
+            skip_verify=True,
+            total_timeout_sec=None,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_c_ceil.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "Coding timed out" in (rec_c_ceil.failure_reason or "")
+    assert "ceiling" in (rec_c_ceil.failure_reason or "")
+
+    # 3. Explicit total_timeout_sec clamps stage timeout and reports `total_budget`
+    seen_req_timeouts: list[int | None] = []
+
+    def _coding_total_cap(
+        req: CodingRequest, _lessons: list[Lesson], stage_stop: threading.Event | None
+    ) -> CodingResult:
+        seen_req_timeouts.append(req.timeout_sec)
+        assert stage_stop is not None
+        assert stage_stop.wait(timeout=5.0), "Expected stage_guard to enforce total_timeout_sec"
+        raise RunnerExecutionError("codex exec cancelled by stop_event")
+
+    rec_c_total = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(coding_fn=_coding_total_cap),
+        review_runner=_FakeRunner(),
+        detect_env_fn=lambda *_args, **_kwargs: fast_env,
+    ).run(
+        SoloRunOptions(
+            goal="Coding total budget cap",
+            skip_verify=True,
+            coding_timeout_sec=14400.0,
+            total_timeout_sec=1.5,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_c_total.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert seen_req_timeouts == [30]
+    assert "Coding timed out" in (rec_c_total.failure_reason or "")
+    assert "total_budget" in (rec_c_total.failure_reason or "")
+
+    # 4. Auto-Fix round 1 idle timeout surfaces `Auto-Fix timed out` + `idle`
+    def _autofix_idle(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        if req.round_num == 0:
+            (req.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return "broken"\n',
+                encoding="utf-8",
+            )
+            return CodingResult(summary="Initial buggy edit")
+        raise RunnerTimeoutError(
+            "codex exec timed out after 1200s of inactivity (idle watchdog)",
+            timeout_sec=1200,
+            elapsed_ms=1200_000,
+            timeout_reason="idle",
+        )
+
+    rec_af_idle = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(coding_fn=_autofix_idle),
+        review_runner=_FakeRunner(),
+    ).run(
+        SoloRunOptions(
+            goal="Autofix idle timeout",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_af_idle.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "Auto-Fix timed out" in (rec_af_idle.failure_reason or "")
+    assert "idle" in (rec_af_idle.failure_reason or "")
+
+    # 5. Review idle vs ceiling vs total_budget timeout surfacing
+    def _review_idle(_req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        raise RunnerTimeoutError(
+            "codex exec timed out after 1200s of inactivity (idle watchdog)",
+            timeout_sec=1200,
+            elapsed_ms=1200_000,
+            timeout_reason="idle",
+        )
+
+    rec_r_idle = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(),
+        review_runner=_FakeRunner(review_fn=_review_idle),
+    ).run(SoloRunOptions(goal="Review idle timeout", skip_verify=True, heartbeat_interval_sec=None))
+    assert rec_r_idle.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_r_idle.review_status == SoloGateStatus.FAILED
+    assert "Independent review timed out" in (rec_r_idle.failure_reason or "")
+    assert "idle" in (rec_r_idle.failure_reason or "")
+
+    def _review_ceiling(_req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        raise RunnerTimeoutError(
+            "codex exec timed out after 7200s",
+            timeout_sec=7200,
+            elapsed_ms=7200_000,
+            timeout_reason="ceiling",
+        )
+
+    rec_r_ceil = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(),
+        review_runner=_FakeRunner(review_fn=_review_ceiling),
+    ).run(
+        SoloRunOptions(goal="Review ceiling timeout", skip_verify=True, heartbeat_interval_sec=None)
+    )
+    assert rec_r_ceil.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_r_ceil.review_status == SoloGateStatus.FAILED
+    assert "Independent review timed out" in (rec_r_ceil.failure_reason or "")
+    assert "ceiling" in (rec_r_ceil.failure_reason or "")
+
+    # Explicit total_timeout_sec=120 clamps review request timeout to <= 120 (well below 7200)
+    review_timeouts_seen: list[int | None] = []
+
+    def _review_capture_timeout(req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        review_timeouts_seen.append(req.timeout_sec)
+        return ReviewResult(summary="ok", findings=[])
+
+    rec_r_clamped = SoloTaskRunner(
+        store,
+        coding_runner=_FakeRunner(),
+        review_runner=_FakeRunner(review_fn=_review_capture_timeout),
+    ).run(
+        SoloRunOptions(
+            goal="Review clamped by explicit total budget",
+            skip_verify=True,
+            total_timeout_sec=120.0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_r_clamped.status == SoloTaskStatus.READY_UNVERIFIED
+    assert review_timeouts_seen and review_timeouts_seen[0] is not None
+    assert 30 <= review_timeouts_seen[0] <= 120
+
+
+def test_solo_verify_timeout_typed_detection_no_autofix_and_raw_exit_124_not_conflated(
+    tmp_path: Path,
+) -> None:
+    """Raw exit 124 enters Auto-Fix; typed verify timeouts finish in attention with 0 Auto-Fix."""
+    from forgecruise.workspace import _VerifyExecutionResult
+
+    repo = tmp_path / "repo-verify-timeout"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    fast_env = DetectedSoloEnvironment(repo_root=repo, base_branch="main", base_sha=base_sha)
+
+    # 1. Raw exit code 124 WITHOUT timed_out=True is NOT a ForgeCruise verify timeout:
+    #    it triggers Auto-Fix round 1 and converges cleanly to READY.
+    def _fix_internal_124(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        if req.round_num == 0:
+            (req.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"hello {name.strip()}"\n',
+                encoding="utf-8",
+            )
+            return CodingResult(summary="Round 0 without marker")
+        assert "124" in req.verify_failure_output
+        (req.worktree_path / "app" / "marker.txt").write_text("fixed\n", encoding="utf-8")
+        return CodingResult(summary="Round 1 fixed internal exit 124")
+
+    runner_124 = _FakeRunner(coding_fn=_fix_internal_124)
+    rec_124 = SoloTaskRunner(store, coding_runner=runner_124, review_runner=runner_124).run(
+        SoloRunOptions(
+            goal="Do not conflate test suite internal exit 124 with verify timeout",
+            verify_cmd="test -f app/marker.txt || (echo 'subtest returned 124' >&2; exit 124)",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_124.status == SoloTaskStatus.READY
+    assert rec_124.verify_status == SoloGateStatus.PASSED
+    assert rec_124.autofix_rounds == 1
+    assert len(runner_124.coding_calls) == 2
+
+    # 2. Typed verify idle timeout -> NEEDS_ATTENTION with `idle`, 0 Auto-Fix rounds spent
+    class _TypedTimeoutSandbox(GitWorktreeSandbox):
+        def __init__(self, *args: Any, reason: str, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._reason = reason
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+            cache_dir: Path | None = None,
+            verify_context: Any = None,
+            timeout_sec: int | None = None,
+        ) -> CommandExecutionResult:
+            return _VerifyExecutionResult.create(
+                command=verify_cmd,
+                exit_code=124,
+                stdout="",
+                stderr=f"Verification timed out ({self._reason})",
+                duration_ms=100,
+                timed_out=True,
+                timeout_reason="idle" if self._reason == "idle" else "ceiling",
+            )
+
+    idle_sb = _TypedTimeoutSandbox(
+        repo,
+        reason="idle",
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        verify_idle_timeout_sec=1800,
+    )
+    idle_runner = _FakeRunner()
+    rec_v_idle = SoloTaskRunner(
+        store, sandbox=idle_sb, coding_runner=idle_runner, review_runner=idle_runner
+    ).run(
+        SoloRunOptions(
+            goal="Verify idle timeout skips autofix",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_v_idle.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_v_idle.verify_status == SoloGateStatus.FAILED
+    assert rec_v_idle.autofix_rounds == 0
+    assert len(idle_runner.coding_calls) == 1
+    assert "Verification timed out" in (rec_v_idle.failure_reason or "")
+    assert "idle" in (rec_v_idle.failure_reason or "")
+
+    # 3. Typed verify ceiling timeout (unbounded total) -> NEEDS_ATTENTION, `ceiling`, 0 Auto-Fix
+    ceil_sb = _TypedTimeoutSandbox(
+        repo,
+        reason="ceiling",
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+    )
+    ceil_runner = _FakeRunner()
+    rec_v_ceil = SoloTaskRunner(
+        store, sandbox=ceil_sb, coding_runner=ceil_runner, review_runner=ceil_runner
+    ).run(
+        SoloRunOptions(
+            goal="Verify ceiling timeout skips autofix",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            total_timeout_sec=None,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_v_ceil.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_v_ceil.verify_status == SoloGateStatus.FAILED
+    assert rec_v_ceil.autofix_rounds == 0
+    assert len(ceil_runner.coding_calls) == 1
+    assert "Verification timed out" in (rec_v_ceil.failure_reason or "")
+    assert "ceiling" in (rec_v_ceil.failure_reason or "")
+
+    # 4. Real verify total_budget timeout -> NEEDS_ATTENTION with `total_budget`, 0 Auto-Fix
+    tb_runner = _FakeRunner()
+    rec_v_total = SoloTaskRunner(
+        store,
+        coding_runner=tb_runner,
+        review_runner=tb_runner,
+        detect_env_fn=lambda *_args, **_kwargs: fast_env,
+    ).run(
+        SoloRunOptions(
+            goal="Verify total budget timeout skips autofix",
+            verify_cmd="sleep 30",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            verify_timeout_sec=7200.0,
+            total_timeout_sec=1.5,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_v_total.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_v_total.verify_status == SoloGateStatus.FAILED
+    assert rec_v_total.autofix_rounds == 0
+    assert len(tb_runner.coding_calls) == 1
+    assert "total_budget" in (rec_v_total.failure_reason or "")

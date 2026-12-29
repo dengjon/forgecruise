@@ -450,7 +450,7 @@ forgecruise do "<goal>" \
   [--agent codex|antigravity|agy|mock] \
   [--reviewer codex|antigravity|agy|mock] \
   [--model <id>] [--effort low|medium|high] \
-  [--rounds 2] [--timeout 3600] [--branch <local-branch>] \
+  [--rounds 2] [--timeout <sec>] [--branch <local-branch>] \
   [--trust-repo] [--path <repo-dir>] [--json]
 
 # Reconcile interrupted tasks via Git truth and list active (or --all) solo tasks
@@ -467,6 +467,7 @@ forgecruise drop <SOLO-ID> [--force] [--path <repo-dir>] [--json]
 ```
 
 Key L0 CLI & Trust Guarantees:
+- **Activity-based timeouts & optional `--timeout` total budget**: Solo shares the two-layer timeout model—activity-based idle watchdogs (`agent_idle_timeout_sec: 1200s`, `verify_idle_timeout_sec: 1800s`; `0` disables) paired with generous finite per-stage ceilings (`coding: 14400s`, `review: 7200s`, `verify: 7200s`, clamped up to `86400s`). There is **no default `3600s` outer wall-clock choke**: omitting `--timeout` runs stages against their own idle watchdogs and ceilings and renders elapsed-only `stderr` heartbeats (`elapsed=12s`), while passing `--timeout <sec>` clamps each stage ceiling to `min(stage_ceiling, remaining_total)` and renders a countdown (`elapsed=12s/120s (rem 108s)`). Verification timeouts use typed `timed_out` signals (never inferring from raw exit code `124`), preserve exact `idle` / `ceiling` / `total_budget` reasons in attention diagnostics, and finish in `needs_attention` without spending Auto-Fix rounds.
 - **Strict `--json` stdout discipline**: Startup summaries, Trust Gate prompts, and independent `stderr` progress heartbeats (`[solo] SOLO-001 | stage=... | elapsed=... | changed=...`) write exclusively to `stderr`; `--json` emits strictly one redacted JSON object on `stdout` across both success and error paths.
 - **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
 - **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.

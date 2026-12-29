@@ -926,3 +926,32 @@ def test_reconcile_tasks_with_real_git_ancestry(tmp_path: Path) -> None:
     assert rec_1.merged_sha == merged_head and rec_1.cleanup_pending is True
     assert rec_2 is not None and rec_2.status == SoloTaskStatus.NEEDS_ATTENTION
     assert rec_2.merged_sha is None and rec_2.cleanup_pending is False
+
+
+def test_solo_task_record_persists_optional_total_timeout_and_idle_budgets(
+    tmp_path: Path,
+) -> None:
+    """`SoloStore` round-trips `total_timeout_sec=None`, relaxed ceilings, and `0` idle flags."""
+    repo = tmp_path / "repo-budgets"
+    base_sha = _init_git_repo(repo)
+    store = SoloStore(repo, env={ENV_SOLO_STATE_DIR: str(tmp_path / "state")})
+
+    budgets = {
+        "coding_timeout_sec": 14400.0,
+        "review_timeout_sec": 7200.0,
+        "verify_timeout_sec": 7200.0,
+        "agent_idle_timeout_sec": 1200,
+        "verify_idle_timeout_sec": 0,
+        "total_timeout_sec": None,
+    }
+    saved = store.save_task(
+        _make_task("SOLO-010", status=SoloTaskStatus.READY, base_sha=base_sha).model_copy(
+            update={"budgets": budgets}
+        )
+    )
+    reloaded = store.get_task("SOLO-010")
+    assert reloaded is not None
+    assert saved.budgets == budgets
+    assert reloaded.budgets == budgets
+    assert reloaded.budgets["total_timeout_sec"] is None
+    assert reloaded.budgets["verify_idle_timeout_sec"] == 0
