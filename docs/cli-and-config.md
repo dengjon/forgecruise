@@ -204,6 +204,8 @@ host: local           # local | github
 | `coding_timeout_sec` | `3600` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
 | `review_timeout_sec` | `1800` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
 | `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `worktree_root` | `null` | **Machine-local only (`.forgecruise/local.yaml`)**: canonical absolute host directory for isolated Git worktrees (`<root>/worktrees`) and ephemeral verification checkouts (`<root>/trial-merge-scratch`, namespaced per project under multi-project workspaces). Under `sandbox: orca`, Orca owns task worktrees while `worktree_root` governs verification checkouts. |
+| `verify_executor` | `{mode: "host"}` | Pluggable verification backend (`host`, `docker_run`, or machine-local `docker_exec`). See **Container Verification Executors (`verify_executor`) & `worktree_root`** below for the tracked vs. machine-local security split and trust model. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |
@@ -331,6 +333,78 @@ pr_report:
 | `max_body_bytes` | `49152` | Maximum UTF-8 byte size for rendered PR bodies (`4096`–`61440`) while keeping all required sections valid. |
 | `refresh_after_convergence` | `true` | Refresh the open PR description right after Review + Verify pass using `force_push=False` (never pauses a passed run on transient refresh failure). |
 | `enable_coding_notes` | `true` | Allow optional stdout `forgecruise-pr-notes` JSON blocks to enrich narrative prose (strictly scrubbed and never passed to Independent Review). |
+
+### Container Verification Executors (`verify_executor`) & `worktree_root`
+
+ForgeCruise keeps coding agents (`codex`, `agy`, `orca`) on the host while allowing `verify_cmd` to execute transparently inside containers via `forgecruise verify <ID> --worktree <dir>` and autonomous `run` loops—so you never need to install coding agent CLIs inside Docker images.
+
+#### Tracked vs. Machine-Local Security Split
+
+To prevent shared repository commits from hijacking local containers, mounting arbitrary host directories, or changing container UIDs, ForgeCruise enforces a strict split across tracked configs vs. gitignored `.forgecruise/local.yaml`:
+
+- **Allowed in tracked configs** (`.forgecruise/config.yaml`, `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`):
+  - `verify_executor.mode`: `host` (default) or `docker_run`
+  - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
+- **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
+  - `worktree_root`
+  - `verify_executor.mode: docker_exec`
+  - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
+
+#### Trust Boundary Comparison
+
+- **`host` (default)**: Same-UID sanitized host subprocess. Zero Docker overhead; best when the host already has the toolchain installed.
+- **`docker_run` (ephemeral isolated container)**: Runs each verification attempt against a clean detached Git-free checkout (`.git` masked read-only) inside a fresh hardened container (`--rm --init --pull=never --cap-drop=ALL --security-opt=no-new-privileges:true`, default `--network none`, `--read-only` rootfs, `0600` `--env-file`, confirmed `docker rm -f` + `docker inspect` cleanup). Cross-host verification reuse is enabled only when `image` is `@sha256:` digest-pinned and no `extra_ro_mounts` are configured.
+- **`docker_exec` (trusted machine-local dev container)**: Convenience mode for engineers working against a pre-existing long-running dev container. **Does not claim ephemeral container isolation** (shares the existing dev container's trust domain) and **unconditionally disables verification evidence reuse**. Before every run, ForgeCruise runs bounded `docker inspect` to confirm `State.Running == true` and verify that the clean detached checkout resolves inside a declared `mount_mappings` prefix backed by a live writable (`Type == "bind"`, `RW == true`) container mount with zero symlink escapes. On timeout or cancellation, ForgeCruise executes supervised in-container process-group cleanup (`SIGTERM` -> `SIGKILL` with nonce + start-marker PID-reuse protection and explicit confirmation), then runs host-side `_verify_checkout` tamper verification on passing runs.
+
+#### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
+
+```yaml
+# projects/cpp-core/config.yaml (tracked in Git)
+project_name: cpp-core
+default_branch: main
+default_verify_cmd: "cmake -S . -B /tmp/build -G Ninja && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure"
+verify_executor:
+  mode: docker_run
+  image: ghcr.io/example/cpp-cmake-toolchain@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  workdir: /work
+  network: none                       # none | bridge
+  read_only_rootfs: true
+  tmpfs_size_mb: 1024
+  cache_mounts:
+    - name: ccache
+      target: /cache/ccache
+  shell: /bin/bash
+```
+
+```yaml
+# .forgecruise/local.yaml (gitignored, optional machine-local overlay)
+worktree_root: /srv/workspace/fc-worktrees
+verify_executor:
+  user: "1000:1000"                   # defaults to host uid:gid when omitted
+  extra_ro_mounts:
+    - host_path: /opt/local-certs
+      container_path: /ro/certs
+```
+
+#### Example 2: Machine-Local Trusted Dev Container `docker_exec` (Python / C++ Toolchain)
+
+```yaml
+# .forgecruise/local.yaml (gitignored; never committed to Git)
+worktree_root: /srv/workspace/fc-worktrees
+verify_executor:
+  mode: docker_exec
+  container: dev-toolchain-box
+  mount_mappings:
+    - host_prefix: /srv/workspace
+      container_prefix: /workspace
+  shell: /bin/bash
+  entrypoint_prefix:
+    - /usr/bin/env
+    - "--"
+  user: "1000:1000"                   # explicit -u <uid>:<gid>; defaults to host uid:gid
+```
+
+Run `forgecruise doctor` (read-only; never pulls images or mutates directories) to validate Docker daemon reachability, local image presence (`docker_run`), running container liveness (`docker_exec`), live `Mounts` alignment with `mount_mappings` and `verify_scratch_root` (plus `worktrees_dir` when `sandbox: git`), and the trust-boundary summary.
 
 ---
 

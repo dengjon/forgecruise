@@ -1,4 +1,4 @@
-"""Unit tests for `forgecruise.doctor` including FEAT-067 `docker_run` diagnostics."""
+"""Unit tests for `forgecruise.doctor` including `docker_run` and `docker_exec` diagnostics."""
 
 from __future__ import annotations
 
@@ -56,9 +56,11 @@ def _write_fake_docker(
     version_rc: int = 0,
     version_err: str = "",
     inspect_map: dict[str, tuple[int, str, str]] | None = None,
+    container_inspect_map: dict[str, tuple[int, str, str]] | None = None,
 ) -> Path:
     script = path / "fake-docker"
     mapping = inspect_map or {}
+    ctr_mapping = container_inspect_map or {}
     script.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
@@ -66,6 +68,7 @@ def _write_fake_docker(
         f"VERSION_OUT = {version_out!r}\n"
         f"VERSION_ERR = {version_err!r}\n"
         f"INSPECT_MAP = {json.dumps(mapping)}\n"
+        f"CTR_INSPECT_MAP = {json.dumps(ctr_mapping)}\n"
         "args = sys.argv[1:]\n"
         "if args[:1] == ['version']:\n"
         "    if VERSION_OUT:\n"
@@ -76,6 +79,16 @@ def _write_fake_docker(
         "if args[:2] == ['image', 'inspect']:\n"
         "    img = args[-1]\n"
         "    rc, out, err = INSPECT_MAP.get(img, (1, '', f'Error: No such image: {img}'))\n"
+        "    if out:\n"
+        "        sys.stdout.write(out + '\\n')\n"
+        "    if err:\n"
+        "        sys.stderr.write(err + '\\n')\n"
+        "    sys.exit(rc)\n"
+        "if args[:1] == ['inspect']:\n"
+        "    ctr = args[-1]\n"
+        "    rc, out, err = CTR_INSPECT_MAP.get(\n"
+        "        ctr, (1, '', f'Error: No such object: {ctr}')\n"
+        "    )\n"
         "    if out:\n"
         "        sys.stdout.write(out + '\\n')\n"
         "    if err:\n"
@@ -366,14 +379,15 @@ def test_doctor_docker_run_failure_modes_and_orca_worktree_root_note(
     assert "Worktree Root Scope" in rendered
     assert "Orca owns task worktrees" in rendered
 
-    # 5. docker_exec fails closed in doctor without calling Docker
+    # 5. docker_exec probes container liveness & mounts in doctor
     local_overrides_path(repo).write_text(
         yaml.safe_dump(
             {
                 "verify_executor": {
                     "mode": "docker_exec",
+                    "docker_bin": str(ok_docker),
                     "container": "dev-box",
-                    "mount_mappings": [{"host_prefix": "/opt/wt", "container_prefix": "/ws"}],
+                    "mount_mappings": [{"host_prefix": str(wt_root), "container_prefix": "/ws"}],
                 }
             },
             sort_keys=False,
@@ -384,4 +398,239 @@ def test_doctor_docker_run_failure_modes_and_orca_worktree_root_note(
     assert res_exec.exit_code == 1
     assert res_exec.report["verify_executor_ok"] is False
     assert res_exec.report["verify_executor"]["mode"] == "docker_exec"
-    assert res_exec.report["verify_executor"]["docker_checked"] is False
+    assert res_exec.report["verify_executor"]["docker_checked"] is True
+    assert res_exec.report["verify_executor"]["container_exists"] is False
+
+
+def test_doctor_docker_exec_healthy_and_failure_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate `doctor` checks for `docker_exec`: healthy, stopped, unmapped, RO, and Orca."""
+    repo = _init_git_repo(tmp_path / "exec-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="exec-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    mapped_root = tmp_path / "mapped-host"
+    mapped_root.mkdir()
+    wt_root = mapped_root / "fc-wt"
+    wt_root.mkdir()
+
+    def _ctr_json(
+        *,
+        running: bool = True,
+        paused: bool = False,
+        status: str = "running",
+        rw: bool = True,
+        source: str | None = None,
+        dest: str = "/workspace",
+    ) -> str:
+        return json.dumps(
+            {
+                "Id": "deadbeef1234567890",
+                "State": {
+                    "Status": status,
+                    "Running": running,
+                    "Paused": paused,
+                    "Restarting": False,
+                },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": source if source is not None else str(mapped_root),
+                        "Destination": dest,
+                        "RW": rw,
+                    }
+                ],
+            }
+        )
+
+    fake_docker = _write_fake_docker(
+        tmp_path,
+        version_out="28.2.0",
+        container_inspect_map={
+            "dev-running": (0, _ctr_json(running=True, rw=True), ""),
+            "dev-stopped": (0, _ctr_json(running=False, status="exited"), ""),
+            "dev-ro": (0, _ctr_json(running=True, rw=False), ""),
+        },
+    )
+
+    # 1. Healthy docker_exec (sandbox: git) — strictly read-only, never creates scratch/worktrees
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "docker_bin": str(fake_docker),
+                    "container": "dev-running",
+                    "mount_mappings": [
+                        {"host_prefix": str(mapped_root), "container_prefix": "/workspace"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_ok = run_doctor(repo)
+    assert res_ok.exit_code == 0, res_ok.report
+    assert res_ok.report["ok"] is True
+    assert res_ok.report["verify_executor_ok"] is True
+    ve_ok = res_ok.report["verify_executor"]
+    assert ve_ok["mode"] == "docker_exec"
+    assert ve_ok["docker_available"] is True
+    assert ve_ok["daemon_reachable"] is True
+    assert ve_ok["container_exists"] is True
+    assert ve_ok["container_running"] is True
+    assert ve_ok["mount_mappings_ok"] is True
+    assert ve_ok["verify_scratch_root_mapped"] is True
+    assert ve_ok["verify_scratch_root_container_path"] == "/workspace/fc-wt/trial-merge-scratch"
+    assert ve_ok["worktrees_dir_mapped"] is True
+    assert ve_ok["worktrees_dir_container_path"] == "/workspace/fc-wt/worktrees"
+    assert ve_ok["reuse_disabled"] is True
+    assert "trusted-container boundary" in ve_ok["trust_boundary_note"].lower()
+    assert "disables verification evidence reuse" in ve_ok["trust_boundary_note"].lower()
+    # Read-only guarantee: doctor must not create scratch or worktrees subdirs
+    assert not (wt_root / "trial-merge-scratch").exists()
+    assert not (wt_root / "worktrees").exists()
+
+    buf = io.StringIO()
+    render_doctor_table(res_ok, Console(file=buf, width=160, force_terminal=False))
+    rendered = buf.getvalue()
+    assert "Docker Exec Container" in rendered
+    assert "Docker Mount Mappings" in rendered
+    assert "Verify Scratch Mapping" in rendered
+    assert "Worktree Dir Mapping" in rendered
+    assert "Verify Trust Boundary" in rendered
+
+    # 2. Stopped container fails closed
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "docker_bin": str(fake_docker),
+                    "container": "dev-stopped",
+                    "mount_mappings": [
+                        {"host_prefix": str(mapped_root), "container_prefix": "/workspace"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_stopped = run_doctor(repo)
+    assert res_stopped.exit_code == 1
+    ve_stopped = res_stopped.report["verify_executor"]
+    assert ve_stopped["container_exists"] is True
+    assert ve_stopped["container_running"] is False
+    assert "not running" in (ve_stopped["container_error"] or "").lower()
+
+    # 3. Unmapped verify_scratch_root (no worktree_root) fails with actionable worktree_root hint
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "docker_bin": str(fake_docker),
+                    "container": "dev-running",
+                    "mount_mappings": [
+                        {"host_prefix": str(mapped_root), "container_prefix": "/workspace"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_unmapped = run_doctor(repo)
+    assert res_unmapped.exit_code == 1
+    ve_unmapped = res_unmapped.report["verify_executor"]
+    assert ve_unmapped["container_running"] is True
+    assert ve_unmapped["mount_mappings_ok"] is True
+    assert ve_unmapped["verify_scratch_root_mapped"] is False
+    assert "worktree_root" in (ve_unmapped["verify_scratch_root_error"] or "")
+    assert ve_unmapped["worktrees_dir_mapped"] is False
+    assert "worktree_root" in (ve_unmapped["worktrees_dir_error"] or "")
+
+    # 4. Read-only live bind mount fails closed with explicit read-only diagnostic
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "docker_bin": str(fake_docker),
+                    "container": "dev-ro",
+                    "mount_mappings": [
+                        {"host_prefix": str(mapped_root), "container_prefix": "/workspace"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_ro = run_doctor(repo)
+    assert res_ro.exit_code == 1
+    ve_ro = res_ro.report["verify_executor"]
+    assert ve_ro["mount_mappings_ok"] is False
+    assert ve_ro["verify_scratch_root_mapped"] is False
+    assert any("read-only" in e.lower() for e in ve_ro["errors"])
+
+    # 5. sandbox == orca checks verify_scratch_root (not worktrees_dir) and reports Orca note
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="exec-orca",
+            default_branch="main",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "docker_bin": str(fake_docker),
+                    "container": "dev-running",
+                    "mount_mappings": [
+                        {"host_prefix": str(mapped_root), "container_prefix": "/workspace"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeOrcaClient2(OrcaCLIClient):
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def status(self) -> dict[str, Any]:
+            return {"ok": True, "result": {"app": {"running": True}, "runtime": {"state": "ready"}}}
+
+    fake_orca_bin = tmp_path / "orca-ide-exec"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+    monkeypatch.setattr("forgecruise.doctor.resolve_orca_cli_bin", lambda _v: str(fake_orca_bin))
+
+    res_orca = run_doctor(repo, orca_client_cls=_FakeOrcaClient2)
+    assert res_orca.exit_code == 0, res_orca.report
+    ve_orca = res_orca.report["verify_executor"]
+    assert ve_orca["verify_scratch_root_mapped"] is True
+    assert ve_orca["worktrees_dir_mapped"] is None
+    assert ve_orca["orca_worktree_root_note"] is not None

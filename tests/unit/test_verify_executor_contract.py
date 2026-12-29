@@ -57,6 +57,7 @@ from forgecruise.runners.mock import MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.verify_executors import (
+    DockerExecVerifyExecutor,
     DockerRunVerifyExecutor,
     HostVerifyExecutor,
     config_allows_cross_host_reuse,
@@ -575,7 +576,7 @@ def test_workspace_context_backward_compat_and_factory_wiring(tmp_path: Path) ->
     assert sb.verify_scratch_root == state_dir / "trial-merge-scratch"
     assert isinstance(sb.verify_executor, HostVerifyExecutor)
 
-    # docker_run wires DockerRunVerifyExecutor; unimplemented docker_exec stays fail-closed
+    # docker_run wires DockerRunVerifyExecutor; docker_exec wires DockerExecVerifyExecutor
     ctx_run = ctx.model_copy(
         update={
             "config": ProjectConfig(
@@ -606,10 +607,16 @@ def test_workspace_context_backward_compat_and_factory_wiring(tmp_path: Path) ->
             )
         }
     )
-    with pytest.raises(ConfigError, match="docker_exec"):
-        EngineFactory.build_verify_executor(ctx_exec)
-    with pytest.raises(ConfigError, match="docker_exec"):
-        build_sandbox(ctx_exec)
+    exec_executor = EngineFactory.build_verify_executor(ctx_exec)
+    assert isinstance(exec_executor, DockerExecVerifyExecutor)
+    assert isinstance(exec_executor, VerifyExecutor)
+    assert exec_executor.requires_clean_detached_checkout is True
+    assert exec_executor.runtime_identity() is None
+    assert exec_executor.allows_same_host_reuse() is False
+    assert exec_executor.allows_cross_host_reuse() is False
+    exec_sb = build_sandbox(ctx_exec)
+    assert isinstance(exec_sb, GitWorktreeSandbox)
+    assert isinstance(exec_sb.verify_executor, DockerExecVerifyExecutor)
 
 
 def test_verify_scratch_root_placement_and_orca_separation(temp_repo: Path, tmp_path: Path) -> None:

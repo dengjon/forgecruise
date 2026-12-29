@@ -49,12 +49,17 @@ from forgecruise.projections import (
     redact_text,
 )
 from forgecruise.verify_executors import (
+    DockerContainerInspectInfo,
+    inspect_docker_container,
     inspect_docker_image_id,
     is_digest_pinned_image,
     probe_docker_daemon_version,
     resolve_cache_mount_host_dir,
     resolve_docker_bin,
+    resolve_verified_docker_exec_workdir,
     validate_extra_ro_mount_host_path,
+    validate_live_container_state,
+    verify_container_mount_mapping,
 )
 from forgecruise.workspace import WorkspaceError
 
@@ -329,6 +334,244 @@ def _evaluate_council_readiness(
     )
 
 
+def _evaluate_docker_exec_readiness(
+    ctx: WorkspaceContext | None,
+    cfg: ProjectConfig,
+    *,
+    orca_worktree_root_note: str | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Run strictly read-only bounded readiness diagnostics for `docker_exec`."""
+    ve = cfg.verify_executor
+    errors: list[str] = []
+    warnings: list[str] = []
+    trust_boundary_note = (
+        "Trusted-container boundary: `docker_exec` shares the existing dev container's "
+        "trust domain (no ephemeral container isolation) and unconditionally disables "
+        "verification evidence reuse."
+    )
+    warnings.append(trust_boundary_note)
+
+    configured_docker_bin = ve.docker_bin or "docker"
+    resolved_docker_bin = resolve_docker_bin(ve.docker_bin)
+    docker_available = resolved_docker_bin is not None
+    daemon_reachable = False
+    docker_server_version: str | None = None
+    daemon_error: str | None = None
+
+    container_name = ve.container or ""
+    container_exists = False
+    container_running = False
+    container_status: str | None = None
+    container_id: str | None = None
+    container_error: str | None = None
+    container_info: DockerContainerInspectInfo | None = None
+
+    if not docker_available:
+        daemon_error = f"Docker executable not found: {configured_docker_bin}"
+        errors.append(daemon_error)
+    else:
+        assert resolved_docker_bin is not None
+        server_ver, ver_err = probe_docker_daemon_version(resolved_docker_bin)
+        if server_ver is not None:
+            daemon_reachable = True
+            docker_server_version = redact_text(server_ver)
+        else:
+            daemon_error = redact_text(ver_err or "Docker daemon unreachable")
+            errors.append(f"Docker daemon unreachable: {daemon_error}")
+
+        if daemon_reachable:
+            info, inspect_err, _cancelled = inspect_docker_container(
+                resolved_docker_bin, container_name
+            )
+            if info is not None:
+                container_info = info
+                container_exists = True
+                container_status = info.status
+                container_id = info.container_id
+                state_err = validate_live_container_state(info)
+                if state_err is None:
+                    container_running = True
+                else:
+                    container_error = redact_text(state_err)
+                    errors.append(container_error)
+            else:
+                container_error = redact_text(
+                    inspect_err or f"Docker container {container_name!r} not found"
+                )
+                errors.append(f"Docker container {container_name!r} unavailable: {container_error}")
+
+    worktree_root_ok = True
+    worktree_root_exists: bool | None = None
+    worktree_root_error: str | None = None
+    if cfg.worktree_root:
+        try:
+            normalized_wt = validate_worktree_root(
+                cfg.worktree_root, key_name="worktree_root", err_cls=ConfigError
+            )
+            wt_path = Path(normalized_wt)
+            worktree_root_exists = wt_path.exists()
+            if not worktree_root_exists:
+                worktree_root_ok = False
+                worktree_root_error = f"Configured worktree_root does not exist: {normalized_wt}"
+                errors.append(worktree_root_error)
+            elif not wt_path.is_dir():
+                worktree_root_ok = False
+                worktree_root_error = (
+                    f"Configured worktree_root is not a directory: {normalized_wt}"
+                )
+                errors.append(worktree_root_error)
+        except ConfigError as exc:
+            worktree_root_ok = False
+            worktree_root_error = redact_text(str(exc))
+            errors.append(worktree_root_error)
+
+    mount_mappings_ok = container_info is not None
+    mount_mapping_checks: list[dict[str, Any]] = []
+    if container_info is not None:
+        for mapping in ve.mount_mappings:
+            try:
+                resolved_host, canonical_container = verify_container_mount_mapping(
+                    mapping, container_info=container_info
+                )
+                mount_mapping_checks.append(
+                    {
+                        "host_prefix": mapping.host_prefix,
+                        "resolved_host_prefix": str(resolved_host),
+                        "container_prefix": canonical_container,
+                        "ok": True,
+                        "error": None,
+                    }
+                )
+            except (WorkspaceError, ConfigError, ValueError) as exc:
+                err_msg = redact_text(str(exc))
+                mount_mappings_ok = False
+                errors.append(err_msg)
+                mount_mapping_checks.append(
+                    {
+                        "host_prefix": mapping.host_prefix,
+                        "resolved_host_prefix": None,
+                        "container_prefix": mapping.container_prefix,
+                        "ok": False,
+                        "error": err_msg,
+                    }
+                )
+    else:
+        for mapping in ve.mount_mappings:
+            mount_mapping_checks.append(
+                {
+                    "host_prefix": mapping.host_prefix,
+                    "resolved_host_prefix": None,
+                    "container_prefix": mapping.container_prefix,
+                    "ok": False,
+                    "error": "Skipped (container unavailable)",
+                }
+            )
+
+    verify_scratch_root_str: str | None = (
+        str(ctx.resolved_verify_scratch_root) if ctx is not None else None
+    )
+    verify_scratch_root_mapped: bool = False
+    verify_scratch_root_container_path: str | None = None
+    verify_scratch_root_error: str | None = None
+
+    worktrees_dir_str: str | None = str(ctx.worktrees_dir) if ctx is not None else None
+    worktrees_dir_mapped: bool | None = None
+    worktrees_dir_container_path: str | None = None
+    worktrees_dir_error: str | None = None
+
+    if ctx is not None and container_info is not None:
+        try:
+            _, mapped_scratch, _ = resolve_verified_docker_exec_workdir(
+                ctx.resolved_verify_scratch_root,
+                mount_mappings=ve.mount_mappings,
+                container_info=container_info,
+                must_exist=False,
+            )
+            verify_scratch_root_mapped = True
+            verify_scratch_root_container_path = mapped_scratch
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            verify_scratch_root_mapped = False
+            base_err = redact_text(str(exc))
+            if "worktree_root" not in base_err:
+                base_err = (
+                    f"{base_err} (hint: set `worktree_root` in `.forgecruise/local.yaml` "
+                    "inside a verified writable `mount_mappings` `host_prefix`)."
+                )
+            verify_scratch_root_error = base_err
+            errors.append(f"verify_scratch_root mapping check failed: {base_err}")
+
+        if cfg.sandbox == SandboxKind.GIT:
+            try:
+                _, mapped_wt_dir, _ = resolve_verified_docker_exec_workdir(
+                    ctx.worktrees_dir,
+                    mount_mappings=ve.mount_mappings,
+                    container_info=container_info,
+                    must_exist=False,
+                )
+                worktrees_dir_mapped = True
+                worktrees_dir_container_path = mapped_wt_dir
+            except (WorkspaceError, ConfigError, ValueError) as exc:
+                worktrees_dir_mapped = False
+                base_err = redact_text(str(exc))
+                if "worktree_root" not in base_err:
+                    base_err = (
+                        f"{base_err} (hint: set `worktree_root` in `.forgecruise/local.yaml` "
+                        "inside a verified writable `mount_mappings` `host_prefix`)."
+                    )
+                worktrees_dir_error = base_err
+                errors.append(f"worktrees_dir mapping check failed: {base_err}")
+    elif ctx is None:
+        verify_scratch_root_mapped = True
+
+    ok = (
+        docker_available
+        and daemon_reachable
+        and container_exists
+        and container_running
+        and worktree_root_ok
+        and mount_mappings_ok
+        and verify_scratch_root_mapped
+        and (worktrees_dir_mapped is not False)
+        and not errors
+    )
+    return ok, {
+        "mode": VerifyExecutorMode.DOCKER_EXEC.value,
+        "ok": ok,
+        "ready": ok,
+        "docker_checked": True,
+        "docker_bin": resolved_docker_bin or configured_docker_bin,
+        "docker_available": docker_available,
+        "daemon_reachable": daemon_reachable,
+        "docker_server_version": docker_server_version,
+        "daemon_error": daemon_error,
+        "container": container_name,
+        "container_exists": container_exists,
+        "container_running": container_running,
+        "container_status": container_status,
+        "container_id": container_id,
+        "container_error": container_error,
+        "mount_mappings_ok": mount_mappings_ok,
+        "mount_mappings": mount_mapping_checks,
+        "verify_scratch_root": verify_scratch_root_str,
+        "verify_scratch_root_mapped": verify_scratch_root_mapped,
+        "verify_scratch_root_container_path": verify_scratch_root_container_path,
+        "verify_scratch_root_error": verify_scratch_root_error,
+        "worktrees_dir": worktrees_dir_str,
+        "worktrees_dir_mapped": worktrees_dir_mapped,
+        "worktrees_dir_container_path": worktrees_dir_container_path,
+        "worktrees_dir_error": worktrees_dir_error,
+        "worktree_root": cfg.worktree_root,
+        "worktree_root_exists": worktree_root_exists,
+        "worktree_root_ok": worktree_root_ok,
+        "worktree_root_error": worktree_root_error,
+        "orca_worktree_root_note": orca_worktree_root_note,
+        "trust_boundary_note": trust_boundary_note,
+        "reuse_disabled": True,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
 def _evaluate_verify_executor_readiness(
     ctx: WorkspaceContext | None,
     cfg: ProjectConfig | None,
@@ -358,22 +601,11 @@ def _evaluate_verify_executor_readiness(
         }
 
     if ve.mode == VerifyExecutorMode.DOCKER_EXEC:
-        err = (
-            "Verify executor mode 'docker_exec' is configured, but Docker exec execution "
-            "is not yet implemented in this engine version (deferred to FEAT-068)."
+        return _evaluate_docker_exec_readiness(
+            ctx,
+            cfg,
+            orca_worktree_root_note=orca_worktree_root_note,
         )
-        return False, {
-            "mode": VerifyExecutorMode.DOCKER_EXEC.value,
-            "ok": False,
-            "ready": False,
-            "docker_checked": False,
-            "container": ve.container,
-            "worktree_root": cfg.worktree_root,
-            "worktree_root_ok": True,
-            "orca_worktree_root_note": orca_worktree_root_note,
-            "warnings": [],
-            "errors": [err],
-        }
 
     # mode == docker_run: strictly read-only bounded checks (never pull images or mutate state)
     errors: list[str] = []
@@ -1237,6 +1469,99 @@ def render_doctor_table(
                     ]
                     cm_cell = f"FAIL ({'; '.join(bad_cm)})"
                 table.add_row("Verify Cache Mounts", rich_escape(cm_cell))
+        elif ve_mode == VerifyExecutorMode.DOCKER_EXEC.value:
+            ctr_name = str(ve_info.get("container") or "")
+            if ve_info.get("docker_available") and ve_info.get("daemon_reachable"):
+                srv_ver = str(ve_info.get("docker_server_version") or "ready")
+                ve_cell = (
+                    f"OK (docker_exec, container={ctr_name}, server={srv_ver})"
+                    if ve_info.get("ok")
+                    else (
+                        f"FAIL (docker_exec, container={ctr_name}, server={srv_ver}; "
+                        "check container/mounts below)"
+                    )
+                )
+            else:
+                ve_err = str(ve_info.get("daemon_error") or "Docker unavailable")
+                ve_cell = f"FAIL (docker_exec: {ve_err})"
+            table.add_row("Verify Executor", rich_escape(ve_cell))
+
+            if ve_info.get("container_running"):
+                ctr_id = str(ve_info.get("container_id") or "")
+                short_cid = ctr_id[:12] if ctr_id else "unknown"
+                ctr_cell = f"OK ({ctr_name}, running, id={short_cid})"
+            elif not ve_info.get("daemon_reachable"):
+                ctr_cell = f"SKIP ({ctr_name}; daemon unreachable)"
+            else:
+                ctr_err = str(ve_info.get("container_error") or "not running")
+                ctr_cell = f"FAIL ({ctr_name}: {ctr_err})"
+            table.add_row("Docker Exec Container", rich_escape(ctr_cell))
+
+            mm_checks = ve_info.get("mount_mappings")
+            if isinstance(mm_checks, list) and mm_checks:
+                if ve_info.get("mount_mappings_ok"):
+                    mm_cell = f"OK ({len(mm_checks)} verified)"
+                elif not ve_info.get("container_exists"):
+                    mm_cell = "SKIP (container unavailable)"
+                else:
+                    bad_mm = [
+                        str(item.get("error") or item.get("host_prefix"))
+                        for item in mm_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    mm_cell = f"FAIL ({'; '.join(bad_mm)})"
+                table.add_row("Docker Mount Mappings", rich_escape(mm_cell))
+
+            if ve_info.get("container_exists"):
+                if ve_info.get("verify_scratch_root_mapped"):
+                    sc_host = str(ve_info.get("verify_scratch_root") or "")
+                    sc_ctr = str(ve_info.get("verify_scratch_root_container_path") or "")
+                    table.add_row(
+                        "Verify Scratch Mapping",
+                        rich_escape(f"OK ({sc_host} -> {sc_ctr})"),
+                    )
+                else:
+                    sc_err = str(
+                        ve_info.get("verify_scratch_root_error")
+                        or "verify_scratch_root not inside verified writable mount"
+                    )
+                    table.add_row("Verify Scratch Mapping", rich_escape(f"FAIL ({sc_err})"))
+
+                wt_mapped = ve_info.get("worktrees_dir_mapped")
+                if wt_mapped is True:
+                    wt_host = str(ve_info.get("worktrees_dir") or "")
+                    wt_ctr = str(ve_info.get("worktrees_dir_container_path") or "")
+                    table.add_row(
+                        "Worktree Dir Mapping",
+                        rich_escape(f"OK ({wt_host} -> {wt_ctr})"),
+                    )
+                elif wt_mapped is False:
+                    wt_err = str(
+                        ve_info.get("worktrees_dir_error")
+                        or "worktrees_dir not inside verified writable mount"
+                    )
+                    table.add_row("Worktree Dir Mapping", rich_escape(f"FAIL ({wt_err})"))
+
+            if ve_info.get("worktree_root"):
+                wt_root = str(ve_info["worktree_root"])
+                if ve_info.get("worktree_root_ok"):
+                    wt_cell = f"OK ({wt_root})"
+                else:
+                    wt_err = str(ve_info.get("worktree_root_error") or "invalid")
+                    wt_cell = f"FAIL ({wt_err})"
+                table.add_row("Verify Worktree Root", rich_escape(wt_cell))
+
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+
+            if ve_info.get("trust_boundary_note"):
+                table.add_row(
+                    "Verify Trust Boundary",
+                    rich_escape(f"Note ({ve_info['trust_boundary_note']})"),
+                )
         else:
             errs = ve_info.get("errors")
             err_msg = str(errs[0]) if isinstance(errs, list) and errs else f"{ve_mode} unavailable"

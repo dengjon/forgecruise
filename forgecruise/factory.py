@@ -63,6 +63,7 @@ from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.verify_executors import (
+    DockerExecVerifyExecutor,
     DockerRunVerifyExecutor,
     HostVerifyExecutor,
     VerifyExecutor,
@@ -91,9 +92,9 @@ def build_verify_executor(ctx: WorkspaceContext) -> VerifyExecutor:
             prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
         )
     if exec_cfg.mode == VerifyExecutorMode.DOCKER_EXEC:
-        raise ConfigError(
-            "Verify executor mode 'docker_exec' is configured, but Docker exec execution "
-            "is not yet implemented in this engine version (deferred to FEAT-068)."
+        return DockerExecVerifyExecutor(
+            exec_cfg,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
         )
     raise ConfigError(f"Unsupported verify_executor.mode: {exec_cfg.mode!r}")
 
