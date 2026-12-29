@@ -649,3 +649,95 @@ def test_autofix_receives_active_escalated_verify_cmd_plan(
     assert seen_autofix_cmds[0] is not None
     assert "echo spec_check_ok" in seen_autofix_cmds[0]
     assert "test -f app/strict_ok.txt" in seen_autofix_cmds[0]
+
+
+def test_verify_idle_timeout_changes_profile_fingerprint_and_policy_digest(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Changing verify_idle_timeout_sec invalidates both fingerprint and policy digest."""
+    from forgecruise.engine._stages import _compute_verify_policy_digest
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="idle-timeout-digest",
+        title="Verify idle timeout affects fingerprint and digest",
+        target_branch="main",
+        allowed_paths=["app/"],
+        verify_cmd="true",
+    )
+
+    def _make_engine(idle_sec: int) -> WorkflowEngine:
+        cfg = ProjectConfig(
+            default_branch="main",
+            protected_branches=[],
+            default_verify_cmd="true",
+            verify_idle_timeout_sec=idle_sec,
+        )
+        return WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=GitWorktreeSandbox(
+                temp_repo,
+                protected_paths=cfg.protected_paths,
+                verify_idle_timeout_sec=idle_sec,
+            ),
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+
+    eng_off = _make_engine(0)
+    eng_30 = _make_engine(30)
+    assert eng_off.runtime.resolve_verify_profile(
+        spec, stage="converge"
+    ) != eng_30.runtime.resolve_verify_profile(spec, stage="converge")
+    assert _compute_verify_policy_digest(eng_off.runtime) != _compute_verify_policy_digest(
+        eng_30.runtime
+    )
+
+
+def test_two_command_escalation_preserves_timeout_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-command verification forwards idle timeout_reason and marks deadline exhaustion."""
+    from forgecruise.engine._helpers import run_verify_commands_supervised
+    from forgecruise.workspace import _VerifyExecutionResult
+
+    res_idle = run_verify_commands_supervised(
+        ("cmd1", "cmd2"),
+        run_one=lambda cmd, _t: (
+            _VerifyExecutionResult.create(command=cmd, exit_code=0, duration_ms=5)
+            if cmd == "cmd1"
+            else _VerifyExecutionResult.create(
+                command=cmd,
+                exit_code=124,
+                stderr="idle hang",
+                duration_ms=20,
+                timed_out=True,
+                timeout_reason="idle",
+            )
+        ),
+        timeout_sec=60,
+    )
+    assert isinstance(res_idle, _VerifyExecutionResult)
+    assert res_idle.timed_out is True
+    assert res_idle.timeout_reason == "idle"
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr("forgecruise.engine._helpers.time.monotonic", lambda: clock["now"])
+
+    def _run_slow_first(cmd: str, _t: int | None) -> _VerifyExecutionResult:
+        clock["now"] += 70.0
+        return _VerifyExecutionResult.create(command=cmd, exit_code=0, duration_ms=70_000)
+
+    res_deadline = run_verify_commands_supervised(
+        ("cmd1", "cmd2"),
+        run_one=_run_slow_first,
+        timeout_sec=60,
+    )
+    assert isinstance(res_deadline, _VerifyExecutionResult)
+    assert res_deadline.timed_out is True
+    assert res_deadline.timeout_reason == "ceiling"

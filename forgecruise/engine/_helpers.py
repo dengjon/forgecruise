@@ -205,6 +205,29 @@ def _format_fast_verify_failure(cmd_res: CommandExecutionResult) -> str:
     return f"{header}\n{body}" if body else header
 
 
+def extract_verify_timeout_reason(
+    cmd_res: CommandExecutionResult,
+) -> Literal["idle", "ceiling"] | None:
+    """Return `'idle'` or `'ceiling'` iff `cmd_res` carries an explicit timed_out signal.
+
+    Never infers timeout from raw exit code `124`, and stays compatible with plain
+    `CommandExecutionResult` test doubles lacking `timed_out`/`timeout_reason`.
+    """
+    if cmd_res.succeeded or not bool(getattr(cmd_res, "timed_out", False)):
+        return None
+    raw_reason = getattr(cmd_res, "timeout_reason", None)
+    if raw_reason == "idle":
+        return "idle"
+    return "ceiling"
+
+
+def format_verify_timeout_tag(reason: Literal["idle", "ceiling"]) -> str:
+    """Return a concise human-readable timeout classification label for verify steps."""
+    if reason == "idle":
+        return "verification idle timeout (no output activity)"
+    return "verification timeout (wall-clock ceiling)"
+
+
 def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
     """Whitespace-normalized SHA-256 helper retained for `solo.py` compatibility."""
     normalized = re.sub(r"\s+", " ", failure_output.strip()).lower()
@@ -1165,6 +1188,7 @@ def run_verify_commands_supervised(
                     stderr=_join(stderr_parts),
                     duration_ms=max(total_duration_ms, elapsed_ms_since(started_mono)),
                     timed_out=True,
+                    timeout_reason="ceiling",
                 )
             assert timeout_sec is not None
             step_timeout = max(1, min(timeout_sec, math.ceil(remaining)))
@@ -1191,6 +1215,7 @@ def run_verify_commands_supervised(
                     transient_reason_code=res.transient_reason_code,
                     transient_exhausted=res.transient_exhausted,
                     timed_out=res.timed_out,
+                    timeout_reason=res.timeout_reason,
                     cancelled=res.cancelled,
                 )
             return _VerifyExecutionResult.create(

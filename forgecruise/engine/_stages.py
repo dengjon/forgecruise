@@ -102,6 +102,7 @@ def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
         "verify_proxy_url": runtime.config.verify_proxy_url,
         "verify_cache_dir": runtime.config.verify_cache_dir,
         "verify_timeout_sec": runtime.config.verify_timeout_sec,
+        "verify_idle_timeout_sec": runtime.config.verify_idle_timeout_sec,
         "verify_transient_retries": runtime.config.verify_transient_retries,
         "verify_total_budget_sec": runtime.config.verify_total_budget_sec,
         "verify_executor_mode": exec_mode,

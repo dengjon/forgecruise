@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import tempfile
 import threading
@@ -46,6 +47,7 @@ from forgecruise.specs import FilesystemSpecStore
 from forgecruise.workspace import _acquire_semaphore_cancellable
 
 _MAX_VERIFY_LOG_FILE_BYTES = 2 * 1024 * 1024
+_MIN_TURN_BUDGET_SEC = 30
 
 
 def _write_sanitized_verify_log(
@@ -179,6 +181,7 @@ class CodingExecutor:
         timeout_sec: int,
         attempt: int,
         max_continuations: int,
+        timeout_reason: str = "ceiling",
     ) -> str:
         stats_by_file: dict[str, tuple[int, int]] = {}
         for rel_path, chunk in split_unified_diff_by_file(diff_text):
@@ -190,8 +193,13 @@ class CodingExecutor:
             )
             stats_by_file[rel_path] = (added, removed)
 
+        reason_label = (
+            f"hit idle timeout after `{timeout_sec}s` of inactivity"
+            if timeout_reason == "idle"
+            else f"timed out after `{timeout_sec}s`"
+        )
         lines = [
-            f"- Previous attempt timed out after `{timeout_sec}s` "
+            f"- Previous attempt {reason_label} "
             f"(launching continuation `{attempt}/{max_continuations}`).",
             f"- Preserved changed files in worktree ({len(changed_files)} total):",
         ]
@@ -258,6 +266,8 @@ class CodingExecutor:
         attempt = 0
         continuation_context = ""
         total_elapsed_ms = 0
+        stage_start = time.monotonic()
+        stage_deadline = stage_start + float(effective_timeout)
         eff_verify_cmd = (
             resolve_verify_cmd(self.runtime.config, spec, stage=stage) if is_autofix else None
         )
@@ -303,32 +313,6 @@ class CodingExecutor:
                 current_head_sha: str | None = run.head_sha
                 with contextlib.suppress(Exception):
                     current_head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
-                request = CodingRequest(
-                    run_id=run.id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    head_sha=current_head_sha,
-                    round_num=round_num,
-                    is_autofix=is_autofix,
-                    prior_findings=prior_findings,
-                    verify_failure_output=sanitized_verify_output,
-                    verify_cmd=eff_verify_cmd,
-                    verify_log_path=verify_log_path,
-                    session_ref=active_session_ref,
-                    timeout_sec=effective_timeout,
-                    continuation_attempt=attempt,
-                    continuation_context=continuation_context,
-                    model=eff_model,
-                    effort=eff_effort,
-                    allowed_paths_mode=self.runtime.config.boundary_policy.allowed_paths_mode,
-                    protected_paths=list(self.runtime.config.protected_paths),
-                    drift_context=(
-                        drift_context
-                        if (attempt == 0 and not is_autofix and round_num == 0)
-                        else ""
-                    ),
-                )
 
                 coding_res: CodingResult | None = None
                 caught_exc: Exception | None = None
@@ -336,6 +320,7 @@ class CodingExecutor:
                 call_started_mono = time.monotonic()
                 sem_acquired = False
                 sem_cancelled_state: str | None = None
+                ceiling_exhausted_remaining: float | None = None
                 guard_ctx = (
                     immutability_guard.protect_store_reads()
                     if immutability_guard is not None
@@ -347,24 +332,72 @@ class CodingExecutor:
                             acq_state = _acquire_semaphore_cancellable(
                                 self.runtime.agent_call_semaphore,
                                 stop_event=stop_event,
-                                deadline=None,
+                                deadline=stage_deadline,
                             )
-                            if acq_state != "acquired":
+                            if acq_state == "timed_out":
+                                ceiling_exhausted_remaining = max(
+                                    0.0, stage_deadline - time.monotonic()
+                                )
+                            elif acq_state != "acquired":
                                 sem_cancelled_state = acq_state
                             else:
                                 sem_acquired = True
-                        if sem_cancelled_state is None:
-                            if lesson_ids:
-                                run, attempt_step = record_lesson_exposure(
-                                    self.runtime, run, attempt_step, lesson_ids
-                                )
-                            call_started_mono = time.monotonic()
-                            coding_res = call_with_optional_stop_event(
-                                effective_runner.run_coding,
-                                request,
-                                budgeted_lessons,
-                                stop_event=stop_event,
+                        if sem_cancelled_state is None and ceiling_exhausted_remaining is None:
+                            wall_remaining = stage_deadline - time.monotonic()
+                            reported_remaining = float(effective_timeout) - (
+                                total_elapsed_ms / 1000.0
                             )
+                            remaining_budget = min(wall_remaining, reported_remaining)
+                            if remaining_budget < float(_MIN_TURN_BUDGET_SEC) and not (
+                                attempt == 0
+                                and effective_timeout == _MIN_TURN_BUDGET_SEC
+                                and remaining_budget >= float(_MIN_TURN_BUDGET_SEC) - 0.5
+                            ):
+                                ceiling_exhausted_remaining = max(0.0, remaining_budget)
+                            else:
+                                attempt_timeout_sec = min(
+                                    effective_timeout,
+                                    max(_MIN_TURN_BUDGET_SEC, math.ceil(remaining_budget)),
+                                )
+                                request = CodingRequest(
+                                    run_id=run.id,
+                                    spec=spec,
+                                    worktree_path=worktree_path,
+                                    base_sha=base_sha,
+                                    head_sha=current_head_sha,
+                                    round_num=round_num,
+                                    is_autofix=is_autofix,
+                                    prior_findings=prior_findings,
+                                    verify_failure_output=sanitized_verify_output,
+                                    verify_cmd=eff_verify_cmd,
+                                    verify_log_path=verify_log_path,
+                                    session_ref=active_session_ref,
+                                    timeout_sec=attempt_timeout_sec,
+                                    continuation_attempt=attempt,
+                                    continuation_context=continuation_context,
+                                    model=eff_model,
+                                    effort=eff_effort,
+                                    allowed_paths_mode=(
+                                        self.runtime.config.boundary_policy.allowed_paths_mode
+                                    ),
+                                    protected_paths=list(self.runtime.config.protected_paths),
+                                    drift_context=(
+                                        drift_context
+                                        if (attempt == 0 and not is_autofix and round_num == 0)
+                                        else ""
+                                    ),
+                                )
+                                if lesson_ids:
+                                    run, attempt_step = record_lesson_exposure(
+                                        self.runtime, run, attempt_step, lesson_ids
+                                    )
+                                call_started_mono = time.monotonic()
+                                coding_res = call_with_optional_stop_event(
+                                    effective_runner.run_coding,
+                                    request,
+                                    budgeted_lessons,
+                                    stop_event=stop_event,
+                                )
                     except Exception as exc:
                         caught_exc = exc
                     finally:
@@ -375,6 +408,40 @@ class CodingExecutor:
 
                 guard_violation = guard_detail[0] if guard_detail is not None else None
                 guard_reason_enum = guard_detail[1] if guard_detail is not None else None
+
+                if ceiling_exhausted_remaining is not None:
+                    exhausted_msg = (
+                        f"{stage_label} stage timeout ceiling exhausted before launch "
+                        f"({effective_timeout}s ceiling, "
+                        f"{int(ceiling_exhausted_remaining)}s remaining < "
+                        f"{_MIN_TURN_BUDGET_SEC}s minimum)."
+                    )
+                    self.runtime.finish_step(
+                        attempt_step,
+                        StepStatus.FAILED,
+                        exhausted_msg,
+                        duration_ms=elapsed_ms_since(call_started_mono),
+                        output_excerpt=_excerpt(exhausted_msg),
+                        outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+                        duration_measured=True,
+                    )
+                    if guard_violation is not None:
+                        return self.trip_path_violation(
+                            target_spec,
+                            run,
+                            round_num,
+                            guard_violation,
+                            handoff_stage,
+                            nonwaivable_reason=guard_reason_enum,
+                            spec_sha=effective_boundary_spec_sha,
+                        ), False
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        exhausted_msg,
+                        handoff_stage=handoff_stage,
+                        error_excerpt=exhausted_msg,
+                    ), False
 
                 if sem_cancelled_state is not None:
                     cancel_msg = (
@@ -436,6 +503,7 @@ class CodingExecutor:
                         handoff_stage=handoff_stage,
                     ), False
                 if isinstance(caught_exc, RunnerTimeoutError):
+                    timeout_reason = getattr(caught_exc, "timeout_reason", "ceiling")
                     step_elapsed_ms = max(
                         caught_exc.elapsed_ms, elapsed_ms_since(call_started_mono)
                     )
@@ -444,13 +512,17 @@ class CodingExecutor:
                     run = self.runtime.store.update_run(
                         run.model_copy(update={duration_field: cur_ms + step_elapsed_ms})
                     )
+                    timeout_summary = (
+                        f"{stage_label} timed out after {caught_exc.timeout_sec}s of inactivity "
+                        f"(idle, attempt {attempt + 1})"
+                        if timeout_reason == "idle"
+                        else f"{stage_label} timed out after {step_elapsed_ms / 1000:g}s "
+                        f"(ceiling, attempt {attempt + 1})"
+                    )
                     self.runtime.finish_step(
                         attempt_step,
                         StepStatus.FAILED,
-                        (
-                            f"{stage_label} timed out after {caught_exc.timeout_sec}s "
-                            f"(attempt {attempt + 1})"
-                        ),
+                        timeout_summary,
                         duration_ms=step_elapsed_ms,
                         output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
                         outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
@@ -502,9 +574,17 @@ class CodingExecutor:
                             spec_sha=effective_boundary_spec_sha,
                         ), False
 
-                    if not getattr(caught_exc, "cancellation_confirmed", True):
+                    if stop_event is not None and stop_event.is_set():
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            f"{stage_label} interrupted by graceful shutdown.",
+                            handoff_stage=handoff_stage,
+                        ), False
+
+                    if getattr(caught_exc, "cancellation_confirmed", False) is not True:
                         unconfirmed = (
-                            f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
+                            f"{stage_label} timed out ({timeout_reason}) and turn "
                             "cancellation could not be confirmed; pausing to preserve worktree."
                         )
                         return self.runtime.pause_cb(
@@ -513,6 +593,15 @@ class CodingExecutor:
                             unconfirmed,
                             handoff_stage=handoff_stage,
                             error_excerpt=caught_exc.partial_output or unconfirmed,
+                        ), False
+
+                    if timeout_reason != "idle":
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            timeout_summary,
+                            handoff_stage=handoff_stage,
+                            error_excerpt=caught_exc.partial_output or timeout_summary,
                         ), False
 
                     after_snap = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
@@ -529,6 +618,30 @@ class CodingExecutor:
                             error_excerpt=caught_exc.partial_output or stalled,
                         ), False
 
+                    wall_remaining_after = stage_deadline - time.monotonic()
+                    reported_remaining_after = float(effective_timeout) - (
+                        total_elapsed_ms / 1000.0
+                    )
+                    remaining_after = min(wall_remaining_after, reported_remaining_after)
+
+                    if remaining_after < float(_MIN_TURN_BUDGET_SEC):
+                        elapsed_sec = round(total_elapsed_ms / 1000.0, 1)
+                        ceiling_msg = (
+                            f"{stage_label} reached stage timeout ceiling ({effective_timeout}s; "
+                            f"{timeout_reason} timeout after {elapsed_sec}s elapsed, "
+                            f"{max(0, int(remaining_after))}s remaining < "
+                            f"{_MIN_TURN_BUDGET_SEC}s minimum; "
+                            f"{len(boundary.changed_files)} changed file(s) preserved "
+                            "in worktree)."
+                        )
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            ceiling_msg,
+                            handoff_stage=handoff_stage,
+                            error_excerpt=caught_exc.partial_output or ceiling_msg,
+                        ), False
+
                     if attempt < max_cont:
                         if stop_event is not None and stop_event.is_set():
                             msg = (
@@ -543,6 +656,10 @@ class CodingExecutor:
                                 error_excerpt=caught_exc.partial_output or msg,
                             ), False
                         next_attempt = attempt + 1
+                        next_budget_sec = min(
+                            effective_timeout,
+                            max(_MIN_TURN_BUDGET_SEC, math.ceil(remaining_after)),
+                        )
                         diff_text = self.runtime.sandbox.get_diff(worktree_path, base_sha)
                         continuation_context = self.build_continuation_context(
                             changed_files=boundary.changed_files,
@@ -551,13 +668,16 @@ class CodingExecutor:
                             timeout_sec=caught_exc.timeout_sec,
                             attempt=next_attempt,
                             max_continuations=max_cont,
+                            timeout_reason=timeout_reason,
                         )
                         self.runtime.store.append_event(
                             "run.coding_continuation",
                             (
-                                f"{stage_label} timed out after {caught_exc.timeout_sec}s with "
+                                f"{stage_label} timed out ({timeout_reason}) after "
+                                f"{caught_exc.timeout_sec}s with "
                                 f"progress ({len(boundary.changed_files)} changed file(s)); "
-                                f"launching continuation {next_attempt}/{max_cont}."
+                                f"launching continuation {next_attempt}/{max_cont} "
+                                f"({next_budget_sec}s stage budget remaining)."
                             ),
                             spec_id=spec.id,
                             run_id=run.id,
@@ -565,6 +685,8 @@ class CodingExecutor:
                                 "continuation_attempt": next_attempt,
                                 "max_continuations": max_cont,
                                 "timeout_sec": caught_exc.timeout_sec,
+                                "timeout_reason": timeout_reason,
+                                "remaining_budget_sec": next_budget_sec,
                                 "changed_files_count": len(boundary.changed_files),
                             },
                         )

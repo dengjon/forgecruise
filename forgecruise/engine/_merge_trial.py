@@ -9,7 +9,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from forgecruise.engine._helpers import (
     VerifyProfileError,
@@ -17,7 +17,9 @@ from forgecruise.engine._helpers import (
     _format_local_verify_failure,
     call_with_optional_stop_event,
     elapsed_ms_since,
+    extract_verify_timeout_reason,
     format_verify_commands,
+    format_verify_timeout_tag,
     is_interrupted_exception,
     requires_human_approval,
     run_verify_commands_supervised,
@@ -250,7 +252,7 @@ def _execute_scratch_trial_merge(
             runtime.sandbox.cleanup_worktree(temp_wt)
 
 
-def run_trial_merge_verify(
+def _run_trial_merge_verify_with_timeout(
     runtime: EngineRuntime,
     spec: SpecContract,
     run: RunRecord,
@@ -262,7 +264,13 @@ def run_trial_merge_verify(
     *,
     trial: MergeTrial | None = None,
     stop_event: threading.Event | None = None,
-) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
+) -> tuple[
+    RunRecord,
+    bool,
+    str,
+    TransientVerifyFailure | None,
+    Literal["idle", "ceiling"] | None,
+]:
     pre_forced_profile = runtime.get_forced_verify_profile(spec.id)
     verify_plan = runtime.resolve_verify_plan(
         spec, stage="converge", forced_verify_profile=pre_forced_profile
@@ -360,8 +368,9 @@ def run_trial_merge_verify(
         run = runtime.store.update_run(
             run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
         )
-        return run, False, stale_msg, None
+        return run, False, stale_msg, None, None
     transient = extract_transient_verify_failure(res)
+    timeout_reason = extract_verify_timeout_reason(res) if transient is None else None
     if res.succeeded:
         fail_log = ""
         summary = (
@@ -380,6 +389,16 @@ def run_trial_merge_verify(
             f"({cur_target_sha[:8]}) due to {transient_tag} (exit={res.exit_code})"
         )
         trial_outcome = StepOutcomeCode.VERIFY_TRANSIENT_INFRA
+    elif timeout_reason is not None:
+        timeout_tag = format_verify_timeout_tag(timeout_reason)
+        local_fail = _format_local_verify_failure(res)
+        fail_log = f"[{timeout_tag}]\n{local_fail}"
+        summary = (
+            f"Trial-merge verification timed out against {spec.target_branch!r} "
+            f"({cur_target_sha[:8]}) due to {timeout_tag} "
+            f"({timeout_reason}, exit={res.exit_code})"
+        )
+        trial_outcome = StepOutcomeCode.VERIFY_TIMEOUT
     else:
         fail_log = _format_local_verify_failure(res)
         summary = (
@@ -410,6 +429,8 @@ def run_trial_merge_verify(
         event_payload["transient_reason_code"] = transient.reason_code
         event_payload["attempts"] = transient.attempts
         event_payload["max_attempts"] = transient.max_attempts
+    if timeout_reason is not None:
+        event_payload["timeout_reason"] = timeout_reason
     runtime.store.append_event(
         "run.merge_reverified",
         (
@@ -427,7 +448,11 @@ def run_trial_merge_verify(
             else (
                 f"Trial-merge verification infra failure ({transient.reason_code})"
                 if transient is not None
-                else f"Trial-merge verification failed (exit={res.exit_code})"
+                else (
+                    f"Trial-merge verification timed out ({timeout_reason})"
+                    if timeout_reason is not None
+                    else f"Trial-merge verification failed (exit={res.exit_code})"
+                )
             )
         )
         runtime.safe_publish_commit_status(
@@ -440,7 +465,35 @@ def run_trial_merge_verify(
             spec_id=spec.id,
             run_id=run.id,
         )
-    return run, res.succeeded, fail_log, transient
+    return run, res.succeeded, fail_log, transient, timeout_reason
+
+
+def run_trial_merge_verify(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path | None,
+    cur_target_sha: str,
+    head_sha: str | None,
+    verify_cmd: str | Sequence[str],
+    round_num: int,
+    *,
+    trial: MergeTrial | None = None,
+    stop_event: threading.Event | None = None,
+) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
+    run, passed, fail_log, transient, _timeout_reason = _run_trial_merge_verify_with_timeout(
+        runtime,
+        spec,
+        run,
+        worktree_path,
+        cur_target_sha,
+        head_sha,
+        verify_cmd,
+        round_num,
+        trial=trial,
+        stop_event=stop_event,
+    )
+    return run, passed, fail_log, transient
 
 
 @dataclass(frozen=True)
@@ -461,6 +514,7 @@ class BranchFreshnessResult:
     verify_transient: TransientVerifyFailure | None = None
     held: bool = False
     pending_verify_profile: bool = False
+    verify_timeout_reason: Literal["idle", "ceiling"] | None = None
 
 
 def evaluate_branch_freshness_in_lock(
@@ -641,17 +695,19 @@ def evaluate_branch_freshness_in_lock(
             )
         pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
         try:
-            run, passed, trial_fail, trial_transient = run_trial_merge_verify(
-                runtime,
-                spec,
-                run,
-                active_wt,
-                cur_target_sha,
-                pinned_head_sha,
-                verify_cmd,
-                step_round,
-                trial=trial,
-                stop_event=stop_event,
+            run, passed, trial_fail, trial_transient, trial_timeout_reason = (
+                _run_trial_merge_verify_with_timeout(
+                    runtime,
+                    spec,
+                    run,
+                    active_wt,
+                    cur_target_sha,
+                    pinned_head_sha,
+                    verify_cmd,
+                    step_round,
+                    trial=trial,
+                    stop_event=stop_event,
+                )
             )
         except VerifyProfileError as exc:
             return BranchFreshnessResult(
@@ -692,6 +748,7 @@ def evaluate_branch_freshness_in_lock(
                 trial_verify_ran=True,
                 verify_failure=trial_fail,
                 verify_transient=trial_transient,
+                verify_timeout_reason=trial_timeout_reason,
             )
         return BranchFreshnessResult(
             run=run,
@@ -855,6 +912,8 @@ def format_trial_merge_pause_reason(
     target_branch: str,
     verify_cmd: str,
     transient: TransientVerifyFailure | None,
+    *,
+    timeout_reason: Literal["idle", "ceiling"] | None = None,
 ) -> str:
     """Build a safe human pause reason for a trial-merge verification failure."""
     if transient is not None:
@@ -863,6 +922,12 @@ def format_trial_merge_pause_reason(
             f"due to transient verification infra failure "
             f"({transient.reason_code}, attempts={transient.attempts}/{transient.max_attempts}; "
             f"{verify_cmd}); Auto-Fix skipped."
+        )
+    if timeout_reason is not None:
+        timeout_tag = format_verify_timeout_tag(timeout_reason)
+        return (
+            f"Trial-merge verification paused against updated {target_branch!r} "
+            f"due to {timeout_tag} ({timeout_reason}; {verify_cmd}); Auto-Fix skipped."
         )
     return f"Trial-merge verification failed against updated {target_branch!r} ({verify_cmd})."
 

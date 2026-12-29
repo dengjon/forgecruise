@@ -947,6 +947,111 @@ def test_spec_review_gate_projects_in_sqlite_without_dirtying_spec_md_on_disk(
     assert v.active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED
 
 
+@pytest.mark.parametrize("idle", [0, 90])
+@pytest.mark.parametrize("kind", [RunnerKind.CODEX, RunnerKind.ANTIGRAVITY])
+def test_direct_orca_engine_binds_review_idle_limit(
+    temp_repo: Path, runtime_store: RuntimeStore, idle: int, kind: RunnerKind
+) -> None:
+    from forgecruise.ade.orca import OrcaAgentRunner
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"runner": RunnerKind.ORCA, "review_runner": kind, "agent_idle_timeout_sec": idle}
+    )
+    engine, _, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=OrcaAgentRunner())
+    assert engine.review_runner.agent_idle_timeout_sec == idle
+    assert engine.converge_review_runner is engine.review_runner
+
+    explicit = build_runner(kind, agent_idle_timeout_sec=55)
+    _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=OrcaAgentRunner(), review_runner=explicit
+    )
+    assert explicit.agent_idle_timeout_sec == 55
+
+
+@pytest.mark.parametrize(
+    "kind", [StepKind.CODING, StepKind.AUTOFIX, StepKind.REVIEW, StepKind.VERIFY]
+)
+def test_running_step_keeps_distributed_claim_past_two_hours(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, kind: StepKind
+) -> None:
+    from forgecruise.engine import _runtime
+    from forgecruise.handoff import ClaimConflictError, _is_envelope_expired
+
+    cfg = load_config(temp_repo).model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, handoff_channel=channel)
+    spec = specs.create_spec(
+        kind=SpecKind.FIX,
+        slug="long-running",
+        title="Long execution",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    specs.mark_ready(spec.id)
+    claimed = engine.claim_spec_run(spec)
+    assert claimed is not None
+    run, _ = claimed
+    start = datetime.now(UTC) - timedelta(seconds=7100)
+    active = HandoffEnvelope(
+        project_id=cfg.project_name,
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host=cfg.resolved_host_id(),
+        branch_name=run.branch_name,
+        stage=HandoffStage.DISPATCH,
+        state=HandoffState.RUNNING,
+        updated_at=start.isoformat(),
+    )
+    channel.claim_spec(active, execution_id=run.id)
+    runtime = engine.runtime
+    assert not runtime._renew_active_claim(
+        run.model_copy(update={"id": "other-run"}), threading.Event()
+    )
+    renewed = threading.Event()
+    original = runtime._renew_active_claim
+
+    def observe(run: RunRecord, stopped: threading.Event) -> bool:
+        ok = original(run, stopped)
+        if ok:
+            renewed.set()
+        return ok
+
+    monkeypatch.setattr(runtime, "_renew_active_claim", observe)
+    monkeypatch.setattr(_runtime, "_CLAIM_RENEW_INTERVAL_SEC", 0.1)
+    step = runtime.record_step(run.id, 0, kind, StepStatus.RUNNING, "working", finished=False)
+    try:
+        assert renewed.wait(5)
+        current = channel.get_envelope(None, spec.id)
+        assert current is not None and current.updated_at != active.updated_at
+        later = start + timedelta(seconds=7300)
+        assert _is_envelope_expired(active, stale_after_sec=7200, now=later)
+        assert not _is_envelope_expired(current, stale_after_sec=7200, now=later)
+        with pytest.raises(ClaimConflictError):
+            channel.claim_spec(active.model_copy(update={"executor_host": "peer"}))
+        with pytest.raises(ClaimConflictError):
+            channel.invalidate_envelope_for_conversion(None, spec.id)
+    finally:
+        runtime.finish_step(step, StepStatus.PASSED, "done")
+    assert step.id not in runtime._claim_stops
+
+    # Advisory review runs after verification, without a running timeline step.
+    renewed.clear()
+    assert renewed.wait(5)
+    pending = runtime.record_step(run.id, 1, kind, StepStatus.RUNNING, "sync", finished=False)
+    read = channel.get_envelope_with_oid
+
+    def pin(*args: Any, **kwargs: Any) -> Any:
+        assert run.id not in runtime._claim_stops
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(channel, "get_envelope_with_oid", pin)
+    paused = runtime.pause_path(spec, run, "boundary during PR sync")
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    published = channel.get_envelope(None, spec.id)
+    assert published is not None and published.state == HandoffState.NEEDS_HUMAN
+    runtime.finish_step(pending, StepStatus.FAILED, "paused")
+
+
 def test_remote_fc_state_active_claim_blocks_path_overlap_conflict(
     tmp_path: Path, git_repo_factory: Any
 ) -> None:

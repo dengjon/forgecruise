@@ -349,6 +349,8 @@ def test_coding_timeout_with_continuation_records_indexed_attempts(temp_repo: Pa
                 timeout_sec=60,
                 elapsed_ms=2100,
                 partial_output="partial work",
+                timeout_reason="idle",
+                cancellation_confirmed=True,
             )
         return CodingResult(summary="Completed in continuation", duration_ms=750)
 

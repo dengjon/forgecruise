@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
 from forgecruise.harness.diagnostics import resolve_gate_failure_reason
+from forgecruise.harness.lesson_health import _validate_audit_ref, resolve_lesson_audit_ref
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
     FailureCluster,
@@ -42,6 +43,7 @@ from forgecruise.models import (
 )
 from forgecruise.projections import (
     open_readonly_runtime_store,
+    parse_iso_utc,
     query_project_harness_snapshot,
     redact_text,
 )
@@ -61,6 +63,7 @@ _TRANSIENT_OUTCOME_CODES: frozenset[str] = frozenset(
         StepOutcomeCode.CODING_INTERRUPTED.value,
         StepOutcomeCode.REVIEW_TIMEOUT.value,
         StepOutcomeCode.REVIEW_INTERRUPTED.value,
+        StepOutcomeCode.VERIFY_TIMEOUT.value,
         StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
         StepOutcomeCode.MERGE_CANCELLED.value,
         StepOutcomeCode.INTERRUPTED_RECOVERY.value,
@@ -441,16 +444,58 @@ def fetch_remote_watch_branch(
     return remote_ref
 
 
+def _adapt_brief_git_runner_for_health(
+    git_runner: GitRunnerFn,
+) -> Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]:
+    """Adapt `harness_brief.GitRunnerFn` (subcommand str runner) to `lesson_health.GitRunnerFn`."""
+
+    def _wrapped(
+        argv: list[str],
+        repo_dir: Path,
+        timeout_sec: float,
+    ) -> subprocess.CompletedProcess[bytes]:
+        sub_args = list(argv)
+        if sub_args and sub_args[0] == "git":
+            sub_args = sub_args[1:]
+        while len(sub_args) >= 2 and sub_args[0] == "-c":
+            sub_args = sub_args[2:]
+        proc = git_runner(sub_args, repo_dir, timeout_sec)
+        return subprocess.CompletedProcess(
+            args=proc.args,
+            returncode=proc.returncode,
+            stdout=(proc.stdout or "").encode("utf-8", errors="replace"),
+            stderr=(proc.stderr or "").encode("utf-8", errors="replace"),
+        )
+
+    return _wrapped
+
+
 def _list_tracked_repo_files(
     repo_dir: Path,
     *,
     git_runner: GitRunnerFn | None = None,
     timeout_sec: float = DEFAULT_GIT_TIMEOUT_SEC,
+    pinned_ref: str | None = None,
 ) -> list[str]:
-    """List tracked repository files using hook- and fsmonitor-disabled `git ls-files`."""
+    """List tracked repository files via pinned `git ls-tree` or fallback `git ls-files`."""
     if not repo_dir.is_dir():
         raise BriefInputError(f"Target repository directory does not exist: {repo_dir}")
     runner = git_runner or _default_git_runner
+
+    if pinned_ref is not None and pinned_ref.strip():
+        clean_ref = _validate_audit_ref(pinned_ref)
+        pinned_proc = runner(
+            ["ls-tree", "-r", "-z", "--name-only", clean_ref],
+            repo_dir,
+            timeout_sec,
+        )
+        if pinned_proc.returncode == 0:
+            return [
+                _normalize_changed_path(entry)
+                for entry in pinned_proc.stdout.split("\0")
+                if entry.strip()
+            ]
+
     proc = runner(["ls-files", "-z"], repo_dir, timeout_sec)
     if proc.returncode != 0:
         detail = redact_text(
@@ -826,8 +871,10 @@ def _enforce_brief_byte_budget(
 ) -> HarnessEvaluationBrief:
     """Deterministically bound serialized UTF-8 JSON size of `brief` in a single O(N) pass.
 
-    Preserves high-signal round-0 `finding_groups` and immutable `web_changed`/`pyproject_changed`
-    build flags ahead of low-signal historical bloat.
+    Evicts low-signal `transient_interruptions` and resolved `suggestions` ahead of failure
+    lists, deterministically retains at least the top highest-count `failure_cluster` and newest
+    `convergence_failure` before compacting other lists, and preserves immutable `web_changed`/
+    `pyproject_changed` build flags.
     """
     if max_brief_bytes <= 0:
         return brief
@@ -836,6 +883,9 @@ def _enforce_brief_byte_budget(
         return brief
 
     data["truncated"] = True
+    for cluster in data["failure_clusters"]:
+        if cluster.get("latest_evidence"):
+            cluster["latest_evidence"] = []
     excess = _json_byte_len(data) - max_brief_bytes
 
     def _drop_list(container: dict[str, Any], key: str, order: Sequence[int]) -> None:
@@ -845,23 +895,54 @@ def _enforce_brief_byte_budget(
             excess = _evict_in_order(lst, order, excess)
 
     def _lowest_count_order(lst: list[dict[str, Any]]) -> list[int]:
-        return sorted(range(len(lst)), key=lambda i: (int(lst[i].get("count", 0)), -i))
+        return sorted(
+            range(len(lst)),
+            key=lambda i: (
+                max(int(lst[i].get("count", 0)), int(lst[i].get("occurrence_count", 0))),
+                -i,
+            ),
+        )
 
-    # 1. transient_interruptions (tail) -> 2. failure_clusters (lowest-count tail)
+    def _oldest_convergence_order(lst: list[dict[str, Any]]) -> list[int]:
+        def _key(i: int) -> tuple[int, float, str, int]:
+            raw = str(lst[i].get("updated_at") or "").strip()
+            dt = parse_iso_utc(raw)
+            if dt is not None:
+                return (1, dt.timestamp(), "", -i)
+            return (0, 0.0, raw, -i)
+
+        return sorted(range(len(lst)), key=_key)
+
+    # 1. transient_interruptions (tail) -> 2. resolved=True suggestions (tail)
     _drop_list(
         data, "transient_interruptions", range(len(data["transient_interruptions"]) - 1, -1, -1)
     )
-    _drop_list(data, "failure_clusters", _lowest_count_order(data["failure_clusters"]))
-    # 3. convergence_failures (tail)
-    _drop_list(data, "convergence_failures", range(len(data["convergence_failures"]) - 1, -1, -1))
-    # 4. suggestions (resolved=True tail first, then unresolved tail)
-    sugs: list[dict[str, Any]] = data["suggestions"]
-    sug_order = [i for i in range(len(sugs) - 1, -1, -1) if sugs[i].get("resolved")] + [
-        i for i in range(len(sugs) - 1, -1, -1) if not sugs[i].get("resolved")
+    resolved_sug_order = [
+        i
+        for i in range(len(data["suggestions"]) - 1, -1, -1)
+        if data["suggestions"][i].get("resolved")
     ]
-    _drop_list(data, "suggestions", sug_order)
+    _drop_list(data, "suggestions", resolved_sug_order)
 
-    # 5. compact active_specs[i].allowed_paths (longest first) before dropping active_specs
+    # 3. failure_clusters (lowest-count first, retaining top highest-count cluster)
+    cluster_order = _lowest_count_order(data["failure_clusters"])
+    if len(cluster_order) > 1:
+        _drop_list(data, "failure_clusters", cluster_order[:-1])
+
+    # 4. convergence_failures (oldest first, retaining newest convergence failure)
+    cf_order = _oldest_convergence_order(data["convergence_failures"])
+    if len(cf_order) > 1:
+        _drop_list(data, "convergence_failures", cf_order[:-1])
+
+    # 5. remaining unresolved suggestions (tail)
+    unresolved_sug_order = [
+        i
+        for i in range(len(data["suggestions"]) - 1, -1, -1)
+        if not data["suggestions"][i].get("resolved")
+    ]
+    _drop_list(data, "suggestions", unresolved_sug_order)
+
+    # 6. compact active_specs[i].allowed_paths (longest first) before dropping active_specs
     specs: list[dict[str, Any]] = data["active_specs"]
     while excess > 0 and specs:
         longest = max(specs, key=lambda sp: len(sp["allowed_paths"]))
@@ -872,17 +953,25 @@ def _enforce_brief_byte_budget(
         excess -= _json_byte_len(removed) + (1 if paths else 0)
     _drop_list(data, "active_specs", range(len(specs) - 1, -1, -1))
 
-    # 6. lesson_audits (tail) -> 7. finding_groups (lowest-count tail) -> 8. active_runs (tail)
+    # 7. lesson_audits (tail) -> 8. finding_groups (lowest-count tail) -> 9. active_runs (tail)
     _drop_list(data, "lesson_audits", range(len(data["lesson_audits"]) - 1, -1, -1))
     _drop_list(data, "finding_groups", _lowest_count_order(data["finding_groups"]))
     _drop_list(data, "active_runs", range(len(data["active_runs"]) - 1, -1, -1))
 
-    # 9. drift file lists (preserving web_changed/pyproject_changed) -> 10. stale lesson IDs
+    # 10. drift file lists (preserving web_changed/pyproject_changed) -> 11. stale lesson IDs
     drift = data["engine_drift"]
     for list_name in ("daemon_changed_files", "serve_changed_files", "changed_files"):
         _drop_list(drift, list_name, range(len(drift[list_name]) - 1, -1, -1))
     for id_field in ("partially_stale_active_lesson_ids", "stale_active_lesson_ids"):
         _drop_list(data, id_field, range(len(data[id_field]) - 1, -1, -1))
+
+    # 12. absolute last resort: drop retained floor entries only if fixed envelope still overflows
+    excess = _json_byte_len(data) - max_brief_bytes
+    if excess > 0:
+        _drop_list(
+            data, "convergence_failures", _oldest_convergence_order(data["convergence_failures"])
+        )
+        _drop_list(data, "failure_clusters", _lowest_count_order(data["failure_clusters"]))
 
     return HarnessEvaluationBrief.model_validate(data)
 
@@ -948,11 +1037,6 @@ def build_harness_evaluation_brief(
     finally:
         store.close()
 
-    tracked_files = _list_tracked_repo_files(ctx.target_repo, git_runner=git_runner)
-    lesson_audits, stale_active_lesson_ids, partially_stale_active_lesson_ids = (
-        _audit_lessons_against_tracked_files(ctx, tracked_files)
-    )
-
     effective_daemon_status = (
         dict(daemon_status)
         if daemon_status is not None
@@ -971,6 +1055,22 @@ def build_harness_evaluation_brief(
         git_runner=git_runner,
         fetch_remote=fetch_remote,
         serve_mode=serve_mode,
+    )
+
+    health_git_runner = _adapt_brief_git_runner_for_health(git_runner or _default_git_runner)
+    pinned_audit_ref = resolve_lesson_audit_ref(
+        ctx.target_repo,
+        watch_branch=watch_branch,
+        default_branch=ctx.config.default_branch,
+        git_runner=health_git_runner,
+    )
+    tracked_files = _list_tracked_repo_files(
+        ctx.target_repo,
+        git_runner=git_runner,
+        pinned_ref=pinned_audit_ref,
+    )
+    lesson_audits, stale_active_lesson_ids, partially_stale_active_lesson_ids = (
+        _audit_lessons_against_tracked_files(ctx, tracked_files)
     )
 
     steps_by_run: dict[str, list[TimelineStep]] = defaultdict(list)
@@ -1104,6 +1204,7 @@ def build_harness_evaluation_brief(
             update={
                 "sample_title": _truncate_excerpt(cluster.sample_title, max_excerpt_chars),
                 "sample_reason": _truncate_excerpt(cluster.sample_reason, max_excerpt_chars),
+                "latest_evidence": [],
             }
         )
         for cluster in snapshot.clusters

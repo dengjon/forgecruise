@@ -1088,3 +1088,68 @@ def test_docker_run_changed_files_manifest_ro_mount_permissions_overlap_and_clea
         assert list(scratch_root.iterdir()) == []
     finally:
         sb.cleanup_worktree(wt)
+
+
+def test_docker_run_forwards_idle_timeout_and_preserves_timeout_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-073: DockerRunVerifyExecutor forwards idle_timeout_sec and preserves timeout_reason."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /tmp/fake-gitdir\n", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image="python:3.12-slim")
+    executor = DockerRunVerifyExecutor(cfg, state_dir=state_dir)
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    seen_idle: list[tuple[list[str], float | None]] = []
+
+    def fake_bounded(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        seen_idle.append((list(cmd[:3]), kwargs.get("idle_timeout_sec")))
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            return BoundedSubprocessResult(
+                124, "partial\n", "", 1500, timed_out=True, timeout_reason="idle"
+            )
+        if cmd[1] == "rm":
+            return BoundedSubprocessResult(0, "ok\n", "", 2)
+        if cmd[1] == "inspect":
+            # Simulate confirmed absence first, then unconfirmed on second run
+            if len(seen_idle) <= 4:
+                return BoundedSubprocessResult(1, "", "Error: No such object: fc\n", 2)
+            return BoundedSubprocessResult(0, '[{"State":{"Running":true}}]\n', "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_bounded)
+
+    # 1. Confirmed cleanup preserves timeout_reason='idle' and only passes idle_timeout_sec to run
+    res_ok_cleanup = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="pytest -q",
+            env={},
+            timeout_sec=120.0,
+            idle_timeout_sec=45.0,
+        )
+    )
+    assert res_ok_cleanup.timed_out is True
+    assert res_ok_cleanup.timeout_reason == "idle"
+    assert any(cmd[1] == "run" and idle == 45.0 for cmd, idle in seen_idle)
+    assert all(idle is None for cmd, idle in seen_idle if cmd[1] != "run")
+
+    # 2. Unconfirmed cleanup path also preserves timeout_reason='idle'
+    res_bad_cleanup = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="pytest -q",
+            env={},
+            timeout_sec=120.0,
+            idle_timeout_sec=45.0,
+        )
+    )
+    assert res_bad_cleanup.timed_out is True
+    assert res_bad_cleanup.timeout_reason == "idle"
+    assert "cleanup unconfirmed" in res_bad_cleanup.stderr.lower()

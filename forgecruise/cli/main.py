@@ -111,6 +111,7 @@ from forgecruise.handoff import ClaimConflictError, GitStateChannel, HandoffErro
 from forgecruise.harness.lesson_health import (
     collect_lesson_git_audit,
     compute_lesson_health,
+    resolve_lesson_audit_ref,
 )
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -2287,7 +2288,10 @@ def _build_optional_skeptic_runner(
         )
     if not needs_distinct:
         return None
-    extra_kwargs: dict[str, Any] = {"review_timeout_sec": cfg.review_timeout_sec}
+    extra_kwargs: dict[str, Any] = {
+        "review_timeout_sec": cfg.review_timeout_sec,
+        "agent_idle_timeout_sec": cfg.agent_idle_timeout_sec,
+    }
     if sandbox is not None:
         extra_kwargs.update(
             coding_timeout_sec=cfg.coding_timeout_sec, orca_config=cfg.orca, sandbox=sandbox
@@ -2370,6 +2374,7 @@ def cmd_review(
             effort=eff_effort,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )
@@ -5440,12 +5445,14 @@ def cmd_harness_eval(
         eff_effort = effort or cfg_effort
         review_policy = cfg.review_policy
         review_timeout_sec: int | None = cfg.review_timeout_sec
+        agent_idle_timeout_sec: int | None = cfg.agent_idle_timeout_sec
     else:
         eff_kind = runner or RunnerKind.MOCK
         eff_model = explicit_model
         eff_effort = effort
         review_policy = ReviewPolicyConfig()
         review_timeout_sec = None
+        agent_idle_timeout_sec = None
 
     if eff_kind == RunnerKind.ORCA:
         _fail(
@@ -5494,6 +5501,7 @@ def cmd_harness_eval(
             model=eff_model,
             effort=eff_effort,
             review_timeout_sec=review_timeout_sec,
+            agent_idle_timeout_sec=agent_idle_timeout_sec,
         )
         skeptic_runner: AgentRunner | None = None
         if ctx is not None and review_policy.skeptic_verifier_mode != "off":
@@ -5786,6 +5794,16 @@ def cmd_lesson_audit(
         str | None,
         typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
     ] = None,
+    ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            help=(
+                "Optional Git branch or ref to audit against "
+                "(defaults to target remote default branch, falling back to HEAD)."
+            ),
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
@@ -5793,6 +5811,26 @@ def cmd_lesson_audit(
     """Audit lesson health with Git glob/churn checks, overlapping globs, and budget simulation."""
     ctx, spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    pinned_audit_ref: str | None = None
+    if ref is not None and ref.strip():
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            watch_branch=ref,
+            default_branch=None,
+            allow_direct_ref=True,
+        )
+        if pinned_audit_ref is None:
+            _fail(
+                f"Cannot resolve Git ref {ref!r} in target repository {ctx.target_repo}.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+    else:
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            default_branch=ctx.config.default_branch,
+        )
     store_res = open_readonly_runtime_store(ctx.runtime_db)
     try:
         data = load_project_harness_data(
@@ -5812,6 +5850,7 @@ def cmd_lesson_audit(
             ctx.target_repo,
             data.lessons,
             policy=ctx.config.lesson_policy,
+            pinned_ref=pinned_audit_ref,
         )
         summaries = [
             redact_lesson_health_summary(item)

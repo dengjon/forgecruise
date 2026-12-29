@@ -3185,16 +3185,17 @@ def test_brief_budget_preserves_finding_groups_build_flags_and_partially_stale_l
         }
     )
 
-    # Budget A: tight enough that transients, clusters, convergence_failures, and resolved
-    # suggestions are trimmed while unresolved suggestion + active_specs + finding_groups survive.
+    # Budget A: tight enough that transients, resolved suggestions, and non-top failure
+    # clusters / convergence failures are trimmed while top failure_cluster, newest
+    # convergence_failure, unresolved suggestion, active_specs, and finding_groups survive.
     from forgecruise.ops.harness_brief import _serialized_size_bytes
 
     base_without_resolved = rich_brief.model_copy(
         update={
             "truncated": True,
             "transient_interruptions": [],
-            "failure_clusters": [],
-            "convergence_failures": [],
+            "failure_clusters": [rich_brief.failure_clusters[0]],
+            "convergence_failures": [rich_brief.convergence_failures[0]],
             "suggestions": [s for s in rich_brief.suggestions if not s.resolved],
         }
     )
@@ -3202,12 +3203,15 @@ def test_brief_budget_preserves_finding_groups_build_flags_and_partially_stale_l
     trimmed_a = _enforce_brief_byte_budget(rich_brief, max_brief_bytes=budget_drop_resolved)
     assert trimmed_a.truncated is True
     assert trimmed_a.transient_interruptions == []
+    assert [c.cluster_key for c in trimmed_a.failure_clusters] == ["cl-high"]
+    assert [f.run_id for f in trimmed_a.convergence_failures] == ["cf-0"]
     assert [s.id for s in trimmed_a.suggestions] == ["sug-open"]
     assert len(trimmed_a.finding_groups) == 1
     assert trimmed_a.finding_groups[0].category == "security"
 
     # Budget B: tighter still so active_specs[0].allowed_paths is compacted before dropping
-    # active_specs[0], while top finding_groups AND partially_stale_active_lesson_ids still survive!
+    # active_specs[0], while top failure_cluster, newest convergence_failure, top
+    # finding_groups, AND partially_stale_active_lesson_ids still survive!
     base_compacted_paths = base_without_resolved.model_copy(
         update={
             "suggestions": [],
@@ -3221,6 +3225,8 @@ def test_brief_budget_preserves_finding_groups_build_flags_and_partially_stale_l
     budget_compact_paths = _serialized_size_bytes(base_compacted_paths) + 20
     trimmed_b = _enforce_brief_byte_budget(rich_brief, max_brief_bytes=budget_compact_paths)
     assert trimmed_b.truncated is True
+    assert [c.cluster_key for c in trimmed_b.failure_clusters] == ["cl-high"]
+    assert [f.run_id for f in trimmed_b.convergence_failures] == ["cf-0"]
     assert len(trimmed_b.active_specs) == 1
     assert len(trimmed_b.active_specs[0].allowed_paths) < 25
     assert len(trimmed_b.finding_groups) == 1
@@ -5081,3 +5087,285 @@ def test_runtime_rename_and_upgrade_escalation(
     result = json.loads(captured.out)
     assert rc == loop.EXIT_ERROR and not result["ok"] and not result["cycles"][0]["ok"]
     assert "upgrade escalated" in captured.err
+
+
+def test_brief_oversized_replay_retains_top_failure_cluster_and_newest_convergence_failure(
+    tmp_path: Path,
+) -> None:
+    """FIX-038: ~100 KiB raw brief truncated to 32 KiB keeps top cluster & newest failure."""
+    from forgecruise.models import ClusterEvidence, TelemetryReport
+    from forgecruise.ops.harness_brief import (
+        DEFAULT_MAX_BRIEF_BYTES,
+        LessonGlobAudit,
+        _serialized_size_bytes,
+    )
+
+    # 1. Replay ~100 KiB synthetic production brief with 29 clusters (with latest_evidence),
+    #    71 convergence failures, many resolved suggestions, transient interruptions, specs, groups.
+    clusters = [
+        FailureCluster(
+            cluster_key=f"step:verify:cluster_{i:02d}",
+            category="verify",
+            count=42 if i == 14 else (1 + (i % 7)),
+            occurrence_count=42 if i == 14 else (1 + (i % 7)),
+            affected_specs=[f"FIX-{i:03d}"],
+            sample_title=f"Recurring failure cluster {i:02d}",
+            sample_reason=f"Detailed verification failure reason {i:02d} " * 4,
+            latest_evidence=[
+                ClusterEvidence(
+                    run_id=f"run-ev-{i:02d}-{j}",
+                    spec_id=f"FIX-{i:03d}",
+                    step_id=f"step-{i:02d}-{j}",
+                    step_kind=StepKind.VERIFY,
+                    summary=f"Failing verification step {i:02d}-{j}",
+                    excerpt=("Traceback line failure detail " * 12).strip(),
+                    occurred_at="2026-12-28T10:00:00Z",
+                )
+                for j in range(2)
+            ],
+        )
+        for i in range(29)
+    ]
+    convergence_failures = [
+        ConvergenceFailureSummary(
+            run_id="run-newest-cf" if i == 33 else f"run-cf-{i:03d}",
+            spec_id=f"FIX-{i:03d}",
+            phase=RunPhase.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            autofix_round=2,
+            failed_step_kind=StepKind.VERIFY,
+            outcome_code="verify_failed",
+            reason_excerpt=f"Convergence failure excerpt {i:03d} " * 6,
+            updated_at=(
+                "2026-12-29T12:00:00Z"
+                if i == 33
+                else f"2026-12-28T{(i // 60) % 24:02d}:{i % 60:02d}:00Z"
+            ),
+        )
+        for i in range(71)
+    ]
+    transient_interruptions = [
+        TransientInterruptionSummary(
+            run_id=f"run-tr-{i:03d}",
+            spec_id=f"FIX-{i:03d}",
+            outcome_code="coding_timeout",
+            failed_step_kind=StepKind.CODING,
+            reason_excerpt=f"Transient timeout excerpt {i:03d} " * 6,
+            updated_at=f"2026-12-28T09:{i % 60:02d}:00Z",
+        )
+        for i in range(30)
+    ]
+    suggestions = [
+        SuggestionSummary(
+            id=f"sug-res-{i:03d}",
+            category="review",
+            severity=SuggestionSeverity.LOW,
+            title=f"Resolved suggestion {i:03d}",
+            evidence=f"Resolved suggestion evidence {i:03d} " * 6,
+            action_hint=f"Already resolved action hint {i:03d} " * 3,
+            resolved=True,
+        )
+        for i in range(25)
+    ] + [
+        SuggestionSummary(
+            id=f"sug-open-{i:02d}",
+            category="verify",
+            severity=SuggestionSeverity.HIGH,
+            title=f"Open suggestion {i:02d}",
+            evidence=f"Open suggestion evidence {i:02d} " * 4,
+            action_hint=f"Open action hint {i:02d} " * 3,
+            resolved=False,
+        )
+        for i in range(5)
+    ]
+    active_specs = [
+        ActiveSpecSummary(
+            id=f"FEAT-{i:03d}",
+            slug=f"active-feature-spec-{i:03d}",
+            status=SpecStatus.READY,
+            kind=SpecKind.FEAT,
+            title=f"Active feature spec title {i:03d} with extra context",
+            target_branch="test/basic_func_v0.0.2",
+            allowed_paths=[f"forgecruise/module_{i:02d}/file_{j:02d}.py" for j in range(15)],
+        )
+        for i in range(20)
+    ]
+    finding_groups = [
+        DeNoisedFindingGroup(
+            category=f"category_{i:02d}",
+            file_path=f"forgecruise/engine/mod_{i:02d}.py",
+            count=20 - i,
+            severities=["blocker"],
+            affected_specs=[f"FIX-{i:03d}"],
+            affected_runs=[f"run-{i:03d}"],
+            sample_title=f"Round-0 blocker title {i:02d}",
+            sample_excerpt=f"Round-0 blocker excerpt {i:02d} " * 6,
+        )
+        for i in range(20)
+    ]
+    lesson_audits = [
+        LessonGlobAudit(
+            id=f"LES-{i:03d}",
+            status=LessonStatus.ACTIVE,
+            title=f"Lesson audit title {i:03d}",
+            path_globs=[f"forgecruise/pkg_{i:02d}/**"],
+            matched_files_count=3,
+        )
+        for i in range(15)
+    ]
+
+    raw_brief = HarnessEvaluationBrief(
+        project_id="forgecruise",
+        telemetry=TelemetryReport(),
+        transient_interruptions=transient_interruptions,
+        convergence_failures=convergence_failures,
+        finding_groups=finding_groups,
+        failure_clusters=clusters,
+        suggestions=suggestions,
+        active_specs=active_specs,
+        lesson_audits=lesson_audits,
+        engine_drift=EngineDriftStatus(
+            watch_branch="test/basic_func_v0.0.2",
+            remote_ref="refs/remotes/origin/test/basic_func_v0.0.2",
+        ),
+    )
+    assert _serialized_size_bytes(raw_brief) >= 95_000
+
+    bounded = _enforce_brief_byte_budget(raw_brief, max_brief_bytes=DEFAULT_MAX_BRIEF_BYTES)
+    assert bounded.truncated is True
+    assert _serialized_size_bytes(bounded) <= DEFAULT_MAX_BRIEF_BYTES
+    assert bounded.transient_interruptions == []
+    assert all(not s.resolved for s in bounded.suggestions)
+    assert len(bounded.failure_clusters) >= 1
+    assert any(c.cluster_key == "step:verify:cluster_14" for c in bounded.failure_clusters)
+    assert all(c.latest_evidence == [] for c in bounded.failure_clusters)
+    assert len(bounded.convergence_failures) >= 1
+    assert any(cf.run_id == "run-newest-cf" for cf in bounded.convergence_failures)
+
+    # 2. Live `build_harness_evaluation_brief()` unconditionally strips `latest_evidence` even
+    #    when well under the 32 KiB cap.
+    branch = "test/basic_func_v0.0.2"
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(
+            store,
+            run_id="run-ev-live",
+            spec_id="FIX-099",
+            phase=RunPhase.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="pytest failed",
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-ev-live",
+                run_id="run-ev-live",
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest failed",
+                output_excerpt="AssertionError: expected 1 == 2",
+            )
+        )
+    live_brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={
+            "alive": False,
+            "state": "stopped",
+            "engine_commit": base_sha,
+            "error": None,
+        },
+    )
+    assert live_brief.failure_clusters
+    assert all(c.latest_evidence == [] for c in live_brief.failure_clusters)
+
+
+def test_brief_lesson_audit_uses_pinned_watch_ref_over_stale_local_checkout_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    """FIX-038: brief audits lesson globs against pinned remote watch SHA, with local fallback."""
+    from forgecruise.ops.harness_brief import _list_tracked_repo_files
+
+    branch = "test/basic_func_v0.0.2"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    # Push a new file to origin/<watch_branch> and fetch into engine_repo WITHOUT advancing
+    # engine_repo's working-tree HEAD (simulating a stale local checkout).
+    watch_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/new_watch_module.py": "WATCH_ONLY = True\n"},
+        message="add new_watch_module on watch branch",
+    )
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    assert not (engine_repo / "forgecruise" / "new_watch_module.py").exists()
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-010",
+            title="Watch-branch module rule",
+            status=LessonStatus.ACTIVE,
+            path_globs=["forgecruise/core.py", "forgecruise/new_watch_module.py"],
+            cue="Editing core or new watch module",
+            guidance="Keep watch module deterministic.",
+        )
+    )
+
+    brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha, "error": None},
+    )
+    assert brief.engine_drift.remote_head_sha == watch_sha
+    assert brief.stale_active_lesson_ids == []
+    assert brief.partially_stale_active_lesson_ids == []
+    audit_by_id = {a.id: a for a in brief.lesson_audits}
+    assert audit_by_id["LES-010"].matched_files_count == 2
+    assert audit_by_id["LES-010"].unmatched_globs == []
+
+    # Fallback: local-only target repo without watch_branch or origin falls back to ls-files.
+    local_only = tmp_path / "local-only-target"
+    local_only.mkdir()
+    _git(local_only, "init", "-b", "main")
+    _git(local_only, "config", "user.email", "ops-test@example.com")
+    _git(local_only, "config", "user.name", "Ops Test")
+    (local_only / "app").mkdir()
+    (local_only / "app" / "local.py").write_text("LOCAL = 1\n", encoding="utf-8")
+    _git(local_only, "add", ".")
+    _git(local_only, "commit", "-m", "initial local")
+
+    assert _list_tracked_repo_files(
+        local_only, pinned_ref="refs/remotes/origin/nonexistent-watch"
+    ) == ["app/local.py"]
+    ctx_local = _make_workspace_context(tmp_path / "ws-local", target_repo=local_only)
+    FilesystemLessonStore(ctx_local.lessons_dir).save_lesson(
+        Lesson(
+            id="LES-011",
+            title="Local-only rule",
+            status=LessonStatus.ACTIVE,
+            path_globs=["app/local.py"],
+            cue="Editing local app",
+            guidance="Keep local app clean.",
+        )
+    )
+    local_brief = build_harness_evaluation_brief(
+        ctx_local,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={
+            "alive": False,
+            "state": "stopped",
+            "engine_commit": base_sha,
+            "error": None,
+        },
+    )
+    assert local_brief.stale_active_lesson_ids == []
+    assert local_brief.partially_stale_active_lesson_ids == []
+    assert local_brief.lesson_audits[0].matched_files_count == 1

@@ -5550,3 +5550,138 @@ def test_cli_run_set_verify_profile_direct_daemon_and_db_free_verify(
         assert not db_path.exists()
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_solo_do_optional_timeout_flag_defaults_and_heartbeat_formatting(
+    tmp_path: Path,
+    git_repo_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FEAT-074: `do` omits default 3600s budget, formats heartbeat, and keeps `--timeout`."""
+    import re
+    import threading
+    import time
+
+    from forgecruise.cli import solo as solo_cli
+    from forgecruise.models import (
+        CodingRequest,
+        CodingResult,
+        Lesson,
+        ReviewCompletionStatus,
+        ReviewRequest,
+        ReviewResult,
+    )
+    from forgecruise.solo import SoloTaskRunner
+    from forgecruise.solo_store import ENV_SOLO_STATE_DIR, SoloStore
+
+    monkeypatch.setenv(ENV_SOLO_STATE_DIR, str(tmp_path / "solo-state"))
+    repo = git_repo_factory(tmp_path / "solo-timeout-cli-repo")
+    cli_runner = CliRunner()
+
+    # 1. `do --help` documents optional `--timeout` and adds no new timeout flags
+    help_res = cli_runner.invoke(app, ["do", "--help"], env={"COLUMNS": "140"})
+    assert help_res.exit_code == 0, help_res.stdout
+    help_plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", help_res.stdout)
+    assert "--timeout" in help_plain
+    assert "default 3600" not in help_plain.lower()
+    assert "--idle-timeout" not in help_plain
+    assert "--verify-timeout" not in help_plain
+
+    class _SlowSoloFakeRunner:
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            time.sleep(0.12)
+            (request.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"hello {name.strip()}"\n',
+                encoding="utf-8",
+            )
+            return CodingResult(summary="ok", duration_ms=10)
+
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> ReviewResult:
+            return ReviewResult(
+                summary="clean",
+                findings=[],
+                completion_status=ReviewCompletionStatus.COMPLETE,
+                duration_ms=5,
+            )
+
+    fake_runner = _SlowSoloFakeRunner()
+    real_ctor = SoloTaskRunner
+    monkeypatch.setattr(solo_cli, "DEFAULT_HEARTBEAT_TICK_SEC", 0.03)
+    monkeypatch.setattr(
+        solo_cli,
+        "SoloTaskRunner",
+        lambda st, **kw: real_ctor(st, coding_runner=fake_runner, review_runner=fake_runner, **kw),
+    )
+
+    # 2. Without `--timeout`: unbounded total budget (`None`) & elapsed-only heartbeat
+    unbounded = cli_runner.invoke(
+        app,
+        [
+            "do",
+            "Run without total budget",
+            "--agent",
+            "codex",
+            "--reviewer",
+            "codex",
+            "--no-verify",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert unbounded.exit_code == 0, f"stdout={unbounded.stdout}\nstderr={unbounded.stderr}"
+    unbounded_data = json.loads(unbounded.stdout)
+    assert unbounded_data["ok"] is True
+    assert unbounded_data["budgets"] == {
+        "coding_timeout_sec": 14400.0,
+        "review_timeout_sec": 7200.0,
+        "verify_timeout_sec": 7200.0,
+        "agent_idle_timeout_sec": 1200,
+        "verify_idle_timeout_sec": 1800,
+        "total_timeout_sec": None,
+    }
+    unbounded_hb = [line for line in unbounded.stderr.splitlines() if line.startswith("[solo]")]
+    assert unbounded_hb
+    assert all("elapsed=" in line for line in unbounded_hb)
+    assert all("rem " not in line and "/3600s" not in line for line in unbounded_hb)
+
+    # 3. With explicit `--timeout 90`: records total budget & renders countdown
+    bounded = cli_runner.invoke(
+        app,
+        [
+            "do",
+            "Run with explicit total budget",
+            "--agent",
+            "codex",
+            "--reviewer",
+            "codex",
+            "--no-verify",
+            "--timeout",
+            "90",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert bounded.exit_code == 0, f"stdout={bounded.stdout}\nstderr={bounded.stderr}"
+    bounded_data = json.loads(bounded.stdout)
+    assert bounded_data["ok"] is True
+    assert bounded_data["budgets"]["total_timeout_sec"] == 90.0
+    assert bounded_data["budgets"]["coding_timeout_sec"] == 14400.0
+    assert bounded_data["budgets"]["agent_idle_timeout_sec"] == 1200
+    assert bounded_data["budgets"]["verify_idle_timeout_sec"] == 1800
+    bounded_hb = [line for line in bounded.stderr.splitlines() if line.startswith("[solo]")]
+    assert bounded_hb
+    assert any("/90s (rem " in line for line in bounded_hb)
+    assert SoloStore(repo).get_task(bounded_data["task_id"]) is not None

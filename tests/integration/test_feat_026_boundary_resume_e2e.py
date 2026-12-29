@@ -1199,6 +1199,8 @@ def test_promotion_autofix_timeout_continuation_and_second_gate2_under_grant(
                     timeout_sec=30,
                     elapsed_ms=100,
                     partial_output="partial progress",
+                    timeout_reason="idle",
+                    cancellation_confirmed=True,
                 )
             (request.worktree_path / "app" / "service.py").write_text(
                 'def greet(name: str) -> str:\n    return f"PromoFixed, {name}!"\n',

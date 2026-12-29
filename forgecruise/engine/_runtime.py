@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from forgecruise.config import (
     SQUASH_FF_ONLY_ERROR,
@@ -37,6 +37,7 @@ from forgecruise.council import (
 )
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
+    DEFAULT_CLAIM_STALE_AFTER_SEC,
     LessonProvider,
     ResolvedVerifyPlan,
     RunnerStage,
@@ -120,6 +121,7 @@ from forgecruise.workspace import (
     resolve_verify_passthrough_env,
 )
 
+_CLAIM_RENEW_INTERVAL_SEC = DEFAULT_CLAIM_STALE_AFTER_SEC / 4
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _logger = logging.getLogger(__name__)
 
@@ -162,6 +164,18 @@ class EngineRuntime:
         worktree_observer: WorktreeObserver | None = None,
         council_member_runners: Sequence[AgentRunner] | None = None,
     ) -> None:
+        from forgecruise.ade.orca import OrcaAgentRunner
+        from forgecruise.runners.antigravity import AntigravityRunner
+        from forgecruise.runners.codex import CodexRunner
+
+        # Direct Orca engines synthesize a headless reviewer before runtime binding.
+        if (
+            isinstance(runner, OrcaAgentRunner)
+            and isinstance(review_runner, (AntigravityRunner, CodexRunner))
+            and not review_runner.agent_idle_timeout_explicit
+        ):
+            review_runner.agent_idle_timeout_sec = config.agent_idle_timeout_sec
+
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store, self.sandbox = spec_store, store, sandbox
         self.worktree_observer = worktree_observer
@@ -177,6 +191,8 @@ class EngineRuntime:
         self._commit_status_lock = threading.Lock()
         self._last_verified_profile_lock = threading.Lock()
         self._last_verified_profile_by_run: dict[str, tuple[str, str]] = {}
+        self._claim_stops: dict[str, threading.Event] = {}
+        self._claim_lock = threading.Lock()
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
@@ -198,6 +214,76 @@ class EngineRuntime:
         return (
             self.config.handoff_mode == HandoffMode.GIT_STATE and self.handoff_channel is not None
         )
+
+    def _renew_active_claim(self, run: RunRecord, stopped: threading.Event) -> bool:
+        """Refresh only the live execution. Normal publish elides timestamp-only changes."""
+        channel = self.handoff_channel
+        assert channel is not None
+
+        def renew(
+            current: HandoffEnvelope | None,
+            oid: str | None,
+            execution_id: str | None,
+            initial_oid: str | None,
+            retry: bool,
+        ) -> tuple[Literal["write", "noop"], HandoffEnvelope | None, str, str | None]:
+            if (
+                stopped.is_set()
+                or current is None
+                or current.state not in {HandoffState.RUNNING, HandoffState.CONVERGING}
+                or current.executor_host != run.executor_host
+                or current.branch_name != run.branch_name
+                or execution_id not in {None, run.id}
+                or (retry and oid != initial_oid)
+            ):
+                return "noop", None, "", None
+            refreshed = current.model_copy(update={"updated_at": utc_now_iso()})
+            return "write", refreshed, f"fc(state): renew {run.spec_id}", execution_id
+
+        return (
+            channel._cas_update_envelope(
+                rel_path=channel.envelope_rel_path(self.channel_project_id(), run.spec_id),
+                op_label="renew",
+                spec_id=run.spec_id,
+                evaluate=renew,
+            )
+            is not None
+        )
+
+    def ensure_claim_heartbeat(self, run_id: str) -> None:
+        """Keep one renewal loop across steps and unrecorded work such as advisory review."""
+        if not self.handoff_enabled():
+            return
+        with self._claim_lock:
+            if run_id in self._claim_stops:
+                return
+            stopped = self._claim_stops[run_id] = threading.Event()
+        worker = threading.current_thread()
+
+        def monitor() -> None:
+            try:
+                while not stopped.wait(_CLAIM_RENEW_INTERVAL_SEC) and worker.is_alive():
+                    run = self.store.get_run(run_id)
+                    if run is None or not run.phase.is_transient:
+                        return
+                    try:
+                        if not self._renew_active_claim(run, stopped):
+                            return
+                    except (HandoffError, OSError):
+                        logging.getLogger(__name__).exception(
+                            "Cannot renew fc/state claim for %s", run.id
+                        )
+            finally:
+                with self._claim_lock:
+                    if self._claim_stops.get(run_id) is stopped:
+                        del self._claim_stops[run_id]
+
+        threading.Thread(target=monitor, name=f"claim-{run_id}", daemon=True).start()
+
+    def _stop_claim_heartbeat(self, run_id: str) -> None:
+        with self._claim_lock:
+            if stopped := self._claim_stops.pop(run_id, None):
+                stopped.set()
 
     def channel_project_id(self) -> str | None:
         if self.handoff_channel is not None and self.handoff_channel.single_repo:
@@ -709,6 +795,7 @@ class EngineRuntime:
             "verify_profile": plan.profile_name,
             "forced_verify_profile": plan.forced_verify_profile_name,
             "timeout_sec": plan.timeout_sec,
+            "verify_idle_timeout_sec": self.config.verify_idle_timeout_sec,
             "target_branch": spec.target_branch,
             "submodules": self.config.submodules.value,
             "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
@@ -842,6 +929,7 @@ class EngineRuntime:
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
+                        agent_idle_timeout_sec=self.config.agent_idle_timeout_sec,
                     )
                     peer_cache[member.runner_kind] = runner
                 elif member.runner_kind == RunnerKind.ANTIGRAVITY.value:
@@ -849,6 +937,7 @@ class EngineRuntime:
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
+                        agent_idle_timeout_sec=self.config.agent_idle_timeout_sec,
                     )
                     peer_cache[member.runner_kind] = runner
                 else:
@@ -1845,6 +1934,8 @@ class EngineRuntime:
         visible until remote archival succeeds; records `archive.pending_compensation` on
         archival failure or version mismatch rather than dropping state.
         """
+        if run is not None:
+            self._stop_claim_heartbeat(run.id)
         resolved_spec = spec
         if resolved_spec is None:
             with contextlib.suppress(Exception):
@@ -1964,7 +2055,7 @@ class EngineRuntime:
         if resolved_outcome is None and status == StepStatus.PASSED:
             resolved_outcome = StepOutcomeCode.PASSED.value
         resolved_measured = bool(finished) if duration_measured is None else duration_measured
-        return self.store.add_step(
+        step = self.store.add_step(
             TimelineStep(
                 id=_step_id(),
                 run_id=run_id,
@@ -1985,6 +2076,9 @@ class EngineRuntime:
                 duration_measured=resolved_measured,
             )
         )
+        if not finished and status == StepStatus.RUNNING:
+            self.ensure_claim_heartbeat(run_id)
+        return step
 
     def finish_step(
         self,
@@ -2102,6 +2196,7 @@ class EngineRuntime:
         if boundary_check is not None:
             updates["boundary_check"] = boundary_check
         payload = dict(extra_event_payload or {})
+        self._stop_claim_heartbeat(run.id)
         paused = self.store.pause_run(run.model_copy(update=updates), payload)
         self.safe_report_worktree_status(
             paused.worktree_path,
@@ -2228,7 +2323,9 @@ class EngineRuntime:
             )
             extra_payload["handoff_stage"] = handoff_stage.value
             extra_payload["contract_sha"] = compute_spec_sha(spec)
-            # Persist the same CAS condition used by initial publication and startup replay.
+            # Renewal checks the stop event inside the same fc/state lock as this read.
+            # An in-flight write must finish before we pin the predecessor for pause and replay.
+            self._stop_claim_heartbeat(run.id)
             try:
                 _, extra_payload["handoff_predecessor"] = (
                     self.handoff_channel.get_envelope_with_oid(self.channel_project_id(), spec.id)

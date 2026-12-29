@@ -1463,24 +1463,28 @@ def test_timeout_and_continuation_config_defaults_bounds_and_layer_precedence(
 ) -> None:
     # 1. Defaults on ProjectConfig and WorkspaceConfig
     default_proj = ProjectConfig()
-    assert default_proj.coding_timeout_sec == 3600
-    assert default_proj.review_timeout_sec == 1800
+    assert default_proj.coding_timeout_sec == 14400
+    assert default_proj.review_timeout_sec == 7200
+    assert default_proj.agent_idle_timeout_sec == 1200
+    assert default_proj.verify_idle_timeout_sec == 1800
     assert default_proj.max_coding_continuations == 2
 
     default_ws = WorkspaceConfig()
-    assert default_ws.coding_timeout_sec == 3600
-    assert default_ws.review_timeout_sec == 1800
+    assert default_ws.coding_timeout_sec == 14400
+    assert default_ws.review_timeout_sec == 7200
+    assert default_ws.agent_idle_timeout_sec == 1200
+    assert default_ws.verify_idle_timeout_sec == 1800
     assert default_ws.max_coding_continuations == 2
 
-    # 2. Validation bounds: 30..7200 and 0..5
-    ProjectConfig(coding_timeout_sec=30, review_timeout_sec=7200, max_coding_continuations=0)
-    ProjectConfig(coding_timeout_sec=7200, review_timeout_sec=30, max_coding_continuations=5)
+    # 2. Validation bounds: 30..86400 and 0..5
+    ProjectConfig(coding_timeout_sec=30, review_timeout_sec=86400, max_coding_continuations=0)
+    ProjectConfig(coding_timeout_sec=86400, review_timeout_sec=30, max_coding_continuations=5)
 
     for bad_kwargs in (
         {"coding_timeout_sec": 29},
-        {"coding_timeout_sec": 7201},
+        {"coding_timeout_sec": 86401},
         {"review_timeout_sec": 29},
-        {"review_timeout_sec": 7201},
+        {"review_timeout_sec": 86401},
         {"max_coding_continuations": -1},
         {"max_coding_continuations": 6},
     ):
@@ -1554,9 +1558,10 @@ def test_timeout_and_continuation_config_defaults_bounds_and_layer_precedence(
     for bad_env in (
         {ENV_CODING_TIMEOUT_SEC: "not-an-int"},
         {ENV_CODING_TIMEOUT_SEC: "10"},
-        {ENV_CODING_TIMEOUT_SEC: "9999"},
+        {ENV_CODING_TIMEOUT_SEC: "86401"},
         {ENV_REVIEW_TIMEOUT_SEC: "abc"},
         {ENV_REVIEW_TIMEOUT_SEC: "29"},
+        {ENV_REVIEW_TIMEOUT_SEC: "86401"},
         {ENV_MAX_CODING_CONTINUATIONS: "xyz"},
         {ENV_MAX_CODING_CONTINUATIONS: "-1"},
         {ENV_MAX_CODING_CONTINUATIONS: "6"},
@@ -2863,20 +2868,21 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
     """Validate verify_timeout_sec bounds, YAML int coercion, legacy compat, and precedence."""
     from pydantic import ValidationError
 
-    # 1. Backward-compatible defaults (300s) and LocalOverridesConfig does not shadow defaults
-    assert ProjectConfig().verify_timeout_sec == 300
-    assert WorkspaceConfig().verify_timeout_sec == 300
+    # 1. Defaults (7200s) and LocalOverridesConfig does not shadow defaults
+    assert ProjectConfig().verify_timeout_sec == 7200
+    assert WorkspaceConfig().verify_timeout_sec == 7200
     assert "verify_timeout_sec" not in LocalOverridesConfig.model_fields
     assert LocalOverridesConfig().verify_timeout_sec is None
 
-    # 2. Boundary values (29/30/3600/3601) and coexistence with smaller verify_total_budget_sec
+    # 2. Boundary values (29/30/86400/86401) and coexistence with smaller verify_total_budget_sec
     assert ProjectConfig(verify_timeout_sec=30).verify_timeout_sec == 30
-    assert ProjectConfig(verify_timeout_sec=3600).verify_timeout_sec == 3600
+    assert ProjectConfig(verify_timeout_sec=86400).verify_timeout_sec == 86400
+    assert ProjectConfig(verify_total_budget_sec=86400).verify_total_budget_sec == 86400
     cfg_smaller_budget = ProjectConfig(verify_timeout_sec=600, verify_total_budget_sec=240)
     assert cfg_smaller_budget.verify_timeout_sec == 600
     assert cfg_smaller_budget.verify_total_budget_sec == 240
 
-    for bad_val in (29, 3601, True, False, None, 600.5, "600.5", "abc", float("inf")):
+    for bad_val in (29, 86401, True, False, None, 600.5, "600.5", "abc", float("inf")):
         with pytest.raises(ValidationError):
             ProjectConfig(verify_timeout_sec=bad_val)  # type: ignore[arg-type]
 
@@ -2896,7 +2902,7 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
     with pytest.raises(ConfigError, match="verify_timeout_seconds"):
         LocalOverridesConfig.model_validate({"verify_timeout_seconds": 600})
 
-    # 5. Single-repo legacy config without key -> 300, local override, env override, disabled
+    # 5. Single-repo legacy config without key -> 7200, local override, env override, disabled
     single_repo = tmp_path / "single-verify-timeout"
     single_cfg_path = single_repo / ".forgecruise" / "config.yaml"
     single_cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2904,7 +2910,7 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
         yaml.safe_dump({"project_name": "legacy-single", "default_branch": "main"}),
         encoding="utf-8",
     )
-    assert load_config(single_repo, env={}).verify_timeout_sec == 300
+    assert load_config(single_repo, env={}).verify_timeout_sec == 7200
 
     # Explicit config value is NOT shadowed when local.yaml omits verify_timeout_sec
     single_cfg_path.write_text(
@@ -2946,7 +2952,7 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
     ws_root = tmp_path / "ws-verify-timeout"
     ws_cfg_path = ws_root / ".forgecruise" / "workspace.yaml"
     ws_cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    # Legacy workspace + project omitting verify_timeout_sec -> default 300
+    # Legacy workspace + project omitting verify_timeout_sec -> default 7200
     ws_cfg_path.write_text(yaml.safe_dump({"projects_dir": "projects"}), encoding="utf-8")
     proj_dir = ws_root / "projects" / "web"
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -2954,7 +2960,7 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
         yaml.safe_dump({"project_name": "web", "repo_path": str(temp_repo)}),
         encoding="utf-8",
     )
-    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 300
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 7200
 
     # Layer 1: workspace defaults block
     ws_cfg_path.write_text(
@@ -3026,13 +3032,83 @@ def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compa
     )
 
     # Invalid / out-of-range env values raise ConfigError naming ENV_VERIFY_TIMEOUT_SEC
-    for bad_env_val in ("29", "3601", "not-an-int", "600.5", "true"):
+    for bad_env_val in ("29", "86401", "not-an-int", "600.5", "true"):
         with pytest.raises(ConfigError, match=ENV_VERIFY_TIMEOUT_SEC):
             load_workspace_project_context(
                 ws_root,
                 "web",
                 env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
             )
+
+
+def test_idle_timeout_config_validation_zero_disable_persistence_and_layering(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FEAT-073: agent/verify idle watchdogs accept 0 (persisted losslessly) or 30..86400."""
+    from forgecruise.config import save_config, save_project_config
+    from pydantic import ValidationError
+
+    # 1. Valid sentinel 0 and bounds 30..86400; rejects 1..29, negatives, >86400, bool, None
+    assert (
+        ProjectConfig(agent_idle_timeout_sec=0, verify_idle_timeout_sec=0).agent_idle_timeout_sec
+        == 0
+    )
+    assert (
+        ProjectConfig(
+            agent_idle_timeout_sec=30, verify_idle_timeout_sec=86400
+        ).verify_idle_timeout_sec
+        == 86400
+    )
+    assert ProjectConfig.model_validate({"agent_idle_timeout_sec": "0"}).agent_idle_timeout_sec == 0
+    assert (
+        ProjectConfig.model_validate({"verify_idle_timeout_sec": 60.0}).verify_idle_timeout_sec
+        == 60
+    )
+
+    for field_name in ("agent_idle_timeout_sec", "verify_idle_timeout_sec"):
+        for bad_val in (-1, 1, 29, 86401, True, False, None, 45.5, "abc"):
+            with pytest.raises(ValidationError):
+                ProjectConfig(**{field_name: bad_val})  # type: ignore[arg-type]
+
+    # 2. Lossless YAML round-trip of 0 through save_config (exclude_none=True keeps 0)
+    single_repo = tmp_path / "idle-zero-single"
+    save_config(
+        single_repo,
+        ProjectConfig(
+            project_name="idle-zero",
+            agent_idle_timeout_sec=0,
+            verify_idle_timeout_sec=0,
+        ),
+    )
+    reloaded_single = load_config(single_repo, env={})
+    assert reloaded_single.agent_idle_timeout_sec == 0
+    assert reloaded_single.verify_idle_timeout_sec == 0
+
+    # 3. Multi-project workspace -> project -> local layering with 0 persistence
+    ws_root = tmp_path / "idle-zero-ws"
+    ws_cfg = WorkspaceConfig(agent_idle_timeout_sec=900, verify_idle_timeout_sec=1500)
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "api")
+    save_project_config(
+        proj_dir,
+        ProjectConfig(
+            project_name="api",
+            repo_path=str(temp_repo),
+            agent_idle_timeout_sec=0,
+            verify_idle_timeout_sec=600,
+        ),
+    )
+    ctx_proj = load_workspace_project_context(ws_root, "api", env={})
+    assert ctx_proj.config.agent_idle_timeout_sec == 0
+    assert ctx_proj.config.verify_idle_timeout_sec == 600
+
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"projects": {"api": {"verify_idle_timeout_sec": 0}}}),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "api", env={})
+    assert ctx_local.config.agent_idle_timeout_sec == 0
+    assert ctx_local.config.verify_idle_timeout_sec == 0
 
 
 def test_approval_policy_config_defaults_layered_inheritance_and_validation(
@@ -3218,13 +3294,16 @@ def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
         VerifyProfileRule(name="p1", branches=[])
     with pytest.raises(ValidationError):
         VerifyProfileRule(name="p1", branches=["  "])
-    for bad_timeout in (29, 3601, True, False):
+    for bad_timeout in (29, 86401, True, False):
         with pytest.raises(ValidationError):
             VerifyProfileRule(
                 name="p1",
                 branches=["main"],
                 timeout_sec=bad_timeout,  # type: ignore[arg-type]
             )
+    assert (
+        VerifyProfileRule(name="p-max", branches=["main"], timeout_sec=86400).timeout_sec == 86400
+    )
     with pytest.raises(ValidationError, match="Duplicate verify_profiles"):
         ProjectConfig(
             verify_profiles=[

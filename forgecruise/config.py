@@ -69,6 +69,12 @@ ENV_CODING_TIMEOUT_SEC = "FORGECRUISE_CODING_TIMEOUT_SEC"
 ENV_REVIEW_TIMEOUT_SEC = "FORGECRUISE_REVIEW_TIMEOUT_SEC"
 ENV_VERIFY_TIMEOUT_SEC = "FORGECRUISE_VERIFY_TIMEOUT_SEC"
 ENV_MAX_CODING_CONTINUATIONS = "FORGECRUISE_MAX_CODING_CONTINUATIONS"
+
+DEFAULT_CODING_TIMEOUT_SEC = 14400
+DEFAULT_REVIEW_TIMEOUT_SEC = 7200
+DEFAULT_VERIFY_TIMEOUT_SEC = 7200
+DEFAULT_AGENT_IDLE_TIMEOUT_SEC = 1200
+DEFAULT_VERIFY_IDLE_TIMEOUT_SEC = 1800
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
 ENV_GITHUB_APP_PRIVATE_KEY_PATH = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH"
@@ -2031,7 +2037,7 @@ class VerifyProfileRule(BaseModel):
     dispatch_verify_cmd: str | None = None
     converge_verify_cmd: str | None = None
     fast_verify_cmd: str | None = None
-    timeout_sec: StrictInt | None = Field(default=None, ge=30, le=3600)
+    timeout_sec: StrictInt | None = Field(default=None, ge=30, le=86400)
 
     @field_validator("name")
     @classmethod
@@ -2998,9 +3004,12 @@ class ProjectConfig(BaseModel):
     prepend_worktree_pythonpath: bool = Field(default=False)
     verify_env_allowlist: list[str] = Field(default_factory=list)
     verify_env_passthrough: list[str] = Field(default_factory=list)
-    verify_timeout_sec: StrictInt = Field(default=300, ge=30, le=3600)
+    verify_timeout_sec: StrictInt = Field(default=DEFAULT_VERIFY_TIMEOUT_SEC, ge=30, le=86400)
+    verify_idle_timeout_sec: StrictInt = Field(
+        default=DEFAULT_VERIFY_IDLE_TIMEOUT_SEC, ge=0, le=86400
+    )
     verify_transient_retries: StrictInt = Field(default=0, ge=0, le=3)
-    verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=7200)
+    verify_total_budget_sec: StrictInt | None = Field(default=None, ge=1, le=86400)
     verify_proxy_url: str | None = None
     verify_cache_dir: str | None = None
     worktree_root: str | None = None
@@ -3018,8 +3027,11 @@ class ProjectConfig(BaseModel):
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     auto_resolve_conflicts: bool = Field(default=True)
     max_conflict_resolve_rounds: StrictInt = Field(default=2, ge=0, le=3)
-    coding_timeout_sec: int = Field(default=3600, ge=30, le=7200)
-    review_timeout_sec: int = Field(default=1800, ge=30, le=7200)
+    coding_timeout_sec: int = Field(default=DEFAULT_CODING_TIMEOUT_SEC, ge=30, le=86400)
+    review_timeout_sec: int = Field(default=DEFAULT_REVIEW_TIMEOUT_SEC, ge=30, le=86400)
+    agent_idle_timeout_sec: StrictInt = Field(
+        default=DEFAULT_AGENT_IDLE_TIMEOUT_SEC, ge=0, le=86400
+    )
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
     spec_dir: str = Field(default="specs", min_length=1)
     sandbox: SandboxKind = Field(default=SandboxKind.GIT)
@@ -3185,8 +3197,10 @@ class ProjectConfig(BaseModel):
 
     @field_validator(
         "verify_timeout_sec",
+        "verify_idle_timeout_sec",
         "verify_transient_retries",
         "verify_total_budget_sec",
+        "agent_idle_timeout_sec",
         "max_conflict_resolve_rounds",
         mode="before",
     )
@@ -3194,6 +3208,15 @@ class ProjectConfig(BaseModel):
     def _normalize_yaml_integer(cls, value: Any) -> Any:
         # Preserve Pydantic's numeric strings and integral floats. StrictInt rejects bool.
         return _YAML_INT.validate_python(value) if isinstance(value, (str, float)) else value
+
+    @field_validator("agent_idle_timeout_sec", "verify_idle_timeout_sec")
+    @classmethod
+    def _validate_idle_timeout_sec(cls, value: int, info: ValidationInfo) -> int:
+        if 1 <= value <= 29:
+            raise ValueError(
+                f"{info.field_name} must be 0 (disabled) or between 30 and 86400 seconds"
+            )
+        return value
 
     @field_validator("review_runner")
     @classmethod
@@ -4252,9 +4275,9 @@ def apply_env_overrides(
             ) from exc
 
     for env_key, field_name, min_val, max_val in (
-        (ENV_CODING_TIMEOUT_SEC, "coding_timeout_sec", 30, 7200),
-        (ENV_REVIEW_TIMEOUT_SEC, "review_timeout_sec", 30, 7200),
-        (ENV_VERIFY_TIMEOUT_SEC, "verify_timeout_sec", 30, 3600),
+        (ENV_CODING_TIMEOUT_SEC, "coding_timeout_sec", 30, 86400),
+        (ENV_REVIEW_TIMEOUT_SEC, "review_timeout_sec", 30, 86400),
+        (ENV_VERIFY_TIMEOUT_SEC, "verify_timeout_sec", 30, 86400),
         (ENV_MAX_CODING_CONTINUATIONS, "max_coding_continuations", 0, 5),
     ):
         raw_int = source.get(env_key, "").strip()

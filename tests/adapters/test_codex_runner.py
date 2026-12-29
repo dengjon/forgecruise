@@ -575,8 +575,9 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
         return subprocess.CompletedProcess(argv, 0, stdout=_codex_turn_stream("done"), stderr="")
 
     default_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
-    assert default_runner.coding_timeout_sec == 3600
-    assert default_runner.review_timeout_sec == 1800
+    assert default_runner.coding_timeout_sec == 14400
+    assert default_runner.review_timeout_sec == 7200
+    assert default_runner.agent_idle_timeout_sec == 1200
 
     coding_req = CodingRequest(
         run_id="run-t",
@@ -594,7 +595,7 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
     )
     default_runner.run_coding(coding_req, [])
     default_runner.run_review(review_req)
-    assert observed_timeouts == [3600, 1800]
+    assert observed_timeouts == [14400, 7200]
 
     # Real subprocess process-group killpg test via run_subprocess_bounded (no runner_fn)
     child_pid_file = tmp_path / "grandchild.pid"
@@ -3146,3 +3147,67 @@ def test_codex_fix_021_bounded_sanitized_diagnostics_and_untruncated_review_payl
     assert res_big.summary.endswith("END_OF_SUMMARY")
     assert res_big.findings[0].detail == long_detail
     assert len(res_big.output_log) > 3000
+
+
+def test_codex_runner_idle_watchdog_propagation_and_zero_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-073: CodexRunner forwards agent_idle_timeout_sec (0 -> None) and timeout_reason."""
+    from forgecruise.detect import RunnerCapabilities
+    from forgecruise.workspace import BoundedSubprocessResult
+
+    spec = _sample_spec()
+    req = CodingRequest(
+        run_id="run-codex-idle",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        timeout_sec=1800,
+    )
+    caps = RunnerCapabilities(
+        runner="codex",
+        binary="codex",
+        available=True,
+        coding_flags=["--approve-for-me", "--ephemeral"],
+        review_flags=["--sandbox", "read-only", "--ephemeral"],
+        supports_readonly_review=True,
+        requires_explicit_consent=False,
+    )
+    seen: list[tuple[float | None, float | None]] = []
+
+    def fake_bounded(
+        _argv: list[str],
+        *,
+        timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
+        **_kwargs: Any,
+    ) -> BoundedSubprocessResult:
+        seen.append((timeout_sec, idle_timeout_sec))
+        reason = "idle" if len(seen) == 1 else "ceiling"
+        return BoundedSubprocessResult(
+            returncode=124,
+            stdout="",
+            stderr=f"timed out ({reason})",
+            duration_ms=60_000,
+            timed_out=True,
+            cancellation_confirmed=reason == "idle",
+            timeout_reason=reason,
+        )
+
+    monkeypatch.setattr("forgecruise.runners.codex.run_subprocess_bounded", fake_bounded)
+
+    runner_active = CodexRunner(codex_bin="codex", agent_idle_timeout_sec=60, capabilities=caps)
+    with pytest.raises(RunnerTimeoutError) as exc_idle:
+        runner_active.run_coding(req, [])
+    assert exc_idle.value.cancellation_confirmed is True
+    assert exc_idle.value.timeout_reason == "idle"
+    assert exc_idle.value.timeout_sec == 60
+    assert seen[0] == (1800, 60.0)
+
+    runner_disabled = CodexRunner(codex_bin="codex", agent_idle_timeout_sec=0, capabilities=caps)
+    with pytest.raises(RunnerTimeoutError) as exc_ceil:
+        runner_disabled.run_coding(req, [])
+    assert exc_ceil.value.cancellation_confirmed is False
+    assert exc_ceil.value.timeout_reason == "ceiling"
+    assert exc_ceil.value.timeout_sec == 1800
+    assert seen[1] == (1800, None)

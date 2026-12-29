@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import math
 import os
 import re
 import shlex
@@ -23,12 +24,19 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from forgecruise.scheduler import ProcessFileLock
 
-from forgecruise.config import ConfigError, ReviewPolicyConfig, RunnerKind
+from forgecruise.config import (
+    DEFAULT_AGENT_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_TIMEOUT_SEC,
+    ConfigError,
+    ReviewPolicyConfig,
+    RunnerKind,
+)
 from forgecruise.detect import (
     DetectedSoloEnvironment,
     RunnerCapabilities,
@@ -91,10 +99,14 @@ from forgecruise.workspace import (
 )
 
 SOLO_DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/", ".forgecruise/")
-DEFAULT_SOLO_VERIFY_TIMEOUT_SEC: float = 300.0
-DEFAULT_SOLO_TOTAL_TIMEOUT_SEC: float = 3600.0
+DEFAULT_SOLO_VERIFY_TIMEOUT_SEC: float = float(DEFAULT_VERIFY_TIMEOUT_SEC)
+DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC: int = DEFAULT_AGENT_IDLE_TIMEOUT_SEC
+DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC: int = DEFAULT_VERIFY_IDLE_TIMEOUT_SEC
+DEFAULT_SOLO_TOTAL_TIMEOUT_SEC: float | None = None
 DEFAULT_SOLO_MAX_AUTOFIX_ROUNDS: int = 2
 DEFAULT_SOLO_HEARTBEAT_SEC: float = 5.0
+
+SoloTimeoutReason = Literal["idle", "ceiling", "total_budget"]
 
 UNTRUSTED_FREE_VERIFY_SOURCES: frozenset[str] = frozenset({"none", "cli", "user"})
 _UNTRUSTED_FREE_VERIFY_SOURCES = UNTRUSTED_FREE_VERIFY_SOURCES
@@ -193,7 +205,9 @@ class SoloRunOptions:
     coding_timeout_sec: float = float(DEFAULT_CODING_TIMEOUT_SEC)
     review_timeout_sec: float = float(DEFAULT_REVIEW_TIMEOUT_SEC)
     verify_timeout_sec: float = DEFAULT_SOLO_VERIFY_TIMEOUT_SEC
-    total_timeout_sec: float = DEFAULT_SOLO_TOTAL_TIMEOUT_SEC
+    agent_idle_timeout_sec: int = DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC
+    verify_idle_timeout_sec: int = DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC
+    total_timeout_sec: float | None = DEFAULT_SOLO_TOTAL_TIMEOUT_SEC
     heartbeat_interval_sec: float | None = DEFAULT_SOLO_HEARTBEAT_SEC
     review_policy: ReviewPolicyConfig | None = None
     allow_python_import_shadowing: bool = False
@@ -685,7 +699,57 @@ def _dedupe_validated_paths(paths: Sequence[str]) -> list[str]:
 def _clamp_request_timeout(timeout_sec: float | None) -> int | None:
     if timeout_sec is None:
         return None
-    return max(30, min(7200, int(round(timeout_sec))))
+    # Let the precise stage guard expire before the runner's whole-second ceiling.
+    return max(30, min(86400, math.ceil(timeout_sec)))
+
+
+def _resolve_runner_timeout_reason(
+    exc: Exception | None,
+    *,
+    guard_timed_out: bool,
+    capped_by_total: bool,
+) -> SoloTimeoutReason | None:
+    if isinstance(exc, RunnerTimeoutError) and exc.timeout_reason == "idle":
+        return "idle"
+    if guard_timed_out:
+        return "total_budget" if capped_by_total else "ceiling"
+    # Providers can signal timeout before the requested ceiling is reached.
+    return "ceiling" if isinstance(exc, RunnerTimeoutError) else None
+
+
+def _resolve_verify_timeout_reason(
+    cmd_res: CommandExecutionResult,
+    *,
+    guard_timed_out: bool,
+    capped_by_total: bool,
+) -> SoloTimeoutReason | None:
+    res_timed_out = bool(getattr(cmd_res, "timed_out", False))
+    if not (guard_timed_out or res_timed_out):
+        return None
+    if res_timed_out and getattr(cmd_res, "timeout_reason", None) == "idle":
+        return "idle"
+    return "total_budget" if guard_timed_out and capped_by_total else "ceiling"
+
+
+def _format_timeout_reason_label(
+    reason: SoloTimeoutReason,
+    *,
+    stage_timeout_sec: float,
+    idle_timeout_sec: int | None = None,
+    total_timeout_sec: float | None = None,
+) -> str:
+    if reason == "idle":
+        if idle_timeout_sec is not None and idle_timeout_sec > 0:
+            return f"idle: {idle_timeout_sec}s of inactivity"
+        return "idle: inactivity watchdog"
+    if reason == "total_budget":
+        if total_timeout_sec is not None:
+            return (
+                f"total_budget: {stage_timeout_sec:.1f}s remaining "
+                f"of {total_timeout_sec:g}s total budget"
+            )
+        return f"total_budget: {stage_timeout_sec:.1f}s"
+    return f"ceiling: {stage_timeout_sec:.1f}s"
 
 
 def _is_python_verify_cmd(verify_cmd: str) -> bool:
@@ -766,6 +830,7 @@ def _run_verify_isolated(
     *,
     stop_event: threading.Event | None,
     cache_dir: Path,
+    timeout_sec: int | None = None,
 ) -> CommandExecutionResult:
     if isinstance(sandbox, GitWorktreeSandbox):
         return sandbox.run_verify_with_cache(
@@ -773,6 +838,7 @@ def _run_verify_isolated(
             verify_cmd,
             cache_dir=cache_dir,
             stop_event=stop_event,
+            timeout_sec=timeout_sec,
         )
     return sandbox.run_verify(worktree_path, verify_cmd, stop_event=stop_event)
 
@@ -1062,7 +1128,7 @@ class _SoloLoopState:
     verify_cmd: str | None
     authorized_protected_paths: list[str]
     is_simulated: bool
-    total_deadline: float
+    total_deadline: float | None
     record: SoloTaskRecord
 
     round_num: int = 0
@@ -1083,8 +1149,22 @@ class _SoloLoopState:
     review_rounds: int = 0
     completed_autofix_rounds: int = 0
 
-    def remaining_total_sec(self) -> float:
+    def remaining_total_sec(self) -> float | None:
+        if self.total_deadline is None:
+            return None
         return self.total_deadline - time.monotonic()
+
+    def total_expired(self) -> bool:
+        return self.total_deadline is not None and time.monotonic() >= self.total_deadline
+
+    def resolve_stage_budget(self, stage_ceiling_sec: float) -> tuple[float, bool]:
+        """Return `(effective_timeout_sec, capped_by_total_budget)` for one stage."""
+        rem = self.remaining_total_sec()
+        if rem is None:
+            return stage_ceiling_sec, False
+        if rem <= stage_ceiling_sec:
+            return rem, True
+        return stage_ceiling_sec, False
 
     def is_stopped(self) -> bool:
         return bool(self.stop_event is not None and self.stop_event.is_set())
@@ -1229,6 +1309,7 @@ class SoloTaskRunner:
                     effort=effort,
                     coding_timeout_sec=_clamp_request_timeout(options.coding_timeout_sec),
                     review_timeout_sec=_clamp_request_timeout(options.review_timeout_sec),
+                    agent_idle_timeout_sec=options.agent_idle_timeout_sec,
                     capabilities=caps,
                     explicit_consent=explicit_consent,
                 )
@@ -1261,14 +1342,19 @@ class SoloTaskRunner:
     def _run_coding_stage(self, st: _SoloLoopState) -> SoloTaskRecord | None:
         if st.is_stopped():
             return st.finish_attention("Cancelled by stop signal.")
-        rem = st.remaining_total_sec()
-        if rem <= 0:
-            return st.finish_attention(
-                f"Total wall-clock budget exhausted ({st.options.total_timeout_sec}s)."
-            )
-
         is_autofix = st.round_num >= 1
         phase_name = "autofix" if is_autofix else "coding"
+        stage_label = "Auto-Fix" if is_autofix else "Coding"
+        rem = st.remaining_total_sec()
+        if rem is not None and rem <= 0:
+            total_budget = st.options.total_timeout_sec
+            return st.finish_attention(
+                f"{stage_label} did not start: total_budget exhausted "
+                f"({total_budget:g}s total wall-clock budget)."
+                if total_budget is not None
+                else f"{stage_label} did not start: total_budget exhausted."
+            )
+
         before_snapshot: str | None = None
         if is_autofix:
             st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
@@ -1286,7 +1372,7 @@ class SoloTaskRunner:
             head_sha=st.head_sha,
         )
 
-        stage_timeout = min(st.options.coding_timeout_sec, rem)
+        stage_timeout, capped_by_total = st.resolve_stage_budget(st.options.coding_timeout_sec)
         req = CodingRequest(
             run_id=st.task_id,
             spec=st.spec,
@@ -1319,18 +1405,45 @@ class SoloTaskRunner:
                 coding_exc = exc
 
         cancelled = st.is_stopped()
-        timed_out = stage_timed_out.is_set()
-        if coding_exc is not None or cancelled or timed_out:
-            if coding_exc is not None:
-                reason = _classify_coding_error(
-                    coding_exc, timed_out=timed_out, cancelled=cancelled
-                )
-            elif cancelled:
-                reason = f"Cancelled by stop signal during {phase_name}."
-            else:
+        timeout_reason = (
+            None
+            if cancelled
+            else _resolve_runner_timeout_reason(
+                coding_exc,
+                guard_timed_out=stage_timed_out.is_set()
+                or (capped_by_total and st.total_expired()),
+                capped_by_total=capped_by_total,
+            )
+        )
+        if coding_exc is not None or cancelled or timeout_reason is not None:
+            if cancelled:
                 reason = (
-                    f"{'Auto-Fix' if is_autofix else 'Coding'} stage exceeded "
-                    f"wall-clock budget ({stage_timeout:.1f}s)."
+                    f"{stage_label} cancelled by stop signal: {coding_exc}"
+                    if coding_exc is not None
+                    else f"Cancelled by stop signal during {phase_name}."
+                )
+            elif timeout_reason is not None:
+                idle_sec = (
+                    coding_exc.timeout_sec
+                    if isinstance(coding_exc, RunnerTimeoutError) and coding_exc.timeout_sec > 0
+                    else st.options.agent_idle_timeout_sec
+                )
+                reason_label = _format_timeout_reason_label(
+                    timeout_reason,
+                    stage_timeout_sec=stage_timeout,
+                    idle_timeout_sec=idle_sec,
+                    total_timeout_sec=st.options.total_timeout_sec,
+                )
+                if isinstance(coding_exc, RunnerTimeoutError) and str(coding_exc).strip():
+                    reason = f"{stage_label} timed out ({reason_label}): {coding_exc}"
+                else:
+                    reason = f"{stage_label} timed out ({reason_label})."
+            else:
+                assert coding_exc is not None
+                reason = _classify_coding_error(
+                    coding_exc,
+                    timed_out=False,
+                    cancelled=False,
                 )
             return st.finish_attention(reason)
 
@@ -1522,10 +1635,13 @@ class SoloTaskRunner:
         if st.is_stopped():
             return st.finish_attention("Cancelled by stop signal before review."), False
         rem = st.remaining_total_sec()
-        if rem <= 0:
+        if rem is not None and rem <= 0:
+            total_budget = st.options.total_timeout_sec
             return st.finish_attention(
-                f"Total wall-clock budget exhausted before review "
-                f"({st.options.total_timeout_sec}s)."
+                f"Independent review did not start: total_budget exhausted "
+                f"({total_budget:g}s total wall-clock budget)."
+                if total_budget is not None
+                else "Independent review did not start: total_budget exhausted."
             ), False
 
         st.emitter.emit(
@@ -1538,7 +1654,7 @@ class SoloTaskRunner:
         diff_text, diff_files = st.sandbox.get_diff_between(
             st.worktree_path, st.base_sha, st.head_sha
         )
-        stage_timeout = min(st.options.review_timeout_sec, rem)
+        stage_timeout, capped_by_total = st.resolve_stage_budget(st.options.review_timeout_sec)
         review_spec = st.spec.model_copy(
             update={"review_timeout_sec": _clamp_request_timeout(stage_timeout)}
         )
@@ -1572,16 +1688,40 @@ class SoloTaskRunner:
 
         st.review_rounds += 1
         cancelled = st.is_stopped()
-        timed_out = review_timed_out.is_set()
-        if rev_exc is not None or cancelled or timed_out:
+        timeout_reason = (
+            None
+            if cancelled or isinstance(rev_exc, ReadOnlyReviewViolationError)
+            else _resolve_runner_timeout_reason(
+                rev_exc,
+                guard_timed_out=review_timed_out.is_set()
+                or (capped_by_total and st.total_expired()),
+                capped_by_total=capped_by_total,
+            )
+        )
+        if rev_exc is not None or cancelled or timeout_reason is not None:
             if isinstance(rev_exc, ReadOnlyReviewViolationError):
                 reason = f"Read-only review violation: {rev_exc}"
-            elif rev_exc is not None:
-                reason = f"Independent review failed: {rev_exc}"
             elif cancelled:
                 reason = "Independent review cancelled by stop signal."
+            elif timeout_reason is not None:
+                idle_sec = (
+                    rev_exc.timeout_sec
+                    if isinstance(rev_exc, RunnerTimeoutError) and rev_exc.timeout_sec > 0
+                    else st.options.agent_idle_timeout_sec
+                )
+                reason_label = _format_timeout_reason_label(
+                    timeout_reason,
+                    stage_timeout_sec=stage_timeout,
+                    idle_timeout_sec=idle_sec,
+                    total_timeout_sec=st.options.total_timeout_sec,
+                )
+                if isinstance(rev_exc, RunnerTimeoutError) and str(rev_exc).strip():
+                    reason = f"Independent review timed out ({reason_label}): {rev_exc}"
+                else:
+                    reason = f"Independent review timed out ({reason_label})."
             else:
-                reason = f"Independent review exceeded wall-clock budget ({stage_timeout:.1f}s)."
+                assert rev_exc is not None
+                reason = f"Independent review failed: {rev_exc}"
             return st.finish_attention(reason, review_status=SoloGateStatus.FAILED), False
 
         assert rev_res is not None
@@ -1726,10 +1866,13 @@ class SoloTaskRunner:
         if st.is_stopped():
             return st.finish_attention("Cancelled by stop signal before verification.")
         rem = st.remaining_total_sec()
-        if rem <= 0:
+        if rem is not None and rem <= 0:
+            total_budget = st.options.total_timeout_sec
             return st.finish_attention(
-                f"Total wall-clock budget exhausted before verification "
-                f"({st.options.total_timeout_sec}s)."
+                f"Verification did not start: total_budget exhausted "
+                f"({total_budget:g}s total wall-clock budget)."
+                if total_budget is not None
+                else "Verification did not start: total_budget exhausted."
             )
 
         st.emitter.emit(
@@ -1739,7 +1882,8 @@ class SoloTaskRunner:
             status=SoloTaskStatus.RUNNING,
             head_sha=st.head_sha,
         )
-        stage_timeout = min(st.options.verify_timeout_sec, rem)
+        stage_timeout, capped_by_total = st.resolve_stage_budget(st.options.verify_timeout_sec)
+        verify_timeout_arg = max(1, int(math.ceil(stage_timeout))) if stage_timeout > 0 else 1
         cmd_res: CommandExecutionResult | None = None
         verify_exc: Exception | None = None
         with st.emitter.stage_guard(
@@ -1756,6 +1900,7 @@ class SoloTaskRunner:
                     st.verify_cmd,
                     stop_event=verify_stop,
                     cache_dir=st.task_cache_dir,
+                    timeout_sec=verify_timeout_arg,
                 )
             except Exception as exc:
                 verify_exc = exc
@@ -1766,8 +1911,18 @@ class SoloTaskRunner:
             )
 
         assert cmd_res is not None
-        cancelled, timed_out = st.is_stopped(), verify_timed_out.is_set()
-        if cmd_res.succeeded and not cancelled and not timed_out:
+        cancelled = st.is_stopped()
+        guard_expired = verify_timed_out.is_set() or (capped_by_total and st.total_expired())
+        timeout_reason = (
+            None
+            if cancelled
+            else _resolve_verify_timeout_reason(
+                cmd_res,
+                guard_timed_out=guard_expired,
+                capped_by_total=capped_by_total,
+            )
+        )
+        if cmd_res.succeeded and not cancelled and timeout_reason is None:
             # Clean untracked verify artifacts without EVER calling commit_all().
             st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
             post_ok, post_reason = self._assert_branch_integrity(st)
@@ -1796,9 +1951,20 @@ class SoloTaskRunner:
             return st.finish_attention(
                 "Verification cancelled by stop signal.", verify_status=SoloGateStatus.FAILED
             )
-        if timed_out or cmd_res.exit_code == 124:
+        if timeout_reason is not None:
+            raw_idle_sec = getattr(
+                st.sandbox, "verify_idle_timeout_sec", st.options.verify_idle_timeout_sec
+            )
+            reason_label = _format_timeout_reason_label(
+                timeout_reason,
+                stage_timeout_sec=stage_timeout,
+                idle_timeout_sec=raw_idle_sec if isinstance(raw_idle_sec, int) else None,
+                total_timeout_sec=st.options.total_timeout_sec,
+            )
+            if timeout_reason == "ceiling" and not guard_expired:
+                reason_label = "executor ceiling"
             return st.finish_attention(
-                f"Verification timed out ({stage_timeout:.1f}s): {st.verify_cmd}",
+                f"Verification timed out ({reason_label}): {st.verify_cmd}",
                 verify_status=SoloGateStatus.FAILED,
             )
 
@@ -1838,6 +2004,18 @@ class SoloTaskRunner:
             raise SoloPreconditionError("Solo goal prompt cannot be empty.")
         if options.max_autofix_rounds < 0:
             raise SoloPreconditionError("max_autofix_rounds must be >= 0.")
+        if (
+            isinstance(options.agent_idle_timeout_sec, bool)
+            or not isinstance(options.agent_idle_timeout_sec, int)
+            or options.agent_idle_timeout_sec < 0
+        ):
+            raise SoloPreconditionError("agent_idle_timeout_sec must be a non-negative integer.")
+        if (
+            isinstance(options.verify_idle_timeout_sec, bool)
+            or not isinstance(options.verify_idle_timeout_sec, int)
+            or options.verify_idle_timeout_sec < 0
+        ):
+            raise SoloPreconditionError("verify_idle_timeout_sec must be a non-negative integer.")
 
         env = self._detect_env_fn(self.store.repo_root, explicit_branch=options.branch)
         if env.precondition_error is not None:
@@ -1896,11 +2074,14 @@ class SoloTaskRunner:
             state_dir=self.store.state_dir,
             prepend_worktree_pythonpath=True,
             verify_timeout_sec=max(1, int(round(options.verify_timeout_sec))),
+            verify_idle_timeout_sec=options.verify_idle_timeout_sec,
         )
         budgets: dict[str, int | float | str | bool | None] = {
             "coding_timeout_sec": options.coding_timeout_sec,
             "review_timeout_sec": options.review_timeout_sec,
             "verify_timeout_sec": options.verify_timeout_sec,
+            "agent_idle_timeout_sec": options.agent_idle_timeout_sec,
+            "verify_idle_timeout_sec": options.verify_idle_timeout_sec,
             "total_timeout_sec": options.total_timeout_sec,
         }
 
@@ -2031,9 +2212,13 @@ class SoloTaskRunner:
                 authorized_protected_paths=authorized_protected_paths,
                 is_simulated=is_simulated,
                 total_deadline=(
-                    start_monotonic + options.total_timeout_sec
-                    if options.total_timeout_sec > 0
-                    else start_monotonic
+                    None
+                    if options.total_timeout_sec is None
+                    else (
+                        start_monotonic + options.total_timeout_sec
+                        if options.total_timeout_sec > 0
+                        else start_monotonic
+                    )
                 ),
                 record=record,
                 head_sha=base_sha,
@@ -2380,9 +2565,11 @@ class SoloLander:
 
 
 __all__ = [
+    "DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC",
     "DEFAULT_SOLO_HEARTBEAT_SEC",
     "DEFAULT_SOLO_MAX_AUTOFIX_ROUNDS",
     "DEFAULT_SOLO_TOTAL_TIMEOUT_SEC",
+    "DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC",
     "DEFAULT_SOLO_VERIFY_TIMEOUT_SEC",
     "SOLO_DEFAULT_PROTECTED_PATHS",
     "UNTRUSTED_FREE_VERIFY_SOURCES",

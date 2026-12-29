@@ -140,6 +140,7 @@ def build_sandbox(
             include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
             verify_timeout_sec=cfg.verify_timeout_sec,
+            verify_idle_timeout_sec=cfg.verify_idle_timeout_sec,
             verify_env_allowlist=cfg.verify_env_allowlist,
             verify_env_passthrough=cfg.verify_env_passthrough,
             verify_env_forbidden_keys=verify_forbidden_keys,
@@ -170,6 +171,7 @@ def build_sandbox(
         include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
         verify_timeout_sec=cfg.verify_timeout_sec,
+        verify_idle_timeout_sec=cfg.verify_idle_timeout_sec,
         verify_env_allowlist=cfg.verify_env_allowlist,
         verify_env_passthrough=cfg.verify_env_passthrough,
         verify_env_forbidden_keys=verify_forbidden_keys,
@@ -205,6 +207,7 @@ def build_runner(
     effort: ReasoningEffort | None = None,
     coding_timeout_sec: int | None = None,
     review_timeout_sec: int | None = None,
+    agent_idle_timeout_sec: int | None = None,
     orca_config: OrcaConfig | None = None,
     sandbox: WorkspaceSandbox | None = None,
     capabilities: RunnerCapabilities | None = None,
@@ -257,6 +260,7 @@ def build_runner(
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            agent_idle_timeout_sec=agent_idle_timeout_sec,
             capabilities=capabilities,
             allow_shell_inspection=allow_shell_inspection,
         )
@@ -272,6 +276,7 @@ def build_runner(
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            agent_idle_timeout_sec=agent_idle_timeout_sec,
             capabilities=capabilities,
             allow_shell_inspection=allow_shell_inspection,
         )
@@ -372,6 +377,7 @@ def _build_stage_runner(
             effort=stage_effort or (base_effort if same_kind else None),
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )
@@ -384,6 +390,7 @@ def _build_stage_runner(
             effort=stage_effort if stage_effort is not None else base_effort,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )
@@ -408,6 +415,7 @@ def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None
                 model=member.model,
                 effort=member.effort,
                 review_timeout_sec=cfg.review_timeout_sec,
+                agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             )
         )
     return runners
@@ -474,6 +482,7 @@ def build_engine(
         effort=coding_effort,
         coding_timeout_sec=cfg.coding_timeout_sec,
         review_timeout_sec=cfg.review_timeout_sec,
+        agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
         orca_config=cfg.orca,
         sandbox=sandbox,
     )
@@ -496,6 +505,7 @@ def build_engine(
             effort=rev_effort,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )
@@ -516,6 +526,7 @@ def build_engine(
             effort=conv_effort,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )
@@ -541,6 +552,7 @@ def build_engine(
             effort=ver_effort,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            agent_idle_timeout_sec=cfg.agent_idle_timeout_sec,
             orca_config=cfg.orca,
             sandbox=sandbox,
         )

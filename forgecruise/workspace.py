@@ -32,9 +32,8 @@ from pydantic import PrivateAttr
 
 from forgecruise._safe_files import atomic_write_bytes_nofollow, read_bytes_nofollow
 from forgecruise.config import (
-    SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
-)
-from forgecruise.config import (
+    DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_TIMEOUT_SEC,
     VERIFY_ENV_ALLOWED_KEYS,
     VERIFY_ENV_CASE_PAIRS,
     VERIFY_PROXY_ENV_KEYS,
@@ -52,6 +51,9 @@ from forgecruise.config import (
     validate_verify_env_value,
     validate_verify_proxy_url,
     worktrees_dir_path,
+)
+from forgecruise.config import (
+    SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
 )
 from forgecruise.models import (
     AllowedPathsMode,
@@ -330,6 +332,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
     _transient_reason_code: str | None = PrivateAttr(default=None)
     _transient_exhausted: bool = PrivateAttr(default=False)
     _timed_out: bool = PrivateAttr(default=False)
+    _timeout_reason: Literal["idle", "ceiling"] | None = PrivateAttr(default=None)
     _cancelled: bool = PrivateAttr(default=False)
 
     @classmethod
@@ -347,6 +350,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
         transient_reason_code: str | None = None,
         transient_exhausted: bool = False,
         timed_out: bool = False,
+        timeout_reason: Literal["idle", "ceiling"] | None = None,
         cancelled: bool = False,
     ) -> _VerifyExecutionResult:
         obj = cls(
@@ -362,6 +366,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
         obj._transient_reason_code = transient_reason_code
         obj._transient_exhausted = transient_exhausted
         obj._timed_out = timed_out
+        obj._timeout_reason = timeout_reason
         obj._cancelled = cancelled
         return obj
 
@@ -384,6 +389,10 @@ class _VerifyExecutionResult(CommandExecutionResult):
     @property
     def timed_out(self) -> bool:
         return self._timed_out
+
+    @property
+    def timeout_reason(self) -> Literal["idle", "ceiling"] | None:
+        return self._timeout_reason
 
     @property
     def cancelled(self) -> bool:
@@ -646,6 +655,8 @@ class BoundedSubprocessResult:
     cancelled: bool = False
     non_retryable: bool = False
     runtime_identity: str | None = None
+    timeout_reason: Literal["idle", "ceiling"] | None = None
+    cancellation_confirmed: bool = False
 
 
 _WORKTREE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
@@ -673,6 +684,203 @@ _COMMON_GITDIR_METADATA_KEYS: tuple[str, ...] = (
     "info",
     "objects/info/alternates",
 )
+_GIT_METADATA_MAX_FILE_BYTES: int = 2 * 1024 * 1024
+_COMMON_CONFIG_CANON_PREFIX: bytes = b"COMMON_CONFIG_CANON:"
+_COMMON_CONFIG_RAW_PREFIX: bytes = b"COMMON_CONFIG_RAW:"
+
+_GIT_CONFIG_SECTION_HEADER_RE = re.compile(
+    r"^[ \t]*\[(?P<section>[A-Za-z][A-Za-z0-9-]*)"
+    r'(?:(?P<dot_sub>\.[A-Za-z0-9.-]+)|[ \t]+"(?P<quoted_sub>[^"\\]*)")?'
+    r"\][ \t]*$"
+)
+_GIT_CONFIG_KEY_RE = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9-]*)(?:[ \t]*=|[ \t]*(?:[#;].*)?$)")
+_LINKED_COMMON_BRANCH_HEADER_RE = re.compile(r'^\[branch "([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"\]$')
+_LINKED_COMMON_BRANCH_BASE_RE = re.compile(
+    r"^[ \t]*base[ \t]*=[ \t]*refs/(?:heads|remotes/origin)/([A-Za-z0-9._/-]+)$"
+)
+
+
+@dataclass
+class _ParsedGitConfigSection:
+    sec_name: str
+    dot_sub: str | None
+    quoted_sub: str | None
+    header_line: str
+    header_body: str
+    body_entries: list[tuple[str, str, Literal["blank_or_comment", "entry"], str | None]] = field(
+        default_factory=list
+    )
+
+
+def _is_safe_git_ref_segments(value: str) -> bool:
+    """Return True iff `value` is a safe slash-separated Git ref/branch path without `..`."""
+    if not value or ".." in value:
+        return False
+    for part in value.split("/"):
+        if not part or part in {".", ".."}:
+            return False
+        if part.startswith(".") or part.endswith("."):
+            return False
+    return True
+
+
+def _has_forbidden_config_chars(body: str) -> bool:
+    """Return True if a config line body contains control chars or non-LF line separators."""
+    for ch in body:
+        code = ord(ch)
+        if (code < 0x20 and ch != "\t") or code == 0x7F or ch in ("\x85", "\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _has_ambiguous_config_value_syntax(body: str) -> bool:
+    """Return True if a config entry has unclosed quotes, continuations, or invalid escapes."""
+    in_quote = False
+    escaped = False
+    for ch in body:
+        if escaped:
+            if ch not in ("\\", '"', "n", "t", "b"):
+                return True
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if not in_quote and ch in ("#", ";"):
+            break
+    return escaped or in_quote
+
+
+def _digest_linked_common_git_config_bytes(raw_bytes: bytes) -> bytes:
+    """Compute a fail-closed canonical digest for linked-worktree `git-common-dir/config`.
+
+    Strips ONLY complete, simple two-line `[branch "<name>"]` +
+    `base = refs/(heads|remotes/origin)/<ref>` stanzas immediately terminated by the next
+    section header or EOF, preserving all other bytes and exact section/line order verbatim.
+    Any syntactic ambiguity, non-UTF-8 content, or unexpected/multi-key `[branch "..."]`
+    `base` stanza falls back to whole raw-byte hashing under a distinct digest mode prefix
+    (`COMMON_CONFIG_RAW:` vs `COMMON_CONFIG_CANON:`).
+    """
+    raw_digest = _COMMON_CONFIG_RAW_PREFIX + hashlib.sha256(raw_bytes).digest()
+    if b"\x00" in raw_bytes:
+        return raw_digest
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_digest
+
+    preamble: list[str] = []
+    sections: list[_ParsedGitConfigSection] = []
+    current_section: _ParsedGitConfigSection | None = None
+
+    for raw_line in _split_lf_lines(text):
+        if raw_line.endswith("\r\n"):
+            body = raw_line[:-2]
+        elif raw_line.endswith("\n"):
+            body = raw_line[:-1]
+        else:
+            body = raw_line
+        if _has_forbidden_config_chars(body):
+            return raw_digest
+
+        stripped = body.lstrip(" \t")
+        if stripped == "" or stripped.startswith("#") or stripped.startswith(";"):
+            if current_section is None:
+                preamble.append(raw_line)
+            else:
+                current_section.body_entries.append((raw_line, body, "blank_or_comment", None))
+            continue
+
+        if stripped.startswith("["):
+            sec_match = _GIT_CONFIG_SECTION_HEADER_RE.match(body)
+            if sec_match is None:
+                return raw_digest
+            dot_sub = sec_match.group("dot_sub")
+            if dot_sub is not None and (".." in dot_sub or dot_sub.endswith(".")):
+                return raw_digest
+            current_section = _ParsedGitConfigSection(
+                sec_name=sec_match.group("section"),
+                dot_sub=dot_sub,
+                quoted_sub=sec_match.group("quoted_sub"),
+                header_line=raw_line,
+                header_body=body,
+            )
+            sections.append(current_section)
+            continue
+
+        if current_section is None:
+            return raw_digest
+        key_match = _GIT_CONFIG_KEY_RE.match(body)
+        if key_match is None or _has_ambiguous_config_value_syntax(body):
+            return raw_digest
+        current_section.body_entries.append((raw_line, body, "entry", key_match.group(1).lower()))
+
+    output: list[str] = list(preamble)
+    for sec in sections:
+        if sec.sec_name.lower() == "branch":
+            if sec.dot_sub is not None:
+                return raw_digest
+            if sec.quoted_sub is None:
+                if sec.sec_name != "branch":
+                    return raw_digest
+                output.append(sec.header_line)
+                output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+                continue
+            if sec.sec_name != "branch" or sec.quoted_sub == "":
+                return raw_digest
+
+            hdr_match = _LINKED_COMMON_BRANCH_HEADER_RE.match(sec.header_body)
+            if (
+                hdr_match is not None
+                and _is_safe_git_ref_segments(hdr_match.group(1))
+                and len(sec.body_entries) == 1
+                and sec.body_entries[0][2] == "entry"
+            ):
+                base_match = _LINKED_COMMON_BRANCH_BASE_RE.match(sec.body_entries[0][1])
+                if base_match is not None and _is_safe_git_ref_segments(base_match.group(1)):
+                    continue
+
+            if len(sec.body_entries) == 0 or any(
+                key_lower == "base" for _, _, _, key_lower in sec.body_entries
+            ):
+                return raw_digest
+
+            output.append(sec.header_line)
+            output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+            continue
+
+        output.append(sec.header_line)
+        output.extend(raw_line for raw_line, _, _, _ in sec.body_entries)
+
+    canonical_bytes = "".join(output).encode("utf-8")
+    return _COMMON_CONFIG_CANON_PREFIX + hashlib.sha256(canonical_bytes).digest()
+
+
+def _hash_linked_common_git_config_nofollow(
+    path: Path,
+    *,
+    rel_label: str,
+    symlink_violations: list[str],
+    entry_errors: list[str],
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> bytes:
+    """Hash linked-worktree `git-common-dir/config` fail-closed without following symlinks."""
+    data, exists, err = read_bytes_nofollow(path, max_bytes=max_file_bytes)
+    if err is not None:
+        if "Refusing to follow symlink" in err:
+            symlink_violations.append(rel_label)
+            return b"SYMLINK"
+        entry_errors.append(f"{rel_label}: {err}")
+        return b"ERR"
+    if not exists:
+        return b"ABSENT"
+    if data is None:
+        entry_errors.append(f"{rel_label}: unreadable")
+        return b"ERR"
+    return _digest_linked_common_git_config_bytes(data)
 
 
 @dataclass(frozen=True)
@@ -739,11 +947,16 @@ def _hash_git_metadata_entry_nofollow(
 
 
 def _compute_gitdir_metadata_digest(
-    gitdir: Path, *, keys: tuple[str, ...]
-) -> tuple[str, list[str]]:
+    gitdir: Path,
+    *,
+    keys: tuple[str, ...],
+    canonicalize_common_config: bool = False,
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> tuple[str, list[str], list[str]]:
     """Compute a deterministic nofollow digest over sensitive gitdir metadata entries."""
     hasher = hashlib.sha256()
     symlink_violations: list[str] = []
+    entry_errors: list[str] = []
     for rel in keys:
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
@@ -768,12 +981,24 @@ def _compute_gitdir_metadata_digest(
                 break
         if parent_symlink:
             continue
-        digest = _hash_git_metadata_entry_nofollow(
-            gitdir / rel, rel_label=rel, symlink_violations=symlink_violations
-        )
+        if canonicalize_common_config and rel == "config":
+            digest = _hash_linked_common_git_config_nofollow(
+                gitdir / rel,
+                rel_label=rel,
+                symlink_violations=symlink_violations,
+                entry_errors=entry_errors,
+                max_file_bytes=max_file_bytes,
+            )
+        else:
+            digest = _hash_git_metadata_entry_nofollow(
+                gitdir / rel,
+                rel_label=rel,
+                symlink_violations=symlink_violations,
+                max_file_bytes=max_file_bytes,
+            )
         hasher.update(digest)
         hasher.update(b"\0")
-    return hasher.hexdigest(), symlink_violations
+    return hasher.hexdigest(), symlink_violations, entry_errors
 
 
 def _group_alive(pgid: int) -> bool:
@@ -789,8 +1014,8 @@ def _terminate_process_group(
     pgid: int,
     *,
     grace_sec: float = 0.5,
-) -> None:
-    """Terminate an entire POSIX process group with SIGTERM -> grace -> SIGKILL."""
+) -> bool:
+    """Return whether the leader exited normally and the process group is gone."""
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
 
@@ -811,8 +1036,20 @@ def _terminate_process_group(
     except subprocess.TimeoutExpired:
         with suppress(OSError):
             proc.kill()
-        with suppress(subprocess.TimeoutExpired):
+        try:
             proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            return False
+
+    # _supervise forwards the child's status (including 143) after reaping.
+    # A negative status means the supervisor itself was signalled. Status 1
+    # is ambiguous because an uncaught Python exception also exits with 1.
+    if proc.returncode is None or proc.returncode < 0 or proc.returncode == 1:
+        return False
+    try:
+        return not _group_alive(pgid)
+    except PermissionError:
+        return False
 
 
 def _split_lf_lines(text: str) -> list[str]:
@@ -836,6 +1073,7 @@ def run_subprocess_bounded(
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     timeout_sec: float | None = None,
+    idle_timeout_sec: float | None = None,
     stop_event: threading.Event | None = None,
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
@@ -851,8 +1089,13 @@ def run_subprocess_bounded(
     payload = os.fsencode(stdin_text or "") if filesystem_io else (stdin_text or "").encode()
     start = time.monotonic()
     deadline = (start + timeout_sec) if timeout_sec is not None else None
+    effective_idle = (
+        float(idle_timeout_sec) if idle_timeout_sec is not None and idle_timeout_sec > 0 else None
+    )
+    last_activity = start
     argv = list(cmd)
-    if supervise and sys.platform == "linux":
+    supervised = supervise and sys.platform == "linux"
+    if supervised:
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_supervise.py")), *argv]
     proc = subprocess.Popen(
         argv,
@@ -867,7 +1110,8 @@ def run_subprocess_bounded(
     stdout = bytearray()
     stderr = bytearray()
     offset = 0
-    timed_out = cancelled = False
+    timed_out = cancelled = cancellation_confirmed = False
+    timeout_reason: Literal["idle", "ceiling"] | None = None
     drain_deadline: float | None = None
     try:
         with selectors.DefaultSelector() as selector:
@@ -898,11 +1142,19 @@ def run_subprocess_bounded(
                         break
                 if deadline is not None and now >= deadline:
                     timed_out = True
+                    timeout_reason = "ceiling"
+                    break
+                idle_deadline = (
+                    (last_activity + effective_idle) if effective_idle is not None else None
+                )
+                if idle_deadline is not None and now >= idle_deadline:
+                    timed_out = True
+                    timeout_reason = "idle"
                     break
                 wait = 0.05
-                for limit in (deadline, drain_deadline):
+                for limit in (deadline, idle_deadline, drain_deadline):
                     if limit is not None:
-                        wait = min(wait, limit - now)
+                        wait = min(wait, max(0.0, limit - now))
                 if not selector.get_map():
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=wait)
@@ -917,6 +1169,7 @@ def run_subprocess_bounded(
                             chunk = os.read(key.fd, 65536)
                             if chunk:
                                 key.data.extend(chunk)
+                                last_activity = time.monotonic()
                                 continue
                     except BlockingIOError:
                         continue
@@ -931,7 +1184,9 @@ def run_subprocess_bounded(
             if stream is not None:
                 stream.close()
         if timed_out or cancelled or proc.poll() is None or _group_alive(proc.pid):
-            _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
+            reaped = _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
+            # Only the Linux supervisor waits until it has no children left.
+            cancellation_confirmed = supervised and reaped
 
     def decode_text(data: bytearray, *, keep_newlines: bool = False) -> str:
         decoded = data.decode("utf-8", errors="replace")
@@ -958,6 +1213,8 @@ def run_subprocess_bounded(
         duration_ms=elapsed_ms,
         timed_out=timed_out,
         cancelled=cancelled,
+        timeout_reason=timeout_reason,
+        cancellation_confirmed=cancellation_confirmed,
     )
 
 
@@ -2089,7 +2346,8 @@ class GitWorktreeSandbox:
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
         git_timeout_sec: int = 120,
-        verify_timeout_sec: int = 300,
+        verify_timeout_sec: int = DEFAULT_VERIFY_TIMEOUT_SEC,
+        verify_idle_timeout_sec: int = DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
         verify_env_allowlist: Sequence[str] | None = None,
         verify_env_passthrough: Sequence[str] | None = None,
         verify_env_forbidden_keys: Sequence[str] | None = None,
@@ -2107,6 +2365,12 @@ class GitWorktreeSandbox:
     ) -> None:
         if isinstance(verify_transient_retries, bool) or not (0 <= verify_transient_retries <= 3):
             raise WorkspaceError("Invalid verify_transient_retries: expected integer in 0..3.")
+        if (
+            isinstance(verify_idle_timeout_sec, bool)
+            or not isinstance(verify_idle_timeout_sec, int)
+            or verify_idle_timeout_sec < 0
+        ):
+            raise WorkspaceError("Invalid verify_idle_timeout_sec: expected non-negative integer.")
         if verify_total_budget_sec is not None and (
             isinstance(verify_total_budget_sec, bool) or verify_total_budget_sec < 1
         ):
@@ -2171,6 +2435,7 @@ class GitWorktreeSandbox:
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.git_timeout_sec = git_timeout_sec
         self.verify_timeout_sec = verify_timeout_sec
+        self.verify_idle_timeout_sec = verify_idle_timeout_sec
         self.verify_env_allowlist: tuple[str, ...] = tuple(validated_allowlist)
         self.verify_env_passthrough: tuple[str, ...] = tuple(validated_passthrough)
         self.verify_env_forbidden_keys: tuple[str, ...] = normalized_forbidden
@@ -5638,7 +5903,7 @@ class GitWorktreeSandbox:
                     f"Refusing worktree .git pointer outside repo git-common-dir worktrees/ "
                     f"({resolved_gitdir} not under {expected_wt_root})."
                 )
-            gitdir_metadata_digest, wt_symlinks = _compute_gitdir_metadata_digest(
+            gitdir_metadata_digest, wt_symlinks, _ = _compute_gitdir_metadata_digest(
                 resolved_gitdir, keys=_WORKTREE_GITDIR_METADATA_KEYS
             )
             if wt_symlinks:
@@ -5647,18 +5912,27 @@ class GitWorktreeSandbox:
                     + ", ".join(wt_symlinks)
                 )
             common_dir = expected_common_dir
-            common_metadata_digest, common_symlinks = _compute_gitdir_metadata_digest(
-                common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            common_metadata_digest, common_symlinks, common_errors = (
+                _compute_gitdir_metadata_digest(
+                    common_dir,
+                    keys=_COMMON_GITDIR_METADATA_KEYS,
+                    canonicalize_common_config=True,
+                )
             )
             if common_symlinks:
                 raise WorkspaceError(
                     f"Refusing symlinked git-common-dir metadata in {common_dir}: "
                     + ", ".join(common_symlinks)
                 )
+            if common_errors:
+                raise WorkspaceError(
+                    f"Unable to read git-common-dir metadata in {common_dir}: "
+                    + "; ".join(common_errors)
+                )
         elif stat.S_ISDIR(git_st.st_mode):
             git_type = "dir"
             resolved_gitdir = git_entry.resolve(strict=True)
-            gitdir_metadata_digest, dir_symlinks = _compute_gitdir_metadata_digest(
+            gitdir_metadata_digest, dir_symlinks, _ = _compute_gitdir_metadata_digest(
                 resolved_gitdir, keys=_STANDALONE_GITDIR_METADATA_KEYS
             )
             if dir_symlinks:
@@ -5786,7 +6060,7 @@ class GitWorktreeSandbox:
             if snapshot.git_type == "file"
             else _STANDALONE_GITDIR_METADATA_KEYS
         )
-        cur_digest, cur_symlinks = _compute_gitdir_metadata_digest(
+        cur_digest, cur_symlinks, _ = _compute_gitdir_metadata_digest(
             snapshot.resolved_gitdir, keys=meta_keys
         )
         if cur_symlinks:
@@ -5802,13 +6076,23 @@ class GitWorktreeSandbox:
             )
 
         if snapshot.common_dir is not None and snapshot.common_metadata_digest is not None:
-            cur_common_digest, cur_common_symlinks = _compute_gitdir_metadata_digest(
-                snapshot.common_dir, keys=_COMMON_GITDIR_METADATA_KEYS
+            cur_common_digest, cur_common_symlinks, cur_common_errors = (
+                _compute_gitdir_metadata_digest(
+                    snapshot.common_dir,
+                    keys=_COMMON_GITDIR_METADATA_KEYS,
+                    canonicalize_common_config=(snapshot.git_type == "file"),
+                )
             )
             if cur_common_symlinks:
                 return (
                     "Verification checkout .git integrity failure: symlink introduced inside "
                     f"git-common-dir ({snapshot.common_dir}): {', '.join(cur_common_symlinks)}."
+                )
+            if cur_common_errors:
+                return (
+                    "Verification checkout .git integrity failure: git-common-dir metadata "
+                    f"unavailable or invalid during verify_cmd ({snapshot.common_dir}): "
+                    f"{'; '.join(cur_common_errors)}."
                 )
             if cur_common_digest != snapshot.common_metadata_digest:
                 return (
@@ -6061,6 +6345,7 @@ class GitWorktreeSandbox:
             "verify_proxy_url": self.verify_proxy_url,
             "verify_cache_dir": self.verify_cache_dir,
             "verify_timeout_sec": self.verify_timeout_sec,
+            "verify_idle_timeout_sec": self.verify_idle_timeout_sec,
             "verify_total_budget_sec": self.verify_total_budget_sec,
             "submodules": self.submodules.value,
             "boundary_policy_digest": compute_boundary_policy_digest(
@@ -6559,6 +6844,7 @@ class GitWorktreeSandbox:
                     attempts=0,
                     max_attempts=max_attempts,
                     timed_out=True,
+                    timeout_reason="ceiling",
                 )
 
             try:
@@ -6592,6 +6878,7 @@ class GitWorktreeSandbox:
                             attempts=0,
                             max_attempts=max_attempts,
                             timed_out=True,
+                            timeout_reason="ceiling",
                         )
                     if remaining_budget < attempt_timeout:
                         attempt_timeout = remaining_budget
@@ -6604,11 +6891,17 @@ class GitWorktreeSandbox:
                         cache_overrides=cache_overrides,
                         verify_context=verify_context,
                     )
+                    effective_idle_timeout: float | None = (
+                        float(self.verify_idle_timeout_sec)
+                        if self.verify_idle_timeout_sec > 0
+                        else None
+                    )
                     request = VerifyExecutionRequest(
                         checkout_path=worktree_path,
                         verify_cmd=verify_cmd,
                         env=MappingProxyType(dict(env)),
                         timeout_sec=attempt_timeout,
+                        idle_timeout_sec=effective_idle_timeout,
                         stop_event=stop_event,
                         verify_context=verify_context,
                         cache_dir=cache_dir,
@@ -6637,6 +6930,7 @@ class GitWorktreeSandbox:
                     attempts=attempt,
                     max_attempts=max_attempts,
                     timed_out=res.timed_out,
+                    timeout_reason=res.timeout_reason,
                     cancelled=res.cancelled,
                 )
             if git_snapshot is not None:
@@ -6654,6 +6948,7 @@ class GitWorktreeSandbox:
                         attempts=attempt,
                         max_attempts=max_attempts,
                         timed_out=res.timed_out,
+                        timeout_reason=res.timeout_reason,
                         cancelled=res.cancelled,
                     )
             if res.cancelled:
@@ -6671,11 +6966,19 @@ class GitWorktreeSandbox:
                     cancelled=True,
                 )
             if res.timed_out:
-                timeout_msg = (
-                    f"Verification timed out after total budget ({self.verify_total_budget_sec}s)"
-                    if budget_capped
-                    else f"Verification timed out after {effective_timeout_sec}s"
-                )
+                reason: Literal["idle", "ceiling"] = res.timeout_reason or "ceiling"
+                if reason == "idle":
+                    timeout_msg = (
+                        f"Verification timed out after {self.verify_idle_timeout_sec}s "
+                        "of inactivity (idle watchdog)"
+                    )
+                elif budget_capped:
+                    timeout_msg = (
+                        f"Verification timed out after total budget "
+                        f"({self.verify_total_budget_sec}s)"
+                    )
+                else:
+                    timeout_msg = f"Verification timed out after {effective_timeout_sec}s"
                 if res.stderr.strip():
                     timeout_msg = f"{timeout_msg}\n{res.stderr.strip()}"
                 return _VerifyExecutionResult.create(
@@ -6687,6 +6990,7 @@ class GitWorktreeSandbox:
                     attempts=attempt,
                     max_attempts=max_attempts,
                     timed_out=True,
+                    timeout_reason=reason,
                 )
             if res.returncode == 0:
                 return _VerifyExecutionResult.create(

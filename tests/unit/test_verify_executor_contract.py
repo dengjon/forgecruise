@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,14 @@ from pydantic import ValidationError
 PINNED_DIGEST = "a" * 64
 PINNED_IMAGE = f"ghcr.io/example/ci-base@sha256:{PINNED_DIGEST}"
 FLOATING_IMAGE = "python:3.12-slim"
+
+
+def test_host_verify_positional_stop_event_cancels_before_launch(tmp_path: Path) -> None:
+    stop = threading.Event()
+    stop.set()
+    request = VerifyExecutionRequest(tmp_path, "true", {}, 60, stop)
+    assert request.idle_timeout_sec is None
+    assert HostVerifyExecutor().execute(request).cancelled
 
 
 def _git(repo: Path, *args: str) -> str:

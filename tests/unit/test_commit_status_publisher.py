@@ -598,3 +598,48 @@ def test_execute_verify_and_ci_ordering_same_sha_retry_fast_verify_and_trial_mer
         ev.startswith(f"status:failure:forgecruise/verify:target=main base={base_sha[:12]}")
         for ev in events_seq
     )
+
+    # 5. Pushed local verification timeout publishes terminal failure with timeout reason
+    from forgecruise.workspace import _VerifyExecutionResult
+
+    events_seq.clear()
+    orig_run_verify = sandbox.run_verify
+
+    def _timeout_verify(*args: Any, **kwargs: Any) -> _VerifyExecutionResult:
+        _ = (args, kwargs)
+        return _VerifyExecutionResult.create(
+            command="true",
+            exit_code=124,
+            stderr="idle watchdog fired",
+            duration_ms=50,
+            timed_out=True,
+            timeout_reason="idle",
+        )
+
+    sandbox.run_verify = _timeout_verify  # type: ignore[method-assign]
+    try:
+        v_status_to, run, _pr_to, _ = execute_verify_and_ci(
+            rt,
+            spec=spec,
+            eval_spec=spec,
+            run=run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            last_diff="",
+            changed_files=["app/x.py"],
+            round_num=0,
+            current_pr=pr,
+            skip_local=False,
+            cfg=conv_cfg_retry,
+            head_pushed=True,
+        )
+    finally:
+        sandbox.run_verify = orig_run_verify  # type: ignore[method-assign]
+    assert v_status_to == "paused"
+    assert any(ev.startswith("status:pending:forgecruise/verify:") for ev in events_seq)
+    assert any(
+        ev.startswith(f"status:failure:forgecruise/verify:target=main base={base_sha[:12]}")
+        and "timed out (idle)" in ev
+        for ev in events_seq
+    )
