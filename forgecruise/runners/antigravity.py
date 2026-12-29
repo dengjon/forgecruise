@@ -25,6 +25,7 @@ from forgecruise.models import (
     ReviewResult,
 )
 from forgecruise.runners._protocol import (
+    DEFAULT_AGENT_IDLE_TIMEOUT_SEC,
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
     LEDGER_AUDIT_JSON_SCHEMA,
@@ -171,6 +172,7 @@ class AntigravityRunner:
         timeout_sec: int | None = None,
         coding_timeout_sec: int | None = None,
         review_timeout_sec: int | None = None,
+        agent_idle_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
         allow_shell_inspection: bool = True,
@@ -190,6 +192,12 @@ class AntigravityRunner:
             else (timeout_sec if timeout_sec is not None else DEFAULT_REVIEW_TIMEOUT_SEC)
         )
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
+        self.agent_idle_timeout_explicit = agent_idle_timeout_sec is not None
+        self.agent_idle_timeout_sec: int = (
+            agent_idle_timeout_sec
+            if agent_idle_timeout_sec is not None
+            else DEFAULT_AGENT_IDLE_TIMEOUT_SEC
+        )
         self._runner_fn: SubprocessFn | None = runner_fn
         self._stop_event = stop_event
         self.allow_shell_inspection = allow_shell_inspection
@@ -254,7 +262,7 @@ class AntigravityRunner:
         model: str | None = None,
         effort: ReasoningEffort | None = None,
     ) -> list[str]:
-        effective_timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
+        _ = timeout_sec
         effective_model = model.strip() if isinstance(model, str) and model.strip() else self.model
         effective_effort = effort if effort is not None else self.effort
         flags = [
@@ -265,7 +273,7 @@ class AntigravityRunner:
             "stream-json",
             "--disable-slash-commands",
             "--print-timeout",
-            f"{effective_timeout}s",
+            "0s",
         ]
         if effective_model:
             flags.extend(["--model", effective_model])
@@ -283,7 +291,7 @@ class AntigravityRunner:
         stop_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any], str, int]:
         env = build_sanitized_env(extra_allow=set(AGY_EXTRA_ENV_KEYS))
-        subprocess_timeout = timeout_sec + 30
+        subprocess_timeout = timeout_sec
         stdin_payload = _encode_stream_json_prompt(prompt)
         effective_stop = combine_stop_events(self._stop_event, stop_event)
         executable = argv[0] if argv else self.agy_bin
@@ -333,12 +341,16 @@ class AntigravityRunner:
             from_bounded = True
             bounded = None
             spawn_err_bounded: RunnerExecutionError | None = None
+            idle_timeout: float | None = (
+                float(self.agent_idle_timeout_sec) if self.agent_idle_timeout_sec > 0 else None
+            )
             try:
                 bounded = run_subprocess_bounded(
                     argv,
                     cwd=cwd,
                     env=env,
                     timeout_sec=subprocess_timeout,
+                    idle_timeout_sec=idle_timeout,
                     stop_event=effective_stop,
                     stdin_text=stdin_payload,
                 )
@@ -351,11 +363,24 @@ class AntigravityRunner:
             assert bounded is not None
             if bounded.timed_out:
                 partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
+                reason = bounded.timeout_reason or "ceiling"
+                reported_timeout = (
+                    self.agent_idle_timeout_sec
+                    if (reason == "idle" and self.agent_idle_timeout_sec > 0)
+                    else timeout_sec
+                )
+                msg = (
+                    f"agy timed out after {reported_timeout}s of inactivity (idle watchdog)"
+                    if reason == "idle"
+                    else f"agy timed out after {timeout_sec}s"
+                )
                 raise RunnerTimeoutError(
-                    f"agy timed out after {timeout_sec}s",
-                    timeout_sec=timeout_sec,
+                    msg,
+                    timeout_sec=reported_timeout,
                     elapsed_ms=bounded.duration_ms,
                     partial_output=partial,
+                    timeout_reason=reason,
+                    cancellation_confirmed=bounded.cancellation_confirmed,
                 )
             if bounded.cancelled:
                 raise RunnerExecutionError("agy cancelled by stop_event")

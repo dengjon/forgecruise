@@ -6,6 +6,7 @@ import contextlib
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
 from forgecruise.engine._helpers import (
@@ -263,6 +264,7 @@ class MergeQueue:
         drift_conflict_info: MergeConflictInfo | None = None
         drift_failure: str | None = None
         drift_transient: TransientVerifyFailure | None = None
+        drift_timeout_reason: Literal["idle", "ceiling"] | None = None
         merge_err: str | None = None
         merged_run: RunRecord | None = None
         merged_summary = ""
@@ -293,6 +295,7 @@ class MergeQueue:
             drift_conflict_info = fresh.conflict_info
             drift_failure = fresh.verify_failure
             drift_transient = fresh.verify_transient
+            drift_timeout_reason = fresh.verify_timeout_reason
 
             if drift_conflict_err is None and drift_conflict_info is None and drift_failure is None:
                 final_pr = (
@@ -378,9 +381,14 @@ class MergeQueue:
                 return MergeOutcome(run=run, drift_conflict=drift_conflict_info)
             return pause(drift_conflict_info.reason)
         assert drift_failure is not None
-        if drift_transient is None and allow_drift_autofix:
+        if drift_transient is None and drift_timeout_reason is None and allow_drift_autofix:
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)
-        reason = format_trial_merge_pause_reason(spec.target_branch, resolved_cmd, drift_transient)
+        reason = format_trial_merge_pause_reason(
+            spec.target_branch,
+            resolved_cmd,
+            drift_transient,
+            timeout_reason=drift_timeout_reason,
+        )
         return MergeOutcome(
             run=self.runtime.pause_cb(
                 spec, run, reason, handoff_stage=handoff_stage, error_excerpt=drift_failure

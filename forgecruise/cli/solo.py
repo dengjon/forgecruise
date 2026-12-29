@@ -39,8 +39,10 @@ from forgecruise.runners._protocol import (
     RunnerExecutionError,
 )
 from forgecruise.solo import (
+    DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC,
     DEFAULT_SOLO_MAX_AUTOFIX_ROUNDS,
     DEFAULT_SOLO_TOTAL_TIMEOUT_SEC,
+    DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC,
     DEFAULT_SOLO_VERIFY_TIMEOUT_SEC,
     SOLO_DEFAULT_PROTECTED_PATHS,
     SoloError,
@@ -463,14 +465,16 @@ class _SoloStderrHeartbeat:
         store: SoloStore,
         *,
         base_sha: str | None,
-        total_budget_sec: float,
+        total_budget_sec: float | None,
         json_mode: bool,
         tick_interval_sec: float = DEFAULT_HEARTBEAT_TICK_SEC,
         stderr_stream: TextIO | None = None,
     ) -> None:
         self._store = store
         self._base_sha = base_sha
-        self._total_budget_sec = max(1.0, float(total_budget_sec))
+        self._total_budget_sec: float | None = (
+            max(1.0, float(total_budget_sec)) if total_budget_sec is not None else None
+        )
         self._tick_interval_sec = max(0.02, float(tick_interval_sec))
         self._stderr_stream: TextIO = stderr_stream or sys.stderr
         self._use_live = _is_stderr_tty(json_mode=json_mode) and stderr_stream is None
@@ -502,8 +506,13 @@ class _SoloStderrHeartbeat:
             changed_count = self._changed_files_count
             elapsed = max(0.0, time.monotonic() - self._start_monotonic)
 
-        remaining = max(0.0, self._total_budget_sec - elapsed)
         stage_label = f"{phase}(r{round_num})" if round_num > 0 else phase
+        if self._total_budget_sec is None:
+            return redact_text(
+                f"[solo] {task_label} | stage={stage_label} | "
+                f"elapsed={int(elapsed)}s | changed={changed_count} file(s)"
+            )
+        remaining = max(0.0, self._total_budget_sec - elapsed)
         return redact_text(
             f"[solo] {task_label} | stage={stage_label} | "
             f"elapsed={int(elapsed)}s/{int(round(self._total_budget_sec))}s "
@@ -849,7 +858,11 @@ def cmd_do(
     timeout: Annotated[
         float | None,
         typer.Option(
-            "--timeout", help="Total wall-clock timeout budget in seconds (default 3600)."
+            "--timeout",
+            help=(
+                "Optional total wall-clock timeout budget in seconds "
+                "(default: unset; stages enforce idle watchdogs and per-stage ceilings)."
+            ),
         ),
     ] = None,
     branch: Annotated[
@@ -989,7 +1002,9 @@ def cmd_do(
         _fail(str(exc), json_mode=json_mode, exit_code=1, error_code="store_error")
         return
 
-    total_timeout = float(timeout) if timeout is not None else DEFAULT_SOLO_TOTAL_TIMEOUT_SEC
+    total_timeout: float | None = (
+        float(timeout) if timeout is not None else DEFAULT_SOLO_TOTAL_TIMEOUT_SEC
+    )
     cleaned_model = model.strip() if model and model.strip() else None
     options = SoloRunOptions(
         goal=goal_text,
@@ -1009,9 +1024,11 @@ def cmd_do(
         explicit_runner_consent=explicit_consent,
         trust_record=effective_trust,
         max_autofix_rounds=rounds,
-        coding_timeout_sec=min(float(DEFAULT_CODING_TIMEOUT_SEC), total_timeout),
-        review_timeout_sec=min(float(DEFAULT_REVIEW_TIMEOUT_SEC), total_timeout),
-        verify_timeout_sec=min(DEFAULT_SOLO_VERIFY_TIMEOUT_SEC, total_timeout),
+        coding_timeout_sec=float(DEFAULT_CODING_TIMEOUT_SEC),
+        review_timeout_sec=float(DEFAULT_REVIEW_TIMEOUT_SEC),
+        verify_timeout_sec=DEFAULT_SOLO_VERIFY_TIMEOUT_SEC,
+        agent_idle_timeout_sec=DEFAULT_SOLO_AGENT_IDLE_TIMEOUT_SEC,
+        verify_idle_timeout_sec=DEFAULT_SOLO_VERIFY_IDLE_TIMEOUT_SEC,
         total_timeout_sec=total_timeout,
         heartbeat_interval_sec=None,
     )

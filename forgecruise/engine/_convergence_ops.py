@@ -24,6 +24,8 @@ from forgecruise.engine._helpers import (
     _format_verify_failure,
     call_with_optional_stop_event,
     elapsed_ms_since,
+    extract_verify_timeout_reason,
+    format_verify_timeout_tag,
     render_pr_body,
 )
 from forgecruise.engine._review_ops import (
@@ -596,6 +598,8 @@ def finalize_passed_convergence(
     prev_head_sha: str | None = None,
 ) -> tuple[bool, RunRecord]:
     """Run optional Advisory Council, record verification fingerprint, and refresh PR body."""
+    # Reused verification can reach advisory seats without starting a local step.
+    runtime.ensure_claim_heartbeat(outcome.run.id)
     adv_status, run = maybe_execute_advisory_council(
         runtime,
         spec,
@@ -1049,6 +1053,52 @@ def execute_verify_and_ci(
         )
         return "paused", paused, current_pr, ""
 
+    verify_timeout_reason = extract_verify_timeout_reason(cmd_res)
+    if verify_timeout_reason is not None:
+        timeout_tag = format_verify_timeout_tag(verify_timeout_reason)
+        local_fail = _format_local_verify_failure(cmd_res)
+        failure_excerpt = f"[{timeout_tag}]\n{local_fail}"
+        step_summary = (
+            f"Local verification timed out ({verify_timeout_reason}: {timeout_tag}, "
+            f"exit={cmd_res.exit_code})"
+        )
+        if verify_step is not None:
+            runtime.finish_step(
+                verify_step,
+                StepStatus.FAILED,
+                step_summary,
+                duration_ms=step_duration_ms,
+                output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TIMEOUT.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
+            )
+        else:
+            runtime.record_step(
+                run.id,
+                round_num,
+                StepKind.VERIFY,
+                StepStatus.FAILED,
+                step_summary,
+                duration_ms=step_duration_ms,
+                output_excerpt=_excerpt(failure_excerpt),
+                outcome_code=StepOutcomeCode.VERIFY_TIMEOUT.value,
+                local_exit_code=local_exit_code,
+                duration_measured=True,
+            )
+        run = runtime.store.update_run(
+            run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+        )
+        pause_reason = f"Verification paused due to {timeout_tag} ({verify_cmd}); Auto-Fix skipped."
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            pause_reason,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=failure_excerpt,
+        )
+        return "paused", paused, current_pr, ""
+
     sync_deferred = bool(getattr(cfg, "sync_pr_after_local_checks", False))
     needs_post_local_sync = (
         sync_deferred and cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha)
@@ -1367,6 +1417,41 @@ def execute_fast_verify(
         )
         pause_reason = (
             f"Fast pre-review verification paused due to {transient_tag} "
+            f"({safe_cmd}); Auto-Fix skipped."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            pause_reason,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=failure_excerpt,
+        )
+        return "paused", paused, ""
+
+    verify_timeout_reason = extract_verify_timeout_reason(cmd_res)
+    if verify_timeout_reason is not None:
+        timeout_tag = format_verify_timeout_tag(verify_timeout_reason)
+        local_fail = _format_fast_verify_failure(cmd_res)
+        failure_excerpt = f"[{timeout_tag}]\n{local_fail}"
+        step_summary = (
+            f"Fast pre-review verification timed out ({verify_timeout_reason}: {timeout_tag}, "
+            f"exit={cmd_res.exit_code})"
+        )
+        runtime.finish_step(
+            verify_step,
+            StepStatus.FAILED,
+            step_summary,
+            duration_ms=step_duration_ms,
+            output_excerpt=_excerpt(failure_excerpt),
+            outcome_code=StepOutcomeCode.VERIFY_TIMEOUT.value,
+            local_exit_code=cmd_res.exit_code,
+            duration_measured=True,
+        )
+        run = runtime.store.update_run(
+            run.model_copy(update={"verify_ms": run.verify_ms + step_duration_ms})
+        )
+        pause_reason = (
+            f"Fast pre-review verification paused due to {timeout_tag} "
             f"({safe_cmd}); Auto-Fix skipped."
         )
         paused = runtime.pause_cb(

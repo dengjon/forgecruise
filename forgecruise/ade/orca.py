@@ -16,7 +16,13 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from forgecruise.config import BoundaryPolicyConfig, ConfigError, OrcaConfig
+from forgecruise.config import (
+    DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_TIMEOUT_SEC,
+    BoundaryPolicyConfig,
+    ConfigError,
+    OrcaConfig,
+)
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -1513,7 +1519,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         include_engine_python: bool = True,
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
-        verify_timeout_sec: int = 300,
+        verify_timeout_sec: int = DEFAULT_VERIFY_TIMEOUT_SEC,
+        verify_idle_timeout_sec: int = DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
         verify_env_allowlist: Sequence[str] | None = None,
         verify_env_passthrough: Sequence[str] | None = None,
         verify_env_forbidden_keys: Sequence[str] | None = None,
@@ -1538,6 +1545,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             prepend_worktree_pythonpath=prepend_worktree_pythonpath,
             git_bin=git_bin,
             verify_timeout_sec=verify_timeout_sec,
+            verify_idle_timeout_sec=verify_idle_timeout_sec,
             verify_env_allowlist=verify_env_allowlist,
             verify_env_passthrough=verify_env_passthrough,
             verify_env_forbidden_keys=verify_env_forbidden_keys,
@@ -2253,11 +2261,13 @@ class OrcaAgentRunner:
             else f"Orca agent turn timed out after {timeout_sec}s and turn cancellation "
             f"could not be confirmed ({detail})"
         )
-        err = RunnerTimeoutError(
-            msg, timeout_sec=timeout_sec, elapsed_ms=elapsed_ms, partial_output=partial
+        raise RunnerTimeoutError(
+            msg,
+            timeout_sec=timeout_sec,
+            elapsed_ms=elapsed_ms,
+            partial_output=partial,
+            cancellation_confirmed=confirmed,
         )
-        err.cancellation_confirmed = confirmed  # type: ignore[attr-defined]
-        raise err
 
     def _wait_for_request(
         self,
@@ -2443,14 +2453,13 @@ class OrcaAgentRunner:
                     request_id=request_id,
                     prompt_text=prompt_text,
                 )
-                err = RunnerTimeoutError(
+                raise RunnerTimeoutError(
                     f"Orca agent turn timed out after {timeout_sec}s",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
+                    cancellation_confirmed=True,
                 )
-                err.cancellation_confirmed = True  # type: ignore[attr-defined]
-                raise err
             self._sleep(min(self.orca_config.poll_interval_sec, max(0.0, deadline - now)))
 
     def _build_coding_result(self, session_ref: str, text: str, elapsed_ms: int) -> CodingResult:

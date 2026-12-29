@@ -62,9 +62,11 @@ path_overlap_policy: defer          # defer | allow
 merge_freshness_policy: trial_merge_verify  # trial_merge_verify | merge_if_clean
 shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTERM (0..3600)
 max_autofix_rounds: 2
-coding_timeout_sec: 3600
-review_timeout_sec: 1800
-verify_timeout_sec: 300             # per-attempt verify_cmd timeout in seconds (30..3600; optional e.g. 600 override)
+coding_timeout_sec: 14400           # coding/auto-fix stage ceiling in seconds (30..86400)
+review_timeout_sec: 7200            # per-invocation independent review ceiling in seconds (30..86400)
+agent_idle_timeout_sec: 1200        # agent stdout/stderr inactivity watchdog in seconds (0 disables; 30..86400)
+verify_timeout_sec: 7200            # per-attempt verify_cmd ceiling in seconds (30..86400)
+verify_idle_timeout_sec: 1800       # verify_cmd stdout/stderr inactivity watchdog in seconds (0 disables; 30..86400)
 max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
 host: github                        # local | github | gitlab | bitbucket
@@ -201,9 +203,11 @@ host: local           # local | github
 | `merge_freshness_policy` | `"trial_merge_verify"` | Per-branch Merge Queue freshness policy when `target_branch` advances before merge: `trial_merge_verify` (re-verify against updated target tip) or `merge_if_clean`. |
 | `shutdown_grace_sec` | `60` | Graceful shutdown wait budget in seconds on first `SIGINT`/`SIGTERM` for in-flight runs to finish (`0`–`3600`; a second signal forces immediate exit). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
-| `coding_timeout_sec` | `3600` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
-| `review_timeout_sec` | `1800` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
-| `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `coding_timeout_sec` | `14400` | Single-stage monotonic Coding/Auto-Fix wall-clock safety ceiling in seconds (`30`–`86400`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). Shared across all continuation attempts of a stage; never renewed on hard-ceiling exhaustion. |
+| `review_timeout_sec` | `7200` | Per-invocation Independent Review wall-clock safety ceiling in seconds (`30`–`86400`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). Applies per review invocation (each Council seat or Skeptic batch runs with its own invocation ceiling). |
+| `agent_idle_timeout_sec` | `1200` | Activity-based idle watchdog in seconds for `codex` and `antigravity` subprocesses (`0` disables; otherwise `30`–`86400`). Refreshed strictly on nonempty `stdout`/`stderr` reads; `0` is persisted losslessly on config save. `orca` coding remains ceiling-only. |
+| `verify_timeout_sec` | `7200` | Per-attempt `verify_cmd` wall-clock safety ceiling in seconds (`30`–`86400`; still capped by remaining `verify_total_budget_sec` when configured). Timeouts record `verify_timeout` and pause via `Needs You` without spending Auto-Fix rounds. Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `verify_idle_timeout_sec` | `1800` | Activity-based idle watchdog in seconds for `verify_cmd` across `host`, `docker_run`, and `docker_exec` (`0` disables; otherwise `30`–`86400`). Refreshed strictly on nonempty `stdout`/`stderr` reads; idle or ceiling timeouts record `verify_timeout` and skip Auto-Fix. |
 | `worktree_root` | `null` | **Machine-local only (`.forgecruise/local.yaml`)**: canonical absolute host directory for isolated Git worktrees (`<root>/worktrees`) and ephemeral verification checkouts (`<root>/trial-merge-scratch`, namespaced per project under multi-project workspaces). Under `sandbox: orca`, Orca owns task worktrees while `worktree_root` governs verification checkouts. |
 | `verify_executor` | `{mode: "host"}` | Pluggable verification backend (`host`, `docker_run`, or machine-local `docker_exec`). See **Container Verification Executors (`verify_executor`) & `worktree_root`** below for the tracked vs. machine-local security split and trust model. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
@@ -446,7 +450,7 @@ forgecruise do "<goal>" \
   [--agent codex|antigravity|agy|mock] \
   [--reviewer codex|antigravity|agy|mock] \
   [--model <id>] [--effort low|medium|high] \
-  [--rounds 2] [--timeout 3600] [--branch <local-branch>] \
+  [--rounds 2] [--timeout <sec>] [--branch <local-branch>] \
   [--trust-repo] [--path <repo-dir>] [--json]
 
 # Reconcile interrupted tasks via Git truth and list active (or --all) solo tasks
@@ -463,6 +467,7 @@ forgecruise drop <SOLO-ID> [--force] [--path <repo-dir>] [--json]
 ```
 
 Key L0 CLI & Trust Guarantees:
+- **Activity-based timeouts & optional `--timeout` total budget**: Solo shares the two-layer timeout model—activity-based idle watchdogs (`agent_idle_timeout_sec: 1200s`, `verify_idle_timeout_sec: 1800s`; `0` disables) paired with generous finite per-stage ceilings (`coding: 14400s`, `review: 7200s`, `verify: 7200s`, clamped up to `86400s`). There is **no default `3600s` outer wall-clock choke**: omitting `--timeout` runs stages against their own idle watchdogs and ceilings and renders elapsed-only `stderr` heartbeats (`elapsed=12s`), while passing `--timeout <sec>` clamps each stage ceiling to `min(stage_ceiling, remaining_total)` and renders a countdown (`elapsed=12s/120s (rem 108s)`). Verification timeouts use typed `timed_out` signals (never inferring from raw exit code `124`), preserve exact `idle` / `ceiling` / `total_budget` reasons in attention diagnostics, and finish in `needs_attention` without spending Auto-Fix rounds.
 - **Strict `--json` stdout discipline**: Startup summaries, Trust Gate prompts, and independent `stderr` progress heartbeats (`[solo] SOLO-001 | stage=... | elapsed=... | changed=...`) write exclusively to `stderr`; `--json` emits strictly one redacted JSON object on `stdout` across both success and error paths.
 - **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
 - **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.
