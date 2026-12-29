@@ -29,6 +29,7 @@ from forgecruise.runners._protocol import (
     CODEX_LEDGER_AUDIT_JSON_SCHEMA,
     CODEX_REVIEW_JSON_SCHEMA,
     CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
+    DEFAULT_AGENT_IDLE_TIMEOUT_SEC,
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
     LEDGER_AUDIT_JSON_SCHEMA,
@@ -524,6 +525,7 @@ class CodexRunner:
         timeout_sec: int | None = None,
         coding_timeout_sec: int | None = None,
         review_timeout_sec: int | None = None,
+        agent_idle_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
         supports_output_schema: bool | None = None,
@@ -544,6 +546,11 @@ class CodexRunner:
             else (timeout_sec if timeout_sec is not None else DEFAULT_REVIEW_TIMEOUT_SEC)
         )
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
+        self.agent_idle_timeout_sec: int = (
+            agent_idle_timeout_sec
+            if agent_idle_timeout_sec is not None
+            else DEFAULT_AGENT_IDLE_TIMEOUT_SEC
+        )
         self._runner_fn: SubprocessFn | None = runner_fn
         self._stop_event = stop_event
         self._supports_output_schema_cached: bool | None = supports_output_schema
@@ -788,12 +795,16 @@ class CodexRunner:
 
         bounded = None
         spawn_err_bounded: RunnerExecutionError | None = None
+        idle_timeout: float | None = (
+            float(self.agent_idle_timeout_sec) if self.agent_idle_timeout_sec > 0 else None
+        )
         try:
             bounded = run_subprocess_bounded(
                 argv,
                 cwd=cwd,
                 env=env,
                 timeout_sec=timeout_sec,
+                idle_timeout_sec=idle_timeout,
                 stop_event=effective_stop,
                 stdin_text=prompt,
             )
@@ -806,11 +817,23 @@ class CodexRunner:
         assert bounded is not None
         if bounded.timed_out:
             partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
+            reason = bounded.timeout_reason or "ceiling"
+            reported_timeout = (
+                self.agent_idle_timeout_sec
+                if (reason == "idle" and self.agent_idle_timeout_sec > 0)
+                else timeout_sec
+            )
+            msg = (
+                f"codex exec timed out after {reported_timeout}s of inactivity (idle watchdog)"
+                if reason == "idle"
+                else f"codex exec timed out after {timeout_sec}s"
+            )
             raise RunnerTimeoutError(
-                f"codex exec timed out after {timeout_sec}s",
-                timeout_sec=timeout_sec,
+                msg,
+                timeout_sec=reported_timeout,
                 elapsed_ms=bounded.duration_ms,
                 partial_output=partial,
+                timeout_reason=reason,
             )
         if bounded.cancelled:
             raise RunnerExecutionError("codex exec cancelled by stop_event")
@@ -982,6 +1005,7 @@ __all__ = [
     "CODEX_LEDGER_AUDIT_JSON_SCHEMA",
     "CODEX_REVIEW_JSON_SCHEMA",
     "CODEX_SKEPTIC_VERIFY_JSON_SCHEMA",
+    "DEFAULT_AGENT_IDLE_TIMEOUT_SEC",
     "DEFAULT_CODING_TIMEOUT_SEC",
     "DEFAULT_REVIEW_TIMEOUT_SEC",
     "LEDGER_AUDIT_JSON_SCHEMA",

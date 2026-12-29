@@ -62,9 +62,11 @@ path_overlap_policy: defer          # defer | allow
 merge_freshness_policy: trial_merge_verify  # trial_merge_verify | merge_if_clean
 shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTERM (0..3600)
 max_autofix_rounds: 2
-coding_timeout_sec: 3600
-review_timeout_sec: 1800
-verify_timeout_sec: 300             # per-attempt verify_cmd timeout in seconds (30..3600; optional e.g. 600 override)
+coding_timeout_sec: 14400           # coding/auto-fix stage ceiling in seconds (30..86400)
+review_timeout_sec: 7200            # per-invocation independent review ceiling in seconds (30..86400)
+agent_idle_timeout_sec: 1200        # agent stdout/stderr inactivity watchdog in seconds (0 disables; 30..86400)
+verify_timeout_sec: 7200            # per-attempt verify_cmd ceiling in seconds (30..86400)
+verify_idle_timeout_sec: 1800       # verify_cmd stdout/stderr inactivity watchdog in seconds (0 disables; 30..86400)
 max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
 host: github                        # local | github | gitlab | bitbucket
@@ -201,9 +203,11 @@ host: local           # local | github
 | `merge_freshness_policy` | `"trial_merge_verify"` | Per-branch Merge Queue freshness policy when `target_branch` advances before merge: `trial_merge_verify` (re-verify against updated target tip) or `merge_if_clean`. |
 | `shutdown_grace_sec` | `60` | Graceful shutdown wait budget in seconds on first `SIGINT`/`SIGTERM` for in-flight runs to finish (`0`–`3600`; a second signal forces immediate exit). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
-| `coding_timeout_sec` | `3600` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
-| `review_timeout_sec` | `1800` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
-| `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `coding_timeout_sec` | `14400` | Single-stage monotonic Coding/Auto-Fix wall-clock safety ceiling in seconds (`30`–`86400`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). Shared across all continuation attempts of a stage; never renewed on hard-ceiling exhaustion. |
+| `review_timeout_sec` | `7200` | Per-invocation Independent Review wall-clock safety ceiling in seconds (`30`–`86400`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). Applies per review invocation (each Council seat or Skeptic batch runs with its own invocation ceiling). |
+| `agent_idle_timeout_sec` | `1200` | Activity-based idle watchdog in seconds for `codex` and `antigravity` subprocesses (`0` disables; otherwise `30`–`86400`). Refreshed strictly on nonempty `stdout`/`stderr` reads; `0` is persisted losslessly on config save. `orca` coding remains ceiling-only. |
+| `verify_timeout_sec` | `7200` | Per-attempt `verify_cmd` wall-clock safety ceiling in seconds (`30`–`86400`; still capped by remaining `verify_total_budget_sec` when configured). Timeouts record `verify_timeout` and pause via `Needs You` without spending Auto-Fix rounds. Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `verify_idle_timeout_sec` | `1800` | Activity-based idle watchdog in seconds for `verify_cmd` across `host`, `docker_run`, and `docker_exec` (`0` disables; otherwise `30`–`86400`). Refreshed strictly on nonempty `stdout`/`stderr` reads; idle or ceiling timeouts record `verify_timeout` and skip Auto-Fix. |
 | `worktree_root` | `null` | **Machine-local only (`.forgecruise/local.yaml`)**: canonical absolute host directory for isolated Git worktrees (`<root>/worktrees`) and ephemeral verification checkouts (`<root>/trial-merge-scratch`, namespaced per project under multi-project workspaces). Under `sandbox: orca`, Orca owns task worktrees while `worktree_root` governs verification checkouts. |
 | `verify_executor` | `{mode: "host"}` | Pluggable verification backend (`host`, `docker_run`, or machine-local `docker_exec`). See **Container Verification Executors (`verify_executor`) & `worktree_root`** below for the tracked vs. machine-local security split and trust model. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |

@@ -198,6 +198,29 @@ def _format_fast_verify_failure(cmd_res: CommandExecutionResult) -> str:
     return f"{header}\n{body}" if body else header
 
 
+def extract_verify_timeout_reason(
+    cmd_res: CommandExecutionResult,
+) -> Literal["idle", "ceiling"] | None:
+    """Return `'idle'` or `'ceiling'` iff `cmd_res` carries an explicit timed_out signal.
+
+    Never infers timeout from raw exit code `124`, and stays compatible with plain
+    `CommandExecutionResult` test doubles lacking `timed_out`/`timeout_reason`.
+    """
+    if cmd_res.succeeded or not bool(getattr(cmd_res, "timed_out", False)):
+        return None
+    raw_reason = getattr(cmd_res, "timeout_reason", None)
+    if raw_reason == "idle":
+        return "idle"
+    return "ceiling"
+
+
+def format_verify_timeout_tag(reason: Literal["idle", "ceiling"]) -> str:
+    """Return a concise human-readable timeout classification label for verify steps."""
+    if reason == "idle":
+        return "verification idle timeout (no output activity)"
+    return "verification timeout (wall-clock ceiling)"
+
+
 def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
     """Whitespace-normalized SHA-256 helper retained for `solo.py` compatibility."""
     normalized = re.sub(r"\s+", " ", failure_output.strip()).lower()

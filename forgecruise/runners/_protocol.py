@@ -36,8 +36,9 @@ from forgecruise.projections import redact_text
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
-DEFAULT_CODING_TIMEOUT_SEC = 3600
-DEFAULT_REVIEW_TIMEOUT_SEC = 1800
+DEFAULT_CODING_TIMEOUT_SEC = 14400
+DEFAULT_REVIEW_TIMEOUT_SEC = 7200
+DEFAULT_AGENT_IDLE_TIMEOUT_SEC = 1200
 MAX_RUNNER_DIAGNOSTIC_CHARS = 512
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
@@ -784,10 +785,12 @@ class RunnerTimeoutError(RunnerExecutionError):
         timeout_sec: int,
         elapsed_ms: int,
         partial_output: str = "",
+        timeout_reason: Literal["idle", "ceiling"] = "ceiling",
     ) -> None:
         super().__init__(message)
         self.timeout_sec = timeout_sec
         self.elapsed_ms = elapsed_ms
+        self.timeout_reason: Literal["idle", "ceiling"] = timeout_reason
         self.partial_output = (
             bound_runner_diagnostic(partial_output, max_chars=MAX_RUNNER_DIAGNOSTIC_CHARS)
             if partial_output

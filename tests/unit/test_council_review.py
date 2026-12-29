@@ -4926,3 +4926,40 @@ def test_fix_021_policy_refusal_is_terminal_no_peer_replacement_and_preserves_pe
     assert healthy_seat.review_result.findings[0].title == "Preserved sibling seat finding"
     assert any(f.title == "Preserved sibling seat finding" for f in res.findings)
     assert any(f.title == "Preserved sibling seat finding" for f in res.merged_result.findings)
+
+
+def test_bind_runner_without_ctor_leakage_preserves_agent_idle_timeout_sec() -> None:
+    """FEAT-073: Council runner clones preserve agent_idle_timeout_sec including 0 (disabled)."""
+    from forgecruise.council import _bind_runner_without_ctor_leakage
+
+    codex_base = CodexRunner(
+        codex_bin="/usr/bin/codex",
+        model="gpt-5.4",
+        effort=ReasoningEffort.HIGH,
+        review_timeout_sec=7200,
+        agent_idle_timeout_sec=0,
+    )
+    codex_cloned = _bind_runner_without_ctor_leakage(
+        codex_base,
+        ResolvedCouncilMember(runner_kind="codex", model=None, effort=None, source="configured"),
+    )
+    assert codex_cloned is not codex_base
+    assert codex_cloned.agent_idle_timeout_sec == 0
+    assert codex_cloned.review_timeout_sec == 7200
+
+    agy_base = AntigravityRunner(
+        agy_bin="/usr/bin/agy",
+        model="gemini-3-pro",
+        effort=ReasoningEffort.HIGH,
+        review_timeout_sec=5400,
+        agent_idle_timeout_sec=900,
+    )
+    agy_cloned = _bind_runner_without_ctor_leakage(
+        agy_base,
+        ResolvedCouncilMember(
+            runner_kind="antigravity", model=None, effort=None, source="configured"
+        ),
+    )
+    assert agy_cloned is not agy_base
+    assert agy_cloned.agent_idle_timeout_sec == 900
+    assert agy_cloned.review_timeout_sec == 5400

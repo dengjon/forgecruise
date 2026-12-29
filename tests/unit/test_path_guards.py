@@ -952,6 +952,104 @@ def test_bounded_process_group_cleanup_cancellation_and_clean_trial_merge(
         sandbox.cleanup_worktree(wt)
 
 
+def test_run_subprocess_bounded_idle_watchdog_activity_reset_and_priority(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FEAT-073: idle watchdog resets on nonempty reads and enforces stop > ceiling > idle."""
+    import sys
+
+    from forgecruise.workspace import run_subprocess_bounded
+
+    # 1. Active stdout/stderr emitter survives past idle_timeout_sec and succeeds
+    active_res = run_subprocess_bounded(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time\n"
+                "for i in range(4):\n"
+                "    (sys.stdout if i % 2 == 0 else sys.stderr).write(f'tick-{i}\\n')\n"
+                "    sys.stdout.flush(); sys.stderr.flush()\n"
+                "    time.sleep(0.12)\n"
+            ),
+        ],
+        timeout_sec=5.0,
+        idle_timeout_sec=0.35,
+    )
+    assert active_res.returncode == 0
+    assert active_res.timed_out is False
+    assert active_res.timeout_reason is None
+    assert "tick-0" in active_res.stdout
+    assert "tick-1" in active_res.stderr
+
+    # 2. Silent hung process is terminated by idle watchdog with timeout_reason='idle'
+    idle_res = run_subprocess_bounded(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        timeout_sec=5.0,
+        idle_timeout_sec=0.25,
+    )
+    assert idle_res.timed_out is True
+    assert idle_res.timeout_reason == "idle"
+    assert idle_res.returncode == 124
+
+    # 3. idle_timeout_sec=0 disables idle watchdog (process finishes cleanly)
+    disabled_res = run_subprocess_bounded(
+        [sys.executable, "-c", "import time; time.sleep(0.25); print('done')"],
+        timeout_sec=5.0,
+        idle_timeout_sec=0,
+    )
+    assert disabled_res.returncode == 0
+    assert disabled_res.timed_out is False
+    assert disabled_res.timeout_reason is None
+
+    # 4. Priority: wall-clock ceiling beats idle when ceiling <= idle
+    ceil_res = run_subprocess_bounded(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\nwhile True:\n    print('noisy', flush=True)\n    time.sleep(0.05)\n",
+        ],
+        timeout_sec=0.25,
+        idle_timeout_sec=0.5,
+    )
+    assert ceil_res.timed_out is True
+    assert ceil_res.timeout_reason == "ceiling"
+    assert ceil_res.returncode == 124
+
+    # 5. Priority: stop_event beats both ceiling and idle
+    stop_ev = threading.Event()
+    stop_ev.set()
+    cancel_res = run_subprocess_bounded(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        timeout_sec=0.01,
+        idle_timeout_sec=0.01,
+        stop_event=stop_ev,
+    )
+    assert cancel_res.cancelled is True
+    assert cancel_res.timed_out is False
+    assert cancel_res.timeout_reason is None
+
+    # 6. GitWorktreeSandbox forwards verify_idle_timeout_sec and preserves timeout_reason
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=tmp_path / "wt-idle",
+        state_dir=tmp_path / "state-idle",
+        verify_timeout_sec=10,
+        verify_idle_timeout_sec=1,
+    )
+    wt, _ = sandbox.prepare_worktree("FIX-IDLE-1", "fc/FIX-IDLE-1", "main")
+    try:
+        v_res = sandbox.run_verify(wt, f"{sys.executable} -c 'import time; time.sleep(10)'")
+        assert v_res.succeeded is False
+        assert getattr(v_res, "timed_out", False) is True
+        assert getattr(v_res, "timeout_reason", None) == "idle"
+        assert "idle watchdog" in v_res.stderr
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
 def test_checkout_existing_branch_resolves_conflicts_and_dead_protocols_removed(
     temp_repo: Path,
 ) -> None:

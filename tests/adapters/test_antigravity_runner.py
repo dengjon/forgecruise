@@ -1065,7 +1065,7 @@ def test_antigravity_fix_019_run_152_exit0_success_print_timeout_injected_and_bo
         runner_inj.run_coding(req, [])
 
     assert type(exc_inj.value) is RunnerTimeoutError
-    assert seen_timeouts == [1830]
+    assert seen_timeouts == [1800]
     assert exc_inj.value.timeout_sec == 1800
     assert exc_inj.value.elapsed_ms == 1250
     assert "agy print_timeout" in str(exc_inj.value)
@@ -1097,7 +1097,7 @@ def test_antigravity_fix_019_run_152_exit0_success_print_timeout_injected_and_bo
         runner_bounded.run_coding(req, [])
 
     assert type(exc_bounded.value) is RunnerTimeoutError
-    assert bounded_timeouts == [1830]
+    assert bounded_timeouts == [1800]
     assert exc_bounded.value.timeout_sec == 1800
     assert exc_bounded.value.elapsed_ms == 1_805_287
     assert "agy print_timeout" in str(exc_bounded.value)
@@ -1759,7 +1759,7 @@ def test_antigravity_fix_021_bounded_diagnostics_timeout_partial_and_untruncated
     timeout_stream = f"{giant_init}\n{assistant_step}\n"
 
     def _timeout_fn(argv: list[str], *, timeout: int, **_kw: Any) -> Any:
-        assert timeout == 630
+        assert timeout == 600
         raise subprocess.TimeoutExpired(
             cmd=argv, timeout=timeout, output=timeout_stream, stderr=f"err {secret_gh}"
         )
@@ -1955,3 +1955,76 @@ def test_fix_021_run_094_giant_init_stream_nonzero_persisted_bounded_in_runtime_
                 assert '"event": "init"' not in field_text
                 assert '"event":"init"' not in field_text
                 assert '"thread.started"' not in field_text
+
+
+def test_antigravity_print_timeout_0s_sole_outer_deadline_and_idle_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-073: agy always passes --print-timeout 0s and delegates ceiling + idle to bounded."""
+    from forgecruise.workspace import BoundedSubprocessResult
+
+    spec = _sample_spec()
+    req = CodingRequest(
+        run_id="run-feat073",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        timeout_sec=1800,
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_bounded(
+        argv: list[str],
+        *,
+        timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
+        **_kwargs: Any,
+    ) -> BoundedSubprocessResult:
+        calls.append(
+            {
+                "argv": list(argv),
+                "timeout_sec": timeout_sec,
+                "idle_timeout_sec": idle_timeout_sec,
+            }
+        )
+        if len(calls) == 1:
+            return BoundedSubprocessResult(
+                returncode=124,
+                stdout="",
+                stderr="hung stream",
+                duration_ms=45_000,
+                timed_out=True,
+                timeout_reason="idle",
+            )
+        return BoundedSubprocessResult(
+            returncode=124,
+            stdout="",
+            stderr="wall ceiling",
+            duration_ms=1_800_000,
+            timed_out=True,
+            timeout_reason="ceiling",
+        )
+
+    monkeypatch.setattr("forgecruise.runners.antigravity.run_subprocess_bounded", fake_bounded)
+
+    # 1. Idle watchdog active -> passes --print-timeout 0s, timeout_sec=1800, idle_timeout_sec=45.0
+    runner_idle = AntigravityRunner(agy_bin="agy", agent_idle_timeout_sec=45)
+    with pytest.raises(RunnerTimeoutError) as exc_idle:
+        runner_idle.run_coding(req, [])
+    assert exc_idle.value.timeout_reason == "idle"
+    assert exc_idle.value.timeout_sec == 45
+    assert "idle watchdog" in str(exc_idle.value)
+    argv0 = calls[0]["argv"]
+    pt_idx = argv0.index("--print-timeout")
+    assert argv0[pt_idx + 1] == "0s"
+    assert calls[0]["timeout_sec"] == 1800
+    assert calls[0]["idle_timeout_sec"] == 45.0
+
+    # 2. agent_idle_timeout_sec=0 disables idle watchdog (passes idle_timeout_sec=None)
+    runner_disabled = AntigravityRunner(agy_bin="agy", agent_idle_timeout_sec=0)
+    with pytest.raises(RunnerTimeoutError) as exc_ceil:
+        runner_disabled.run_coding(req, [])
+    assert exc_ceil.value.timeout_reason == "ceiling"
+    assert exc_ceil.value.timeout_sec == 1800
+    assert calls[1]["timeout_sec"] == 1800
+    assert calls[1]["idle_timeout_sec"] is None

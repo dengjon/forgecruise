@@ -1721,3 +1721,92 @@ def test_docker_exec_cleanup_nonce_sweep_across_all_marker_branches(
             os.killpg(innocent.pid, signal.SIGKILL)
         innocent.wait(timeout=5)
         shutil.rmtree(mm_marker_dir, ignore_errors=True)
+
+
+def test_docker_exec_forwards_idle_timeout_and_preserves_timeout_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-073: DockerExecVerifyExecutor forwards idle_timeout_sec and preserves timeout_reason."""
+    mapped_root = tmp_path / "mapped"
+    mapped_root.mkdir()
+    wt = mapped_root / "wt-idle"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: /tmp/fake-gitdir\n", encoding="utf-8")
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_EXEC,
+        container="dev-box",
+        mount_mappings=[
+            ContainerMountMapping(host_prefix=str(mapped_root), container_prefix="/workspace")
+        ],
+    )
+    executor = DockerExecVerifyExecutor(cfg)
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    inspect_json = json.dumps(
+        {
+            "Id": "a" * 64,
+            "State": {"Running": True, "Paused": False, "Restarting": False, "Status": "running"},
+            "Mounts": [
+                {
+                    "Type": "bind",
+                    "Source": str(mapped_root),
+                    "Destination": "/workspace",
+                    "RW": True,
+                }
+            ],
+        }
+    )
+    calls: list[tuple[bool, float | None]] = []
+    cleanup_ok = {"val": True}
+
+    def fake_bounded(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        is_main = cmd[1] == "exec" and "fc-exec-outer" in cmd
+        calls.append((is_main, kwargs.get("idle_timeout_sec")))
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if is_main:
+            return BoundedSubprocessResult(
+                124, "hung\n", "", 2000, timed_out=True, timeout_reason="idle"
+            )
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            if cleanup_ok["val"]:
+                return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+            return BoundedSubprocessResult(4, "FC_CLEANUP_UNCONFIRMED: alive\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_bounded)
+
+    # 1. Confirmed cleanup preserves timeout_reason='idle' and only passes idle to main exec
+    res_clean = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=wt,
+            verify_cmd="pytest -q",
+            env={},
+            timeout_sec=120.0,
+            idle_timeout_sec=60.0,
+        )
+    )
+    assert res_clean.timed_out is True
+    assert res_clean.timeout_reason == "idle"
+    assert any(is_main and idle == 60.0 for is_main, idle in calls)
+    assert all(idle is None for is_main, idle in calls if not is_main)
+
+    # 2. Unconfirmed cleanup diagnostics also preserve timeout_reason='idle'
+    cleanup_ok["val"] = False
+    res_diag = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=wt,
+            verify_cmd="pytest -q",
+            env={},
+            timeout_sec=120.0,
+            idle_timeout_sec=60.0,
+        )
+    )
+    assert res_diag.timed_out is True
+    assert res_diag.timeout_reason == "idle"
+    assert res_diag.non_retryable is True
+    stash_marker = "preserved stashed host .git at "
+    if stash_marker in res_diag.stderr:
+        stash_path = Path(res_diag.stderr.split(stash_marker, 1)[1].split(")", 1)[0])
+        shutil.rmtree(stash_path.parent.parent, ignore_errors=True)

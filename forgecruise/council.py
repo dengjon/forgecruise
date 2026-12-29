@@ -986,6 +986,7 @@ def _bind_runner_without_ctor_leakage(runner: Any, member: ResolvedCouncilMember
                 timeout_sec=runner.timeout_sec,
                 coding_timeout_sec=runner.coding_timeout_sec,
                 review_timeout_sec=runner.review_timeout_sec,
+                agent_idle_timeout_sec=runner.agent_idle_timeout_sec,
                 runner_fn=runner._runner_fn,
                 stop_event=runner._stop_event,
                 supports_output_schema=runner._supports_output_schema_cached,
@@ -1005,6 +1006,7 @@ def _bind_runner_without_ctor_leakage(runner: Any, member: ResolvedCouncilMember
                 timeout_sec=runner.timeout_sec,
                 coding_timeout_sec=runner.coding_timeout_sec,
                 review_timeout_sec=runner.review_timeout_sec,
+                agent_idle_timeout_sec=runner.agent_idle_timeout_sec,
                 runner_fn=runner._runner_fn,
                 stop_event=runner._stop_event,
                 allow_shell_inspection=runner.allow_shell_inspection,
@@ -1472,12 +1474,19 @@ def execute_council_seats(
         )
         if not ready:
             return None
+        primary_idle = (
+            getattr(normalized_primary_target.runner, "agent_idle_timeout_sec", None)
+            if normalized_primary_target is not None
+            and normalized_primary_target.runner is not None
+            else None
+        )
         if peer_kind == RunnerKind.CODEX.value:
             peer_runner: Any = CodexRunner(
                 codex_bin=peer_bin or "codex",
                 model=None,
                 effort=None,
                 review_timeout_sec=timeout_sec,
+                agent_idle_timeout_sec=primary_idle,
             )
             if peer_bin:
                 peer_runner.codex_bin = peer_bin
@@ -1487,6 +1496,7 @@ def execute_council_seats(
                 model=None,
                 effort=None,
                 review_timeout_sec=timeout_sec,
+                agent_idle_timeout_sec=primary_idle,
             )
             if peer_bin:
                 peer_runner.agy_bin = peer_bin

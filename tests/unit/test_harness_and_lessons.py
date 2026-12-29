@@ -2260,3 +2260,49 @@ def test_distill_from_run_filters_refuted_and_labels_change_context_honestly(
     assert "change context" not in les_fallback.guidance.lower()
     assert "change summary" not in les_fallback.guidance.lower()
     assert store.distill_from_run(detail_fallback, spec).id == les_fallback.id
+
+
+def test_verify_timeout_classified_in_diagnostics_and_harness_brief() -> None:
+    """FEAT-073: StepOutcomeCode.VERIFY_TIMEOUT maps cleanly in diagnostics & harness_brief."""
+    from forgecruise.harness.diagnostics import build_harness_snapshot
+    from forgecruise.models import StepOutcomeCode, StepStatus, TimelineStep
+    from forgecruise.ops.harness_brief import _TRANSIENT_OUTCOME_CODES
+
+    assert StepOutcomeCode.VERIFY_TIMEOUT.value in _TRANSIENT_OUTCOME_CODES
+
+    run = RunRecord(
+        id="run-vto-1",
+        spec_id="FEAT-073",
+        phase=RunPhase.NEEDS_HUMAN,
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        status_reason=(
+            "Verification paused due to verification idle timeout (no output activity) "
+            "(pytest -q); Auto-Fix skipped."
+        ),
+        branch_name="fc/FEAT-073",
+        target_branch="main",
+    )
+    step = TimelineStep(
+        id="step-vto-1",
+        run_id="run-vto-1",
+        round_num=0,
+        kind=StepKind.VERIFY,
+        status=StepStatus.FAILED,
+        outcome_code=StepOutcomeCode.VERIFY_TIMEOUT.value,
+        summary="Local verification timed out (idle: verification idle timeout, exit=124)",
+        output_excerpt="Verification timed out after 1800s of inactivity (idle watchdog)",
+        duration_ms=1800_000,
+        duration_measured=True,
+        local_exit_code=124,
+    )
+    snap = build_harness_snapshot(
+        runs=[run],
+        steps=[step],
+        findings=[],
+        events=[],
+        lessons=[],
+    )
+    assert any(c.cluster_key == "step:verify:verify_timeout" for c in snap.clusters)
+    vto_suggestions = [s for s in snap.suggestions if s.category == "verify_timeout"]
+    assert len(vto_suggestions) == 1
+    assert "verify_idle_timeout_sec" in vto_suggestions[0].action_hint

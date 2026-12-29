@@ -133,7 +133,7 @@ forgecruise serve --host 0.0.0.0 --port 8787
 ### 统一跨执行器 `(model, effort)` 阶段配置与超时续跑
 
 - **统一阶段模型与推理强度**：支持在 `workspace.yaml`、`config.yaml`、`local.yaml` 或环境变量中配置 `coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort` 以及 `review_policy.skeptic_verifier_model`/`review_policy.skeptic_verifier_effort`（推理强度取值 `none | low | medium | high | xhigh | max`），也支持在单份 `spec.md` frontmatter 中用 `coding_model`、`coding_effort`、`review_model`、`review_effort` 按需覆盖，控制面会将其统一映射至 `agy`、`codex` 与 `orca`。
-- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 3600`（60 分钟），独立审查默认 `review_timeout_sec: 1800`（30 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
+- **双层活性看门狗、宽松安全上限与类型化 `verify_timeout`**：子进程执行采用“活性无输出看门狗 + 有限安全上限”双层模型——仅在读取到非空 `stdout`/`stderr` 字节时刷新无输出计时器（`agent_idle_timeout_sec: 1200`、`verify_idle_timeout_sec: 1800`，设为 `0` 关闭并无损持久化），安全上限放宽至 `coding_timeout_sec: 14400`（4 小时单阶段截止时间）、`review_timeout_sec: 7200`（2 小时，按单次审查调用计）、`verify_timeout_sec: 7200`（2 小时，均可配置 `30..86400s`），并支持通过配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_VERIFY_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）覆盖。编码与自动修复阶段全程共享单一单调截止时间（信号量放行后剩余不足 `30s` 拒绝启动），仅在空闲/提前超时、剩余预算 `>= 30s`、进程清理确认、路径边界完好且工作区 `git diff` 产生新进展时在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑，绝不续期硬上限；全量验证、快速预检与试合并验证超时均记录类型化 `verify_timeout`（区分 `idle` 与 `ceiling`）并直接进入 `Needs You` 暂停，不浪费自动修复轮次。
 
 ### 两层收敛审查体系（Convergent Review）
 
