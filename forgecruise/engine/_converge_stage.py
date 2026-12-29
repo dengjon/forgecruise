@@ -7,14 +7,23 @@ import threading
 
 from forgecruise.config import WorkerRole
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
+    is_conflict_auto_resolve_eligible,
+    probe_pinned_conflict,
+    resolve_merge_conflict,
+)
+from forgecruise.engine._convergence_ops import poll_pr_for_head_sha
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine._lifecycle import init_converge_run
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._review_ops import can_skip_initial_local_checks
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError, HandoffError
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -63,7 +72,15 @@ def run_converge_stage(
     )
     guard = SpecImmutabilityGuard(runtime.spec_store, spec)
     spec_sha = compute_spec_sha(spec)
-    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    raw_lessons = (
+        list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    )
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        raw_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
     run = init_converge_run(
         runtime,
         spec=spec,
@@ -77,6 +94,8 @@ def run_converge_stage(
 
     if pr is not None and (error := validate_pr_branch_identity(spec, run.branch_name, pr)):
         return runtime.pause_cb(spec, run, error, handoff_stage=HandoffStage.CONVERGE)
+    if policy_err := runtime.branch_policy_error(spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=HandoffStage.CONVERGE)
     if resolved_handoff and resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha:
         reason = (
             f"Spec contract drift detected before converge for {spec.id}: "
@@ -161,14 +180,250 @@ def run_converge_stage(
     if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
         return merge_queue.record_external_merge(spec, run, existing_pr)
 
+    if (
+        existing_pr is not None
+        and existing_pr.state == PullRequestState.OPEN
+        and existing_pr.head_sha
+        and existing_pr.head_sha != head_sha
+    ):
+        polled, _failed = poll_pr_for_head_sha(
+            runtime,
+            spec=spec,
+            run=run,
+            current_pr=existing_pr,
+            expected_head_sha=head_sha,
+            attempts=3,
+            sleep_sec=0.25,
+        )
+        if polled is not None:
+            existing_pr = polled
+            if existing_pr.state == PullRequestState.MERGED:
+                return merge_queue.record_external_merge(spec, run, existing_pr)
+
+    pr_head_synced = existing_pr is not None and (
+        not existing_pr.head_sha or existing_pr.head_sha == head_sha
+    )
     verified = (
         resume_verified_head_sha is not None
         and head_sha == resume_verified_head_sha
         and existing_pr is not None
         and existing_pr.state == PullRequestState.OPEN
+        and existing_pr.mergeable
+        and pr_head_synced
         and runtime.resolve_live_pr_head_sha(branch, existing_pr) == resume_verified_head_sha
     )
+    skip_review = bool(spec.is_promotion and not spec.integration_review)
+    council_plan = runtime.resolve_council_plan(
+        spec,
+        stage="converge",
+        review_runner=runtime.converge_review_runner,
+        skip_review=skip_review,
+    )
+    # Pin the same image for proof comparison and recording on this run. A later
+    # tag change must invalidate approval, never relabel a skipped execution.
+    executor = runtime.verify_executor()
+    reused_identity = None
+    if verified and executor is not None and executor.mode.value == "docker_run":
+        reused_identity = executor.runtime_identity()
+        if not reused_identity:
+            verified = False
+    expected_fp = runtime.verification_fingerprint(
+        spec,
+        head_sha,
+        stage="converge",
+        council_plan=council_plan,
+        verified_identity=reused_identity,
+    )
+    if verified and not runtime.verify_executor_allows_same_host_reuse():
+        verified = False
+    if verified and resolved_handoff is not None:
+        expected_verify_profile = runtime.resolve_verify_profile(
+            spec, stage="converge", verified_identity=reused_identity
+        )
+        expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
+        if (
+            not runtime.verify_executor_allows_reuse(source_host=resolved_handoff.executor_host)
+            or (resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha)
+            or resolved_handoff.verify_profile != expected_verify_profile
+            or (
+                resolved_handoff.review_profile is not None
+                and resolved_handoff.review_profile != expected_review_profile
+            )
+        ):
+            verified = False
+    if verified:
+        conv_events = [
+            ev
+            for ev in runtime.store.list_events_by_types(["spec.converted"])
+            if ev.spec_id == spec.id
+        ]
+        if any(
+            isinstance(ev.payload, dict) and ev.payload.get("invalidated_head_sha") == head_sha
+            for ev in conv_events
+        ):
+            verified = False
+    if verified:
+        prior_runs = [
+            candidate
+            for candidate in runtime.store.list_runs(spec_id=spec.id)
+            if candidate.id != run.id and candidate.branch_name == branch
+        ]
+        source_run = prior_runs[0] if prior_runs else None
+        if council_plan.is_blocking:
+            run_self_verified = (
+                claimed_run is not None
+                and runtime.store.verification_matches(run.id, expected_fp)
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=True,
+                )
+            )
+            source_verified = (
+                source_run is not None
+                and source_run.head_sha == head_sha
+                and runtime.verify_executor_allows_reuse(source_host=source_run.executor_host)
+                and runtime.store.verification_matches(source_run.id, expected_fp)
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=source_run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=True,
+                )
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=False,
+                )
+            )
+            if not (run_self_verified or source_verified):
+                verified = False
+        else:
+            source_ok = source_run is None or can_skip_initial_local_checks(
+                runtime,
+                spec=spec,
+                run_id=source_run.id,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                stage="converge",
+                skip_review=skip_review,
+                council_plan=council_plan,
+            )
+            run_ok = can_skip_initial_local_checks(
+                runtime,
+                spec=spec,
+                run_id=run.id,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                stage="converge",
+                skip_review=skip_review,
+                council_plan=council_plan,
+            )
+            if not (source_ok and run_ok):
+                verified = False
+            elif source_run is not None or claimed_run is not None:
+                run_self_verified = claimed_run is not None and runtime.store.verification_matches(
+                    run.id, expected_fp
+                )
+                source_verified = (
+                    source_run is not None
+                    and source_run.head_sha == head_sha
+                    and runtime.verify_executor_allows_reuse(source_host=source_run.executor_host)
+                    and runtime.store.verification_matches(source_run.id, expected_fp)
+                )
+                if not (run_self_verified or source_verified):
+                    verified = False
+            elif runtime.resolve_verify_profile(
+                spec, stage="dispatch"
+            ) != runtime.resolve_verify_profile(spec, stage="converge") or (
+                resolved_handoff is None
+                and not runtime.verify_executor_allows_reuse(source_host=None)
+            ):
+                verified = False
+
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    force_push = not has_committed_conflict_resolution(runtime, spec_id=spec.id, branch_name=branch)
+    sync_after_local = False
+    conflict_reentry = False
+    initial_prev_head: str | None = None
+    initial_pr = existing_pr
+
+    if (
+        existing_pr is not None
+        and existing_pr.state == PullRequestState.OPEN
+        and pr_head_synced
+        and not existing_pr.mergeable
+    ):
+        if not is_conflict_auto_resolve_eligible(runtime.config, spec):
+            msg = f"PR #{existing_pr.number} has a Git merge conflict with {spec.target_branch}."
+            return runtime.pause_cb(spec, run, msg, handoff_stage=HandoffStage.CONVERGE)
+        probe = probe_pinned_conflict(
+            runtime,
+            target_branch=spec.target_branch,
+            head_sha=head_sha,
+            fetch=False,
+        )
+        if probe.status != "conflict":
+            detail = (
+                "local merge-tree probe returned clean (preserving host mergeability gate)"
+                if probe.status == "clean"
+                else f"local merge-tree probe error: {probe.error}"
+            )
+            msg = (
+                f"PR #{existing_pr.number} reported unmergeable with {spec.target_branch}, "
+                f"but {detail}; pausing without invoking conflict resolver."
+            )
+            return runtime.pause_cb(spec, run, msg, handoff_stage=HandoffStage.CONVERGE)
+
+        was_reviewed = bool(
+            (resume_verified_head_sha is not None and resume_verified_head_sha == head_sha)
+            or (resolved_handoff is not None and resolved_handoff.reviewed_head_sha == head_sha)
+        )
+        c_res = resolve_merge_conflict(
+            runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run,
+            worktree_path=wt,
+            target_sha=probe.target_sha,
+            head_sha=head_sha,
+            round_num=0,
+            active_lessons=lessons,
+            immutability_guard=guard,
+            coding_runner=runtime.converge_runner,
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            stop_event=stop_event,
+        )
+        if not c_res.resolved:
+            return c_res.run
+        run = c_res.run
+        base_sha = c_res.base_sha
+        head_sha = c_res.head_sha
+        verified = False
+        force_push = False
+        sync_after_local = True
+        conflict_reentry = True
+        initial_prev_head = c_res.previous_head_sha if was_reviewed else None
+        initial_pr = None
+
     conv_cfg = ConvergenceConfig(
         stage="converge",
         handoff_stage=HandoffStage.CONVERGE,
@@ -177,9 +432,14 @@ def run_converge_stage(
         coding_runner=runtime.converge_runner,
         review_runner=runtime.converge_review_runner,
         sync_pr=True,
+        sync_pr_after_local_checks=sync_after_local,
         check_remote_ci=True,
+        force_push=force_push,
+        expected_remote_sha=head_sha,
         commit_round0=False,
+        skip_review=skip_review,
         skip_initial_local_checks=verified,
+        reused_identity=reused_identity if verified else None,
         post_review_comments=True,
     )
     out = convergence.run(
@@ -190,7 +450,9 @@ def run_converge_stage(
         cfg=conv_cfg,
         active_lessons=lessons,
         immutability_guard=guard,
-        initial_pr=existing_pr,
+        initial_pr=initial_pr,
+        initial_prev_head_sha=initial_prev_head,
+        conflict_reentry_full_and_delta=conflict_reentry,
         stop_event=stop_event,
     )
     if not out.passed:
@@ -212,5 +474,6 @@ def run_converge_stage(
         verify_cmd=c_cmd,
         active_lessons=lessons,
         immutability_guard=guard,
+        no_force_push=not out.force_push,
         stop_event=stop_event,
     )

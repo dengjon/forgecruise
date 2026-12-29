@@ -23,6 +23,10 @@ import {
   type RunRecord,
   type TimelineStep,
 } from "../api/client";
+import {
+  BoundaryIntegrityTelemetry,
+  FindingCategoryBadge,
+} from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { AdeContextBadges, RunStageBadge } from "../components/StageBadges";
 import { StatusBadge } from "../components/StatusBadge";
@@ -244,7 +248,7 @@ function renderFindingRow(
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--fc-text-muted)]" />
           )}
           <StatusBadge value={finding.severity} variant="severity" />
-          <span className="fc-pill fc-pill-neutral">{finding.category}</span>
+          <FindingCategoryBadge category={finding.category} />
           {finding.file_path ? (
             <code className="fc-mono text-[11px] text-[var(--fc-text-secondary)]">
               {finding.file_path}
@@ -375,21 +379,22 @@ export function RunsView({
     [runs, phaseFilter, searchQuery],
   );
 
-  const activeRun =
-    (selectedRunId
-      ? runs.find(
-          (r) =>
-            r.id === selectedRunId &&
-            (selectedRunProjectId != null
-              ? (r.project_id ?? null) === selectedRunProjectId
-              : true),
-        )
-      : null) ??
-    filteredRuns[0] ??
-    runs[0] ??
-    null;
+  const matchedRun = selectedRunId
+    ? runs.find(
+        (r) =>
+          r.id === selectedRunId &&
+          (selectedRunProjectId != null
+            ? (r.project_id ?? null) === selectedRunProjectId
+            : true),
+      )
+    : null;
 
-  const activeId = activeRun?.id ?? null;
+  const activeRun =
+    matchedRun ??
+    (selectedRunId ? null : (filteredRuns[0] ?? runs[0] ?? null));
+
+  const activeId =
+    activeRun?.id ?? (runs.length > 0 ? selectedRunId : null) ?? null;
   const activeProject = activeRun?.project_id ?? selectedRunProjectId ?? null;
   const activeKey = activeId ? runScopeKey(activeProject, activeId) : null;
 
@@ -413,6 +418,11 @@ export function RunsView({
         activeRun.verify_ms ?? 0,
         activeRun.needs_human_gate ?? "",
         activeRun.status_reason ?? "",
+        activeRun.pause_revision ?? 0,
+        activeRun.boundary_approval?.head_sha ?? "",
+        activeRun.boundary_approval?.approved_at ?? "",
+        activeRun.boundary_check?.passed ? "1" : "0",
+        activeRun.boundary_check?.audited_by_review ? "1" : "0",
       ].join("|")
     : "";
 
@@ -421,7 +431,7 @@ export function RunsView({
   const detail =
     rawDetail &&
     rawDetail.id === activeId &&
-    (rawDetail.project_id ?? null) === (activeProject ?? null)
+    (activeProject == null || (rawDetail.project_id ?? null) === activeProject)
       ? rawDetail
       : null;
 
@@ -563,6 +573,21 @@ export function RunsView({
     totalMonitorMs;
   const changedFiles = detail?.changed_files ?? [];
   const totalFindingsCount = detail?.findings?.length ?? 0;
+  const isStaleBoundaryGate = Boolean(
+    detail &&
+      detail.phase !== "needs_human" &&
+      detail.needs_human_gate === "path_boundary_violation",
+  );
+  const showDetailGateBadge = Boolean(
+    detail?.needs_human_gate && !isStaleBoundaryGate,
+  );
+  const showDetailSuggestedCli = Boolean(
+    detail?.suggested_cli &&
+      !(
+        detail.phase !== "needs_human" &&
+        detail.suggested_cli.includes("approve-boundary")
+      ),
+  );
 
   const renderInlineFindings = (
     roundFindings: ReviewFinding[],
@@ -830,7 +855,7 @@ export function RunsView({
                     </button>
                     <StatusBadge value={detail.phase} />
                     <RunStageBadge run={detail} />
-                    {detail.needs_human_gate ? (
+                    {showDetailGateBadge && detail.needs_human_gate ? (
                       <StatusBadge
                         value={detail.needs_human_gate}
                         variant="gate"
@@ -986,13 +1011,15 @@ export function RunsView({
                 </div>
               </div>
 
+              <BoundaryIntegrityTelemetry run={detail} />
+
               {detail.status_reason && (
                 <div className="text-xs text-[var(--fc-text-secondary)]">
                   {detail.status_reason}
                 </div>
               )}
 
-              {detail.suggested_cli && (
+              {showDetailSuggestedCli && detail.suggested_cli && (
                 <CopyCommand command={detail.suggested_cli} />
               )}
             </div>

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
+import selectors
 import shutil
 import signal
 import sqlite3
@@ -12,8 +15,10 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
@@ -22,10 +27,12 @@ from uuid import uuid4
 import typer
 import uvicorn
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
+from forgecruise._safe_files import read_json_nofollow
 from forgecruise.api.app import create_app, create_workspace_app
 from forgecruise.bot_setup import (
     BotSetupError,
@@ -33,50 +40,90 @@ from forgecruise.bot_setup import (
     run_bot_setup,
     run_bot_verify,
 )
+from forgecruise.cli.solo import PANEL_CORE_SOLO, register_solo_commands
 from forgecruise.config import (
     ENV_OWNER,
+    ENV_PROJECT,
     ENV_WORKER_ROLE,
+    ENV_WORKSPACE,
     ConfigError,
     HandoffMode,
     HostKind,
+    LessonPolicyConfig,
     LocalOverridesConfig,
+    ReviewPolicyConfig,
     RunnerKind,
     WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
+    _read_yaml_mapping,
+    detect_git_origin_url,
+    find_single_repo_root,
     find_workspace_root,
     list_workspace_projects,
     load_local_overrides,
     load_workspace_config,
     load_workspace_project_context,
+    match_branch_policy,
+    normalize_git_url,
     project_config_path,
     project_dir_path,
     read_default_workspace_hint,
     resolve_workspace,
     state_dir_path,
+    validate_branch_policy_for_spec,
     validate_project_id,
     workspace_config_path,
 )
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
-from forgecruise.engine._helpers import resolve_review_model_effort, resolve_verify_cmd
+from forgecruise.engine._controls import run_convert_spec
+from forgecruise.engine._helpers import (
+    pr_approval_policy_error,
+    resolve_stage_runner_config,
+    run_worktree_verify,
+)
+from forgecruise.engine._spec_drift import (
+    SpecDriftReport,
+    _GitProbeRunner,
+    _is_promisor_repo,
+    probe_spec_drift,
+)
 from forgecruise.factory import (
-    _build_stage_runner,
-    _default_headless_review_kind,
     build_engine,
+    build_event_notifier,
     build_github_token_provider,
     build_runner,
     build_sandbox,
+    build_webhook_wakeup_server,
 )
 from forgecruise.handoff import ClaimConflictError, GitStateChannel, HandoffError
+from forgecruise.harness.lesson_health import (
+    collect_lesson_git_audit,
+    compute_lesson_health,
+)
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
     LessonInjector,
     LessonNotFoundError,
     LessonValidationError,
+    render_lessons_prompt_section,
 )
+from forgecruise.harness.review_eval import (
+    ReviewEvalBaselineDiff,
+    ReviewEvalBlindingError,
+    ReviewEvalError,
+    ReviewEvalMatrixReport,
+    compare_eval_reports,
+    load_eval_report,
+    load_eval_suite,
+    resolve_case_outcome,
+    run_review_eval_suite,
+    save_eval_report,
+)
+from forgecruise.harness.telemetry import compute_latency_sample_counts, compute_telemetry
 from forgecruise.hosts.github import GitHostError
 from forgecruise.models import (
     BaseSyncStrategy,
@@ -84,43 +131,60 @@ from forgecruise.models import (
     ControlIntentKind,
     ControlIntentStatus,
     DispatchMode,
+    FindingDisposition,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
+    Lesson,
     LessonStatus,
     MergeStrategy,
     NeedsHumanGate,
     ReasoningEffort,
+    ReviewCompletionStatus,
+    RunDetail,
     RunPhase,
     RunRecord,
+    SpecContract,
     SpecKind,
     SpecStatus,
     compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import (
+    compute_pending_backports,
+    load_project_harness_data,
     open_readonly_runtime_store,
     query_project_harness_snapshot,
     query_project_spec_views,
     redact_handoff_envelope,
+    redact_ledger_resolution,
     redact_lesson,
+    redact_lesson_health_summary,
+    redact_optional_text,
+    redact_path_boundary_check,
+    redact_payload,
     redact_repo_url,
+    redact_review_finding,
     redact_run_record,
     redact_text,
+    resolve_lesson_evidence_scope,
 )
 from forgecruise.repos import RepoManager
 from forgecruise.review import ReadOnlyReviewViolationError, ReviewOrchestrator
 from forgecruise.runners.codex import RunnerExecutionError
 from forgecruise.scaffold import ScaffoldError, init_single_repo, init_workspace
 from forgecruise.scheduler import (
+    DAEMON_CONTROL_SPEC_ID,
     ConcurrentScheduler,
     OrchestratorLockError,
     ProcessFileLock,
     SchedulerSummary,
+    daemon_artifact_paths,
+    inspect_daemon_status,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
-from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError
+from forgecruise.store import RuntimeStore, backup_runtime_db
+from forgecruise.workspace import WorkspaceError, paths_may_overlap
 from forgecruise.workspace_daemon import WorkspaceDaemon
 
 app = typer.Typer(
@@ -145,7 +209,10 @@ check_app = typer.Typer(
 run_app = typer.Typer(help="Drive autonomous orchestration runs.", no_args_is_help=True)
 pr_app = typer.Typer(help="Approve Pull Requests clearing human gates.", no_args_is_help=True)
 harness_app = typer.Typer(
-    help="Inspect execution telemetry, failure clusters, and improvement advisories.",
+    help=(
+        "Inspect execution telemetry, failure clusters, improvement advisories, "
+        "and blinded offline review evaluations."
+    ),
     no_args_is_help=True,
 )
 lesson_app = typer.Typer(
@@ -156,16 +223,27 @@ bot_app = typer.Typer(
     help="Configure and verify GitHub App Bot credentials on local or remote machines.",
     no_args_is_help=True,
 )
+db_app = typer.Typer(
+    help="Back up and inspect ForgeCruise SQLite runtime databases.",
+    no_args_is_help=True,
+)
 
-app.add_typer(workspace_app, name="workspace")
-app.add_typer(project_app, name="project")
-app.add_typer(spec_app, name="spec")
-app.add_typer(check_app, name="check")
-app.add_typer(run_app, name="run")
-app.add_typer(pr_app, name="pr")
-app.add_typer(harness_app, name="harness")
-app.add_typer(lesson_app, name="lesson")
-app.add_typer(bot_app, name="bot")
+PANEL_SPEC_QUALITY = "Spec & Quality Workflow (L1–L2)"
+PANEL_MULTI_TEAM = "Multi-Project & Team (L3–L4)"
+
+register_solo_commands(app, help_panel=PANEL_CORE_SOLO)
+
+app.add_typer(spec_app, name="spec", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(check_app, name="check", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(run_app, name="run", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(pr_app, name="pr", rich_help_panel=PANEL_SPEC_QUALITY)
+
+app.add_typer(workspace_app, name="workspace", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(project_app, name="project", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(harness_app, name="harness", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(lesson_app, name="lesson", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(bot_app, name="bot", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(db_app, name="db", rich_help_panel=PANEL_MULTI_TEAM)
 
 console = Console()
 err_console = Console(stderr=True)
@@ -241,7 +319,7 @@ def _load_workspace(
         raise AssertionError("unreachable") from exc
 
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     return ctx, spec_store, lesson_store
 
 
@@ -267,19 +345,25 @@ def _resource_lock(
 
 def _read_lock_holder_mode(lock_path: Path) -> str | None:
     """Inspect the JSON `mode` field written by the current lock holder, or None."""
-    try:
-        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
+    parsed, _exists, _err = read_json_nofollow(lock_path)
     if isinstance(parsed, dict) and isinstance(parsed.get("mode"), str):
         return parsed["mode"].strip().lower() or None
     return None
+
+
+def _poll_intent_until_settled(
+    store: RuntimeStore, intent: ControlIntent, wait_sec: float
+) -> tuple[ControlIntent, bool]:
+    if wait_sec <= 0:
+        return intent, True
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        current = store.get_intent(intent.id)
+        if current is not None and current.status != ControlIntentStatus.PENDING:
+            return current, False
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    final = store.get_intent(intent.id) or intent
+    return final, final.status == ControlIntentStatus.PENDING
 
 
 def _enqueue_and_maybe_wait_intent(
@@ -289,28 +373,40 @@ def _enqueue_and_maybe_wait_intent(
     spec_id: str,
     payload: dict[str, Any] | None = None,
     wait_sec: float = 0.0,
+    json_mode: bool,
 ) -> tuple[ControlIntent, bool]:
-    """Persist a `ControlIntent` for a live daemon and optionally poll up to `wait_sec`.
-
-    Returns `(intent, timed_out_pending)`.
-    """
-    with RuntimeStore(ctx.runtime_db) as store:
+    """Persist a `ControlIntent` for a live daemon and optionally poll up to `wait_sec`."""
+    with (
+        _resource_lock(
+            ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+        ),
+        RuntimeStore(ctx.runtime_db) as store,
+    ):
         intent = store.enqueue_intent(
             kind=kind,
             spec_id=spec_id,
             project_id=ctx.project_id or ctx.config.project_name,
             payload=payload,
         )
-        if wait_sec > 0:
-            deadline = time.monotonic() + wait_sec
-            while time.monotonic() < deadline:
-                current = store.get_intent(intent.id)
-                if current is not None and current.status != ControlIntentStatus.PENDING:
-                    return current, False
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            final = store.get_intent(intent.id) or intent
-            return final, final.status == ControlIntentStatus.PENDING
-        return intent, True
+    if wait_sec <= 0:
+        return intent, intent.status == ControlIntentStatus.PENDING
+    with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+        return _poll_intent_until_settled(reader, intent, wait_sec)
+
+
+def _require_daemon_lock_holder(
+    lock_path: Path, lock: ProcessFileLock, *, action_label: str, scope: str, json_mode: bool
+) -> bool:
+    if _read_lock_holder_mode(lock_path) in _DAEMON_LOCK_MODES:
+        return True
+    detail = f" ({lock.holder_details})" if lock.holder_details else ""
+    _fail(
+        f"Cannot {action_label}: {scope} is currently busy with a "
+        f"non-daemon command{detail}. Wait for it to finish and retry.",
+        json_mode=json_mode,
+        exit_code=1,
+    )
+    return False
 
 
 class VerifyStage(StrEnum):
@@ -325,7 +421,7 @@ class VerifyStage(StrEnum):
 # ----------------------------------------------------------------------
 
 
-@app.command("init")
+@app.command("init", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_init(
     path: RepoPathOpt = None,
     project_name: Annotated[str | None, typer.Option("--name")] = None,
@@ -369,7 +465,7 @@ def cmd_init(
         )
 
 
-@app.command("doctor")
+@app.command("doctor", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_doctor(
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
@@ -399,7 +495,7 @@ def cmd_doctor(
         raise typer.Exit(code=result.exit_code)
 
 
-@app.command("serve")
+@app.command("serve", rich_help_panel=PANEL_MULTI_TEAM)
 def cmd_serve(
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
@@ -882,20 +978,7 @@ def cmd_spec_list(
     """List Specs using the identical strictly read-only projection as `GET /api/specs`."""
     ctx, _spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
 
-    resolved_owner: str | None = None
-    if owner is not None and owner.strip():
-        raw_owner = owner.strip()
-        if raw_owner.lower() == "me":
-            resolved_owner = _resolve_current_owner(ctx)
-            if not resolved_owner:
-                _fail(
-                    f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
-                    json_mode=json_mode,
-                    exit_code=1,
-                )
-                return
-        else:
-            resolved_owner = raw_owner
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
 
     store_res = open_readonly_runtime_store(ctx.runtime_db)
     try:
@@ -999,26 +1082,30 @@ def cmd_spec_show(
         promo_parts = [
             f"Promote: `{rich_escape(view.promote_from)}` -> `{rich_escape(view.target_branch)}`",
             f"Progress: {view.branch_merged_count}/{view.branch_total_count} merged",
+            *([f"Merge Strategy: {view.merge_strategy.value}"] if view.merge_strategy else []),
         ]
-        if view.merge_strategy:
-            promo_parts.append(f"Merge Strategy: {view.merge_strategy.value}")
         console.print(" | ".join(promo_parts))
-        if view.branch_member_ids:
-            console.print(f"Members: {rich_escape(', '.join(view.branch_member_ids))}")
-        if view.pending_branch_specs:
-            console.print(
-                f"Pending Branch Specs: {rich_escape(', '.join(view.pending_branch_specs))}"
-            )
+        for label, items in (
+            ("Members", view.branch_member_ids),
+            ("Pending Branch Specs", view.pending_branch_specs),
+        ):
+            if items:
+                console.print(f"{label}: {rich_escape(', '.join(items))}")
     else:
-        meta_parts: list[str] = []
-        if view.base_branch:
-            meta_parts.append(f"Base Branch: `{rich_escape(view.base_branch)}`")
-        if view.merge_strategy:
-            meta_parts.append(f"Merge Strategy: {view.merge_strategy.value}")
-        if view.promotion_spec_id:
-            meta_parts.append(f"Promotion Spec: {rich_escape(view.promotion_spec_id)}")
-        if view.status == SpecStatus.MERGED and not view.landed_on_default_branch:
-            meta_parts.append("Pending promotion")
+        meta_parts = [
+            *([f"Base Branch: `{rich_escape(view.base_branch)}`"] if view.base_branch else []),
+            *([f"Merge Strategy: {view.merge_strategy.value}"] if view.merge_strategy else []),
+            *(
+                [f"Promotion Spec: {rich_escape(view.promotion_spec_id)}"]
+                if view.promotion_spec_id
+                else []
+            ),
+            *(
+                ["Pending promotion"]
+                if view.status == SpecStatus.MERGED and not view.landed_on_default_branch
+                else []
+            ),
+        ]
         if meta_parts:
             console.print(" | ".join(meta_parts))
     if view.reviewers:
@@ -1031,6 +1118,34 @@ def cmd_spec_show(
     if view.suggested_cli:
         console.print(f"Action: [bold]{rich_escape(view.suggested_cli)}[/bold]")
     console.print("\n" + rich_escape(view.body_markdown.strip()))
+
+
+def _sync_specs_and_event(
+    ctx: WorkspaceContext,
+    spec_store: FilesystemSpecStore,
+    event_type: str,
+    message: str,
+    *,
+    spec_id: str | None = None,
+) -> None:
+    with RuntimeStore(ctx.runtime_db) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        store.append_event(event_type, message, spec_id=spec_id)
+
+
+def _spec_lock(ctx: WorkspaceContext, *, mode: str, json_mode: bool) -> Any:
+    return _resource_lock(
+        ctx.state_dir / "specs.lock",
+        mode=mode,
+        scope=f"specs:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    )
+
+
+def _resolve_owner_default_me(ctx: WorkspaceContext, owner: str | None) -> str | None:
+    if owner is None or owner.strip().lower() == "me":
+        return _resolve_current_owner(ctx)
+    return owner.strip() or None
 
 
 @spec_app.command("new")
@@ -1047,6 +1162,34 @@ def cmd_spec_new(
         ),
     ] = None,
     depends_on: Annotated[list[str] | None, typer.Option("--depends-on")] = None,
+    merge_after: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--merge-after",
+            help="Prerequisite Spec IDs that must merge before this Spec lands (repeatable).",
+        ),
+    ] = None,
+    backport_target: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--backport-target",
+            help="Target release/maintenance branch requiring a backport (repeatable).",
+        ),
+    ] = None,
+    no_default_backports: Annotated[
+        bool,
+        typer.Option(
+            "--no-default-backports",
+            help="Do not auto-populate backport_targets from matching branch_policies.",
+        ),
+    ] = False,
+    backport_of: Annotated[
+        str | None,
+        typer.Option(
+            "--backport-of",
+            help="Source Spec ID that this Spec backports (e.g. FIX-001).",
+        ),
+    ] = None,
     allowed_path: Annotated[list[str] | None, typer.Option("--allowed-path")] = None,
     spec_review: Annotated[bool | None, typer.Option("--spec-review/--no-spec-review")] = None,
     owner: Annotated[
@@ -1087,26 +1230,32 @@ def cmd_spec_new(
 ) -> None:
     """Create a new unified Spec contract under `specs/active/<ID>-<slug>/spec.md`."""
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
-    if owner is None or owner.strip().lower() == "me":
-        resolved_owner = _resolve_current_owner(ctx)
-    else:
-        resolved_owner = owner.strip() or None
-
+    resolved_owner = _resolve_owner_default_me(ctx, owner)
     resolved_dispatch = (
         dispatch_mode if dispatch_mode is not None else ctx.config.default_dispatch_mode
     )
-    with _resource_lock(
-        ctx.state_dir / "specs.lock",
-        mode="spec_new",
-        scope=f"specs:{ctx.project_id or ctx.config.project_name}",
-        json_mode=json_mode,
-    ):
+    resolved_target_branch = target_branch or ctx.config.default_branch
+    if backport_target:
+        resolved_backport_targets = list(backport_target)
+    elif no_default_backports or backport_of:
+        resolved_backport_targets = []
+    else:
+        matched_policy = match_branch_policy(ctx.config, resolved_target_branch)
+        if matched_policy is not None and matched_policy.default_backport_targets:
+            resolved_backport_targets = [
+                branch
+                for branch in matched_policy.default_backport_targets
+                if branch != resolved_target_branch
+            ]
+        else:
+            resolved_backport_targets = []
+    with _spec_lock(ctx, mode="spec_new", json_mode=json_mode):
         try:
             created = spec_store.create_spec(
                 kind=kind,
                 slug=slug,
                 title=title,
-                target_branch=target_branch or ctx.config.default_branch,
+                target_branch=resolved_target_branch,
                 base_branch=base_branch,
                 spec_id=spec_id,
                 spec_id_strategy=ctx.config.spec_id_strategy,
@@ -1114,6 +1263,9 @@ def cmd_spec_new(
                 reviewers=reviewer,
                 dispatch_mode=resolved_dispatch,
                 depends_on=depends_on,
+                merge_after=merge_after,
+                backport_targets=resolved_backport_targets,
+                backport_of=backport_of,
                 allowed_paths=allowed_path,
                 spec_review=spec_review,
                 coding_model=coding_model,
@@ -1124,12 +1276,13 @@ def cmd_spec_new(
         except SpecValidationError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-
-        with RuntimeStore(ctx.runtime_db) as store:
-            store.sync_specs(spec_store.list_specs(include_archived=True))
-            store.append_event(
-                "spec.created", f"Created {created.id} ({created.title}).", spec_id=created.id
-            )
+        _sync_specs_and_event(
+            ctx,
+            spec_store,
+            "spec.created",
+            f"Created {created.id} ({created.title}).",
+            spec_id=created.id,
+        )
 
     if json_mode:
         _emit_json(created.model_dump(mode="json"))
@@ -1170,11 +1323,12 @@ def cmd_spec_retarget(
 
     with (
         _resource_lock(
-            ctx.state_dir / "specs.lock",
+            ctx.state_dir / "orchestrator.lock",
             mode="spec_retarget",
-            scope=f"specs:{ctx.project_id or ctx.config.project_name}",
+            scope=f"project:{ctx.project_id or ctx.config.project_name}",
             json_mode=json_mode,
         ),
+        _spec_lock(ctx, mode="spec_retarget", json_mode=json_mode),
         RuntimeStore(ctx.runtime_db) as store,
     ):
         for sid in normalized_ids:
@@ -1200,6 +1354,7 @@ def cmd_spec_retarget(
                 normalized_ids,
                 target_branch=target_branch,
                 base_branch=base_branch,
+                config=ctx.config,
             )
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -1211,10 +1366,7 @@ def cmd_spec_retarget(
                 "spec.updated",
                 f"Retargeted {spec.id} to target_branch={spec.target_branch!r}.",
                 spec_id=spec.id,
-                payload={
-                    "target_branch": spec.target_branch,
-                    "base_branch": spec.base_branch,
-                },
+                payload={"target_branch": spec.target_branch, "base_branch": spec.base_branch},
             )
 
     if json_mode:
@@ -1244,7 +1396,10 @@ def cmd_spec_promote(
     spec_id: Annotated[str | None, typer.Option("--id")] = None,
     merge_strategy: Annotated[
         MergeStrategy | None,
-        typer.Option("--merge-strategy", help="PR merge strategy (squash, merge, rebase)."),
+        typer.Option(
+            "--merge-strategy",
+            help="PR merge strategy (squash, squash_ff_only, merge, rebase).",
+        ),
     ] = None,
     base_sync: Annotated[
         BaseSyncStrategy,
@@ -1282,17 +1437,8 @@ def cmd_spec_promote(
 ) -> None:
     """Create a Promotion Spec consolidating an integration branch into `--into`."""
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
-    if owner is None or owner.strip().lower() == "me":
-        resolved_owner = _resolve_current_owner(ctx)
-    else:
-        resolved_owner = owner.strip() or None
-
-    with _resource_lock(
-        ctx.state_dir / "specs.lock",
-        mode="spec_promote",
-        scope=f"specs:{ctx.project_id or ctx.config.project_name}",
-        json_mode=json_mode,
-    ):
+    resolved_owner = _resolve_owner_default_me(ctx, owner)
+    with _spec_lock(ctx, mode="spec_promote", json_mode=json_mode):
         try:
             created = spec_store.create_promotion_spec(
                 promote_from=source_branch,
@@ -1311,19 +1457,18 @@ def cmd_spec_promote(
                 spec_id_strategy=ctx.config.spec_id_strategy,
             )
             if ready:
-                created = spec_store.mark_ready(created.id)
+                created = spec_store.mark_ready(created.id, config=ctx.config)
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-
-        with RuntimeStore(ctx.runtime_db) as store:
-            store.sync_specs(spec_store.list_specs(include_archived=True))
-            store.append_event(
-                "spec.created",
-                f"Created Promotion Spec {created.id} ({created.promote_from} -> "
-                f"{created.target_branch}).",
-                spec_id=created.id,
-            )
+        _sync_specs_and_event(
+            ctx,
+            spec_store,
+            "spec.created",
+            f"Created Promotion Spec {created.id} ({created.promote_from} -> "
+            f"{created.target_branch}).",
+            spec_id=created.id,
+        )
 
     if json_mode:
         _emit_json(created.model_dump(mode="json"))
@@ -1337,32 +1482,182 @@ def cmd_spec_promote(
         )
 
 
+def _render_spec_drift_cli(report: SpecDriftReport) -> None:
+    """Render a strictly redacted, Rich-escaped read-only drift summary to stdout."""
+    safe_branch = rich_escape(redact_text(report.target_branch))
+    if report.status != "ok":
+        console.print(f"[yellow]Drift probe unavailable[/yellow] for target `{safe_branch}`.")
+        for note in report.notes:
+            console.print(f"  - Note: {rich_escape(redact_text(note))}")
+        return
+
+    base_short = rich_escape(report.base_sha[:12]) if report.base_sha else "unknown"
+    if report.baseline_sha:
+        window = f"{rich_escape(report.baseline_sha[:12])}..{base_short}"
+    else:
+        window = "lookback unavailable"
+    drift_badge = (
+        "[bold yellow]drift detected[/bold yellow]"
+        if report.has_drift
+        else "[green]no path drift[/green]"
+    )
+    incomplete_note = " (history incomplete)" if report.history_incomplete else ""
+    console.print(
+        f"Drift status: {drift_badge} | target=`{safe_branch}` @ `{base_short}` "
+        f"({window}{incomplete_note})"
+    )
+
+    if report.path_statuses:
+        console.print("[bold]Allowed Paths:[/bold]")
+        for item in report.path_statuses:
+            safe_rule = rich_escape(redact_text(item.rule))
+            detail_parts: list[str] = []
+            if item.renamed_to:
+                dests = ", ".join(rich_escape(redact_text(p)) for p in item.renamed_to[:5])
+                detail_parts.append(f"renamed_to: {dests}")
+            if item.touched_files:
+                touched = ", ".join(rich_escape(redact_text(p)) for p in item.touched_files[:5])
+                detail_parts.append(f"touched: {touched}")
+            suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            status_tag = rich_escape(f"[{item.status}]")
+            console.print(f"  - {status_tag} `{safe_rule}`{suffix}")
+
+    if report.upstream_merges:
+        console.print("[bold]Verified Upstream Merges:[/bold]")
+        for merge in report.upstream_merges:
+            safe_dep = rich_escape(redact_text(merge.spec_id))
+            safe_title = rich_escape(redact_text(merge.title))
+            sha_part = f" @ `{rich_escape(merge.merge_sha[:12])}`" if merge.merge_sha else ""
+            title_part = f" — {safe_title}" if safe_title else ""
+            files_part = ""
+            if merge.changed_files:
+                preview = ", ".join(rich_escape(redact_text(p)) for p in merge.changed_files[:5])
+                extra = max(0, merge.changed_files_total - min(5, len(merge.changed_files)))
+                more = f" (+{extra} more)" if extra > 0 else ""
+                files_part = f" ({merge.changed_files_total} file(s): {preview}{more})"
+            console.print(f"  - {safe_dep}{sha_part}{title_part}{files_part}")
+
+    for warning in report.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {rich_escape(redact_text(warning))}")
+    for note in report.notes:
+        console.print(f"  [dim]Note: {rich_escape(redact_text(note))}[/dim]")
+
+
 @spec_app.command("check")
 def cmd_spec_check(
     spec_id: str,
+    drift: Annotated[
+        bool,
+        typer.Option(
+            "--drift",
+            help=(
+                "Run strictly read-only Git drift probe against target_branch and merged "
+                "depends_on summaries (advisory only; exit code remains contract validity)."
+            ),
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
-    """Validate Spec frontmatter, markdown body, and dependency graph acyclicity."""
-    _ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    """Validate Spec frontmatter, markdown body, branch policy, and dependency graph."""
+    ctx, spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
     try:
-        issues = spec_store.check_spec(spec_id)
+        issues = spec_store.check_spec(spec_id, config=ctx.config)
+        all_specs = spec_store.list_specs(include_archived=True)
     except (SpecNotFoundError, SpecValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
+    normalized_id = spec_id.strip().upper()
     ok = len(issues) == 0
-    if json_mode:
-        _emit_json({"ok": ok, "spec_id": spec_id.strip().upper(), "issues": issues})
-    elif ok:
-        console.print(f"[green]Spec {rich_escape(spec_id.strip().upper())} is valid.[/green]")
-    else:
-        for issue in issues:
-            err_console.print(f"- {rich_escape(issue)}")
 
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    pending_merge_after: list[str] = []
+    drift_report: SpecDriftReport | None = None
+    try:
+        views = query_project_spec_views(
+            ctx,
+            specs=all_specs,
+            store=store_res.store,
+            include_body=False,
+            include_archived=True,
+            redact=True,
+        )
+        matched_view = next((item for item in views if item.id == normalized_id), None)
+        if matched_view is not None:
+            pending_merge_after = list(matched_view.pending_merge_after)
+
+        if drift:
+            specs_by_id = {item.id: item for item in all_specs}
+            spec = specs_by_id[normalized_id]
+            drift_report = probe_spec_drift(
+                ctx.target_repo,
+                spec,
+                base_sha=None,
+                store=store_res.store,
+                specs_by_id=specs_by_id,
+            )
+            if store_res.status in {"migration_required", "error"} and store_res.error:
+                drift_report.notes.append(
+                    f"Runtime store unavailable ({store_res.status}): "
+                    f"{redact_text(store_res.error)}"
+                )
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
+    if json_mode:
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "spec_id": normalized_id,
+            "issues": issues,
+            "pending_merge_after": pending_merge_after,
+        }
+        if drift_report is not None:
+            payload["drift"] = drift_report.to_dict(redact=True)
+        _emit_json(payload)
+    else:
+        if ok:
+            console.print(f"[green]Spec {rich_escape(normalized_id)} is valid.[/green]")
+            if pending_merge_after:
+                console.print(f"Pending merge_after: {rich_escape(', '.join(pending_merge_after))}")
+        else:
+            for issue in issues:
+                err_console.print(f"- {rich_escape(issue)}")
+        if drift_report is not None:
+            _render_spec_drift_cli(drift_report)
     if not ok:
         raise typer.Exit(code=1)
+
+
+def _run_spec_state_command(
+    spec_id: str,
+    *,
+    mode: str,
+    event_type: str,
+    action_fn: Callable[[FilesystemSpecStore, WorkspaceContext, str], SpecContract],
+    event_msg: Callable[[SpecContract], str],
+    text_msg: Callable[[SpecContract], str],
+    path: Path | None,
+    project: str | None,
+    json_mode: bool,
+) -> None:
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _spec_lock(ctx, mode=mode, json_mode=json_mode):
+        try:
+            updated = action_fn(spec_store, ctx, spec_id)
+        except (SpecNotFoundError, SpecValidationError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+        _sync_specs_and_event(ctx, spec_store, event_type, event_msg(updated), spec_id=updated.id)
+    if json_mode:
+        _emit_json(updated.model_dump(mode="json"))
+    else:
+        console.print(text_msg(updated))
 
 
 @spec_app.command("ready")
@@ -1373,34 +1668,20 @@ def cmd_spec_ready(
     json_mode: JsonOpt = False,
 ) -> None:
     """Mark a draft Spec ready (pauses at `review_required` when `spec_review: true`)."""
-    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
-    with _resource_lock(
-        ctx.state_dir / "specs.lock",
+    _run_spec_state_command(
+        spec_id,
         mode="spec_ready",
-        scope=f"specs:{ctx.project_id or ctx.config.project_name}",
+        event_type="spec.updated",
+        action_fn=lambda store, ctx, sid: store.mark_ready(sid, config=ctx.config),
+        event_msg=lambda s: f"Spec {s.id} transitioned to {s.status.value}.",
+        text_msg=lambda s: (
+            f"[green]Spec {rich_escape(s.id)}[/green] status -> "
+            f"[bold]{rich_escape(s.status.value)}[/bold]"
+        ),
+        path=path,
+        project=project,
         json_mode=json_mode,
-    ):
-        try:
-            updated = spec_store.mark_ready(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
-
-        with RuntimeStore(ctx.runtime_db) as store:
-            store.sync_specs(spec_store.list_specs(include_archived=True))
-            store.append_event(
-                "spec.updated",
-                f"Spec {updated.id} transitioned to {updated.status.value}.",
-                spec_id=updated.id,
-            )
-
-    if json_mode:
-        _emit_json(updated.model_dump(mode="json"))
-    else:
-        console.print(
-            f"[green]Spec {rich_escape(updated.id)}[/green] status -> "
-            f"[bold]{rich_escape(updated.status.value)}[/bold]"
-        )
+    )
 
 
 @spec_app.command("approve")
@@ -1411,34 +1692,169 @@ def cmd_spec_approve(
     json_mode: JsonOpt = False,
 ) -> None:
     """Approve a `review_required` Spec contract so autonomous execution can proceed."""
-    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
-    with _resource_lock(
-        ctx.state_dir / "specs.lock",
+    _run_spec_state_command(
+        spec_id,
         mode="spec_approve",
-        scope=f"specs:{ctx.project_id or ctx.config.project_name}",
+        event_type="spec.approved",
+        action_fn=lambda store, ctx, sid: store.approve_spec(sid, config=ctx.config),
+        event_msg=lambda s: f"Spec {s.id} approved and marked ready.",
+        text_msg=lambda s: (
+            f"[green]Approved {rich_escape(s.id)}[/green]; status -> "
+            f"[bold]{rich_escape(s.status.value)}[/bold]"
+        ),
+        path=path,
+        project=project,
         json_mode=json_mode,
-    ):
-        try:
-            approved = spec_store.approve_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
+    )
+
+
+@spec_app.command("convert")
+def cmd_spec_convert(
+    spec_id: str,
+    to: Annotated[
+        SpecKind,
+        typer.Option(
+            "--to",
+            help="Target mergeable Spec kind (feat, fix, perf, refactor).",
+        ),
+    ],
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Convert a non-mergeable `spike` Spec into a mergeable kind, invalidating prior evidence."""
+    ctx, spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    orch_lock_path = ctx.state_dir / "orchestrator.lock"
+    ws_lock_path = (
+        daemon_artifact_paths(state_dir_path(ctx.workspace_root), workspace_scope=True)[0]
+        if ctx.mode == WorkspaceMode.MULTI_PROJECT
+        else None
+    )
+
+    with ExitStack() as lock_stack:
+        if ws_lock_path is not None:
+            ws_lock = lock_stack.enter_context(
+                ProcessFileLock(
+                    ws_lock_path,
+                    mode="spec_convert",
+                    skip_if_locked=True,
+                    scope=f"workspace:{ctx.workspace_root.name}",
+                )
+            )
+            if ws_lock.skipped:
+                detail = f" ({ws_lock.holder_details})" if ws_lock.holder_details else ""
+                _fail(
+                    f"Cannot convert {spec_id.strip().upper()}: workspace daemon holds "
+                    f"active lock{detail}. Drain the workspace daemon first.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+        orch_lock = lock_stack.enter_context(
+            ProcessFileLock(orch_lock_path, mode="spec_convert", skip_if_locked=True, scope=scope)
+        )
+        if orch_lock.skipped:
+            detail = f" ({orch_lock.holder_details})" if orch_lock.holder_details else ""
+            _fail(
+                f"Cannot convert {spec_id.strip().upper()}: active orchestrator/daemon holds "
+                f"{scope}{detail}. Wait for active work to finish or drain the daemon first.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
             return
 
-        with RuntimeStore(ctx.runtime_db) as store:
-            store.sync_specs(spec_store.list_specs(include_archived=True))
-            store.append_event(
-                "spec.approved",
-                f"Spec {approved.id} approved and marked ready.",
-                spec_id=approved.id,
+        lock_stack.enter_context(_spec_lock(ctx, mode="spec_convert", json_mode=json_mode))
+
+        handoff_channel: GitStateChannel | None = None
+        channel_project_id: str | None = None
+        if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
+            handoff_channel = GitStateChannel(
+                ctx.workspace_root,
+                handoff_branch=ctx.config.handoff_branch,
+                single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             )
+            channel_project_id = None if ctx.mode == WorkspaceMode.SINGLE_REPO else ctx.project_id
+        sandbox = build_sandbox(ctx) if ctx.target_repo.is_dir() else None
+        with RuntimeStore(ctx.runtime_db) as store:
+            try:
+                converted, conversion_info = run_convert_spec(
+                    spec_store=spec_store,
+                    store=store,
+                    config=ctx.config,
+                    spec_id=spec_id,
+                    to_kind=to,
+                    handoff_channel=handoff_channel,
+                    channel_project_id=channel_project_id,
+                    sandbox=sandbox,
+                )
+            except (
+                SpecNotFoundError,
+                SpecValidationError,
+                ClaimConflictError,
+                HandoffError,
+                ValueError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
 
     if json_mode:
-        _emit_json(approved.model_dump(mode="json"))
+        payload = converted.model_dump(mode="json")
+        payload["conversion"] = conversion_info
+        _emit_json(payload)
     else:
         console.print(
-            f"[green]Approved {rich_escape(approved.id)}[/green]; status -> "
-            f"[bold]{rich_escape(approved.status.value)}[/bold]"
+            f"[green]Converted {rich_escape(converted.id)}[/green] from [bold]spike[/bold] -> "
+            f"[bold]{rich_escape(converted.kind.value)}[/bold] "
+            f"(status={rich_escape(converted.status.value)}); prior verification/approval "
+            "evidence invalidated."
         )
+
+
+@spec_app.command("backports")
+def cmd_spec_backports(
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """List pending backports computed strictly from merged Git Spec contracts."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    try:
+        all_specs = spec_store.list_specs(include_archived=True)
+    except (SpecValidationError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    pending = compute_pending_backports(all_specs)
+    if json_mode:
+        _emit_json([item.model_dump(mode="json") for item in pending])
+        return
+
+    if not pending:
+        console.print("[green]No pending backports.[/green]")
+        return
+
+    table = Table(title=f"Pending Backports ({rich_escape(ctx.config.project_name)})")
+    table.add_column("Source Spec", style="bold cyan", no_wrap=True)
+    table.add_column("Kind")
+    table.add_column("Source Branch")
+    table.add_column("Target Branch")
+    table.add_column("In Progress")
+    table.add_column("Title")
+    for item in pending:
+        table.add_row(
+            rich_escape(item.source_spec_id),
+            rich_escape(item.source_kind.value),
+            rich_escape(item.source_branch),
+            rich_escape(item.target_branch),
+            rich_escape(", ".join(item.in_progress_spec_ids) or "-"),
+            rich_escape(item.source_title),
+        )
+    console.print(table)
 
 
 @spec_app.command("claim")
@@ -1475,6 +1891,10 @@ def cmd_spec_claim(
             spec = spec_store.get_spec(spec_id)
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        if policy_error := validate_branch_policy_for_spec(ctx.config, spec):
+            _fail(policy_error, json_mode=json_mode, exit_code=1)
             return
 
         if spec.archived or spec.status != SpecStatus.READY:
@@ -1538,7 +1958,9 @@ def cmd_spec_claim(
             if spec.is_promotion and spec.promote_from
             else f"fc/{spec.id}-{spec.slug}"
         )
-        lessons = LessonInjector(lesson_store).select_for_coding(spec)
+        lessons = LessonInjector(lesson_store, policy=ctx.config.lesson_policy).select_for_coding(
+            spec
+        )
 
         claimed_envelope: HandoffEnvelope | None = None
         if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
@@ -1598,6 +2020,41 @@ def cmd_spec_claim(
 # ----------------------------------------------------------------------
 
 
+def _load_spec_and_worktree(
+    spec_id: str,
+    worktree: Path,
+    *,
+    path: Path | None,
+    project: str | None,
+    repo: Path | None,
+    json_mode: bool,
+) -> tuple[WorkspaceContext, FilesystemSpecStore, FilesystemLessonStore, SpecContract, Path]:
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except (SpecNotFoundError, SpecValidationError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        raise typer.Exit(code=1) from exc
+    wt_path = worktree.expanduser().resolve()
+    if not wt_path.is_dir():
+        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
+        raise typer.Exit(code=1)
+    return ctx, spec_store, lesson_store, spec, wt_path
+
+
+def _resolve_worktree_base_sha(
+    sandbox: Any, wt_path: Path, base_sha: str | None, *, target_branch: str | None = None
+) -> str | None:
+    if base_sha:
+        resolve_oid = getattr(sandbox, "resolve_commit_oid", None)
+        return str(resolve_oid(wt_path, base_sha)) if callable(resolve_oid) else base_sha
+    if target_branch is not None:
+        return str(sandbox.resolve_base_sha(wt_path, target_branch))
+    return None
+
+
 @check_app.command("paths")
 def cmd_check_paths(
     spec_id: str,
@@ -1615,52 +2072,98 @@ def cmd_check_paths(
     json_mode: JsonOpt = False,
 ) -> None:
     """Stateless path-boundary guard using ONLY `WorkspaceSandbox` (zero DB/engine overhead)."""
-    ctx, spec_store, _lesson_store = _load_workspace(
-        path, project=project, repo_override=repo, json_mode=json_mode
+    ctx, _spec_store, _lesson_store, spec, wt_path = _load_spec_and_worktree(
+        spec_id, worktree, path=path, project=project, repo=repo, json_mode=json_mode
     )
     try:
-        spec = spec_store.get_spec(spec_id)
-    except (SpecNotFoundError, SpecValidationError) as exc:
-        _fail(str(exc), json_mode=json_mode, exit_code=1)
-        return
-
-    wt_path = worktree.expanduser().resolve()
-    if not wt_path.is_dir():
-        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
-        return
-
-    try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
+        resolved_base = _resolve_worktree_base_sha(
+            sandbox, wt_path, base_sha, target_branch=spec.target_branch
+        )
+        assert resolved_base is not None
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    payload = {
-        "ok": boundary.passed,
-        "spec_id": spec.id,
-        "worktree": str(wt_path),
-        **boundary.model_dump(mode="json"),
-    }
+    payload = redact_payload(
+        {
+            "ok": boundary.passed,
+            "spec_id": spec.id,
+            "worktree": str(wt_path),
+            "allowed_paths_mode": ctx.config.boundary_policy.allowed_paths_mode.value,
+            "test_integrity_mode": ctx.config.boundary_policy.test_integrity_mode.value,
+            **boundary.model_dump(mode="json"),
+        }
+    )
     if json_mode:
         _emit_json(payload)
-    elif boundary.passed:
-        console.print(
-            f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
-            f"({len(boundary.changed_files)} changed file(s))."
-        )
     else:
-        err_console.print(
-            f"[bold red]Path boundary violation[/bold red] for "
-            f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(boundary.reason)}"
+        policy_line = (
+            f"Policy: allowed_paths_mode={ctx.config.boundary_policy.allowed_paths_mode.value}, "
+            f"test_integrity_mode={ctx.config.boundary_policy.test_integrity_mode.value}"
         )
+        stats = boundary.diff_stats
+        budget_note = (
+            f" [EXCEEDS BUDGET: >{stats.max_files_warning} files or "
+            f">{stats.max_lines_warning} lines]"
+            if stats.exceeds_budget
+            else ""
+        )
+        stats_line = (
+            f"Diff stats: {stats.files_changed} file(s), "
+            f"+{stats.insertions}/-{stats.deletions} lines, "
+            f"{stats.binary_files} binary{budget_note}"
+        )
+        out_console = console if boundary.passed else err_console
+        if boundary.passed:
+            out_console.print(
+                f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
+                f"({len(boundary.changed_files)} changed file(s))."
+            )
+        else:
+            out_console.print(
+                f"[bold red]Path boundary violation[/bold red] for "
+                f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(redact_text(boundary.reason))}"
+            )
+        out_console.print(f"  {rich_escape(policy_line)}")
+        out_console.print(f"  {rich_escape(stats_line)}")
+        if not boundary.passed:
+            if boundary.unauthorized_protected:
+                out_console.print(
+                    "  Unauthorized protected paths: "
+                    + rich_escape(redact_text(", ".join(boundary.unauthorized_protected)))
+                )
+            if boundary.outside_allowed:
+                out_console.print(
+                    "  Outside allowed_paths (hard): "
+                    + rich_escape(redact_text(", ".join(boundary.outside_allowed)))
+                )
+            if boundary.nonwaivable_reasons:
+                out_console.print(
+                    "  Non-waivable reasons: "
+                    + rich_escape(", ".join(r.value for r in boundary.nonwaivable_reasons))
+                )
+            else:
+                out_console.print(f"  Waivable: {'yes' if boundary.waivable else 'no'}")
+
+        for label, items in (
+            ("[yellow]Verification control files:[/yellow]", boundary.verification_control_files),
+            (
+                "[yellow]Modified/deleted test files:[/yellow]",
+                boundary.modified_or_deleted_test_files,
+            ),
+            ("Added test files:", boundary.added_test_files),
+            ("[yellow]Advisory outside allowed_paths:[/yellow]", boundary.advisory_outside_allowed),
+        ):
+            if items:
+                out_console.print(f"  {label} {rich_escape(redact_text(', '.join(items)))}")
 
     if not boundary.passed:
         raise typer.Exit(code=1)
 
 
-@app.command("verify")
+@app.command("verify", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_verify(
     spec_id: str,
     worktree: Annotated[
@@ -1681,24 +2184,24 @@ def cmd_verify(
     json_mode: JsonOpt = False,
 ) -> None:
     """Stateless verification using ONLY `WorkspaceSandbox` (zero DB/engine overhead)."""
-    ctx, spec_store, _lesson_store = _load_workspace(
-        path, project=project, repo_override=repo, json_mode=json_mode
+    ctx, _spec_store, _lesson_store, spec, wt_path = _load_spec_and_worktree(
+        spec_id, worktree, path=path, project=project, repo=repo, json_mode=json_mode
     )
-    try:
-        spec = spec_store.get_spec(spec_id)
-    except (SpecNotFoundError, SpecValidationError) as exc:
-        _fail(str(exc), json_mode=json_mode, exit_code=1)
-        return
-
-    wt_path = worktree.expanduser().resolve()
-    if not wt_path.is_dir():
-        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
-        return
 
     try:
         sandbox = build_sandbox(ctx)
-        verify_cmd = cmd or resolve_verify_cmd(ctx.config, spec, stage=stage.value)
-        result = sandbox.run_verify(wt_path, verify_cmd)
+        result = run_worktree_verify(
+            sandbox,
+            ctx.config,
+            spec,
+            wt_path,
+            stage=stage.value,
+            verify_cmd=cmd,
+            verify_stage="cli",
+        )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -1714,6 +2217,7 @@ def cmd_verify(
         "spec_id": spec.id,
         "stage": stage.value,
         "worktree": str(wt_path),
+        "verify_executor_mode": ctx.config.verify_executor.mode.value,
         **redacted_result.model_dump(mode="json"),
     }
     if json_mode:
@@ -1735,7 +2239,55 @@ def cmd_verify(
         raise typer.Exit(code=1)
 
 
-@app.command("review")
+def _build_optional_skeptic_runner(
+    cfg: Any,
+    *,
+    eff_kind: RunnerKind,
+    eff_model: str | None,
+    eff_effort: ReasoningEffort | None,
+    spec: SpecContract | None = None,
+    runner_override: RunnerKind | None = None,
+    sandbox: Any | None = None,
+    check_explicit_override_only: bool = False,
+) -> AgentRunner | None:
+    rp = cfg.review_policy
+    ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
+        cfg,
+        "skeptic_verifier",
+        spec=spec,
+        execution_stage="dispatch",
+        runner_override=runner_override,
+    )
+    if ver_kind == RunnerKind.ORCA:
+        raise ConfigError(
+            "`orca` cannot be used as `skeptic_verifier_runner`; configure a headless "
+            "runner (antigravity, codex, mock)."
+        )
+    if check_explicit_override_only:
+        needs_distinct = (
+            rp.skeptic_verifier_runner is not None
+            or ver_kind != eff_kind
+            or (rp.skeptic_verifier_model is not None and ver_model != eff_model)
+            or (rp.skeptic_verifier_effort is not None and ver_effort != eff_effort)
+        )
+    else:
+        needs_distinct = (
+            rp.skeptic_verifier_runner is not None
+            or ver_kind != eff_kind
+            or ver_model != eff_model
+            or ver_effort != eff_effort
+        )
+    if not needs_distinct:
+        return None
+    extra_kwargs: dict[str, Any] = {"review_timeout_sec": cfg.review_timeout_sec}
+    if sandbox is not None:
+        extra_kwargs.update(
+            coding_timeout_sec=cfg.coding_timeout_sec, orca_config=cfg.orca, sandbox=sandbox
+        )
+    return build_runner(ver_kind, model=ver_model, effort=ver_effort, **extra_kwargs)
+
+
+@app.command("review", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_review(
     spec_id: str,
     worktree: Annotated[
@@ -1769,34 +2321,41 @@ def cmd_review(
         )
         return
 
-    ctx, spec_store, _lesson_store = _load_workspace(
-        path, project=project, repo_override=repo, json_mode=json_mode
+    ctx, _spec_store, _lesson_store, spec, wt_path = _load_spec_and_worktree(
+        spec_id, worktree, path=path, project=project, repo=repo, json_mode=json_mode
     )
-    try:
-        spec = spec_store.get_spec(spec_id)
-    except (SpecNotFoundError, SpecValidationError) as exc:
-        _fail(str(exc), json_mode=json_mode, exit_code=1)
-        return
-
-    wt_path = worktree.expanduser().resolve()
-    if not wt_path.is_dir():
-        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
-        return
-
     cfg = ctx.config
     try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
-        head_sha = sandbox.get_head_sha(wt_path)
-        diff_text = sandbox.get_diff(wt_path, resolved_base)
-        boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
-
-        eff_review_kind = (
-            runner
-            or cfg.review_runner
-            or (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
+        resolved_base = _resolve_worktree_base_sha(
+            sandbox, wt_path, base_sha, target_branch=spec.target_branch
         )
-        eff_model, eff_effort = resolve_review_model_effort(cfg, spec, stage="dispatch")
+        assert resolved_base is not None
+        head_sha = sandbox.get_head_sha(wt_path)
+        boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
+        if not boundary.passed:
+            _fail(
+                redact_text(
+                    boundary.reason
+                    or "Path boundary or unsafe symlink check failed; refusing to dispatch review."
+                ),
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        diff_text = sandbox.get_diff(wt_path, resolved_base)
+        inspect_wt = getattr(sandbox, "inspect_working_tree_changes", None)
+        is_dirty_tree, _untracked_files = (
+            inspect_wt(wt_path) if callable(inspect_wt) else (False, [])
+        )
+
+        eff_review_kind, eff_model, eff_effort, _ = resolve_stage_runner_config(
+            cfg,
+            "review",
+            spec=spec,
+            execution_stage="dispatch",
+            runner_override=runner,
+        )
         review_runner: AgentRunner = build_runner(
             eff_review_kind,
             model=eff_model,
@@ -1807,16 +2366,14 @@ def cmd_review(
             sandbox=sandbox,
         )
         rp = cfg.review_policy
-        skeptic_runner = _build_stage_runner(
-            stage_kind=rp.skeptic_verifier_runner,
-            base_kind=eff_review_kind,
-            stage_model=rp.skeptic_verifier_model,
-            stage_effort=rp.skeptic_verifier_effort,
-            base_model=eff_model,
-            base_effort=eff_effort,
-            cfg=cfg,
+        skeptic_runner = _build_optional_skeptic_runner(
+            cfg,
+            eff_kind=eff_review_kind,
+            eff_model=eff_model,
+            eff_effort=eff_effort,
+            spec=spec,
+            runner_override=runner,
             sandbox=sandbox,
-            allow_orca_fallback=False,
         )
         orchestrator = ReviewOrchestrator(
             sandbox=sandbox,
@@ -1837,7 +2394,13 @@ def cmd_review(
             round_num=round_num,
             diff_text=diff_text,
             changed_files=boundary.changed_files,
+            boundary_check=boundary,
+            test_integrity_mode=cfg.boundary_policy.test_integrity_mode,
+            include_working_tree=is_dirty_tree,
         )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
     except (
         WorkspaceError,
         GitHostError,
@@ -1847,27 +2410,20 @@ def cmd_review(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    redacted_findings = [
-        finding.model_copy(
-            update={
-                "title": redact_text(finding.title),
-                "detail": redact_text(finding.detail),
-                "evidence_trace": redact_text(finding.evidence_trace),
-                "disposition_reason": redact_text(finding.disposition_reason),
-            }
-        )
-        for finding in review_res.findings
-    ]
+    redacted_findings = [redact_review_finding(finding) for finding in review_res.findings]
     redacted_verdicts = [
         verdict.model_copy(update={"rationale": redact_text(verdict.rationale)})
         for verdict in review_res.verdicts
     ]
+    redacted_resolutions = [redact_ledger_resolution(res) for res in review_res.ledger_resolutions]
     redacted_res = review_res.model_copy(
         update={
             "summary": redact_text(review_res.summary),
+            "incomplete_reason": redact_optional_text(review_res.incomplete_reason),
             "output_log": redact_text(review_res.output_log),
             "findings": redacted_findings,
             "verdicts": redacted_verdicts,
+            "ledger_resolutions": redacted_resolutions,
         }
     )
     payload = {
@@ -1876,29 +2432,51 @@ def cmd_review(
         "spec_id": spec.id,
         "round": round_num,
         "worktree": str(wt_path),
+        "review_scope": "working_tree" if is_dirty_tree else "committed",
+        "include_working_tree": is_dirty_tree,
         **redacted_res.model_dump(mode="json"),
     }
     if json_mode:
         _emit_json(payload)
-    elif redacted_res.passed:
-        console.print(
-            f"[green]Independent review passed[/green] for [bold]{rich_escape(spec.id)}[/bold] "
-            f"(round {round_num}, {len(redacted_res.findings)} finding(s)): "
-            f"{rich_escape(redacted_res.summary)}"
-        )
     else:
-        blocking = [f for f in redacted_res.findings if f.severity.blocks_merge]
-        err_console.print(
-            f"[bold red]Independent review blocked[/bold red] for "
-            f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
-            f"{rich_escape(redacted_res.summary)}"
-        )
-        for item in blocking:
-            loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
-            err_console.print(
-                f"- [{item.severity.value.upper()}] {rich_escape(item.title)}"
-                f"{rich_escape(loc)}: {rich_escape(redact_text(item.detail))}"
+        if is_dirty_tree:
+            console.print(
+                "[yellow]Scope:[/yellow] dirty working-tree review "
+                "(includes uncommitted/untracked edits; not a committed approval candidate)."
             )
+        if redacted_res.passed:
+            console.print(
+                f"[green]Independent review passed[/green] for [bold]{rich_escape(spec.id)}[/bold] "
+                f"(round {round_num}, {len(redacted_res.findings)} finding(s)): "
+                f"{rich_escape(redacted_res.summary)}"
+            )
+        else:
+            blocking = [
+                f
+                for f in redacted_res.findings
+                if f.disposition == FindingDisposition.ACTIVE and f.severity.blocks_merge
+            ]
+            if redacted_res.completion_status != ReviewCompletionStatus.COMPLETE:
+                status_label = redacted_res.completion_status.value
+                detail_msg = redacted_res.incomplete_reason or redacted_res.summary
+                err_console.print(
+                    f"[bold red]Independent review {rich_escape(status_label)}[/bold red] for "
+                    f"[bold]{rich_escape(spec.id)}[/bold] "
+                    f"({len(blocking)} active blocking finding(s)): "
+                    f"{rich_escape(detail_msg)}"
+                )
+            else:
+                err_console.print(
+                    f"[bold red]Independent review blocked[/bold red] for "
+                    f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
+                    f"{rich_escape(redacted_res.summary)}"
+                )
+            for item in blocking:
+                loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
+                err_console.print(
+                    f"- [{item.severity.value.upper()}] {rich_escape(item.title)}"
+                    f"{rich_escape(loc)}: {rich_escape(redact_text(item.detail))}"
+                )
 
     if not redacted_res.passed:
         raise typer.Exit(code=1)
@@ -1987,6 +2565,141 @@ def _resolve_workspace_owner_option(
     return None
 
 
+def _reject_all_projects_conflicts(
+    *,
+    project: str | None,
+    repo: Path | None,
+    json_mode: bool,
+    spec: str | None = None,
+    drain: bool = False,
+) -> None:
+    if project is not None:
+        _fail("Cannot combine `--all-projects` with `--project`.", json_mode=json_mode, exit_code=2)
+    if spec is not None:
+        _fail(
+            "Cannot combine `--all-projects` with `--spec`; pass `--project <id> --spec <ID>`.",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+    if repo is not None:
+        _fail("Cannot combine `--all-projects` with `--repo`.", json_mode=json_mode, exit_code=2)
+    if drain:
+        _fail(
+            "Cannot combine `--all-projects` with `--drain`; "
+            "use `--project <id> --drain` or `forgecruise run daemon --all-projects`.",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+
+
+@dataclass(frozen=True)
+class _DaemonScopeTarget:
+    all_projects: bool
+    lock_path: Path
+    state_path: Path
+    receipt_path: Path
+    expected_mode: str
+    ws_root: Path | None = None
+    ctx: WorkspaceContext | None = None
+
+
+def _resolve_daemon_scope_target(
+    *,
+    all_projects: bool,
+    path: Path | None,
+    project: str | None,
+    repo: Path | None,
+    json_mode: bool,
+) -> _DaemonScopeTarget:
+    """Resolve daemon lock/state/receipt strictly from the selected launch scope (LES-006)."""
+    if all_projects:
+        _reject_all_projects_conflicts(project=project, repo=repo, json_mode=json_mode)
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        lock_path, state_path, receipt_path = daemon_artifact_paths(
+            state_dir_path(ws_root), workspace_scope=True
+        )
+        return _DaemonScopeTarget(
+            all_projects=True,
+            lock_path=lock_path,
+            state_path=state_path,
+            receipt_path=receipt_path,
+            expected_mode="workspace_daemon",
+            ws_root=ws_root,
+        )
+    ctx, _spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    lock_path, state_path, receipt_path = daemon_artifact_paths(
+        ctx.state_dir, workspace_scope=False
+    )
+    return _DaemonScopeTarget(
+        all_projects=False,
+        lock_path=lock_path,
+        state_path=state_path,
+        receipt_path=receipt_path,
+        expected_mode="daemon",
+        ctx=ctx,
+    )
+
+
+@dataclass
+class _DaemonSignalState:
+    scheduler_ref: list[ConcurrentScheduler]
+    stop_requested: bool = False
+    force_requested: bool = False
+    drain_requested: bool = False
+
+    def bind_scheduler(self, sched: ConcurrentScheduler) -> None:
+        self.scheduler_ref.append(sched)
+        if self.drain_requested:
+            sched.request_drain()
+        if self.stop_requested:
+            sched.request_stop(force=self.force_requested)
+
+
+@contextmanager
+def _daemon_signal_scope(*, handle_drain: bool = True) -> Iterator[_DaemonSignalState]:
+    """Install SIGTERM/SIGINT (and optional SIGUSR1) handlers and restore them on exit."""
+    state = _DaemonSignalState(scheduler_ref=[])
+
+    def _on_stop(_signum: int, _frame: Any) -> None:
+        if not state.stop_requested:
+            state.stop_requested = True
+            if state.scheduler_ref:
+                state.scheduler_ref[0].request_stop(force=False)
+        else:
+            state.force_requested = True
+            if state.scheduler_ref:
+                state.scheduler_ref[0].request_stop(force=True)
+
+    def _on_drain(_signum: int, _frame: Any) -> None:
+        state.drain_requested = True
+        if state.scheduler_ref:
+            state.scheduler_ref[0].request_drain()
+
+    is_main = threading.current_thread() is threading.main_thread()
+    sigusr1 = getattr(signal, "SIGUSR1", None) if handle_drain else None
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_stop) if is_main else None
+    prev_sigint = signal.signal(signal.SIGINT, _on_stop) if is_main else None
+    prev_sigusr1 = signal.signal(sigusr1, _on_drain) if (is_main and sigusr1 is not None) else None
+    try:
+        yield state
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            if sigusr1 is not None:
+                signal.signal(sigusr1, prev_sigusr1)
+
+
+def _format_run_line(run: RunRecord, *, include_project: bool = False) -> str:
+    proj_label = f"[{rich_escape(run.project_id)}] " if include_project and run.project_id else ""
+    return (
+        f"{proj_label}Run [bold]{rich_escape(run.id)}[/bold] "
+        f"({rich_escape(run.spec_id)}) -> [cyan]{rich_escape(run.phase.value)}[/cyan]"
+    )
+
+
 @run_app.command("precheck")
 def cmd_run_precheck(
     role: Annotated[
@@ -2010,29 +2723,15 @@ def cmd_run_precheck(
     json_mode: JsonOpt = False,
 ) -> None:
     """Zero-token, side-effect-free readiness probe (exit 0 if actionable work exists, 1 idle)."""
+    inspect_errors: dict[str, str] = {}
     if all_projects:
-        if project is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--project`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-        if repo is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--repo`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-
+        _reject_all_projects_conflicts(project=project, repo=repo, json_mode=json_mode)
         ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
             daemon = WorkspaceDaemon(ws_root, engine_factory=build_engine, ensure_repos=False)
             pending, inspect_errors = daemon.inspect_pending_work_with_errors(
-                worker_role=role,
-                owner_filter=resolved_owner,
+                worker_role=role, owner_filter=resolved_owner
             )
         except ConfigError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=2)
@@ -2040,7 +2739,6 @@ def cmd_run_precheck(
         except (WorkspaceError, GitHostError, HandoffError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-
         actionable = len(pending) > 0
         payload: dict[str, Any] = {
             "ok": actionable,
@@ -2053,79 +2751,115 @@ def cmd_run_precheck(
             "pending": pending,
             "errors": {k: redact_text(v) for k, v in inspect_errors.items()},
         }
-        if json_mode:
-            _emit_json(payload)
-        else:
-            for proj_id, err_msg in inspect_errors.items():
-                err_console.print(
-                    f"[yellow][{rich_escape(proj_id)}] Precheck error:[/yellow] "
-                    f"{rich_escape(redact_text(err_msg))}"
+    else:
+        ctx, spec_store, lesson_store = _load_workspace(
+            path, project=project, repo_override=repo, json_mode=json_mode
+        )
+        resolved_role = role if role is not None else ctx.config.worker_role
+        resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
+        try:
+            with RuntimeStore.for_inspection(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                pending = engine.inspect_pending_work(
+                    worker_role=resolved_role, owner_filter=resolved_owner
                 )
-            if actionable:
-                console.print(
-                    f"[green]Actionable work found[/green] "
-                    f"({len(pending)} item(s) across workspace)."
-                )
-                for item in pending:
-                    proj_label = (
-                        f"[{rich_escape(str(item.get('project_id')))}] "
-                        if item.get("project_id")
-                        else ""
-                    )
-                    console.print(
-                        f"  - {proj_label}{rich_escape(str(item.get('spec_id')))} "
-                        f"({rich_escape(str(item.get('action')))}, "
-                        f"stage={rich_escape(str(item.get('stage')))})"
-                    )
-            else:
-                console.print("[dim]Idle: no actionable Specs found across workspace.[/dim]")
+        except (WorkspaceError, GitHostError, HandoffError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+        actionable = len(pending) > 0
+        payload = {
+            "ok": actionable,
+            "actionable": actionable,
+            "all_projects": False,
+            "project_id": ctx.project_id,
+            "role": resolved_role.value,
+            "owner": resolved_owner,
+            "count": len(pending),
+            "pending": pending,
+        }
 
-        if not actionable:
-            raise typer.Exit(code=1)
-        return
-
-    ctx, spec_store, lesson_store = _load_workspace(
-        path, project=project, repo_override=repo, json_mode=json_mode
-    )
-    resolved_role = role if role is not None else ctx.config.worker_role
-    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
-    try:
-        with RuntimeStore.for_inspection(ctx.runtime_db) as store:
-            engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-            pending = engine.inspect_pending_work(
-                worker_role=resolved_role,
-                owner_filter=resolved_owner,
-            )
-    except (WorkspaceError, GitHostError, HandoffError) as exc:
-        _fail(str(exc), json_mode=json_mode, exit_code=1)
-        return
-
-    actionable = len(pending) > 0
-    payload = {
-        "ok": actionable,
-        "actionable": actionable,
-        "all_projects": False,
-        "project_id": ctx.project_id,
-        "role": resolved_role.value,
-        "owner": resolved_owner,
-        "count": len(pending),
-        "pending": pending,
-    }
     if json_mode:
         _emit_json(payload)
-    elif actionable:
-        console.print(f"[green]Actionable work found[/green] ({len(pending)} item(s)).")
-        for item in pending:
-            console.print(
-                f"  - {rich_escape(str(item.get('spec_id')))} "
-                f"({rich_escape(str(item.get('action')))}, "
-                f"stage={rich_escape(str(item.get('stage')))})"
-            )
     else:
-        console.print("[dim]Idle: no actionable Specs found.[/dim]")
+        for proj_id, err_msg in inspect_errors.items():
+            err_console.print(
+                f"[yellow][{rich_escape(proj_id)}] Precheck error:[/yellow] "
+                f"{rich_escape(redact_text(err_msg))}"
+            )
+        scope_note = " across workspace" if all_projects else ""
+        if actionable:
+            console.print(
+                f"[green]Actionable work found[/green] ({len(pending)} item(s){scope_note})."
+            )
+            for item in pending:
+                proj_label = (
+                    f"[{rich_escape(str(item.get('project_id')))}] "
+                    if all_projects and item.get("project_id")
+                    else ""
+                )
+                console.print(
+                    f"  - {proj_label}{rich_escape(str(item.get('spec_id')))} "
+                    f"({rich_escape(str(item.get('action')))}, "
+                    f"stage={rich_escape(str(item.get('stage')))})"
+                )
+        else:
+            console.print(f"[dim]Idle: no actionable Specs found{scope_note}.[/dim]")
 
     if not actionable:
         raise typer.Exit(code=1)
+
+
+def _emit_locked_skip(
+    *,
+    action: str,
+    lock: ProcessFileLock,
+    role: WorkerRole,
+    owner: str | None,
+    extra: dict[str, Any],
+    json_mode: bool,
+) -> None:
+    skip_msg = f"Skipped {action} because {lock.scope} is locked" + (
+        f" ({lock.holder_details})" if lock.holder_details else ""
+    )
+    if json_mode:
+        _emit_json(
+            {
+                "ok": True,
+                "skipped": True,
+                "skipped_locked": True,
+                "skipped_scope": lock.scope,
+                "skip_reason": skip_msg,
+                "role": role.value,
+                "owner": owner,
+                **extra,
+            }
+        )
+    else:
+        console.print(f"[dim]{rich_escape(skip_msg)}[/dim]")
+
+
+def _emit_daemon_completion(
+    *,
+    label: str,
+    cycles: int,
+    drained: bool,
+    interrupted_in_flight: int,
+    payload: dict[str, Any],
+    json_mode: bool,
+    skipped: bool = False,
+    skip_reason: str = "",
+) -> None:
+    if json_mode:
+        _emit_json(payload)
+    elif skipped:
+        console.print(f"[dim]{rich_escape(skip_reason)}[/dim]")
+    elif drained:
+        console.print(f"[green]{label} drained cleanly[/green] after {cycles} cycle(s).")
+    else:
+        interrupted_note = (
+            f" ({interrupted_in_flight} in-flight interrupted)" if interrupted_in_flight else ""
+        )
+        console.print(f"[green]{label} stopped[/green] after {cycles} cycle(s){interrupted_note}.")
 
 
 @run_app.command("once")
@@ -2175,36 +2909,9 @@ def cmd_run_once(
         return
 
     if all_projects:
-        if project is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--project`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-        if spec is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--spec`; pass `--project <id> --spec <ID>`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-        if repo is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--repo`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-        if drain:
-            _fail(
-                "Cannot combine `--all-projects` with `--drain`; "
-                "use `--project <id> --drain` or `forgecruise run daemon --all-projects`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-
+        _reject_all_projects_conflicts(
+            project=project, repo=repo, spec=spec, drain=drain, json_mode=json_mode
+        )
         ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
@@ -2275,11 +2982,7 @@ def cmd_run_once(
             if not tick_result.executed_runs:
                 console.print("[dim]No dispatchable ready Specs found across workspace.[/dim]")
             for run in tick_result.executed_runs:
-                proj_label = f"[{rich_escape(run.project_id)}] " if run.project_id else ""
-                console.print(
-                    f"{proj_label}Run [bold]{rich_escape(run.id)}[/bold] "
-                    f"({rich_escape(run.spec_id)}) -> [cyan]{rich_escape(run.phase.value)}[/cyan]"
-                )
+                console.print(_format_run_line(run, include_project=True))
         if has_errors and not tick_result.skipped:
             raise typer.Exit(code=1)
         return
@@ -2289,34 +2992,22 @@ def cmd_run_once(
     )
     resolved_role = role if role is not None else ctx.config.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
-    lock_path = ctx.state_dir / "orchestrator.lock"
     try:
         with ProcessFileLock(
-            lock_path,
+            ctx.state_dir / "orchestrator.lock",
             mode="run_once",
             skip_if_locked=skip_if_locked,
             scope=f"project:{ctx.project_id or ctx.config.project_name}",
         ) as lock:
             if lock.skipped:
-                skip_msg = f"Skipped run once because {lock.scope} is locked" + (
-                    f" ({lock.holder_details})" if lock.holder_details else ""
+                _emit_locked_skip(
+                    action="run once",
+                    lock=lock,
+                    role=resolved_role,
+                    owner=resolved_owner,
+                    extra={"recovered_runs": [], "executed_runs": []},
+                    json_mode=json_mode,
                 )
-                if json_mode:
-                    _emit_json(
-                        {
-                            "ok": True,
-                            "skipped": True,
-                            "skipped_locked": True,
-                            "skipped_scope": lock.scope,
-                            "skip_reason": skip_msg,
-                            "role": resolved_role.value,
-                            "owner": resolved_owner,
-                            "recovered_runs": [],
-                            "executed_runs": [],
-                        }
-                    )
-                else:
-                    console.print(f"[dim]{rich_escape(skip_msg)}[/dim]")
                 return
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
@@ -2330,35 +3021,13 @@ def cmd_run_once(
                         worker_role=resolved_role,
                         owner_filter=resolved_owner,
                     )
-                    drain_stop_requested = False
-
-                    def _handle_drain_stop(_signum: int, _frame: Any) -> None:
-                        nonlocal drain_stop_requested
-                        if not drain_stop_requested:
-                            drain_stop_requested = True
-                            scheduler.request_stop(force=False)
-                        else:
-                            scheduler.request_stop(force=True)
-
-                    is_main = threading.current_thread() is threading.main_thread()
-                    prev_sigterm = (
-                        signal.signal(signal.SIGTERM, _handle_drain_stop) if is_main else None
-                    )
-                    prev_sigint = (
-                        signal.signal(signal.SIGINT, _handle_drain_stop) if is_main else None
-                    )
-                    try:
+                    with _daemon_signal_scope(handle_drain=False) as sig_state:
+                        sig_state.bind_scheduler(scheduler)
                         scheduler.run_forever(drain=True)
-                    finally:
-                        if is_main:
-                            signal.signal(signal.SIGTERM, prev_sigterm)
-                            signal.signal(signal.SIGINT, prev_sigint)
                     executed = scheduler.completed_runs
                 else:
                     executed = engine.tick(
-                        spec_id=spec,
-                        worker_role=resolved_role,
-                        owner_filter=resolved_owner,
+                        spec_id=spec, worker_role=resolved_role, owner_filter=resolved_owner
                     )
     except (
         OrchestratorLockError,
@@ -2384,10 +3053,7 @@ def cmd_run_once(
         if not executed:
             console.print("[dim]No dispatchable ready Specs found.[/dim]")
         for run in executed:
-            console.print(
-                f"Run [bold]{rich_escape(run.id)}[/bold] ({rich_escape(run.spec_id)}) -> "
-                f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
-            )
+            console.print(_format_run_line(run))
 
 
 @run_app.command("daemon")
@@ -2416,75 +3082,48 @@ def cmd_run_daemon(
             help="Exit cleanly without error if another orchestrator already holds the lock.",
         ),
     ] = False,
+    webhook_listen: Annotated[
+        str | None,
+        typer.Option(
+            "--webhook-listen",
+            help=(
+                "Bind signal-only webhook wakeup listener at `<host:port>` "
+                "(requires `webhook_trigger` provider & secret_env in `.forgecruise/local.yaml`)."
+            ),
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Continuously poll and drive ready Specs as a single-writer local daemon."""
-    if all_projects:
-        if project is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--project`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
-        if repo is not None:
-            _fail(
-                "Cannot combine `--all-projects` with `--repo`.",
-                json_mode=json_mode,
-                exit_code=2,
-            )
-            return
+    console_lock = threading.Lock()
 
+    def _on_run_complete(run: RunRecord) -> None:
+        if not json_mode:
+            with console_lock:
+                console.print(_format_run_line(run, include_project=all_projects))
+                sys.stdout.flush()
+
+    def _on_error(err_msg: str) -> None:
+        if not json_mode:
+            with console_lock:
+                err_console.print(f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]")
+                sys.stderr.flush()
+
+    if all_projects:
+        _reject_all_projects_conflicts(project=project, repo=repo, json_mode=json_mode)
         ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
-            try:
-                ws_cfg = load_workspace_config(ws_root)
-                local_cfg = load_local_overrides(ws_root)
-            except ConfigError as exc:
-                _fail(str(exc), json_mode=json_mode, exit_code=2)
-                raise AssertionError("unreachable") from exc
+            ws_cfg = load_workspace_config(ws_root)
+            local_cfg = load_local_overrides(ws_root)
             banner_role = _resolve_workspace_banner_role(ws_cfg, local_cfg, role)
             daemon = WorkspaceDaemon(ws_root, engine_factory=build_engine)
         except ConfigError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=2)
             return
-
-        console_lock = threading.Lock()
-        ws_stop_requested = False
-        ws_force_requested = False
-        ws_scheduler_ref: list[ConcurrentScheduler] = []
-
-        def _handle_ws_stop(_signum: int, _frame: Any) -> None:
-            nonlocal ws_stop_requested, ws_force_requested
-            if not ws_stop_requested:
-                ws_stop_requested = True
-                if ws_scheduler_ref:
-                    ws_scheduler_ref[0].request_stop(force=False)
-            else:
-                ws_force_requested = True
-                if ws_scheduler_ref:
-                    ws_scheduler_ref[0].request_stop(force=True)
-
-        def _on_ws_run_complete(run: RunRecord) -> None:
-            if not json_mode:
-                with console_lock:
-                    proj_label = f"[{rich_escape(run.project_id)}] " if run.project_id else ""
-                    console.print(
-                        f"{proj_label}Run [bold]{rich_escape(run.id)}[/bold] "
-                        f"({rich_escape(run.spec_id)}) -> "
-                        f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
-                    )
-                    sys.stdout.flush()
-
-        def _on_ws_error(err_msg: str) -> None:
-            if not json_mode:
-                with console_lock:
-                    err_console.print(f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]")
-                    sys.stderr.flush()
 
         def _on_ws_project_error(proj_id: str, err_msg: str) -> None:
             if not json_mode:
@@ -2495,68 +3134,61 @@ def cmd_run_daemon(
                     )
                     sys.stderr.flush()
 
-        def _on_ws_scheduler_ready(sched: ConcurrentScheduler) -> None:
-            ws_scheduler_ref.append(sched)
-            if ws_stop_requested:
-                sched.request_stop(force=ws_force_requested)
-
-        is_main = threading.current_thread() is threading.main_thread()
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_ws_stop) if is_main else None
-        prev_sigint = signal.signal(signal.SIGINT, _handle_ws_stop) if is_main else None
-
         try:
-            if not json_mode:
-                owner_note = f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
-                eff_cap = local_cfg.max_concurrent_runs or ws_cfg.max_concurrent_runs
-                console.print(
-                    f"[green]Workspace daemon started[/green] "
-                    f"(workspace={rich_escape(ws_root.name)}, "
-                    f"role={banner_role.value}{owner_note}, "
-                    f"max_concurrent_runs={eff_cap}, interval={interval}s)"
+            with _daemon_signal_scope(handle_drain=True) as sig_state:
+                if not json_mode:
+                    owner_note = f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
+                    eff_cap = local_cfg.max_concurrent_runs or ws_cfg.max_concurrent_runs
+                    console.print(
+                        f"[green]Workspace daemon started[/green] "
+                        f"(workspace={rich_escape(ws_root.name)}, "
+                        f"role={banner_role.value}{owner_note}, "
+                        f"max_concurrent_runs={eff_cap}, interval={interval}s)"
+                    )
+                    sys.stdout.flush()
+                ws_summary, ws_skipped, ws_skip_reason = daemon.run_forever(
+                    interval=interval,
+                    max_cycles=max_cycles,
+                    worker_role=role,
+                    owner_filter=resolved_owner,
+                    reconcile=True,
+                    skip_if_locked=skip_if_locked,
+                    on_run_complete=_on_run_complete,
+                    on_error=_on_error,
+                    on_project_error=_on_ws_project_error,
+                    on_scheduler_ready=sig_state.bind_scheduler,
+                    webhook_listen=webhook_listen,
                 )
-                sys.stdout.flush()
-
-            ws_summary, ws_skipped, ws_skip_reason = daemon.run_forever(
-                interval=interval,
-                max_cycles=max_cycles,
-                worker_role=role,
-                owner_filter=resolved_owner,
-                reconcile=True,
-                skip_if_locked=skip_if_locked,
-                on_run_complete=_on_ws_run_complete,
-                on_error=_on_ws_error,
-                on_project_error=_on_ws_project_error,
-                on_scheduler_ready=_on_ws_scheduler_ready,
-            )
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
         except OrchestratorLockError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-        finally:
-            if is_main:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-                signal.signal(signal.SIGINT, prev_sigint)
 
         has_errors = len(ws_summary.project_errors) > 0
-        if json_mode:
-            _emit_json(
-                {
-                    "ok": not has_errors,
-                    "all_projects": True,
-                    "skipped": ws_skipped,
-                    "skipped_locked": ws_skipped,
-                    "skip_reason": ws_skip_reason,
-                    "cycles": ws_summary.cycles,
-                    "executed_runs": ws_summary.executed_runs,
-                    "interrupted_in_flight": ws_summary.interrupted_in_flight,
-                    "errors": {k: redact_text(v) for k, v in ws_summary.project_errors.items()},
-                }
-            )
-        elif ws_skipped:
-            console.print(f"[dim]{rich_escape(ws_skip_reason)}[/dim]")
-        else:
-            console.print(
-                f"[green]Workspace daemon stopped[/green] after {ws_summary.cycles} cycle(s)."
-            )
+        _emit_daemon_completion(
+            label="Workspace daemon",
+            cycles=ws_summary.cycles,
+            drained=ws_summary.drained,
+            interrupted_in_flight=ws_summary.interrupted_in_flight,
+            skipped=ws_skipped,
+            skip_reason=ws_skip_reason,
+            json_mode=json_mode,
+            payload={
+                "ok": not has_errors,
+                "all_projects": True,
+                "skipped": ws_skipped,
+                "skipped_locked": ws_skipped,
+                "skip_reason": ws_skip_reason,
+                "cycles": ws_summary.cycles,
+                "executed_runs": ws_summary.executed_runs,
+                "interrupted_in_flight": ws_summary.interrupted_in_flight,
+                "drained": ws_summary.drained,
+                "daemon_nonce": ws_summary.daemon_nonce,
+                "errors": {k: redact_text(v) for k, v in ws_summary.project_errors.items()},
+            },
+        )
         if has_errors and not ws_skipped:
             raise typer.Exit(code=1)
         return
@@ -2567,181 +3199,502 @@ def cmd_run_daemon(
     cfg = ctx.config
     resolved_role = role if role is not None else cfg.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
-    lock_path = ctx.state_dir / "orchestrator.lock"
-
-    console_lock = threading.Lock()
-    stop_requested = False
-    force_stop_requested = False
-    scheduler_ref: list[ConcurrentScheduler] = []
-
-    def _handle_stop(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested, force_stop_requested
-        if not stop_requested:
-            stop_requested = True
-            if scheduler_ref:
-                scheduler_ref[0].request_stop(force=False)
-        else:
-            force_stop_requested = True
-            if scheduler_ref:
-                scheduler_ref[0].request_stop(force=True)
-
+    lock_path, state_path, receipt_path = daemon_artifact_paths(
+        ctx.state_dir, workspace_scope=False
+    )
+    daemon_nonce = secrets.token_hex(16)
     token_provider = build_github_token_provider(cfg)
     summary = SchedulerSummary()
 
+    # Validate webhook_trigger config & runtime secret fail-closed BEFORE acquiring locks.
     try:
-        with ProcessFileLock(
-            lock_path,
-            mode="daemon",
-            skip_if_locked=skip_if_locked,
-            scope=f"project:{ctx.project_id or cfg.project_name}",
-        ) as lock:
+        webhook_server = build_webhook_wakeup_server(
+            cfg.webhook_trigger,
+            listen_override=webhook_listen,
+        )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
+
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    notifier = build_event_notifier(
+        cfg.notifications,
+        cwd=ctx.state_dir,
+        orca_config=cfg.orca,
+        extra_forbidden_env_keys=cfg.configured_credential_env_keys(),
+    )
+    stall_threshold = (
+        float(cfg.notifications.stall_threshold_sec) if cfg.notifications is not None else None
+    )
+    scheduler_started = False
+
+    try:
+        with (
+            _daemon_signal_scope(handle_drain=True) as sig_state,
+            ProcessFileLock(
+                lock_path,
+                mode="daemon",
+                skip_if_locked=skip_if_locked,
+                scope=f"project:{ctx.project_id or cfg.project_name}",
+                daemon_nonce=daemon_nonce,
+            ) as lock,
+        ):
             if lock.skipped:
-                skip_msg = f"Skipped daemon because {lock.scope} is locked" + (
-                    f" ({lock.holder_details})" if lock.holder_details else ""
+                if notifier is not None:
+                    with suppress(Exception):
+                        notifier.close(timeout_sec=5.0)
+                _emit_locked_skip(
+                    action="daemon",
+                    lock=lock,
+                    role=resolved_role,
+                    owner=resolved_owner,
+                    extra={
+                        "cycles": 0,
+                        "executed_runs": 0,
+                        "interrupted_in_flight": 0,
+                        "drained": False,
+                    },
+                    json_mode=json_mode,
                 )
-                if json_mode:
-                    _emit_json(
-                        {
-                            "ok": True,
-                            "skipped": True,
-                            "skipped_locked": True,
-                            "skipped_scope": lock.scope,
-                            "skip_reason": skip_msg,
-                            "role": resolved_role.value,
-                            "owner": resolved_owner,
-                            "cycles": 0,
-                            "executed_runs": 0,
-                            "interrupted_in_flight": 0,
-                        }
-                    )
-                else:
-                    console.print(f"[dim]{rich_escape(skip_msg)}[/dim]")
                 return
-            is_main = threading.current_thread() is threading.main_thread()
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
-            prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
-            try:
-                with RuntimeStore(ctx.runtime_db) as store:
-                    engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                    repo_manager = RepoManager(
-                        token_provider=token_provider,
-                        host_auth=cfg.host_auth,
-                        repo_locks=engine.repo_locks,
-                    )
 
-                    def _on_run_complete(run: RunRecord) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"Run [bold]{rich_escape(run.id)}[/bold] "
-                                    f"({rich_escape(run.spec_id)}) -> "
-                                    f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
-                                )
-                                sys.stdout.flush()
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                repo_manager = RepoManager(
+                    token_provider=token_provider,
+                    host_auth=cfg.host_auth,
+                    repo_locks=engine.repo_locks,
+                )
 
-                    def _on_error(err_msg: str) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                err_console.print(
-                                    f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]"
-                                )
-                                sys.stderr.flush()
-
-                    def _on_draining(in_flight_count: int, grace_sec: float) -> None:
-                        if not json_mode and stop_requested:
-                            with console_lock:
-                                console.print(
-                                    f"[yellow]Graceful shutdown:[/yellow] waiting up to "
-                                    f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
-                                    "(send SIGINT/SIGTERM again to force stop)."
-                                )
-                                sys.stdout.flush()
-
-                    if not json_mode:
-                        owner_note = (
-                            f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
-                        )
+                def _on_draining(in_flight_count: int, grace_sec: float) -> None:
+                    if not json_mode and sig_state.stop_requested:
                         with console_lock:
                             console.print(
-                                f"[green]Daemon started[/green] "
-                                f"(project={rich_escape(cfg.project_name)}, "
-                                f"role={resolved_role.value}{owner_note}, "
-                                f"concurrency={cfg.max_concurrent_runs}, "
-                                f"runner={cfg.runner.value}, host={cfg.host.value}, "
-                                f"interval={interval}s)"
+                                f"[yellow]Graceful shutdown:[/yellow] waiting up to "
+                                f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
+                                "(send SIGINT/SIGTERM again to force stop)."
                             )
                             sys.stdout.flush()
 
-                    try:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                        recovered = engine.reconcile_interrupted_runs()
-                        if recovered and not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
-                                )
-                                sys.stdout.flush()
-                    except Exception as exc:
-                        err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
-                        _on_error(err_msg)
-                        store.append_event("daemon.error", err_msg)
+                if not json_mode:
+                    owner_note = f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
+                    with console_lock:
+                        console.print(
+                            f"[green]Daemon started[/green] "
+                            f"(project={rich_escape(cfg.project_name)}, "
+                            f"role={resolved_role.value}{owner_note}, "
+                            f"concurrency={cfg.max_concurrent_runs}, "
+                            f"runner={cfg.runner.value}, host={cfg.host.value}, "
+                            f"interval={interval}s)"
+                        )
+                        sys.stdout.flush()
 
-                    def _fetch_remotes() -> None:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                            engine._fetch_target_origin()
+                try:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                    recovered = engine.reconcile_interrupted_runs()
+                    if recovered and not json_mode:
+                        with console_lock:
+                            console.print(
+                                f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
+                            )
+                            sys.stdout.flush()
+                except Exception as exc:
+                    err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
+                    _on_error(err_msg)
+                    store.append_event("daemon.error", err_msg)
 
-                    fetch_cb = (
-                        _fetch_remotes
-                        if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
-                        else None
-                    )
-                    scheduler = ConcurrentScheduler(
-                        engine,
-                        interval=interval,
-                        fetch_fn=fetch_cb,
-                        worker_role=resolved_role,
-                        owner_filter=resolved_owner,
-                        on_run_complete=_on_run_complete,
-                        on_error=_on_error,
-                        on_draining=_on_draining,
-                    )
-                    scheduler_ref.append(scheduler)
-                    if stop_requested:
-                        scheduler.request_stop(force=force_stop_requested)
-                    summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
-            finally:
-                if is_main:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-                    signal.signal(signal.SIGINT, prev_sigint)
+                def _fetch_remotes() -> None:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                        engine._fetch_target_origin()
+
+                fetch_cb = (
+                    _fetch_remotes
+                    if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
+                    else None
+                )
+                scheduler = ConcurrentScheduler(
+                    engine,
+                    interval=interval,
+                    fetch_fn=fetch_cb,
+                    worker_role=resolved_role,
+                    owner_filter=resolved_owner,
+                    on_run_complete=_on_run_complete,
+                    on_error=_on_error,
+                    on_draining=_on_draining,
+                    daemon_nonce=daemon_nonce,
+                    daemon_mode="daemon",
+                    state_path=state_path,
+                    receipt_path=receipt_path,
+                    state_dir=ctx.state_dir,
+                    notifier=notifier,
+                    stall_threshold_sec=stall_threshold,
+                    webhook_server=webhook_server,
+                )
+                sig_state.bind_scheduler(scheduler)
+                scheduler_started = True
+                summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
     except OrchestratorLockError as exc:
+        if not scheduler_started and notifier is not None:
+            with suppress(Exception):
+                notifier.close(timeout_sec=5.0)
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
+    except BaseException:
+        if not scheduler_started and notifier is not None:
+            with suppress(Exception):
+                notifier.close(timeout_sec=5.0)
+        raise
+
+    _emit_daemon_completion(
+        label="Daemon",
+        cycles=summary.cycles,
+        drained=summary.drained,
+        interrupted_in_flight=summary.interrupted_in_flight,
+        json_mode=json_mode,
+        payload={
+            "ok": True,
+            "role": resolved_role.value,
+            "owner": resolved_owner,
+            "cycles": summary.cycles,
+            "executed_runs": summary.executed_runs,
+            "interrupted_in_flight": summary.interrupted_in_flight,
+            "drained": summary.drained,
+            "daemon_nonce": summary.daemon_nonce,
+        },
+    )
+
+
+def _count_active_runs_readonly(db_path: Path) -> int:
+    store_res = open_readonly_runtime_store(db_path)
+    if store_res.store is None:
+        return 0
+    try:
+        return sum(1 for run in store_res.store.list_runs() if run.phase.is_transient)
+    finally:
+        store_res.store.close()
+
+
+@run_app.command("daemon-status")
+def cmd_run_daemon_status(
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Inspect the multi-project workspace daemon bound to `scheduler.lock`.",
+        ),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Inspect live daemon liveness, heartbeat metadata, and active run counts (read-only)."""
+    target = _resolve_daemon_scope_target(
+        all_projects=all_projects, path=path, project=project, repo=repo, json_mode=json_mode
+    )
+    status = inspect_daemon_status(target.lock_path, target.state_path, target.receipt_path)
+    if target.all_projects:
+        assert target.ws_root is not None
+        active_by_project: dict[str, int] = {}
+        try:
+            proj_ids = list_workspace_projects(target.ws_root)
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+        for proj_id in proj_ids:
+            try:
+                proj_ctx = load_workspace_project_context(target.ws_root, proj_id)
+                active_by_project[proj_id] = _count_active_runs_readonly(proj_ctx.runtime_db)
+            except (ConfigError, OSError, sqlite3.Error):
+                active_by_project[proj_id] = 0
+        payload: dict[str, Any] = {
+            "ok": status.get("error") is None,
+            "all_projects": True,
+            "workspace_root": str(target.ws_root),
+            **status,
+            "active_runs_count": sum(active_by_project.values()),
+            "active_runs_by_project": active_by_project,
+        }
+    else:
+        assert target.ctx is not None
+        payload = {
+            "ok": status.get("error") is None,
+            "all_projects": False,
+            "project_id": target.ctx.project_id or target.ctx.config.project_name,
+            **status,
+            "active_runs_count": _count_active_runs_readonly(target.ctx.runtime_db),
+        }
 
     if json_mode:
-        _emit_json(
-            {
-                "ok": True,
-                "role": resolved_role.value,
-                "owner": resolved_owner,
-                "cycles": summary.cycles,
-                "executed_runs": summary.executed_runs,
-                "interrupted_in_flight": summary.interrupted_in_flight,
-            }
-        )
-    else:
-        interrupted_note = (
-            f" ({summary.interrupted_in_flight} in-flight interrupted)"
-            if summary.interrupted_in_flight
-            else ""
-        )
+        _emit_json(payload)
+        return
+
+    state_str = str(payload["state"])
+    mode_str = str(payload["holder_mode"] or "-")
+    pid_str = str(payload["pid"]) if payload["pid"] is not None else "-"
+    console.print(
+        f"[bold]Daemon Status[/bold]: state=[cyan]{rich_escape(state_str)}[/cyan] | "
+        f"alive={payload['alive']} | holder_mode={rich_escape(mode_str)} | "
+        f"pid={rich_escape(pid_str)} | in_flight={payload['in_flight_count']} | "
+        f"active_runs={payload['active_runs_count']} | "
+        f"stale_state_file={payload['stale_state_file']}"
+    )
+    if payload.get("in_flight_specs"):
         console.print(
-            f"[green]Daemon stopped[/green] after {summary.cycles} cycle(s){interrupted_note}."
+            f"In-flight specs: {rich_escape(', '.join(str(s) for s in payload['in_flight_specs']))}"
+        )
+    if payload.get("error"):
+        err_console.print(f"[yellow]Warning:[/yellow] {rich_escape(str(payload['error']))}")
+
+
+@run_app.command("drain")
+def cmd_run_drain(
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Gracefully drain the multi-project workspace daemon.",
+        ),
+    ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option(
+            "--wait",
+            help="Wait for the daemon to finish in-flight work, write a clean receipt, and exit.",
+        ),
+    ] = False,
+    timeout_sec: Annotated[
+        float,
+        typer.Option("--timeout-sec", min=0.1, help="Maximum seconds to wait with `--wait`."),
+    ] = 1800.0,
+    poll_interval: Annotated[
+        float,
+        typer.Option("--poll-interval", min=0.05, help="Poll interval in seconds with `--wait`."),
+    ] = 1.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Gracefully drain a live daemon without cancelling already-in-flight workers."""
+    target = _resolve_daemon_scope_target(
+        all_projects=all_projects, path=path, project=project, repo=repo, json_mode=json_mode
+    )
+    lock_path, state_path, receipt_path = target.lock_path, target.state_path, target.receipt_path
+    expected_mode = target.expected_mode
+    status = inspect_daemon_status(lock_path, state_path, receipt_path)
+    if status.get("error"):
+        _fail(str(status["error"]), json_mode=json_mode, exit_code=1)
+        return
+
+    if not status["lock_held"]:
+        if json_mode:
+            _emit_json(
+                {
+                    "ok": True,
+                    "already_stopped": True,
+                    "drained": True,
+                    "all_projects": all_projects,
+                    "mode": expected_mode,
+                }
+            )
+        else:
+            console.print("[dim]Daemon is already stopped (no lock held).[/dim]")
+        return
+
+    holder_mode = status.get("holder_mode")
+    if not all_projects and holder_mode == "workspace_daemon":
+        _fail(
+            "Refusing implicit workspace shutdown: project lock is held by a `workspace_daemon`. "
+            "Run `forgecruise run drain --all-projects` instead.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+    if not status["alive"] or holder_mode != expected_mode:
+        _fail(
+            f"Cannot drain: lock {lock_path} is held by a non-daemon or ambiguous holder "
+            f"(mode={holder_mode!r}).",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    lock_holder = status["lock_holder"]
+    assert isinstance(lock_holder, dict)
+    target_pid = int(lock_holder["pid"])
+    daemon_nonce = str(lock_holder["daemon_nonce"])
+    target_mode = str(holder_mode)
+
+    target_db: Path | None = None
+    target_project_id: str | None = None
+    if all_projects:
+        assert target.ws_root is not None
+        admitted_projects = list(status.get("projects") or [])
+        if not admitted_projects:
+            retry_deadline = time.monotonic() + 0.5
+            while time.monotonic() < retry_deadline and not admitted_projects:
+                time.sleep(0.05)
+                admitted_projects = list(
+                    inspect_daemon_status(lock_path, state_path, receipt_path).get("projects") or []
+                )
+        if not admitted_projects:
+            with suppress(ConfigError):
+                admitted_projects = list_workspace_projects(target.ws_root)
+        if admitted_projects:
+            first_proj_id = admitted_projects[0]
+            try:
+                first_ctx = load_workspace_project_context(target.ws_root, first_proj_id)
+                target_db = first_ctx.runtime_db
+                target_project_id = first_ctx.project_id or first_ctx.config.project_name
+            except ConfigError as exc:
+                _fail(
+                    f"Failed resolving admitted project {first_proj_id!r} for drain intent: {exc}",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+    else:
+        assert target.ctx is not None
+        target_db = target.ctx.runtime_db
+        target_project_id = target.ctx.project_id or target.ctx.config.project_name
+
+    intent_id: int | None = None
+    if target_db is not None:
+        with (
+            _resource_lock(
+                target_db.parent / "intents.lock",
+                mode="control",
+                scope="intents",
+                json_mode=json_mode,
+            ),
+            RuntimeStore(target_db) as store,
+        ):
+            intent_id = store.enqueue_intent(
+                kind=ControlIntentKind.DRAIN,
+                spec_id=DAEMON_CONTROL_SPEC_ID,
+                project_id=target_project_id,
+                payload={
+                    "target_pid": target_pid,
+                    "daemon_nonce": daemon_nonce,
+                    "target_mode": target_mode,
+                },
+            ).id
+
+    signaled = False
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        recheck = inspect_daemon_status(lock_path, state_path, receipt_path)
+        recheck_holder = recheck.get("lock_holder") or {}
+        if (
+            recheck.get("alive")
+            and recheck_holder.get("pid") == target_pid
+            and recheck_holder.get("daemon_nonce") == daemon_nonce
+            and recheck.get("holder_mode") == target_mode
+        ):
+            try:
+                os.kill(target_pid, sigusr1)
+                signaled = True
+            except (ProcessLookupError, PermissionError):
+                signaled = False
+
+    if target_db is None and not signaled:
+        _fail(
+            "Unable to deliver drain request: no admitted project runtime.db found and SIGUSR1 "
+            "could not be delivered.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    base_payload: dict[str, Any] = {
+        "already_stopped": False,
+        "all_projects": all_projects,
+        "mode": target_mode,
+        "pid": target_pid,
+        "daemon_nonce": daemon_nonce,
+        "intent_id": intent_id,
+        "signaled": signaled,
+    }
+    if not wait:
+        if json_mode:
+            _emit_json({"ok": True, "drained": False, "draining": True, **base_payload})
+        else:
+            console.print(
+                f"[cyan]Requested graceful drain[/cyan] for {rich_escape(target_mode)} "
+                f"(pid={target_pid}, intent_id={intent_id}, signaled={signaled})."
+            )
+        return
+
+    def _fail_drain(err_msg: str, *, exit_code: int = 1, **extra: Any) -> None:
+        if json_mode:
+            _emit_json(
+                {
+                    "ok": False,
+                    "drained": False,
+                    **base_payload,
+                    **extra,
+                    "error": err_msg,
+                    "exit_code": exit_code,
+                }
+            )
+        else:
+            prefix = (
+                "[bold yellow]Timeout:[/bold yellow]"
+                if exit_code == 124
+                else "[bold red]Error:[/bold red]"
+            )
+            err_console.print(f"{prefix} {rich_escape(err_msg)}")
+        raise typer.Exit(code=exit_code)
+
+    deadline = time.monotonic() + timeout_sec
+    current = inspect_daemon_status(lock_path, state_path, receipt_path)
+    while (
+        bool(current.get("lock_held"))
+        and (cur_holder := current.get("lock_holder") or {}).get("pid") == target_pid
+        and cur_holder.get("daemon_nonce") == daemon_nonce
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _fail_drain(
+                f"Timed out after {timeout_sec:g}s waiting for {target_mode} (pid={target_pid}) "
+                "to drain; daemon was left running.",
+                exit_code=124,
+                timed_out=True,
+                in_flight_count=current.get("in_flight_count", 0),
+                in_flight_specs=current.get("in_flight_specs", []),
+            )
+        time.sleep(min(poll_interval, remaining))
+        current = inspect_daemon_status(lock_path, state_path, receipt_path)
+
+    receipt = current.get("last_receipt")
+    receipt_ok = (
+        isinstance(receipt, dict)
+        and receipt.get("daemon_nonce") == daemon_nonce
+        and receipt.get("pid") == target_pid
+        and str(receipt.get("mode") or "").strip().lower() == target_mode
+        and receipt.get("exit_reason") == "drained"
+        and receipt.get("interrupted_in_flight") == 0
+    )
+    if not receipt_ok:
+        _fail_drain(
+            f"Daemon {target_mode} (pid={target_pid}) exited without a matching clean drain "
+            "receipt (it may have crashed or been terminated via SIGTERM).",
+            receipt=receipt,
+        )
+
+    if json_mode:
+        _emit_json({"ok": True, "drained": True, **base_payload, "receipt": receipt})
+    else:
+        console.print(
+            f"[green]Drained {rich_escape(target_mode)} cleanly[/green] "
+            f"(pid={target_pid}, interrupted_in_flight=0)."
         )
 
 
@@ -2787,6 +3740,104 @@ def cmd_run_status(
     console.print(table)
 
 
+def _dispatch_control_intent_command(
+    *,
+    ctx: WorkspaceContext,
+    spec_store: FilesystemSpecStore,
+    lesson_store: FilesystemLessonStore,
+    spec_id: str,
+    kind: ControlIntentKind,
+    action_verb: str,
+    intent_label: str,
+    applied_style: str,
+    wait: float,
+    json_mode: bool,
+    direct_fn: Callable[[Any, RuntimeStore], tuple[dict[str, Any], str]],
+    payload_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> None:
+    """Execute a control mutation directly when unlocked or enqueue a daemon ControlIntent."""
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if not lock.skipped:
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                try:
+                    direct_json, direct_msg = direct_fn(engine, store)
+                except (
+                    sqlite3.Error,
+                    SpecNotFoundError,
+                    SpecValidationError,
+                    ValueError,
+                    GitHostError,
+                    WorkspaceError,
+                    HandoffError,
+                ) as exc:
+                    _fail(str(exc), json_mode=json_mode, exit_code=1)
+                    return
+            if json_mode:
+                _emit_json(direct_json)
+            else:
+                console.print(direct_msg)
+            return
+
+        if not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"{action_verb} {spec_id.strip().upper()}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
+        try:
+            spec = spec_store.get_spec(spec_id)
+            extra_payload = payload_fn(spec.id) if payload_fn is not None else None
+        except (sqlite3.Error, OSError, SpecNotFoundError, SpecValidationError, ValueError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        intent, _still_pending = _enqueue_and_maybe_wait_intent(
+            ctx,
+            kind=kind,
+            spec_id=spec.id,
+            payload=extra_payload,
+            wait_sec=wait,
+            json_mode=json_mode,
+        )
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error
+            or f"Daemon failed to apply {kind.value} intent {intent.id} for {spec.id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "accepted": True,
+        "intent_id": intent.id,
+        "kind": intent.kind.value,
+        "spec_id": intent.spec_id,
+        "status": intent.status.value,
+        "completed": intent.status == ControlIntentStatus.APPLIED,
+    }
+    if json_mode:
+        _emit_json(resp)
+    elif intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[{applied_style}]Applied {intent_label} intent #{intent.id}[/{applied_style}] "
+            f"for {rich_escape(spec.id)}."
+        )
+    else:
+        console.print(
+            f"[cyan]Accepted {intent_label} intent #{intent.id}[/cyan] for {rich_escape(spec.id)} "
+            "(status: pending daemon execution)."
+        )
+
+
 @run_app.command("retry")
 def cmd_run_retry(
     spec_id: str,
@@ -2808,87 +3859,147 @@ def cmd_run_retry(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+
+    def _direct(engine: Any, _store: RuntimeStore) -> tuple[dict[str, Any], str]:
+        updated = engine.retry_spec(spec_id)
+        return (
+            updated.model_dump(mode="json"),
+            f"[green]Reset {rich_escape(updated.id)}[/green] to `ready`.",
+        )
+
+    _dispatch_control_intent_command(
+        ctx=ctx,
+        spec_store=spec_store,
+        lesson_store=lesson_store,
+        spec_id=spec_id,
+        kind=ControlIntentKind.RETRY,
+        action_verb="retry",
+        intent_label="retry",
+        applied_style="green",
+        wait=wait,
+        json_mode=json_mode,
+        direct_fn=_direct,
+    )
+
+
+@run_app.command("approve-boundary")
+def cmd_run_approve_boundary(
+    spec_id: str,
+    sha: Annotated[
+        str,
+        typer.Option(
+            "--sha",
+            help="Exact full 40-character hexadecimal commit SHA to approve.",
+        ),
+    ],
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run-id",
+            help="Optional expected paused Run ID (defaults to latest run).",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Queue a content-addressed Gate #2 boundary approval for atomic worker pickup."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{ctx.project_id or ctx.config.project_name}"
-    with ProcessFileLock(
-        lock_path,
-        mode="control",
-        skip_if_locked=True,
-        scope=scope,
-    ) as lock:
-        if not lock.skipped:
-            with RuntimeStore(ctx.runtime_db) as store:
-                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                try:
-                    updated = engine.retry_spec(spec_id)
-                except (
-                    SpecNotFoundError,
-                    SpecValidationError,
-                    ValueError,
-                    WorkspaceError,
-                    HandoffError,
-                ) as exc:
-                    _fail(str(exc), json_mode=json_mode, exit_code=1)
-                    return
-
-            if json_mode:
-                _emit_json(updated.model_dump(mode="json"))
-            else:
-                console.print(f"[green]Reset {rich_escape(updated.id)}[/green] to `ready`.")
-            return
-
-        # Lock is held: enqueue ControlIntent ONLY if a live daemon owns the lock.
-        holder_mode = _read_lock_holder_mode(lock_path)
-        if holder_mode not in _DAEMON_LOCK_MODES:
-            detail = f" ({lock.holder_details})" if lock.holder_details else ""
-            _fail(
-                f"Cannot retry {spec_id.strip().upper()}: {scope} is currently busy with a "
-                f"non-daemon command{detail}. Wait for it to finish and retry.",
+    with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        daemon_locked = False
+        if lock.skipped:
+            if not _require_daemon_lock_holder(
+                lock_path,
+                lock,
+                action_label=f"approve boundary for {spec_id.strip().upper()}",
+                scope=scope,
                 json_mode=json_mode,
-                exit_code=1,
-            )
-            return
+            ):
+                return
+            daemon_locked = True
 
-        try:
-            spec = spec_store.get_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
+        with (
+            _resource_lock(
+                ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+            ),
+            RuntimeStore(ctx.runtime_db) as store,
+        ):
+            engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            try:
+                intent = engine.request_boundary_approval(spec_id, run_id=run_id, expected_sha=sha)
+            except (
+                sqlite3.Error,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+                WorkspaceError,
+                HandoffError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
 
-        intent, _still_pending = _enqueue_and_maybe_wait_intent(
-            ctx,
-            kind=ControlIntentKind.RETRY,
-            spec_id=spec.id,
-            wait_sec=wait,
-        )
+        if daemon_locked and wait > 0:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                intent, _ = _poll_intent_until_settled(reader, intent, wait)
 
     if intent.status == ControlIntentStatus.FAILED:
         _fail(
-            intent.error or f"Daemon failed to apply retry intent {intent.id} for {spec.id}.",
+            intent.error
+            or f"Daemon failed to apply approve_boundary intent {intent.id} for {intent.spec_id}.",
             json_mode=json_mode,
             exit_code=1,
         )
         return
 
-    resp: dict[str, Any] = {
-        "ok": True,
-        "accepted": True,
-        "intent_id": intent.id,
-        "kind": intent.kind.value,
-        "spec_id": intent.spec_id,
-        "status": intent.status.value,
-        "completed": intent.status == ControlIntentStatus.APPLIED,
-    }
+    approved_run_id = intent.payload.get("run_id")
+    approved_sha = intent.payload.get("head_sha")
     if json_mode:
-        _emit_json(resp)
-    elif intent.status == ControlIntentStatus.APPLIED:
+        _emit_json(
+            {
+                "ok": True,
+                "accepted": True,
+                "intent_id": intent.id,
+                "kind": intent.kind.value,
+                "spec_id": intent.spec_id,
+                "run_id": approved_run_id,
+                "head_sha": approved_sha,
+                "status": intent.status.value,
+                "completed": intent.status == ControlIntentStatus.APPLIED,
+            }
+        )
+        return
+
+    ref_label = f"{rich_escape(str(approved_run_id))} at {rich_escape(str(approved_sha)[:8])}"
+    if intent.status == ControlIntentStatus.APPLIED:
         console.print(
-            f"[green]Applied retry intent #{intent.id}[/green] for {rich_escape(spec.id)}."
+            f"[green]Applied boundary approval intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} ({ref_label})."
+        )
+    elif daemon_locked:
+        console.print(
+            f"[cyan]Accepted boundary approval intent #{intent.id}[/cyan] for "
+            f"{rich_escape(intent.spec_id)} ({ref_label}; pending daemon pickup)."
         )
     else:
         console.print(
-            f"[cyan]Accepted retry intent #{intent.id}[/cyan] for {rich_escape(spec.id)} "
-            "(status: pending daemon execution)."
+            f"[green]Queued boundary approval intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} ({ref_label}). Run "
+            f"`forgecruise run once --spec {rich_escape(intent.spec_id)}{ctx.cli_project_flag}` "
+            "or start the daemon to resume."
         )
 
 
@@ -2913,87 +4024,27 @@ def cmd_run_abort(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
-    lock_path = ctx.state_dir / "orchestrator.lock"
-    scope = f"project:{ctx.project_id or ctx.config.project_name}"
-    with ProcessFileLock(
-        lock_path,
-        mode="control",
-        skip_if_locked=True,
-        scope=scope,
-    ) as lock:
-        if not lock.skipped:
-            with RuntimeStore(ctx.runtime_db) as store:
-                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                try:
-                    closed = engine.abort_spec(spec_id)
-                except (
-                    SpecNotFoundError,
-                    SpecValidationError,
-                    ValueError,
-                    WorkspaceError,
-                    HandoffError,
-                ) as exc:
-                    _fail(str(exc), json_mode=json_mode, exit_code=1)
-                    return
 
-            if json_mode:
-                _emit_json(closed.model_dump(mode="json"))
-            else:
-                console.print(f"[yellow]Aborted and closed {rich_escape(closed.id)}.[/yellow]")
-            return
-
-        holder_mode = _read_lock_holder_mode(lock_path)
-        if holder_mode not in _DAEMON_LOCK_MODES:
-            detail = f" ({lock.holder_details})" if lock.holder_details else ""
-            _fail(
-                f"Cannot abort {spec_id.strip().upper()}: {scope} is currently busy with a "
-                f"non-daemon command{detail}. Wait for it to finish and retry.",
-                json_mode=json_mode,
-                exit_code=1,
-            )
-            return
-
-        try:
-            spec = spec_store.get_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
-
-        intent, _still_pending = _enqueue_and_maybe_wait_intent(
-            ctx,
-            kind=ControlIntentKind.ABORT,
-            spec_id=spec.id,
-            wait_sec=wait,
+    def _direct(engine: Any, _store: RuntimeStore) -> tuple[dict[str, Any], str]:
+        closed = engine.abort_spec(spec_id)
+        return (
+            closed.model_dump(mode="json"),
+            f"[yellow]Aborted and closed {rich_escape(closed.id)}.[/yellow]",
         )
 
-    if intent.status == ControlIntentStatus.FAILED:
-        _fail(
-            intent.error or f"Daemon failed to apply abort intent {intent.id} for {spec.id}.",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
-
-    resp: dict[str, Any] = {
-        "ok": True,
-        "accepted": True,
-        "intent_id": intent.id,
-        "kind": intent.kind.value,
-        "spec_id": intent.spec_id,
-        "status": intent.status.value,
-        "completed": intent.status == ControlIntentStatus.APPLIED,
-    }
-    if json_mode:
-        _emit_json(resp)
-    elif intent.status == ControlIntentStatus.APPLIED:
-        console.print(
-            f"[yellow]Applied abort intent #{intent.id}[/yellow] for {rich_escape(spec.id)}."
-        )
-    else:
-        console.print(
-            f"[cyan]Accepted abort intent #{intent.id}[/cyan] for {rich_escape(spec.id)} "
-            "(status: pending daemon execution)."
-        )
+    _dispatch_control_intent_command(
+        ctx=ctx,
+        spec_store=spec_store,
+        lesson_store=lesson_store,
+        spec_id=spec_id,
+        kind=ControlIntentKind.ABORT,
+        action_verb="abort",
+        intent_label="abort",
+        applied_style="yellow",
+        wait=wait,
+        json_mode=json_mode,
+        direct_fn=_direct,
+    )
 
 
 # ----------------------------------------------------------------------
@@ -3039,108 +4090,45 @@ def cmd_pr_approve(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
-    lock_path = ctx.state_dir / "orchestrator.lock"
-    scope = f"project:{ctx.project_id or ctx.config.project_name}"
-    with ProcessFileLock(
-        lock_path,
-        mode="control",
-        skip_if_locked=True,
-        scope=scope,
-    ) as lock:
-        if not lock.skipped:
-            with RuntimeStore(ctx.runtime_db) as store:
-                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                try:
-                    run_id, head_sha = _approval_target(store, spec_id)
-                    updated_run = engine.approve_pr(
-                        spec_id,
-                        approver=approver,
-                        expected_run_id=run_id,
-                        expected_head_sha=head_sha,
-                    )
-                except (
-                    sqlite3.Error,
-                    SpecNotFoundError,
-                    SpecValidationError,
-                    ValueError,
-                    GitHostError,
-                    WorkspaceError,
-                    HandoffError,
-                ) as exc:
-                    _fail(str(exc), json_mode=json_mode, exit_code=1)
-                    return
 
-            redacted_run = redact_run_record(updated_run)
-            if json_mode:
-                _emit_json(redacted_run.model_dump(mode="json"))
-            else:
-                console.print(
-                    f"[green]Approved PR for {rich_escape(redacted_run.spec_id)}[/green]; "
-                    f"run {rich_escape(redacted_run.id)} -> "
-                    f"[bold]{rich_escape(redacted_run.phase.value)}[/bold]"
-                )
-            return
-
-        holder_mode = _read_lock_holder_mode(lock_path)
-        if holder_mode not in _DAEMON_LOCK_MODES:
-            detail = f" ({lock.holder_details})" if lock.holder_details else ""
-            _fail(
-                f"Cannot approve PR for {spec_id.strip().upper()}: {scope} is currently busy "
-                f"with a non-daemon command{detail}. Wait for it to finish and retry.",
-                json_mode=json_mode,
-                exit_code=1,
+    def _direct(engine: Any, store: RuntimeStore) -> tuple[dict[str, Any], str]:
+        run_id, head_sha = _approval_target(store, spec_id)
+        redacted = redact_run_record(
+            engine.approve_pr(
+                spec_id,
+                approver=approver,
+                expected_run_id=run_id,
+                expected_head_sha=head_sha,
             )
-            return
-
-        try:
-            spec = spec_store.get_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
-
-        try:
-            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
-                run_id, head_sha = _approval_target(reader, spec.id)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
-
-        intent, _still_pending = _enqueue_and_maybe_wait_intent(
-            ctx,
-            kind=ControlIntentKind.APPROVE_PR,
-            spec_id=spec.id,
-            payload={"approver": approver, "expected_run_id": run_id, "head_sha": head_sha},
-            wait_sec=wait,
+        )
+        return (
+            redacted.model_dump(mode="json"),
+            f"[green]Approved PR for {rich_escape(redacted.spec_id)}[/green]; "
+            f"run {rich_escape(redacted.id)} -> [bold]{rich_escape(redacted.phase.value)}[/bold]",
         )
 
-    if intent.status == ControlIntentStatus.FAILED:
-        _fail(
-            intent.error or f"Daemon failed to apply approve_pr intent {intent.id} for {spec.id}.",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
+    def _payload(resolved_spec_id: str) -> dict[str, Any]:
+        spec_obj = spec_store.get_spec(resolved_spec_id)
+        if reason := pr_approval_policy_error(ctx.config, spec_obj, ctx.cli_project_flag):
+            raise ValueError(reason)
+        with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+            run_id, head_sha = _approval_target(reader, resolved_spec_id)
+        return {"approver": approver, "expected_run_id": run_id, "head_sha": head_sha}
 
-    resp: dict[str, Any] = {
-        "ok": True,
-        "accepted": True,
-        "intent_id": intent.id,
-        "kind": intent.kind.value,
-        "spec_id": intent.spec_id,
-        "status": intent.status.value,
-        "completed": intent.status == ControlIntentStatus.APPLIED,
-    }
-    if json_mode:
-        _emit_json(resp)
-    elif intent.status == ControlIntentStatus.APPLIED:
-        console.print(
-            f"[green]Applied PR approval intent #{intent.id}[/green] for {rich_escape(spec.id)}."
-        )
-    else:
-        console.print(
-            f"[cyan]Accepted PR approval intent #{intent.id}[/cyan] for {rich_escape(spec.id)} "
-            "(status: pending daemon execution)."
-        )
+    _dispatch_control_intent_command(
+        ctx=ctx,
+        spec_store=spec_store,
+        lesson_store=lesson_store,
+        spec_id=spec_id,
+        kind=ControlIntentKind.APPROVE_PR,
+        action_verb="approve PR for",
+        intent_label="PR approval",
+        applied_style="green",
+        wait=wait,
+        json_mode=json_mode,
+        direct_fn=_direct,
+        payload_fn=_payload,
+    )
 
 
 @pr_app.command("handoff")
@@ -3192,22 +4180,9 @@ def cmd_pr_handoff(
     json_mode: JsonOpt = False,
 ) -> None:
     """Check path boundaries, commit, open/update Bot PR, and publish `ready_for_converge`."""
-    ctx, spec_store, lesson_store = _load_workspace(
-        path, project=project, repo_override=repo, json_mode=json_mode
+    ctx, spec_store, lesson_store, spec, wt_path = _load_spec_and_worktree(
+        spec_id, worktree, path=path, project=project, repo=repo, json_mode=json_mode
     )
-    try:
-        spec = spec_store.get_spec(spec_id)
-    except (SpecNotFoundError, SpecValidationError) as exc:
-        _fail(str(exc), json_mode=json_mode, exit_code=1)
-        return
-
-    wt_path = worktree.expanduser().resolve()
-    if not wt_path.is_dir():
-        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
-        return
-
-    lessons = LessonInjector(lesson_store).select_for_coding(spec)
-    lesson_ids = [item.id for item in lessons]
     resolved_branch = (
         spec.promote_from
         if spec.is_promotion and spec.promote_from
@@ -3223,11 +4198,44 @@ def cmd_pr_handoff(
         try:
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                # Never re-select lessons at handoff to fabricate usage; preserve recorded
+                # claim provenance from fc/state when available, otherwise leave empty.
+                lesson_ids: list[str] = []
+                if (
+                    ctx.config.handoff_mode == HandoffMode.GIT_STATE
+                    and engine.handoff_channel is not None
+                ):
+                    try:
+                        prior_env = engine.handoff_channel.get_envelope(
+                            engine.runtime.channel_project_id(),
+                            spec.id,
+                            pull_first=False,
+                        )
+                    except HandoffError:
+                        prior_env = None
+                    if (
+                        prior_env is not None
+                        and prior_env.state
+                        in {
+                            HandoffState.CLAIMING,
+                            HandoffState.RUNNING,
+                            HandoffState.READY_FOR_CONVERGE,
+                            HandoffState.NEEDS_HUMAN,
+                        }
+                        and (not prior_env.branch_name or prior_env.branch_name == resolved_branch)
+                        and prior_env.lessons_used
+                    ):
+                        lesson_ids = list(dict.fromkeys(prior_env.lessons_used))
+                resolved_base_sha = (
+                    _resolve_worktree_base_sha(engine.sandbox, wt_path, base_sha)
+                    if base_sha
+                    else None
+                )
                 try:
                     envelope = engine.handoff_worktree(
                         spec,
                         wt_path,
-                        base_sha=base_sha,
+                        base_sha=resolved_base_sha,
                         branch_name=resolved_branch,
                         commit_message=message,
                         coding_ms=coding_ms,
@@ -3241,7 +4249,6 @@ def cmd_pr_handoff(
                     )
                 except PathBoundaryViolationError as exc:
                     published_envelope: HandoffEnvelope | None = None
-                    handoff_published = False
                     handoff_publish_error: str | None = None
                     if (
                         ctx.config.handoff_mode == HandoffMode.GIT_STATE
@@ -3256,8 +4263,8 @@ def cmd_pr_handoff(
                             stage=HandoffStage.HANDOFF,
                             state=HandoffState.NEEDS_HUMAN,
                             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
-                            reason=exc.boundary.reason,
-                            error_excerpt=exc.boundary.reason,
+                            reason=redact_text(exc.boundary.reason),
+                            error_excerpt=redact_text(exc.boundary.reason),
                             branch_name=resolved_branch,
                             dispatch_rounds=rounds,
                             coding_ms=coding_ms,
@@ -3269,13 +4276,9 @@ def cmd_pr_handoff(
                         )
                         try:
                             published_envelope = engine.handoff_channel.publish_envelope(candidate)
-                            handoff_published = True
                         except HandoffError as pub_exc:
-                            handoff_published = False
                             handoff_publish_error = redact_text(str(pub_exc))
 
-                    redacted_reason = redact_text(exc.boundary.reason)
-                    redacted_boundary = exc.boundary.model_copy(update={"reason": redacted_reason})
                     redacted_published = (
                         redact_handoff_envelope(published_envelope)
                         if published_envelope is not None
@@ -3288,8 +4291,10 @@ def cmd_pr_handoff(
                                 "spec_id": spec.id,
                                 "error": redact_text(str(exc)),
                                 "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
-                                "boundary": redacted_boundary.model_dump(mode="json"),
-                                "handoff_published": handoff_published,
+                                "boundary": redact_path_boundary_check(exc.boundary).model_dump(
+                                    mode="json"
+                                ),
+                                "handoff_published": published_envelope is not None,
                                 "handoff_publish_error": handoff_publish_error,
                                 "envelope": (
                                     redacted_published.model_dump(mode="json")
@@ -3302,7 +4307,7 @@ def cmd_pr_handoff(
                         err_console.print(
                             f"[bold red]Handoff blocked by path boundary guard[/bold red] for "
                             f"[bold]{rich_escape(spec.id)}[/bold]: "
-                            f"{rich_escape(redacted_reason)}"
+                            f"{rich_escape(redact_text(exc.boundary.reason))}"
                         )
                         if handoff_publish_error:
                             err_console.print(
@@ -3358,13 +4363,16 @@ def cmd_harness_report(
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
     store_res = open_readonly_runtime_store(ctx.runtime_db)
     try:
-        snapshot = query_project_harness_snapshot(
+        data = load_project_harness_data(
             ctx,
             specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             owner=resolved_owner,
-            redact=True,
+            include_steps=False,
+            include_lessons=False,
         )
+        t = compute_telemetry(data.runs, data.findings, events=data.events)
+        sample_counts = compute_latency_sample_counts(data.runs)
     except (SpecValidationError, OSError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -3373,16 +4381,38 @@ def cmd_harness_report(
             store_res.store.close()
 
     if json_mode:
-        _emit_json(snapshot.telemetry.model_dump(mode="json"))
+        _emit_json(t.model_dump(mode="json"))
         return
 
-    t = snapshot.telemetry
+    def _fmt_latency(name: str, p50_ms: int, p95_ms: int, count: int) -> str:
+        if count <= 0:
+            return f"{name} n/a (n=0)"
+        return f"{name} {p50_ms}ms/{p95_ms}ms (n={count})"
+
     proj = rich_escape(ctx.config.project_name)
     console.print(
         f"[bold]Harness Telemetry ({proj})[/bold] — Total Runs: {t.total_runs} | "
         f"Merged: {t.merged_runs} | First-Pass Review: {t.first_pass_review_rate:.0%} "
         f"({t.reviewed_runs_count} reviewed) | Avg Auto-Fix Rounds: {t.avg_autofix_rounds}"
     )
+    latency_parts = [
+        _fmt_latency(
+            "coding", t.coding_latency.p50_ms, t.coding_latency.p95_ms, sample_counts["coding"]
+        ),
+        _fmt_latency(
+            "review", t.review_latency.p50_ms, t.review_latency.p95_ms, sample_counts["review"]
+        ),
+        _fmt_latency(
+            "autofix",
+            t.autofix_latency.p50_ms,
+            t.autofix_latency.p95_ms,
+            sample_counts["autofix"],
+        ),
+        _fmt_latency(
+            "verify", t.verify_latency.p50_ms, t.verify_latency.p95_ms, sample_counts["verify"]
+        ),
+    ]
+    console.print(f"  Stage Latencies (P50/P95): {' | '.join(latency_parts)}")
 
 
 @harness_app.command("diagnose")
@@ -3406,6 +4436,7 @@ def cmd_harness_diagnose(
             store=store_res.store,
             owner=resolved_owner,
             redact=True,
+            runtime_status=store_res.status,
         )
     except (SpecValidationError, OSError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -3418,9 +4449,34 @@ def cmd_harness_diagnose(
         _emit_json(snapshot.model_dump(mode="json"))
         return
 
-    if not snapshot.suggestions:
+    if not snapshot.clusters and not snapshot.suggestions:
         console.print("[green]No recurring failure clusters or improvement advisories.[/green]")
         return
+
+    if snapshot.clusters:
+        console.print("[bold]Failure Clusters[/bold]")
+        for cluster in snapshot.clusters:
+            occ = cluster.occurrence_count or cluster.count
+            merged_note = (
+                f", {cluster.merged_deliveries} merged" if cluster.merged_deliveries > 0 else ""
+            )
+            dur_note = (
+                f" | {cluster.measured_ms}ms ({cluster.measured_count} measured)"
+                if cluster.measured_count > 0
+                else ""
+            )
+            latest_ev = cluster.latest_evidence[0] if cluster.latest_evidence else None
+            ev_note = (
+                f"\n  Latest: {rich_escape(latest_ev.run_id)} ({rich_escape(latest_ev.spec_id)}) — "
+                f"{rich_escape(latest_ev.summary)}"
+                if latest_ev is not None
+                else ""
+            )
+            console.print(
+                f"  [bold]{rich_escape(cluster.cluster_key)}[/bold] — "
+                f"{occ} occurrence(s), {cluster.affected_attempts} attempt(s), "
+                f"{cluster.affected_deliveries} delivery(ies){merged_note}{dur_note}{ev_note}"
+            )
 
     for sug in snapshot.suggestions:
         console.print(
@@ -3431,9 +4487,455 @@ def cmd_harness_diagnose(
         )
 
 
+def _format_eval_ratio(value: float | None, num: int, den: int) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.1%} ({num}/{den})"
+
+
+def _format_eval_outcome_label(outcome: str) -> str:
+    labels = {
+        "complete_zero_finding_pass": "[green]COMPLETE (0-pass)[/green]",
+        "complete_with_findings": "[cyan]COMPLETE (findings)[/cyan]",
+        "incomplete": "[yellow]INCOMPLETE[/yellow]",
+        "failed": "[bold red]FAILED[/bold red]",
+        "skipped": "[dim]SKIPPED[/dim]",
+    }
+    return labels.get(outcome, rich_escape(outcome))
+
+
+def _render_harness_eval_report(
+    report: ReviewEvalMatrixReport,
+    baseline_diff: ReviewEvalBaselineDiff | None,
+    *,
+    output_path: Path | None = None,
+) -> None:
+    o = report.overall
+    console.print(
+        f"[bold]Offline Review Evaluation ({rich_escape(report.suite_name)})[/bold] — "
+        f"Cases: {o.total_cases} | "
+        f"Complete (0-finding pass): [green]{o.complete_zero_finding_passes}[/green] | "
+        f"Complete (findings): [cyan]{o.complete_with_findings_cases}[/cyan] | "
+        f"Incomplete: [yellow]{o.incomplete_cases}[/yellow] | "
+        f"Failed: [red]{o.failed_cases}[/red] | "
+        f"Skipped: [dim]{o.skipped_cases}[/dim]"
+    )
+    recall_str = _format_eval_ratio(
+        o.blocker_recall,
+        o.blocker_recall_numerator,
+        o.blocker_recall_denominator,
+    )
+    precision_str = _format_eval_ratio(
+        o.precision,
+        o.precision_numerator,
+        o.precision_denominator,
+    )
+    console.print(
+        f"  Blocker Recall: {recall_str} | "
+        f"Precision: {precision_str} | "
+        f"Clean Control: {o.clean_control_complete_passes}/{o.clean_control_cases} "
+        f"complete pass(es), {o.clean_control_false_positives} FP(s) | "
+        f"Calls: {o.total_calls} | Provider: {o.provider_duration_ms}ms | "
+        f"Wall: {o.wall_duration_ms}ms"
+    )
+
+    table = Table(title="Evaluation Cases")
+    table.add_column("Case", style="bold")
+    table.add_column("Risk")
+    table.add_column("Bucket")
+    table.add_column("Outcome", no_wrap=True)
+    table.add_column("Matched")
+    table.add_column("FPs")
+    table.add_column("Calls")
+    table.add_column("Detail")
+    for item in report.case_results:
+        outcome = resolve_case_outcome(item)
+        matched_str = (
+            f"{len(item.matched_defect_ids)}/{len(item.expected_defect_ids)}"
+            if item.expected_defect_ids
+            else "-"
+        )
+        details: list[str] = []
+        if item.incomplete_reason:
+            details.append(item.incomplete_reason)
+        if item.missed_defect_ids:
+            details.append(f"missed={','.join(item.missed_defect_ids)}")
+        if item.forbidden_false_positive_hits:
+            details.append(f"forbidden_fp={','.join(item.forbidden_false_positive_hits)}")
+        detail_text = "; ".join(details)
+        if len(detail_text) > 100:
+            detail_text = detail_text[:97] + "..."
+        table.add_row(
+            rich_escape(item.case_id),
+            rich_escape(item.risk_class),
+            rich_escape(item.diff_size_bucket),
+            _format_eval_outcome_label(outcome),
+            matched_str,
+            str(item.false_positive_count),
+            str(item.total_calls),
+            rich_escape(detail_text),
+        )
+    console.print(table)
+
+    if output_path is not None:
+        console.print(f"Saved report: {rich_escape(str(output_path))}")
+
+    if baseline_diff is not None:
+        style = "bold red" if baseline_diff.has_regressions else "green"
+        console.print(f"[{style}]Baseline Diff:[/{style}] {rich_escape(baseline_diff.summary)}")
+        for reg in baseline_diff.regressions:
+            slice_tag = rich_escape(f"[{reg.slice_dimension}:{reg.slice_value}]")
+            console.print(
+                f"  [red]REGRESSED[/red] {slice_tag} {rich_escape(reg.detail or reg.metric)}"
+            )
+        for imp in baseline_diff.improvements:
+            slice_tag = rich_escape(f"[{imp.slice_dimension}:{imp.slice_value}]")
+            console.print(
+                f"  [green]IMPROVED[/green]  {slice_tag} {rich_escape(imp.detail or imp.metric)}"
+            )
+
+
+def _discover_eval_workspace() -> WorkspaceContext | None:
+    """Use an implicit workspace hint only for a uniquely matching Git origin."""
+    hint = read_default_workspace_hint()
+    if hint is None or not workspace_config_path(hint).is_file():
+        return None
+    if not (origin := detect_git_origin_url(Path("."))):
+        return None
+    key = normalize_git_url(origin)
+    cfg = load_workspace_config(hint)
+    matches = []
+    for project in list_workspace_projects(hint):
+        config_path = project_config_path(project_dir_path(hint, cfg, project))
+        url = _read_yaml_mapping(config_path).get("repo_url")
+        if key and isinstance(url, str) and normalize_git_url(url) == key:
+            matches.append(project)
+    if len(matches) > 1:
+        raise ConfigError(
+            f"Multiple projects match the Git origin in {hint}. "
+            f"Pass --project to select one of: {', '.join(matches)}."
+        )
+    return load_workspace_project_context(hint, matches[0]) if matches else None
+
+
+@harness_app.command("eval")
+def cmd_harness_eval(
+    suite: Annotated[
+        Path,
+        typer.Option(
+            "--suite",
+            help="Path to a JSON/YAML offline review evaluation suite file or fixture directory.",
+        ),
+    ],
+    runner: Annotated[
+        RunnerKind | None,
+        typer.Option(
+            "--runner",
+            help="Headless independent reviewer backend (mock, codex, antigravity; never orca).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Optional unified model override for evaluated reviews."),
+    ] = None,
+    effort: Annotated[
+        ReasoningEffort | None,
+        typer.Option("--effort", help="Optional unified reasoning effort override."),
+    ] = None,
+    policy_profile: Annotated[
+        str,
+        typer.Option("--policy-profile", help="Policy profile label recorded in matrix slices."),
+    ] = "default",
+    suite_name: Annotated[
+        str | None,
+        typer.Option("--suite-name", help="Optional suite name recorded in the eval report."),
+    ] = None,
+    case_ids: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--case",
+            help="Optional case_id filter (repeatable); executes only matching cases.",
+        ),
+    ] = None,
+    baseline: Annotated[
+        Path | None,
+        typer.Option(
+            "--baseline",
+            help="Path to a saved evaluation report JSON for deterministic A/B regression diff.",
+        ),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Optional path to persist the canonical evaluation matrix report JSON.",
+        ),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Run blinded 0-Lessons offline review evaluation suites and optional `--baseline` diffs."""
+    if runner == RunnerKind.ORCA:
+        _fail(
+            "`orca` cannot be used as an Independent Reviewer (`--runner`); "
+            "select a headless reviewer backend (antigravity, codex, mock).",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return
+
+    clean_profile = policy_profile.strip()
+    if not clean_profile:
+        _fail("--policy-profile cannot be empty.", json_mode=json_mode, exit_code=2)
+        return
+
+    ctx: WorkspaceContext | None = None
+    if (
+        path is not None
+        or project is not None
+        or find_single_repo_root(Path(".")) is not None
+        or find_workspace_root(Path(".")) is not None
+        or os.environ.get(ENV_WORKSPACE, "").strip()
+        or os.environ.get(ENV_PROJECT, "").strip()
+    ):
+        ctx, _spec_store, _lesson_store = _load_workspace(
+            path, project=project, json_mode=json_mode
+        )
+    else:
+        try:
+            ctx = _discover_eval_workspace()
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+
+    explicit_model = model.strip() if model and model.strip() else None
+    if ctx is not None:
+        cfg = ctx.config
+        eff_kind, cfg_model, cfg_effort, _ = resolve_stage_runner_config(
+            cfg,
+            "review",
+            execution_stage="dispatch",
+            runner_override=runner,
+        )
+        eff_model = explicit_model or cfg_model
+        eff_effort = effort or cfg_effort
+        review_policy = cfg.review_policy
+        review_timeout_sec: int | None = cfg.review_timeout_sec
+    else:
+        eff_kind = runner or RunnerKind.MOCK
+        eff_model = explicit_model
+        eff_effort = effort
+        review_policy = ReviewPolicyConfig()
+        review_timeout_sec = None
+
+    if eff_kind == RunnerKind.ORCA:
+        _fail(
+            "`orca` cannot be used as an Independent Reviewer; pass `--runner` with a "
+            "headless reviewer backend (antigravity, codex, mock).",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return
+
+    suite_path = suite.expanduser().resolve()
+    try:
+        loaded_cases = load_eval_suite(suite_path)
+    except (ReviewEvalError, ReviewEvalBlindingError, ValidationError, ConfigError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    if case_ids:
+        requested = [item.strip() for item in case_ids]
+        if "" in requested:
+            _fail("--case cannot be empty.", json_mode=json_mode, exit_code=1)
+            return
+        available_ids = {item.case_id for item in loaded_cases}
+        unknown = [cid for cid in requested if cid not in available_ids]
+        if unknown:
+            _fail(
+                f"Unknown --case id(s) not found in suite {suite_path}: {', '.join(unknown)}",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        requested_set = set(requested)
+        loaded_cases = [item for item in loaded_cases if item.case_id in requested_set]
+
+    baseline_report: ReviewEvalMatrixReport | None = None
+    if baseline is not None:
+        try:
+            baseline_report = load_eval_report(baseline.expanduser().resolve())
+        except (ReviewEvalError, ValidationError, OSError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+    try:
+        eval_runner: AgentRunner = build_runner(
+            eff_kind,
+            model=eff_model,
+            effort=eff_effort,
+            review_timeout_sec=review_timeout_sec,
+        )
+        skeptic_runner: AgentRunner | None = None
+        if ctx is not None and review_policy.skeptic_verifier_mode != "off":
+            effective_config = ctx.config.model_copy(
+                update={
+                    "review_runner": eff_kind,
+                    "review_model": eff_model,
+                    "review_effort": eff_effort,
+                }
+            )
+            skeptic_runner = _build_optional_skeptic_runner(
+                effective_config,
+                eff_kind=eff_kind,
+                eff_model=eff_model,
+                eff_effort=eff_effort,
+                check_explicit_override_only=True,
+            )
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
+
+    resolved_suite_name = (
+        (suite_name.strip() if suite_name and suite_name.strip() else None)
+        or (suite_path.stem if suite_path.is_file() else suite_path.name)
+        or "review_eval"
+    )
+
+    try:
+        report = run_review_eval_suite(
+            loaded_cases,
+            runner=eval_runner,
+            policy=review_policy,
+            policy_profile=clean_profile,
+            model=eff_model,
+            effort=eff_effort,
+            skeptic_verifier_runner=skeptic_runner,
+            review_timeout_sec=review_timeout_sec,
+            suite_name=resolved_suite_name,
+        )
+    except (ReviewEvalError, ReviewEvalBlindingError, ConfigError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    saved_path: Path | None = None
+    if out is not None:
+        try:
+            saved_path = save_eval_report(report, out.expanduser().resolve())
+        except OSError as exc:
+            _fail(f"Failed saving eval report to {out}: {exc}", json_mode=json_mode, exit_code=1)
+            return
+
+    baseline_diff: ReviewEvalBaselineDiff | None = (
+        compare_eval_reports(report, baseline_report) if baseline_report is not None else None
+    )
+    ok = not baseline_diff.has_regressions if baseline_diff is not None else True
+
+    if json_mode:
+        _emit_json(
+            {
+                "ok": ok,
+                "report": report.model_dump(mode="json"),
+                "baseline_diff": (
+                    baseline_diff.model_dump(mode="json") if baseline_diff is not None else None
+                ),
+                "output_path": str(saved_path) if saved_path is not None else None,
+            }
+        )
+    else:
+        _render_harness_eval_report(report, baseline_diff, output_path=saved_path)
+
+    if not ok:
+        raise typer.Exit(code=1)
+
+
 # ----------------------------------------------------------------------
 # `lesson` subcommands
 # ----------------------------------------------------------------------
+
+
+_LESSON_STATUS_STYLES: dict[LessonStatus, str] = {
+    LessonStatus.ACTIVE: "green",
+    LessonStatus.CANDIDATE: "yellow",
+    LessonStatus.DEPRECATED: "magenta",
+    LessonStatus.ARCHIVED: "dim",
+}
+
+
+def _find_overlapping_lesson_globs(lessons: list[Lesson]) -> list[dict[str, Any]]:
+    """Return active/candidate lesson pairs with shared SpecKind and overlapping `path_globs`."""
+    scoped = sorted(
+        (item for item in lessons if item.status in {LessonStatus.ACTIVE, LessonStatus.CANDIDATE}),
+        key=lambda item: item.id,
+    )
+    overlaps: list[dict[str, Any]] = []
+    for idx_a, les_a in enumerate(scoped):
+        globs_a = [g.strip() for g in les_a.path_globs if g.strip()]
+        if not globs_a:
+            continue
+        kinds_a = set(les_a.applies_to_kinds)
+        for les_b in scoped[idx_a + 1 :]:
+            globs_b = [g.strip() for g in les_b.path_globs if g.strip()]
+            if not globs_b:
+                continue
+            shared_kinds = sorted(k.value for k in (kinds_a & set(les_b.applies_to_kinds)))
+            if not shared_kinds:
+                continue
+            if paths_may_overlap(globs_a, globs_b):
+                overlaps.append(
+                    {
+                        "lesson_a": les_a.id,
+                        "lesson_b": les_b.id,
+                        "shared_kinds": shared_kinds,
+                        "globs_a": [redact_text(g) for g in globs_a],
+                        "globs_b": [redact_text(g) for g in globs_b],
+                    }
+                )
+    return overlaps
+
+
+def _simulate_lesson_budget(
+    lesson_store: FilesystemLessonStore,
+    lessons: list[Lesson],
+    policy: LessonPolicyConfig,
+) -> dict[str, Any]:
+    """Simulate active lesson injection budget per `SpecKind` against `policy`."""
+    active_lessons = [item for item in lessons if item.status == LessonStatus.ACTIVE]
+    injector = LessonInjector(lesson_store, policy=policy)
+    by_kind: dict[str, dict[str, Any]] = {}
+    for kind in SpecKind:
+        eligible = [item for item in active_lessons if kind in item.applies_to_kinds]
+        if not eligible:
+            continue
+        probe_spec = SpecContract(
+            id="FIX-001",
+            slug="budget-audit",
+            title="Lesson budget audit",
+            kind=kind,
+            allowed_paths=[],
+        )
+        selected = injector.select_for_coding(probe_spec)
+        selected_ids = [item.id for item in selected]
+        selected_set = set(selected_ids)
+        dropped_ids = [item.id for item in eligible if item.id not in selected_set]
+        by_kind[kind.value] = {
+            "eligible_count": len(eligible),
+            "selected_ids": selected_ids,
+            "dropped_ids": dropped_ids,
+            "rendered_bytes": len(render_lessons_prompt_section(selected).encode("utf-8")),
+            "total_eligible_bytes": len(render_lessons_prompt_section(eligible).encode("utf-8")),
+            "within_budget": len(dropped_ids) == 0,
+        }
+    return {
+        "max_injected_lessons": policy.max_injected_lessons,
+        "max_injected_bytes": policy.max_injected_bytes,
+        "active_lessons_count": len(active_lessons),
+        "total_active_prompt_bytes": len(
+            render_lessons_prompt_section(active_lessons).encode("utf-8")
+        ),
+        "by_kind": by_kind,
+    }
 
 
 @lesson_app.command("list")
@@ -3455,18 +4957,457 @@ def cmd_lesson_list(
     table = Table(title=f"ForgeCruise Engineering Lessons ({rich_escape(ctx.config.project_name)})")
     table.add_column("ID", style="bold")
     table.add_column("Status")
+    table.add_column("Priority")
     table.add_column("Kinds")
     table.add_column("Globs")
     table.add_column("Title")
     for item in lessons:
+        st_style = _LESSON_STATUS_STYLES.get(item.status, "")
+        status_cell = (
+            f"[{st_style}]{rich_escape(item.status.value)}[/{st_style}]"
+            if st_style
+            else rich_escape(item.status.value)
+        )
         table.add_row(
             rich_escape(item.id),
-            rich_escape(item.status.value),
+            status_cell,
+            rich_escape(item.priority.value),
             rich_escape(",".join(k.value for k in item.applies_to_kinds)),
             rich_escape(",".join(item.path_globs)),
             rich_escape(item.title),
         )
     console.print(table)
+
+
+@lesson_app.command("stats")
+def cmd_lesson_stats(
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Display read-only per-lesson injection, recurrence, byte size, and health flags."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    try:
+        data = load_project_harness_data(
+            ctx,
+            specs=spec_store.list_specs(include_archived=True),
+            store=store_res.store,
+            owner=resolved_owner,
+            include_steps=True,
+            include_lessons=True,
+            runtime_status=store_res.status,
+        )
+        evidence_scope = resolve_lesson_evidence_scope(
+            runtime_status=data.runtime_status,
+            owner=resolved_owner,
+        )
+        summaries = [
+            redact_lesson_health_summary(item)
+            for item in compute_lesson_health(
+                lessons=data.lessons,
+                runs=data.runs,
+                steps=data.steps,
+                findings=data.findings,
+                specs_by_id=data.specs_by_id,
+                policy=ctx.config.lesson_policy,
+                project_id=ctx.project_id,
+                evidence_scope=evidence_scope,
+            )
+        ]
+    except (SpecValidationError, OSError) as exc:
+        _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+        return
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
+    if json_mode:
+        _emit_json([item.model_dump(mode="json") for item in summaries])
+        return
+
+    if evidence_scope != "project":
+        console.print(
+            f"[yellow]Evidence scope: {rich_escape(evidence_scope)} — "
+            "global dormancy, graduation, and archive flags are suppressed.[/yellow]"
+        )
+
+    table = Table(title=f"Lesson Health Stats ({rich_escape(ctx.config.project_name)})")
+    table.add_column("ID", style="bold")
+    table.add_column("Status")
+    table.add_column("Injected", justify="right")
+    table.add_column("Clean", justify="right")
+    table.add_column("Recurred", justify="right")
+    table.add_column("Rate", justify="right")
+    table.add_column("Bytes", justify="right")
+    table.add_column("Flags")
+    for item in summaries:
+        table.add_row(
+            rich_escape(item.lesson_id),
+            rich_escape(item.status.value),
+            str(item.inject_runs_count),
+            "-"
+            if item.reviewed_without_recurrence_count is None
+            else str(item.reviewed_without_recurrence_count),
+            "-" if item.recurrence_runs_count is None else str(item.recurrence_runs_count),
+            "-" if item.recurrence_rate is None else f"{item.recurrence_rate:.0%}",
+            f"{item.prompt_bytes} B",
+            rich_escape(", ".join(flag.value for flag in item.flags)) or "-",
+        )
+    console.print(table)
+
+
+@lesson_app.command("audit")
+def cmd_lesson_audit(
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Audit lesson health with Git glob/churn checks, overlapping globs, and budget simulation."""
+    ctx, spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    store_res = open_readonly_runtime_store(ctx.runtime_db)
+    try:
+        data = load_project_harness_data(
+            ctx,
+            specs=spec_store.list_specs(include_archived=True),
+            store=store_res.store,
+            owner=resolved_owner,
+            include_steps=True,
+            include_lessons=True,
+            runtime_status=store_res.status,
+        )
+        evidence_scope = resolve_lesson_evidence_scope(
+            runtime_status=data.runtime_status,
+            owner=resolved_owner,
+        )
+        git_audit = collect_lesson_git_audit(
+            ctx.target_repo,
+            data.lessons,
+            policy=ctx.config.lesson_policy,
+        )
+        summaries = [
+            redact_lesson_health_summary(item)
+            for item in compute_lesson_health(
+                lessons=data.lessons,
+                runs=data.runs,
+                steps=data.steps,
+                findings=data.findings,
+                specs_by_id=data.specs_by_id,
+                policy=ctx.config.lesson_policy,
+                project_id=ctx.project_id,
+                evidence_scope=evidence_scope,
+                git_audit_by_lesson=git_audit,
+            )
+        ]
+        overlapping_globs = _find_overlapping_lesson_globs(data.lessons)
+        budget_simulation = _simulate_lesson_budget(
+            lesson_store,
+            data.lessons,
+            ctx.config.lesson_policy,
+        )
+    except (SpecValidationError, OSError) as exc:
+        _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+        return
+    finally:
+        if store_res.store is not None:
+            store_res.store.close()
+
+    payload = {
+        "project_name": ctx.config.project_name,
+        "evidence_scope": evidence_scope,
+        "runtime_status": data.runtime_status,
+        "policy": ctx.config.lesson_policy.model_dump(mode="json"),
+        "lessons": [item.model_dump(mode="json") for item in summaries],
+        "overlapping_globs": overlapping_globs,
+        "budget_simulation": budget_simulation,
+    }
+    if json_mode:
+        _emit_json(payload)
+        return
+
+    if evidence_scope != "project":
+        console.print(
+            f"[yellow]Evidence scope: {rich_escape(evidence_scope)} — "
+            "global dormancy, graduation, and archive flags are suppressed.[/yellow]"
+        )
+
+    table = Table(title=f"Lesson Audit ({rich_escape(ctx.config.project_name)})")
+    table.add_column("ID", style="bold")
+    table.add_column("Status")
+    table.add_column("Injected", justify="right")
+    table.add_column("Recurred", justify="right")
+    table.add_column("Matched", justify="right")
+    table.add_column("Churn", justify="right")
+    table.add_column("Bytes", justify="right")
+    table.add_column("Flags")
+    for item in summaries:
+        table.add_row(
+            rich_escape(item.lesson_id),
+            rich_escape(item.status.value),
+            str(item.inject_runs_count),
+            "-" if item.recurrence_runs_count is None else str(item.recurrence_runs_count),
+            "-" if item.matched_files_count is None else str(item.matched_files_count),
+            "-" if item.churn_commits is None else str(item.churn_commits),
+            f"{item.prompt_bytes} B",
+            rich_escape(", ".join(flag.value for flag in item.flags)) or "-",
+        )
+    console.print(table)
+
+    if overlapping_globs:
+        console.print(f"[bold]Overlapping Path Globs ({len(overlapping_globs)} pair(s))[/bold]")
+        for pair in overlapping_globs:
+            console.print(
+                f"  {rich_escape(pair['lesson_a'])} <-> {rich_escape(pair['lesson_b'])} "
+                f"(kinds={rich_escape(','.join(pair['shared_kinds']))})"
+            )
+
+    console.print(
+        f"[bold]Prompt Budget Simulation[/bold]: "
+        f"{budget_simulation['active_lessons_count']} active lesson(s), "
+        f"{budget_simulation['total_active_prompt_bytes']} B total "
+        f"(cap: {budget_simulation['max_injected_lessons']} lessons / "
+        f"{budget_simulation['max_injected_bytes']} B)"
+    )
+    for kind_name, kind_sim in budget_simulation["by_kind"].items():
+        status_note = (
+            "[green]within budget[/green]"
+            if kind_sim["within_budget"]
+            else f"[yellow]dropped {len(kind_sim['dropped_ids'])}[/yellow]"
+        )
+        console.print(
+            f"  {rich_escape(kind_name)}: selected {len(kind_sim['selected_ids'])}/"
+            f"{kind_sim['eligible_count']} ({kind_sim['rendered_bytes']} B) — {status_note}"
+        )
+
+
+_DISTILL_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_DISTILL_GIT_STRIP_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_EXTERNAL_DIFF",
+    }
+)
+
+
+def _run_git_stdout_bounded(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout_sec: float,
+    max_bytes: int,
+) -> bytes | None:
+    """Run a local read-only Git command with strict timeout and stdout byte cap.
+
+    Returns complete raw stdout bytes when exit code is 0 and output fits within `max_bytes`;
+    discards incomplete/oversized/timed-out output gracefully by returning `None`.
+    """
+    try:
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        return None
+
+    assert proc.stdout is not None
+    out_buf = bytearray()
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    exceeded = False
+    timed_out = False
+
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = selector.select(min(0.05, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        # Drain any buffered trailing bytes before exiting.
+                        with suppress(BlockingIOError, OSError):
+                            while True:
+                                tail = os.read(proc.stdout.fileno(), 4096)
+                                if not tail:
+                                    break
+                                out_buf.extend(tail)
+                                if len(out_buf) > max_bytes:
+                                    exceeded = True
+                                    break
+                        break
+                    continue
+                try:
+                    chunk = os.read(proc.stdout.fileno(), min(4096, max_bytes + 1 - len(out_buf)))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    exceeded = True
+                    break
+                if not chunk:
+                    break
+                out_buf.extend(chunk)
+                if len(out_buf) > max_bytes:
+                    exceeded = True
+                    break
+    finally:
+        with suppress(OSError):
+            proc.stdout.close()
+        if not timed_out and not exceeded:
+            try:
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        if timed_out or exceeded or proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+
+    if timed_out or exceeded or proc.returncode != 0:
+        return None
+    return bytes(out_buf)
+
+
+def _extract_local_commit_change_context(
+    target_repo: Path,
+    run_detail: RunDetail,
+    *,
+    timeout_sec: float = 5.0,
+    max_bytes: int = 8192,
+) -> tuple[str | None, bool]:
+    """Extract a bounded, hook/ext-diff/textconv-disabled local commit `--stat` summary.
+
+    Operates strictly on resolved full 40-char commit SHAs already present in `target_repo`
+    (never reads the working tree, never fetches, never claims aggregate diffs as verified fixes).
+    """
+    raw_base = (run_detail.base_sha or "").strip()
+    raw_head = (run_detail.head_sha or "").strip()
+    if (
+        not raw_base
+        or not raw_head
+        or not _DISTILL_FULL_SHA_RE.fullmatch(raw_base)
+        or not _DISTILL_FULL_SHA_RE.fullmatch(raw_head)
+        or raw_base.lower() == raw_head.lower()
+        or not target_repo.is_dir()
+    ):
+        return None, False
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None, False
+
+    is_promisor, config_failed = _is_promisor_repo(
+        _GitProbeRunner(target_repo, git_bin=git_bin, max_wall_sec=timeout_sec)
+    )
+    if is_promisor or config_failed:
+        return None, False
+
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _DISTILL_GIT_STRIP_ENV_KEYS and not key.startswith("GIT_CONFIG_")
+    }
+    clean_env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+    )
+
+    base_cmd = [
+        git_bin,
+        "--no-optional-locks",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-C",
+        str(target_repo),
+    ]
+
+    resolved_shas: list[str] = []
+    for raw_sha in (raw_base, raw_head):
+        raw_out = _run_git_stdout_bounded(
+            [*base_cmd, "rev-parse", "--verify", "--quiet", f"{raw_sha}^{{commit}}"],
+            env=clean_env,
+            timeout_sec=timeout_sec,
+            max_bytes=128,
+        )
+        if raw_out is None:
+            return None, False
+        resolved = raw_out.decode("utf-8", errors="replace").strip()
+        if not _DISTILL_FULL_SHA_RE.fullmatch(resolved):
+            return None, False
+        resolved_shas.append(resolved)
+
+    if resolved_shas[0].lower() == resolved_shas[1].lower():
+        return None, False
+
+    stat_bytes = _run_git_stdout_bounded(
+        [
+            *base_cmd,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            resolved_shas[0],
+            resolved_shas[1],
+        ],
+        env=clean_env,
+        timeout_sec=timeout_sec,
+        max_bytes=max_bytes,
+    )
+    if stat_bytes is None:
+        return None, False
+
+    # Width-limited --stat can discard token prefixes. Redact the complete NUL-delimited
+    # payload first. With rename detection disabled each record has exactly one full path.
+    redacted = redact_text(stat_bytes.decode("utf-8", errors="replace"))
+    lines = []
+    for record in redacted.rstrip("\0").split("\0")[:20]:
+        fields = record.split("\t", 2)
+        if len(fields) != 3:
+            return None, False
+        added, deleted, path = fields
+        display_path = json.dumps(path, ensure_ascii=False)
+        counts = "binary" if added == "-" else f"+{added} -{deleted}"
+        lines.append(f"{display_path} | {counts}")
+    # Aggregate base_sha..head_sha commits are never labeled as a proven adjacent fix pair.
+    return "\n".join(lines), False
 
 
 @lesson_app.command("distill")
@@ -3515,7 +5456,18 @@ def cmd_lesson_distill(
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-        lesson = redact_lesson(lesson_store.distill_from_run(target_detail, spec))
+        change_ctx, change_verified = _extract_local_commit_change_context(
+            ctx.target_repo,
+            target_detail,
+        )
+        lesson = redact_lesson(
+            lesson_store.distill_from_run(
+                target_detail,
+                spec,
+                change_context=change_ctx,
+                change_context_verified=change_verified,
+            )
+        )
         store.append_event(
             "lesson.updated",
             f"Distilled candidate lesson {lesson.id} from {target_detail.id}.",
@@ -3532,6 +5484,37 @@ def cmd_lesson_distill(
         )
 
 
+def _set_lesson_status(
+    *,
+    lesson_id: str,
+    status: LessonStatus,
+    mode: str,
+    verb: str,
+    style: str,
+    path: Path | None,
+    project: str | None,
+    json_mode: bool,
+) -> None:
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode=mode,
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.set_status(lesson_id, status)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event("lesson.updated", f"{verb} lesson {updated.id}.")
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(f"[{style}]{verb} lesson {rich_escape(updated.id)}.[/{style}]")
+
+
 @lesson_app.command("activate")
 def cmd_lesson_activate(
     lesson_id: str,
@@ -3540,26 +5523,16 @@ def cmd_lesson_activate(
     json_mode: JsonOpt = False,
 ) -> None:
     """Promote a lesson to `active` so Coding and Auto-Fix runs inject it."""
-    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
-    with _resource_lock(
-        ctx.state_dir / "lessons.lock",
+    _set_lesson_status(
+        lesson_id=lesson_id,
+        status=LessonStatus.ACTIVE,
         mode="lesson_activate",
-        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        verb="Activated",
+        style="green",
+        path=path,
+        project=project,
         json_mode=json_mode,
-    ):
-        try:
-            updated = lesson_store.set_status(lesson_id, LessonStatus.ACTIVE)
-        except (LessonNotFoundError, LessonValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
-            return
-
-        with RuntimeStore(ctx.runtime_db) as store:
-            store.append_event("lesson.updated", f"Activated lesson {updated.id}.")
-
-    if json_mode:
-        _emit_json(redact_lesson(updated).model_dump(mode="json"))
-    else:
-        console.print(f"[green]Activated lesson {rich_escape(updated.id)}.[/green]")
+    )
 
 
 @lesson_app.command("archive")
@@ -3570,26 +5543,176 @@ def cmd_lesson_archive(
     json_mode: JsonOpt = False,
 ) -> None:
     """Archive a retired lesson so it is no longer injected into Coding runs."""
+    _set_lesson_status(
+        lesson_id=lesson_id,
+        status=LessonStatus.ARCHIVED,
+        mode="lesson_archive",
+        verb="Archived",
+        style="yellow",
+        path=path,
+        project=project,
+        json_mode=json_mode,
+    )
+
+
+@lesson_app.command("deprecate")
+def cmd_lesson_deprecate(
+    lesson_id: str,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Deprecate an active lesson to begin shadow-retirement observation."""
     ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     with _resource_lock(
         ctx.state_dir / "lessons.lock",
-        mode="lesson_archive",
+        mode="lesson_deprecate",
         scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
         json_mode=json_mode,
     ):
         try:
-            updated = lesson_store.set_status(lesson_id, LessonStatus.ARCHIVED)
+            updated = lesson_store.deprecate_lesson(lesson_id)
         except (LessonNotFoundError, LessonValidationError) as exc:
-            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
             return
-
         with RuntimeStore(ctx.runtime_db) as store:
-            store.append_event("lesson.updated", f"Archived lesson {updated.id}.")
-
+            store.append_event("lesson.updated", f"Deprecated lesson {updated.id}.")
     if json_mode:
         _emit_json(redact_lesson(updated).model_dump(mode="json"))
     else:
-        console.print(f"[yellow]Archived lesson {rich_escape(updated.id)}.[/yellow]")
+        console.print(f"[yellow]Deprecated lesson {rich_escape(updated.id)}.[/yellow]")
+
+
+@lesson_app.command("validate")
+def cmd_lesson_validate(
+    lesson_id: str,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Record a fresh validation timestamp on an active or deprecated lesson."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_validate",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.validate_lesson(lesson_id)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event("lesson.updated", f"Validated lesson {updated.id}.")
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(f"[green]Validated lesson {rich_escape(updated.id)}.[/green]")
+
+
+@lesson_app.command("promote")
+def cmd_lesson_promote(
+    lesson_id: str,
+    to: Annotated[
+        str,
+        typer.Option(
+            "--to",
+            help="Durable guardrail reference (e.g. lint rule, unit test, or CI workflow).",
+        ),
+    ],
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Archive an active or deprecated lesson after promoting it to a deterministic guardrail."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_promote",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated = lesson_store.promote_lesson(lesson_id, to)
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        safe_target = redact_text(updated.promotion_target or to)
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event(
+                "lesson.updated",
+                f"Promoted lesson {updated.id} to {safe_target}.",
+            )
+    if json_mode:
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
+    else:
+        console.print(
+            f"[green]Promoted lesson {rich_escape(updated.id)}[/green] -> "
+            f"{rich_escape(safe_target)}"
+        )
+
+
+@lesson_app.command("supersede")
+def cmd_lesson_supersede(
+    old_ids: Annotated[
+        list[str],
+        typer.Argument(help="One or more Lesson IDs to supersede and archive."),
+    ],
+    by: Annotated[
+        str,
+        typer.Option("--by", help="Successor Lesson ID replacing the old lesson(s)."),
+    ],
+    activate_new: Annotated[
+        bool,
+        typer.Option(
+            "--activate-new/--no-activate-new",
+            help="Activate the successor lesson if it is currently a candidate.",
+        ),
+    ] = True,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Atomically supersede one or more lessons with a replacement lesson."""
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with _resource_lock(
+        ctx.state_dir / "lessons.lock",
+        mode="lesson_supersede",
+        scope=f"lessons:{ctx.project_id or ctx.config.project_name}",
+        json_mode=json_mode,
+    ):
+        try:
+            updated_new, updated_olds = lesson_store.supersede_lessons(
+                old_ids,
+                by,
+                activate_new=activate_new,
+                tx_dir=ctx.state_dir,
+            )
+        except (LessonNotFoundError, LessonValidationError) as exc:
+            _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+            return
+        superseded_csv = ", ".join(item.id for item in updated_olds)
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.append_event(
+                "lesson.updated",
+                f"Superseded {superseded_csv} by {updated_new.id}.",
+            )
+    redacted_new = redact_lesson(updated_new)
+    redacted_olds = [redact_lesson(item) for item in updated_olds]
+    if json_mode:
+        _emit_json(
+            {
+                "new_lesson": redacted_new.model_dump(mode="json"),
+                "superseded_lessons": [item.model_dump(mode="json") for item in redacted_olds],
+            }
+        )
+    else:
+        console.print(
+            f"[green]Superseded {rich_escape(superseded_csv)}[/green] -> "
+            f"[bold]{rich_escape(redacted_new.id)}[/bold] "
+            f"({rich_escape(redacted_new.status.value)})"
+        )
 
 
 # ----------------------------------------------------------------------
@@ -3726,6 +5849,64 @@ def cmd_bot_setup(
         )
         if verification is not None:
             render_bot_verification(verification, console)
+
+
+# ----------------------------------------------------------------------
+# `db` subcommands (WAL-Safe Online SQLite Backup)
+# ----------------------------------------------------------------------
+
+
+@db_app.command("backup")
+def cmd_db_backup(
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination path for the standalone SQLite backup file.",
+        ),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite",
+            help="Overwrite an existing regular file at `--output`.",
+        ),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Create a crash-consistent, integrity-checked WAL-safe backup of `runtime.db`."""
+    ctx, _spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    if output is not None:
+        dest_path = output
+    else:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        dest_path = ctx.state_dir / "backups" / f"runtime-{stamp}.db"
+
+    try:
+        meta = backup_runtime_db(ctx.runtime_db, dest_path, overwrite=overwrite)
+    except (FileNotFoundError, FileExistsError, ValueError, OSError, sqlite3.Error) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "project_id": ctx.project_id or ctx.config.project_name,
+        **meta,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        console.print(
+            f"[green]Backed up runtime.db[/green] -> "
+            f"[bold]{rich_escape(str(meta['backup_path']))}[/bold] "
+            f"({meta['size_bytes']} bytes, integrity_ok={meta['integrity_ok']})"
+        )
 
 
 def main() -> None:

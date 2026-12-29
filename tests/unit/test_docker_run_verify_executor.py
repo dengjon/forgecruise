@@ -1,0 +1,804 @@
+"""Unit and live-Docker tests for FEAT-067: `DockerRunVerifyExecutor`."""
+
+from __future__ import annotations
+
+import logging
+import os
+import stat
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.config import (
+    HostReadOnlyMount,
+    VerifyCacheMount,
+    VerifyExecutorConfig,
+    VerifyExecutorMode,
+)
+from forgecruise.verify_executors import (
+    DockerRunVerifyExecutor,
+    VerifyExecutionRequest,
+    inspect_docker_image_id,
+    probe_docker_daemon_version,
+    resolve_docker_bin,
+)
+from forgecruise.workspace import (
+    BoundedSubprocessResult,
+    GitWorktreeSandbox,
+    VerifyContext,
+    WorkspaceError,
+)
+
+IMAGE_ID_V1 = "sha256:" + "1" * 64
+IMAGE_ID_V2 = "sha256:" + "2" * 64
+PINNED_IMAGE = f"ghcr.io/example/ci-base@{IMAGE_ID_V1}"
+FLOATING_IMAGE = "python:3.12-slim"
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        k, sep, v = line.partition("=")
+        assert sep == "=", f"Malformed env-file line: {line!r}"
+        parsed[k] = v
+    return parsed
+
+
+def _extract_flag_values(cmd: list[str], flag: str) -> list[str]:
+    vals: list[str] = []
+    for idx, tok in enumerate(cmd):
+        if tok == flag and idx + 1 < len(cmd):
+            vals.append(cmd[idx + 1])
+    return vals
+
+
+def test_docker_run_argv_env_file_permissions_git_mask_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exact hardened argv, 0600 env-file in 0700 dir, .git mask, and cleanup."""
+    checkout = tmp_path / "detached-checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /host/secret/.git/worktrees/x\n", encoding="utf-8")
+
+    ro_dir = tmp_path / "extra-ro"
+    ro_dir.mkdir()
+    (ro_dir / "cert.pem").write_text("cert\n", encoding="utf-8")
+
+    cache_root = tmp_path / "verify-cache-root"
+    captured: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1:3] == ["image", "inspect"]:
+            assert cmd == [
+                "/usr/bin/docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                "--",
+                FLOATING_IMAGE,
+            ]
+            return BoundedSubprocessResult(
+                returncode=0, stdout=f"{IMAGE_ID_V1}\n", stderr="", duration_ms=5
+            )
+        if cmd[1] == "run":
+            env_file_vals = _extract_flag_values(cmd, "--env-file")
+            assert len(env_file_vals) == 1
+            env_file = Path(env_file_vals[0])
+            ephemeral_dir = env_file.parent
+            assert stat.S_IMODE(ephemeral_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+            env_contents = _parse_env_file(env_file)
+
+            volumes = _extract_flag_values(cmd, "-v")
+            git_mask_mounts = [v for v in volumes if v.endswith(":/workspace/.git:ro")]
+            assert len(git_mask_mounts) == 1
+            mask_host = Path(git_mask_mounts[0].split(":", 1)[0])
+            assert mask_host.is_file()
+            assert mask_host.read_bytes() == b""
+            assert stat.S_IMODE(mask_host.stat().st_mode) == 0o444
+
+            captured.append(
+                {
+                    "cmd": list(cmd),
+                    "env_file": env_file,
+                    "ephemeral_dir": ephemeral_dir,
+                    "mask_host": mask_host,
+                    "env_contents": env_contents,
+                    "docker_cli_env": dict(kwargs.get("env") or {}),
+                }
+            )
+            return BoundedSubprocessResult(
+                returncode=0, stdout="ok-inside-container\n", stderr="", duration_ms=12
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=FLOATING_IMAGE,
+        workdir="/workspace",
+        network="bridge",
+        read_only_rootfs=True,
+        tmpfs_size_mb=256,
+        shm_size_mb=128,
+        shell="/bin/bash",
+        entrypoint_prefix=["/usr/bin/env", "--"],
+        user="1234:5678",
+        cache_mounts=[VerifyCacheMount(name="pip-cache", target="/cache/pip")],
+        extra_ro_mounts=[HostReadOnlyMount(host_path=str(ro_dir), container_path="/ro/certs")],
+    )
+    executor = DockerRunVerifyExecutor(
+        cfg,
+        verify_cache_dir=cache_root,
+        prepend_worktree_pythonpath=True,
+    )
+    assert executor.mode == VerifyExecutorMode.DOCKER_RUN
+    assert executor.requires_clean_detached_checkout is True
+
+    verify_ctx = VerifyContext(
+        target_branch="main",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        spec_id="FEAT-067",
+        spec_kind="feat",
+        verify_stage="dispatch",
+        verify_profile="default",
+    )
+    req = VerifyExecutionRequest(
+        checkout_path=checkout,
+        verify_cmd="pytest -q && echo '$HOME'",
+        env={
+            "PATH": "/host/venv/bin:/usr/bin",
+            "VIRTUAL_ENV": "/host/venv",
+            "HOME": "/tmp/fc-verify-home-host",
+            "PYTHONPATH": "/host/checkout:/host/site",
+            "FORGECRUISE_WORKTREE_DIR": str(checkout),
+            "FORGECRUISE_REPO_DIR": "/host/secret-repo",
+            "FORGECRUISE_STATE_DIR": "/host/secret-state",
+            "FORGECRUISE_PROJECT_ID": "forgecruise",
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "npm_config_cache": "/host/npm-cache",
+            "npm_config_prefer_offline": "true",
+            "PIP_CACHE_DIR": "/host/pip-cache",
+            "CUSTOM_FEATURE_FLAG": "enabled",
+            "GITHUB_TOKEN": "ghp_should_never_pass",
+        },
+        timeout_sec=60.0,
+        verify_context=verify_ctx,
+        project_id="forgecruise",
+    )
+
+    res = executor.execute(req)
+    assert res.returncode == 0
+    assert res.runtime_identity == IMAGE_ID_V1
+    assert res.stdout == "ok-inside-container\n"
+    assert len(captured) == 1
+
+    rec = captured[0]
+    cmd = rec["cmd"]
+    # Ephemeral env-file and mask directory must be deleted in finally:
+    assert not rec["env_file"].exists()
+    assert not rec["mask_host"].exists()
+    assert not rec["ephemeral_dir"].exists()
+
+    # Exact hardening flags
+    assert cmd[:5] == ["/usr/bin/docker", "run", "--rm", "--init", "--pull=never"]
+    assert cmd[-8:-6] == ["--entrypoint", ""]
+    assert "--cap-drop=ALL" in cmd
+    assert "--security-opt=no-new-privileges:true" in cmd
+    assert "--read-only" in cmd
+    assert "--shm-size=128m" in cmd
+    assert _extract_flag_values(cmd, "--network") == ["bridge"]
+    assert _extract_flag_values(cmd, "--workdir") == ["/workspace"]
+    assert _extract_flag_values(cmd, "--user") == ["1234:5678"]
+
+    names = _extract_flag_values(cmd, "--name")
+    assert len(names) == 1 and names[0].startswith("fc-verify-")
+    nonce = names[0].removeprefix("fc-verify-")
+    labels = _extract_flag_values(cmd, "--label")
+    assert "forgecruise.managed=1" in labels
+    assert f"forgecruise.verify_nonce={nonce}" in labels
+
+    tmpfs = _extract_flag_values(cmd, "--tmpfs")
+    assert "/tmp:rw,nosuid,nodev,size=256m" in tmpfs
+    assert "/run/fc-home:rw,nosuid,nodev,size=64m" in tmpfs
+
+    # Never pass -e or --env CLI flags
+    assert "-e" not in cmd
+    assert "--env" not in cmd
+    assert not any(tok.startswith("-e=") or tok.startswith("--env=") for tok in cmd)
+
+    # Mounts: checkout :rw, .git mask :ro, managed cache :rw, extra_ro :ro
+    volumes = _extract_flag_values(cmd, "-v")
+    assert f"{checkout.resolve()}:/workspace:rw" in volumes
+    assert f"{(cache_root / 'pip-cache').resolve()}:/cache/pip:rw" in volumes
+    assert f"{ro_dir.resolve()}:/ro/certs:ro" in volumes
+
+    # Exact tail: immutable image_id + entrypoint_prefix + shell -c verify_cmd (no shell eval)
+    assert cmd[-6:] == [
+        IMAGE_ID_V1,
+        "/usr/bin/env",
+        "--",
+        "/bin/bash",
+        "-c",
+        "pytest -q && echo '$HOME'",
+    ]
+
+    # Container-translated env assertions
+    cenv = rec["env_contents"]
+    assert cenv["FORGECRUISE_WORKTREE_DIR"] == "/workspace"
+    assert cenv["FORGECRUISE_VERIFY_EXECUTOR"] == "docker_run"
+    assert cenv["FORGECRUISE_PROJECT_ID"] == "forgecruise"
+    assert cenv["FORGECRUISE_TARGET_BRANCH"] == "main"
+    assert cenv["FORGECRUISE_BASE_SHA"] == "a" * 40
+    assert cenv["FORGECRUISE_HEAD_SHA"] == "b" * 40
+    assert cenv["FORGECRUISE_SPEC_ID"] == "FEAT-067"
+    assert cenv["FORGECRUISE_SPEC_KIND"] == "feat"
+    assert cenv["FORGECRUISE_VERIFY_STAGE"] == "dispatch"
+    assert cenv["FORGECRUISE_VERIFY_PROFILE"] == "default"
+    assert cenv["PYTHONPATH"] == "/workspace"
+    assert cenv["HOME"] == "/run/fc-home"
+    assert cenv["XDG_CACHE_HOME"] == "/run/fc-home/.cache"
+    assert cenv["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert cenv["NO_PROXY"] == "localhost,127.0.0.1"
+    assert cenv["npm_config_prefer_offline"] == "true"
+    assert cenv["CUSTOM_FEATURE_FLAG"] == "enabled"
+
+    # Host-only paths and sensitive tokens strictly omitted
+    for forbidden_key in (
+        "FORGECRUISE_REPO_DIR",
+        "FORGECRUISE_STATE_DIR",
+        "PATH",
+        "VIRTUAL_ENV",
+        "npm_config_cache",
+        "PIP_CACHE_DIR",
+        "GITHUB_TOKEN",
+    ):
+        assert forbidden_key not in cenv
+
+
+def test_docker_run_git_dir_mask_rw_rootfs_default_user_and_symlink_git_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mask dir `.git` with empty 0555 dir, omit `--read-only` if False, reject symlink `.git`."""
+    checkout = tmp_path / "repo-dir-git"
+    (checkout / ".git").mkdir(parents=True)
+    ((checkout / ".git") / "config").write_text("[core]\n", encoding="utf-8")
+
+    observed: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 3)
+        if cmd[1] == "run":
+            volumes = _extract_flag_values(cmd, "-v")
+            git_mask_mounts = [v for v in volumes if v.endswith(":/work/.git:ro")]
+            assert len(git_mask_mounts) == 1
+            mask_host = Path(git_mask_mounts[0].split(":", 1)[0])
+            assert mask_host.is_dir()
+            assert list(mask_host.iterdir()) == []
+            assert stat.S_IMODE(mask_host.stat().st_mode) == 0o555
+            env_file = Path(_extract_flag_values(cmd, "--env-file")[0])
+            observed["cmd"] = list(cmd)
+            observed["mask_host"] = mask_host
+            observed["env"] = _parse_env_file(env_file)
+            return BoundedSubprocessResult(0, "ok\n", "", 4)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        read_only_rootfs=False,
+    )
+    executor = DockerRunVerifyExecutor(cfg, prepend_worktree_pythonpath=False)
+    res = executor.execute(
+        VerifyExecutionRequest(checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=30.0)
+    )
+    assert res.returncode == 0
+    assert not observed["mask_host"].exists()
+    assert "--read-only" not in observed["cmd"]
+    assert "--tmpfs" not in observed["cmd"]
+    assert _extract_flag_values(observed["cmd"], "--user") == [f"{os.getuid()}:{os.getgid()}"]
+    assert _extract_flag_values(observed["cmd"], "--network") == ["none"]
+    assert "HOME" not in observed["env"]
+    assert "PYTHONPATH" not in observed["env"]
+
+    # Symlinked .git must fail closed before launching Docker
+    sym_checkout = tmp_path / "sym-git-checkout"
+    sym_checkout.mkdir()
+    (sym_checkout / ".git").symlink_to(checkout / ".git")
+    with pytest.raises(WorkspaceError, match="symlinked .git"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=sym_checkout, verify_cmd="true", env={}, timeout_sec=30.0
+            )
+        )
+
+
+def test_docker_run_cache_mounts_and_extra_ro_mounts_security_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enforce state_dir cache fallback, symlink rejection, and extra_ro_mounts validation."""
+    checkout = tmp_path / "wt"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /tmp/x\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    docker_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        docker_cmds.append(list(cmd))
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        return BoundedSubprocessResult(0, "", "", 2)
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    # 1. state_dir fallback creates <state_dir>/verify-caches/<name>
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    cfg_cache = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        cache_mounts=[VerifyCacheMount(name="go-mod", target="/cache/go-mod")],
+    )
+    ex_cache = DockerRunVerifyExecutor(cfg_cache, state_dir=state_dir)
+    res = ex_cache.execute(
+        VerifyExecutionRequest(checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=30.0)
+    )
+    assert res.returncode == 0
+    expected_cache = (state_dir / "verify-caches" / "go-mod").resolve()
+    assert expected_cache.is_dir()
+    assert f"{expected_cache}:/cache/go-mod:rw" in _extract_flag_values(docker_cmds[-1], "-v")
+
+    # 2. Symlinked cache entry is rejected fail-closed before calling Docker
+    docker_cmds.clear()
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    sym_cache_dir = tmp_path / "sym-caches"
+    sym_cache_dir.mkdir()
+    (sym_cache_dir / "go-mod").symlink_to(outside)
+    ex_sym_cache = DockerRunVerifyExecutor(cfg_cache, verify_cache_dir=sym_cache_dir)
+    with pytest.raises(WorkspaceError, match="symlinked cache_mount"):
+        ex_sym_cache.execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=30.0
+            )
+        )
+    assert docker_cmds == []
+
+    # 3. Missing extra_ro_mounts host_path fails closed
+    missing_ro = tmp_path / "does-not-exist"
+    cfg_missing_ro = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        extra_ro_mounts=[HostReadOnlyMount(host_path=str(missing_ro), container_path="/ro/data")],
+    )
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        DockerRunVerifyExecutor(cfg_missing_ro).execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=30.0
+            )
+        )
+
+    # 4. Symlinked extra_ro_mounts host_path fails closed
+    sym_ro = tmp_path / "sym-ro"
+    sym_ro.symlink_to(outside)
+    cfg_sym_ro = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        extra_ro_mounts=[HostReadOnlyMount(host_path=str(sym_ro), container_path="/ro/data")],
+    )
+    with pytest.raises(WorkspaceError, match="symlink"):
+        DockerRunVerifyExecutor(cfg_sym_ro).execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=30.0
+            )
+        )
+    assert docker_cmds == []
+
+    # 5. Newline injection in container env value fails closed before writing --env-file
+    with pytest.raises(WorkspaceError, match="newline"):
+        DockerRunVerifyExecutor(
+            VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+        ).execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout,
+                verify_cmd="true",
+                env={"CUSTOM_FLAG": "safe\nLD_PRELOAD=/evil.so"},
+                timeout_sec=30.0,
+            )
+        )
+    assert docker_cmds == []
+
+
+def test_docker_run_confirmed_cleanup_on_timeout_cancel_exception_and_unconfirmed_failure(
+    tmp_path: Path,
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeout/cancel/exception run `docker rm -f` + `docker inspect`; unconfirmed fails loudly."""
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+    executor = DockerRunVerifyExecutor(cfg)
+
+    from forgecruise.workspace import run_subprocess_bounded as real_run
+
+    calls: list[list[str]] = []
+    mode = {"scenario": "timeout_confirmed"}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        calls.append(list(cmd))
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            sc = mode["scenario"]
+            if sc == "timeout_confirmed":
+                return BoundedSubprocessResult(124, "partial\n", "", 1000, timed_out=True)
+            if sc == "cancel_confirmed":
+                return BoundedSubprocessResult(143, "", "", 500, cancelled=True)
+            if sc == "timeout_still_exists":
+                return BoundedSubprocessResult(124, "", "", 1000, timed_out=True)
+            if sc == "timeout_daemon_unreachable":
+                return BoundedSubprocessResult(124, "", "", 1000, timed_out=True)
+            if sc == "host_exc_unconfirmed":
+                raise RuntimeError("boom-host")
+            raise AssertionError(f"Unknown scenario {sc}")
+        if cmd[1:3] == ["rm", "-f"]:
+            # Cleanup must NEVER inherit an already-set stop_event
+            assert kwargs.get("stop_event") is None
+            if mode["scenario"] == "timeout_daemon_unreachable":
+                return BoundedSubprocessResult(
+                    1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock", 5
+                )
+            return BoundedSubprocessResult(0, f"{cmd[3]}\n", "", 5)
+        if cmd[1] == "inspect":
+            assert kwargs.get("stop_event") is None
+            sc = mode["scenario"]
+            if sc in {"timeout_confirmed", "cancel_confirmed"}:
+                return BoundedSubprocessResult(1, "", f"Error: No such object: {cmd[2]}\n", 5)
+            if sc in {"timeout_still_exists", "host_exc_unconfirmed"}:
+                return BoundedSubprocessResult(0, '[{"State":{"Running":true}}]\n', "", 5)
+            if sc == "timeout_daemon_unreachable":
+                return BoundedSubprocessResult(
+                    1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock", 5
+                )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=tmp_path / "scratch",
+        verify_executor=executor,
+    )
+    wt, _ = sb.prepare_worktree("FEAT-067", "fc/FEAT-067-cleanup", "main")
+    try:
+        # 1. Timeout with confirmed cleanup -> clean timeout result, rm -f + inspect executed
+        calls.clear()
+        mode["scenario"] = "timeout_confirmed"
+        res_to = sb.run_verify(wt, "sleep 60", timeout_sec=5)
+        assert not res_to.succeeded
+        assert res_to.exit_code == 124
+        assert "timed out" in res_to.stderr.lower()
+        assert "unconfirmed" not in res_to.stderr.lower()
+        run_cmd = [c for c in calls if c[1] == "run"][0]
+        cname = _extract_flag_values(run_cmd, "--name")[0]
+        assert ["/usr/bin/docker", "rm", "-f", cname] in calls
+        assert ["/usr/bin/docker", "inspect", cname] in calls
+
+        # 2. Cancellation with confirmed cleanup -> rm -f + inspect run with stop_event=None
+        calls.clear()
+        mode["scenario"] = "cancel_confirmed"
+        stop_ev = threading.Event()
+        res_cancel = sb.run_verify(wt, "sleep 60", stop_event=stop_ev)
+        assert not res_cancel.succeeded
+        assert res_cancel.exit_code == 143
+        assert "cancelled" in res_cancel.stderr.lower()
+        assert "unconfirmed" not in res_cancel.stderr.lower()
+        cname_cancel = _extract_flag_values([c for c in calls if c[1] == "run"][0], "--name")[0]
+        assert ["/usr/bin/docker", "rm", "-f", cname_cancel] in calls
+        assert ["/usr/bin/docker", "inspect", cname_cancel] in calls
+
+        # 3. Unconfirmed cleanup (container still exists) -> stderr diagnostic + warning log
+        calls.clear()
+        caplog.clear()
+        mode["scenario"] = "timeout_still_exists"
+        with caplog.at_level(logging.WARNING, logger="forgecruise.verify_executors"):
+            res_stuck = sb.run_verify(wt, "sleep 60", timeout_sec=5)
+        assert not res_stuck.succeeded
+        assert "cleanup unconfirmed" in res_stuck.stderr.lower()
+        assert "still exists" in res_stuck.stderr.lower()
+        assert any("cleanup unconfirmed" in rec.message.lower() for rec in caplog.records)
+
+        # 4. Unconfirmed cleanup (daemon unreachable on inspect) -> NEVER mistaken for absent!
+        calls.clear()
+        caplog.clear()
+        mode["scenario"] = "timeout_daemon_unreachable"
+        with caplog.at_level(logging.WARNING, logger="forgecruise.verify_executors"):
+            res_down = sb.run_verify(wt, "sleep 60", timeout_sec=5)
+        assert not res_down.succeeded
+        assert "cleanup unconfirmed" in res_down.stderr.lower()
+        assert "cannot connect to the docker daemon" in res_down.stderr.lower()
+        assert any("cleanup unconfirmed" in rec.message.lower() for rec in caplog.records)
+
+        # 5. Unexpected host exception with unconfirmed cleanup raises explicit WorkspaceError
+        calls.clear()
+        mode["scenario"] = "host_exc_unconfirmed"
+        with pytest.raises(WorkspaceError, match="cleanup unconfirmed"):
+            sb.run_verify(wt, "pytest -q")
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_docker_run_runtime_identity_refresh_and_reuse_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Floating-tag `runtime_identity()` refreshes per call and fails closed when inspect fails."""
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    inspect_responses = iter(
+        [
+            BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2),
+            BoundedSubprocessResult(0, f"{IMAGE_ID_V2}\n", "", 2),
+            BoundedSubprocessResult(1, "", "Error: No such image: python:3.12-slim", 2),
+            BoundedSubprocessResult(1, "", "Error: No such image: python:3.12-slim", 2),
+            BoundedSubprocessResult(1, "", "Error: No such image: python:3.12-slim", 2),
+        ]
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        assert cmd[:4] == ["/usr/bin/docker", "image", "inspect", "--format"]
+        return next(inspect_responses)
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    float_cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=FLOATING_IMAGE)
+    float_exec = DockerRunVerifyExecutor(float_cfg)
+
+    # Refreshes fresh on every call (never pins stale floating-tag ID)
+    assert float_exec.runtime_identity() == IMAGE_ID_V1
+    assert float_exec.runtime_identity() == IMAGE_ID_V2
+    # Missing image -> runtime_identity() is None, same-host & cross-host reuse both False
+    assert float_exec.runtime_identity() is None
+    assert float_exec.allows_same_host_reuse() is False
+    assert float_exec.allows_cross_host_reuse() is False
+
+    # execute() fails closed with WorkspaceError when local image inspect fails
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: /tmp/x\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="unavailable locally"):
+        float_exec.execute(
+            VerifyExecutionRequest(checkout_path=wt, verify_cmd="true", env={}, timeout_sec=10.0)
+        )
+
+    # Pinned image without extra_ro_mounts allows same-host & cross-host reuse
+    pinned_exec = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+    )
+    assert pinned_exec.allows_same_host_reuse() is True
+    assert pinned_exec.allows_cross_host_reuse() is True
+
+    # Pinned image WITH extra_ro_mounts allows same-host reuse, blocks cross-host reuse
+    ro_exec = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_RUN,
+            image=PINNED_IMAGE,
+            extra_ro_mounts=[HostReadOnlyMount(host_path="/opt/data", container_path="/ro/data")],
+        )
+    )
+    assert ro_exec.allows_same_host_reuse() is True
+    assert ro_exec.allows_cross_host_reuse() is False
+
+
+def test_docker_run_sandbox_dirty_fail_closed_tamper_detection_and_readonly_scratch_cleanup(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify dirty rejection, host `_verify_checkout` tamper check, and RO scratch cleanup."""
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    cfg = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+    executor = DockerRunVerifyExecutor(cfg)
+    scratch_root = tmp_path / "scratch"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.0,
+    )
+
+    wt, _ = sb.prepare_worktree("FEAT-067", "fc/FEAT-067-sandbox", "main")
+    try:
+        # 1. Dirty worktree fails closed before invoking Docker
+        (wt / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="clean committed Git checkout"):
+            sb.run_verify(wt, "true")
+
+        _git(wt, "add", "uncommitted.txt")
+        _git(wt, "commit", "-m", "add uncommitted")
+
+        # 2. Container-created read-only dir/file (0555/0444) cleaned safely on retry & teardown
+        from forgecruise.workspace import run_subprocess_bounded as real_run
+
+        attempt_counter = {"n": 0}
+
+        def fake_ro_then_pass(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+            if cmd[0] != "/usr/bin/docker":
+                return real_run(cmd, **kwargs)
+            if cmd[1:3] == ["image", "inspect"]:
+                return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+            checkout_dir = Path(kwargs["cwd"])
+            attempt_counter["n"] += 1
+            ro_sub = checkout_dir / f"ro-artifact-{attempt_counter['n']}"
+            ro_sub.mkdir(exist_ok=True)
+            ro_file = ro_sub / "locked.txt"
+            ro_file.write_text("immutable\n", encoding="utf-8")
+            os.chmod(ro_file, 0o444)
+            os.chmod(ro_sub, 0o555)
+            if attempt_counter["n"] == 1:
+                return BoundedSubprocessResult(
+                    1,
+                    "",
+                    "npm error network ECONNRESET request to https://registry.npmjs.org/x failed",
+                    5,
+                )
+            return BoundedSubprocessResult(0, "passed-on-retry\n", "", 5)
+
+        monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_ro_then_pass)
+        res_retry = sb.run_verify(wt, "npm test")
+        assert res_retry.succeeded
+        assert attempt_counter["n"] == 2
+        # Disposable scratch checkout was completely torn down despite 0555/0444 artifacts
+        assert list(scratch_root.iterdir()) == []
+
+        # 3. Tracked file tampering inside container is caught by host `_verify_checkout`
+        def fake_tamper(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+            if cmd[0] != "/usr/bin/docker":
+                return real_run(cmd, **kwargs)
+            if cmd[1:3] == ["image", "inspect"]:
+                return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+            checkout_dir = Path(kwargs["cwd"])
+            (checkout_dir / "uncommitted.txt").write_text("tampered\n", encoding="utf-8")
+            return BoundedSubprocessResult(0, "ok\n", "", 5)
+
+        monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_tamper)
+        res_tamper = sb.run_verify(wt, "pytest -q")
+        assert not res_tamper.succeeded
+        assert "changed HEAD, index or tracked files" in res_tamper.stderr
+        assert (wt / "uncommitted.txt").read_text(encoding="utf-8") == "dirty\n"
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def _pick_local_live_docker_image(docker_bin: str) -> str | None:
+    """Return an already-present local POSIX image (never pulling) for live-Docker smoke testing."""
+    for candidate in ("python:3.12-slim", "alpine:latest", "ubuntu:24.04", "ubuntu:22.04"):
+        image_id, _err, _cancelled = inspect_docker_image_id(docker_bin, candidate)
+        if image_id is not None:
+            return candidate
+    return None
+
+
+@pytest.mark.real_docker
+def test_docker_run_live_smoke(temp_repo: Path, tmp_path: Path) -> None:
+    """End-to-end live-Docker smoke test (skips cleanly if Docker daemon/image unavailable)."""
+    docker_bin = resolve_docker_bin()
+    if docker_bin is None:
+        pytest.skip("Docker binary not available on host")
+    server_ver, _err = probe_docker_daemon_version(docker_bin)
+    if server_ver is None:
+        pytest.skip("Docker daemon not reachable on host")
+    image = _pick_local_live_docker_image(docker_bin)
+    if image is None:
+        pytest.skip("No local POSIX base image available (live test never pulls)")
+
+    ro_dir = tmp_path / "live-ro"
+    ro_dir.mkdir()
+    (ro_dir / "token.txt").write_text("ro-fixture-ok\n", encoding="utf-8")
+
+    cache_dir = tmp_path / "live-cache"
+    scratch_root = tmp_path / "live-scratch"
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=image,
+        workdir="/work",
+        network="none",
+        read_only_rootfs=True,
+        cache_mounts=[VerifyCacheMount(name="smoke", target="/cache/smoke")],
+        extra_ro_mounts=[HostReadOnlyMount(host_path=str(ro_dir), container_path="/ro/fixture")],
+    )
+    executor = DockerRunVerifyExecutor(
+        cfg,
+        verify_cache_dir=cache_dir,
+        prepend_worktree_pythonpath=True,
+    )
+    assert executor.runtime_identity() is not None
+
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+        prepend_worktree_pythonpath=True,
+    )
+    wt, _ = sb.prepare_worktree("FEAT-067", "fc/FEAT-067-live", "main")
+    try:
+        (wt / "hello.txt").write_text("hello-docker\n", encoding="utf-8")
+        _git(wt, "add", "hello.txt")
+        _git(wt, "commit", "-m", "add hello")
+
+        smoke_cmd = (
+            'test "$FORGECRUISE_WORKTREE_DIR" = "/work" && '
+            'test "$FORGECRUISE_VERIFY_EXECUTOR" = "docker_run" && '
+            'test "$HOME" = "/run/fc-home" && '
+            'test "$PYTHONPATH" = "/work" && '
+            'test -z "${FORGECRUISE_REPO_DIR:-}" && '
+            'test -z "${FORGECRUISE_STATE_DIR:-}" && '
+            "test ! -s /work/.git && "
+            '(! sh -c "echo bad > /work/.git" 2>/dev/null) && '
+            '(! sh -c "touch /ro/fixture/nope" 2>/dev/null) && '
+            "cat /ro/fixture/token.txt && "
+            "echo cached > /cache/smoke/ran.txt && "
+            "mkdir -p /work/ro-out && echo ro > /work/ro-out/f && "
+            "chmod 0444 /work/ro-out/f && chmod 0555 /work/ro-out && "
+            "cat /work/hello.txt"
+        )
+        res = sb.run_verify(
+            wt,
+            smoke_cmd,
+            verify_context=VerifyContext(spec_id="FEAT-067", verify_stage="dispatch"),
+            timeout_sec=30,
+        )
+        assert res.succeeded, f"stderr={res.stderr}\nstdout={res.stdout}"
+        assert "ro-fixture-ok" in res.stdout
+        assert "hello-docker" in res.stdout
+        assert (cache_dir / "smoke" / "ran.txt").read_text(encoding="utf-8").strip() == "cached"
+        assert list(scratch_root.iterdir()) == []
+
+        # Timeout cleanup confirmation against real Docker daemon (no orphan container left)
+        res_timeout = sb.run_verify(wt, "sleep 30", timeout_sec=2)
+        assert not res_timeout.succeeded
+        assert res_timeout.exit_code == 124
+        assert "cleanup unconfirmed" not in res_timeout.stderr.lower()
+    finally:
+        sb.cleanup_worktree(wt)

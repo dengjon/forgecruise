@@ -1,6 +1,65 @@
-# Unified Spec Workflow & Human Gates
+# Workflows: Zero-Config Solo (L0) & Unified Spec Workflow (L1–L4)
 
-Every task in ForgeCruise begins as a Git-native `Spec` contract under `specs/active/<ID>-<slug>/spec.md` and finishes archived under `specs/archive/<ID>-<slug>/spec.md` upon squash-merge.
+ForgeCruise supports two complementary workflows sharing the same isolated Git worktree sandbox, path/test guards, and epistemically isolated independent review:
+
+1. **Zero-Config Solo (L0)**: Run ad-hoc verified tasks directly in any local Git repository via `forgecruise do`, `tasks`, `diff`, `merge`, and `drop` with zero repository config files.
+2. **Unified Spec Workflow (L1–L4)**: Author Git-native `Spec` contracts under `specs/active/<ID>-<slug>/spec.md` and archive them under `specs/archive/<ID>-<slug>/spec.md` upon PR merge.
+
+---
+
+## Zero-Config Solo Workflow (L0)
+
+L0 Solo persists all state strictly outside the target repository under `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/` (overridable via `FORGECRUISE_SOLO_STATE_DIR`), with `0o700` directories and `0o600` atomic JSON files (`schema_version: 1`). Both main checkouts and linked `git worktree` checkouts resolve to the same `git_common_dir` lock domain.
+
+### Frozen-Commit 6-Step Quality Loop (`forgecruise/solo.py`)
+
+1. **Coding / Bounded Auto-Fix**: Runs a real headless runner (`codex` 0.178+ or `agy`, or `--agent mock` for non-mergeable dry-runs) inside an isolated worktree branched strictly from local `refs/heads/<base_branch>` tip (even when local commits are ahead of `origin`). Infrastructure, CLI, auth, and timeout errors fail immediately to `needs_attention` without consuming `max_autofix_rounds`.
+2. **Freeze Commit**: Commits candidate changes to produce a pinned `head_sha` before any gate executes. Zero-change round-0 runs exit cleanly as `no_changes`; Auto-Fix stagnation or `A -> B -> A` tree oscillation trips `needs_attention`.
+3. **PathGuard**: Checks committed, staged, unstaged, and untracked files against `--allow`, `--protect`, and default `protected_paths` (`.github/`, `.forgecruise/`). `--allow` **never** bypasses `protected_paths`—explicit `--authorize-protected <path>` is required. Violations halt immediately as `boundary_blocked`.
+4. **Operation-Aware Existing-Test & Verification-Control Guard**: Inspects `git diff --name-status --no-renames -z base_sha..head_sha`:
+   - Newly added test files (`A`) are allowed and recorded in `added_test_files`.
+   - Modified/deleted existing test files or any change to verification control files (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`, etc.) halt as `test_tamper_blocked` **before** running any verify command unless explicitly matched by `--authorize-protected`.
+5. **0-Lessons Independent Review**: Runs `ReviewOrchestrator` strictly read-only against the frozen `head_sha` with zero lessons injected. Blocking findings (`Blocker` / `Major`) trigger up to `--rounds` (default `2`) bounded Auto-Fix cycles.
+6. **Frozen Verify (Isolated Cache & Import-Origin Guard)**: Runs `verify_cmd` inside the clean worktree with an isolated per-task cache (`XDG_CACHE_HOME`, `PIP_CACHE_DIR`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`), scrubbed credentials (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.), and scrubbed host toolchain overrides (`CARGO_HOME`, `GOPATH`, `RUSTUP_HOME`). For Python verify commands, `check_python_import_shadowing` blocks `.venv` editable links pointing back to the main repo so verification cannot produce false PASS results.
+
+### Explicit Trust Gate & Same-UID Boundary
+
+- **What triggers the Trust Gate**: Repo-sourced verify commands (from `pyproject.toml`, `package.json`, `Makefile`, `.forgecruise/config.yaml`, etc.) or auto-approving providers (`agy`).
+- **Behavior**: On interactive TTYs, `forgecruise do` prompts on `stderr` (`[y]es (this run) / [a]lways (save to trust.json) / [N]o`), printing the exact verify source, verify command, and provider(s). In non-TTY/CI or `--json` mode, it **fails closed** unless `--trust-repo` is passed or a matching `trust.json` fingerprint already exists.
+- **Same-UID Boundary**: Repo-sourced `verify_cmd` executes under your local OS user UID (not a VM or rootless container); review the displayed command before approving trust.
+
+### Zero-Drift `ff-only` Landing Contract (`forgecruise merge`)
+
+`forgecruise merge <task_id>` requires an explicit task ID (never silently picks a task) and enforces strict fail-closed preconditions before running `git merge --ff-only --no-overwrite-ignore <head_sha>`:
+
+- Refuses `SIMULATED` (`--agent mock`) tasks, `READY_UNVERIFIED` tasks (unless `--accept-unverified` is passed), and tasks with active per-task `flock` locks.
+- Refuses landing—preserving both the main working tree byte-for-byte and the isolated worktree/branch intact—whenever:
+  1. Local `base_branch` has advanced past `base_sha` (drift);
+  2. The main checkout switched branches or is in detached `HEAD`;
+  3. The main working tree has staged or unstaged modifications;
+  4. An untracked or `.gitignore`-ignored file collides with incoming paths (`--no-overwrite-ignore`); or
+  5. `MERGE_HEAD` or `REBASE_HEAD` is active.
+- Uses two-phase durable recovery (`MERGING` -> `MERGED` with `cleanup_pending=True`). If a crash happens after `refs/heads/<base_branch>` advances, `forgecruise tasks` reconciles to `MERGED` via Git ancestry truth and re-running `forgecruise merge <task_id>` completes cleanup idempotently.
+
+### Real-Runner Smoke Benchmark Protocol
+
+Do **not** conflate deterministic fake-CLI or `--agent mock` integration tests with real-model convergence behavior or wall-clock speed. Before qualifying a real local runner upgrade (`codex` 0.178+ or `agy`), run this repeatable smoke benchmark checklist on a representative local repository and record real observed metrics:
+
+1. **Runner Capability & Auth Probe**: Verify `codex --version`, `codex exec --help` (confirming `--sandbox workspace-write --approve-for-me` and `--sandbox read-only`), or `agy --version` / `agy --help`, and confirm `forgecruise doctor --json` reports healthy binaries.
+2. **Bounded Feature Task (Real Coding + Real Review + Real Verify)**:
+   ```bash
+   forgecruise do "Add a pure helper function and a brand-new unit test covering normal and edge inputs" \
+     --agent codex --trust-repo --json
+   ```
+   Record: wall-clock `duration_ms`, `review_rounds`, `autofix_rounds`, `added_test_files`, `touched_existing_test_files`, and final `status` (`ready` vs `needs_attention`).
+3. **Antigravity Explicit Consent Check (when evaluating `agy`)**: Confirm non-TTY invocation fails closed with `trust_required` until `--trust-repo` is supplied, then record real `duration_ms` and review/verify convergence separately from `codex`.
+4. **End-to-End Landing & Hygiene Verification**: Run `forgecruise diff <ID> --stat`, `forgecruise merge <ID> --json`, and verify `git status --porcelain == ""`, `git worktree list` shows only the primary checkout, and zero `.forgecruise/` files were created inside an uninitialized repo.
+
+---
+
+## Unified Spec Workflow (L1–L4)
+
+Every L1–L4 task in ForgeCruise begins as a Git-native `Spec` contract under `specs/active/<ID>-<slug>/spec.md` and finishes archived under `specs/archive/<ID>-<slug>/spec.md` upon squash-merge.
 
 ## Unified Spec Contract Schema
 
@@ -31,8 +90,8 @@ coding_model: null          # optional per-Spec coding model override
 coding_effort: null         # none | low | medium | high | xhigh | max
 review_model: null          # optional per-Spec independent review model override
 review_effort: null         # none | low | medium | high | xhigh | max
-coding_timeout_sec: null    # optional override (default 1800s)
-review_timeout_sec: null    # optional override (default 900s)
+coding_timeout_sec: null    # optional override (default 3600s)
+review_timeout_sec: null    # optional override (default 1800s)
 max_coding_continuations: null  # optional override (default 2)
 ---
 
@@ -55,20 +114,32 @@ Describe the problem and intended engineering outcome concisely.
 - **Integration Branches & Promotion Specs (`promote_from`)**: Create a Promotion Spec with `forgecruise spec promote <integration-branch> --into main [--merge-strategy merge]`. While `wait_for_branch_specs: true`, the Promotion Spec automatically drains all non-closed member Specs targeting `promote_from`, validates target-branch drift (`base_sync_strategy: trial_merge | merge_base | none`), runs an optional holistic zero-lessons `integration_review`, verifies the consolidated branch, and lands via `merge_strategy` (default `merge` for Promotion Specs, `squash` for normal Specs).
 - **Team Routing (`owner`, `reviewers`, `dispatch_mode`)**: Assign `owner` (auto-populated from `FORGECRUISE_OWNER` or `git config user.name`), requested `reviewers`, and `dispatch_mode` (`local`, `shared`, or `any`) so engineer laptops (`--role dispatch --owner me`) and shared servers (`--role converge`) claim the exact Specs they own.
 - **Unified Stage `(model, effort)` Overrides**: Specs can optionally declare `coding_model`, `coding_effort`, `review_model`, and `review_effort` (`none | low | medium | high | xhigh | max`) in frontmatter to override project/workspace stage defaults. ForgeCruise maps these uniformly across `agy`, `codex`, and `orca`.
-- **Timeouts & Progress-Aware Coding Continuation**: Coding defaults to `coding_timeout_sec: 1800` (30 min), Independent Review to `review_timeout_sec: 900` (15 min), and `max_coding_continuations: 2`. When a coding step hits its timeout after making real worktree diff progress, the control plane automatically invokes a bounded continuation prompt referencing the modified files (up to `max_coding_continuations`); zero-progress timeouts fail fast into bounded Auto-Fix or `circuit_breaker_tripped`.
-- **`allowed_paths` & `authorized_protected_paths`**:
-  - Project-wide `protected_paths` (default: `tests/`, `.github/`, `.forgecruise/`) are blocked from autonomous modification unless a specific file or prefix is listed in `authorized_protected_paths`.
-  - When `allowed_paths` is non-empty, every touched file must match `allowed_paths` or `authorized_protected_paths`.
-  - ForgeCruise **never** mutates `spec.md` mid-run to widen `allowed_paths`.
+- **Timeouts & Progress-Aware Coding Continuation**: Coding defaults to `coding_timeout_sec: 3600` (60 min), Independent Review to `review_timeout_sec: 1800` (30 min), and `max_coding_continuations: 2`. When a coding step hits its timeout after making real worktree diff progress, the control plane automatically invokes a bounded continuation prompt referencing the modified files (up to `max_coding_continuations`); zero-progress timeouts fail fast into bounded Auto-Fix or `circuit_breaker_tripped`.
+- **`allowed_paths`, `authorized_protected_paths`, & Decoupled 4-Layer Governance (`boundary_policy`)**:
+  - **Layer 1 — Hard Security Boundaries (`protected_paths` & `verification_control_paths`)**: `protected_paths` are always blocked from autonomous modification unless explicitly authorized in `authorized_protected_paths`. Changes to `verification_control_paths` (such as `conftest.py`, `pytest.ini`, `pyproject.toml`, `vitest.config.*`, `setupTests.*`) are always surfaced deterministically to the 0-Lesson Independent Reviewer.
+  - **Layer 2 — Operation-Aware Test Integrity (`test_integrity_mode`: `audit` | `hard` | `off`)**: Distinguishes newly **added** test files from **modified or deleted** existing test files matching `test_paths`. New tests are allowed cleanly, while modified/deleted tests are audited by the 0-Lesson Independent Reviewer in `audit` mode (emitting `test_integrity` findings when assertions are weakened or deleted) or blocked at Gate #2 in `hard` mode unless listed in `authorized_protected_paths`.
+  - **Layer 3 — Semantic Scope (`allowed_paths_mode`: `hard` | `advisory`)**: In `hard` mode, every touched file outside `allowed_paths` (when non-empty) pauses at Gate #2. In `advisory` mode, `allowed_paths` serves as a scope hint: edits outside `allowed_paths` (`advisory_outside_allowed`) proceed into 0-Lesson Review for `scope_drift` auditing instead of hard-blocking routine cross-file fixes. Under `advisory` mode, `path_overlap_policy: defer` operates as best-effort coarse-scope concurrency backed by branch-locked `MergeQueue.land()` `trial_merge_verify`.
+  - **Layer 4 — Hygiene & Diff Budgets (`dot_typo_roots` & `diff_stats`)**: Flags mistyped top-level dot-directories/dotfiles (`dot_typo_roots`) and records aggregate diff telemetry (`files_changed`, `insertions`, `deletions`, `binary_files`, `exceeds_budget` against advisory `max_files_warning` / `max_lines_warning`).
+  - **Fail-Closed Rollout vs Modern Scaffold Defaults**: Existing configurations without `boundary_policy` preserve strict hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`, `test_integrity_mode: audit`) until engineers explicitly opt in. Freshly scaffolded projects default to `protected_paths: [".github/", ".forgecruise/"]` with `allowed_paths_mode: advisory` and `test_integrity_mode: audit`.
+  - ForgeCruise **never** mutates `spec.md` mid-run to widen `allowed_paths` or `authorized_protected_paths`.
 
 ## Four High-Leverage `Needs You` Gates
 
 | Gate | Trigger | Resolution Command |
 | --- | --- | --- |
 | `spec_review_required` | `forgecruise spec ready <ID>` called when `spec_review: true` and not yet approved. | `forgecruise spec approve <ID>` |
-| `path_boundary_violation` | Worktree diff touched unauthorized `protected_paths` or escaped `allowed_paths` (caught before opening/updating PR). | Inspect diff or update `allowed_paths` / `authorized_protected_paths`, then `forgecruise run retry <ID>` |
+| `path_boundary_violation` | Worktree diff touched unauthorized `protected_paths`, violated hard `allowed_paths`/`test_integrity_mode`, or hit a non-waivable integrity failure (caught before opening/updating PR). | Waivable on owner host: `forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>` (lossless resume, zero `spec.md` mutation). Non-waivable or remote-host pause: remediate/update contract, then `forgecruise run retry <ID>`. |
 | `circuit_breaker_tripped` | Blocking (`Blocker` / `Major`) review findings or `verify_cmd` failures persist after `max_autofix_rounds` (default `2`), or PR has a Git merge conflict. | Refine Spec or resolve conflict, then `forgecruise run retry <ID>` |
 | `awaiting_pr_approval` | All checks and Independent Review passed, and `target_branch` matches `protected_branches` (`main`, `master`, `release/*`). | Approve via GitHub PR review or `forgecruise pr approve <ID>` |
+
+### Lossless Gate #2 Resume (`forgecruise run approve-boundary`)
+
+When a Gate #2 pause is **waivable** (purely unauthorized `protected_paths` or hard `outside_allowed` paths with zero non-waivable integrity reasons), engineers can approve the exact paused commit in place without discarding worktree progress or editing `spec.md`:
+
+- **Content-Addressed Literal Blob Pinning**: `forgecruise run approve-boundary <ID> [--run-id <RUN_ID>] --sha <FULL_SHA>` records a `BoundaryApprovalGrant` pinned to the exact `run_id`, `base_sha`, 40-character `head_sha`, `spec_sha`, `policy_digest`, and literal per-file Git blob OIDs + modes (`approved_entries`).
+- **Owner-Host-Only & Fail-Closed on Same-Path Edits**: Approval must execute on the owner host that retains the paused worktree and SQLite evidence; remote-host pauses from `fc/state` are never waivable remotely. Later descendant commits (such as Auto-Fix rounds) reuse the grant only while waived paths retain their exact approved blob OIDs and modes—any subsequent edit to a waived file fails closed back to Gate #2.
+- **Non-Waivable Failures**: Security and integrity failures (`spec_tampered`, `spec_restore_failed`, `symlink_escape`, `unsafe_path`, `unsupported_git_entry`, `uncommitted_or_incomplete_tree`, `untrusted_ignored_input`, `missing_boundary_evidence`, `worktree_not_retained`) can never be waived and always require remediation plus `forgecruise run retry <ID>`.
+- **Promotion Re-Authorization**: A per-Spec `BoundaryApprovalGrant` is scoped to that Spec's run and never silently carries over to a Promotion Spec; Promotion independently evaluates boundaries and requires explicit re-authorization or Promotion approval.
 
 ## Step-by-Step Execution Loop
 
@@ -82,7 +153,18 @@ Describe the problem and intended engineering outcome concisely.
    - **Layer 1 (Frozen-Delta & Convergence Guard)**: Auto-Fix re-reviews (`round >= 1`) audit only the frozen Round-0 Issue Ledger plus `delta_changed_files`, downgrading out-of-scope blocking claims to `minor` and halting stagnant or oscillating loops early.
    - **Layer 2 (Sharded Round-0 & Skeptic Verifier)**: Large Round-0 diffs partition deterministically into module-affinity shards reviewed in parallel; an independent Skeptic Verifier adversarially challenges blocking claims and refutes false positives (`refuted_by_verifier`) before Auto-Fix runs.
    - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles (unsandboxed host PoC execution is intentionally excluded so review never runs untrusted agent-authored code on the host).
-6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
+6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` through the configured `verify_executor` (`host`, `docker_run`, or machine-local `docker_exec`) and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
+
+### Host Coding Agents + Container Verification (`docker_run` / `docker_exec`)
+
+ForgeCruise keeps Coding and Independent Review agents (`codex`, `agy`, `orca`) on the host while transparently delegating `verify_cmd` into a container—so you never have to install or authenticate agent CLIs inside build images:
+
+1. **Choose the right executor for the trust boundary you need**:
+   - **`host` (default)**: Same-UID sanitized subprocess when the host toolchain matches the repository.
+   - **`docker_run` (recommended for reproducible isolation)**: Spins up a fresh hardened ephemeral container per verification attempt against a clean detached checkout with `.git` masked read-only and confirmed container cleanup on timeout/cancellation. Configure shared image/network/cache settings in tracked project config and keep host paths (`worktree_root`, `extra_ro_mounts`, `user`, `docker_bin`) in gitignored `.forgecruise/local.yaml`.
+   - **`docker_exec` (machine-local trusted dev-container convenience)**: Runs inside an existing running dev container configured strictly in `.forgecruise/local.yaml`. It shares that dev container's trust domain (no ephemeral isolation) and unconditionally disables verification reuse, while still enforcing clean detached checkouts, live `docker inspect` verification of writable bind `Mounts`, supervised in-container process-group cancellation, and host-side `_verify_checkout` tamper checks.
+2. **Validate before running**: Run `forgecruise doctor` to confirm Docker reachability, container/image availability, and that `worktree_root` places `verify_scratch_root` (and `worktrees_dir` under `sandbox: git`) inside a verified writable bind mount. Under `sandbox: orca`, Orca continues managing task worktrees while `worktree_root` places verification checkouts inside the mounted directory.
+3. **Run identically from autonomous loops or interactive ADEs**: Both `forgecruise run once` / `daemon` and the atomic CLI primitive `forgecruise verify <ID> --worktree <dir> --json` automatically use the configured `verify_executor` (requiring a clean committed worktree whenever container verification is active).
 
 ## Structured PR Reports & Description CI Validator
 

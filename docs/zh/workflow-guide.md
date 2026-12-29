@@ -1,10 +1,59 @@
-# 实战工作流手册：编写 Spec 与处理四个 Needs You 节点
+# 实战工作流手册：零配置 Solo（L0）与统一 Spec 契约（L1–L4）
 
-本文档面向日常使用 ForgeCruise 交付代码的工程师，梳理从初始化项目、编写契约到合入归档的标准操作闭环。
+本文档面向日常使用 ForgeCruise 交付代码的工程师，按渐进式路径梳理从 **L0 零配置本地 Solo** 到 **L1–L2 单仓 Spec** 与 **L3–L4 多仓控制面** 的标准操作闭环。
 
 ---
 
-## 一、快速上手：单仓模式与多项目控制面模式
+## 零、L0 零配置 Solo 快速上手（零仓内配置文件）
+
+在任意已有至少一次提交的本地 Git 仓库中，无需运行 `forgecruise init`，也无需创建 `.forgecruise/` 或 `specs/`，直接执行五条核心动词：
+
+```bash
+# 1. 在隔离 worktree 中执行编码 -> 冻结提交 -> 路径/测试防篡改守卫 -> 0-Lessons 独立审查 -> 冻结验证
+forgecruise do "为游标解析补充空字符串边界校验，并新增独立单元测试"
+
+# 2. 对账中断任务并查看当前仓库的 Solo 任务列表（加 --all 查看已合入/已丢弃任务）
+forgecruise tasks
+
+# 3. 检视精确锚定 base_sha..head_sha 的完整补丁或统计摘要
+forgecruise diff SOLO-001 --stat
+
+# 4. 零漂移快速前推合入本地分支（必须显式指定任务 ID；拒绝 SIMULATED 与任何漂移/冲突）
+forgecruise merge SOLO-001
+
+# 5. 或安全丢弃未合入任务的 worktree、临时分支与独立缓存（若存在手动未提交改动需加 --force）
+forgecruise drop SOLO-001
+```
+
+### L0 核心安全契约与防假绿机制
+
+1. **仓外版本化状态与跨 worktree 锁域**：全部任务回执（`schema_version: 1`）、信任记录（`trust.json`）、锁文件（`repo.lock` 与 `locks/<ID>.lock`）、隔离 `worktrees/` 及独立 `caches/` 均保存在 `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/`（`0o700` 目录、`0o600` 原子写文件，支持 `FORGECRUISE_SOLO_STATE_DIR` 覆盖）。主仓库与关联 `git worktree` 自动共享同一 `git_common_dir` 锁域，禁止在活跃锁持有期间丢弃或合入任务。
+2. **显式 Trust Gate 与同 UID 边界**：仓库内自动探测的验证命令（如 `pyproject.toml`、`package.json`、`Makefile`）及自动审批执行器（`agy`）在交互终端会通过 `stderr` 明确展示来源、命令与模型提供方并询问 `[y]es / [a]lways / [N]o`；在非 TTY/CI 或 `--json` 模式下默认 **fail-closed**，必须显式传入 `--trust-repo` 或匹配已持久化的 `trust.json` 指纹。同时请牢记：验证命令仍在本地同 UID 下执行，批准前务必核对命令内容。
+3. **`--allow` 与 `--authorize-protected` 严格分离 + 操作感知测试防篡改守卫**：
+   - `--allow <path>` 仅收敛允许修改的业务范围，**绝不**绕过 `protected_paths`（默认 `.github/`、`.forgecruise/`）；修改受保护路径必须显式传入 `--authorize-protected <path>`。
+   - 新增测试文件（Git 状态 `A`）默认放行并单独记录在 `added_test_files`；修改/删除既有测试文件或改动验证控制文件（`pyproject.toml`、`pytest.ini`、`conftest.py`、`package.json`、`Makefile`、`vitest.config.*`、`jest.config.*` 等）会立即阻断为 `TEST_TAMPER_BLOCKED`，且**绝不执行**被篡改的验证脚本。
+   - 对 Python 验证命令启用 `check_python_import_shadowing` 前置校验，阻止 `.venv` 可编辑安装指向主仓导致误报“假绿”。
+4. **零漂移 `ff-only` 合入与两阶段崩溃恢复**：
+   - `do` 严格从本地 `refs/heads/<base_branch>` 尖端拉出分支（即使本地已超前 `origin`），`merge` 仅本地快进且绝不私自推送 `origin`。
+   - 遇到主分支前进（漂移）、切换分支或 detached HEAD、主工作区存在暂存/未暂存改动、未跟踪文件或 `.gitignore` 忽略文件碰撞（`--no-overwrite-ignore`）、或存在 `MERGE_HEAD`/`REBASE_HEAD` 时，全部 fail-closed 拒绝合入，逐字节保全主工作区并保留隔离 worktree。
+   - 遇到 `SIGINT` 时通过进程组与 Linux subreaper（`_supervise.py`）清理所有后台孙进程并释放单任务 `flock`；若在 `git merge --ff-only` 推进本地分支后、清理 worktree 前发生崩溃，下次运行 `forgecruise tasks` 会依据 Git 祖先事实对账为 `MERGED`（`cleanup_pending=true`），再次执行 `forgecruise merge <ID>` 即可幂等完成清理。
+
+### 真实执行器烟雾基准检查清单（`codex` 0.178+ / `agy`）
+
+切勿将离线 `--agent mock` 或 fake-CLI 确定性测试的耗时当作真实模型收敛时间。在升级本地真实执行器或验证新仓库时，按以下清单实测并记录真实指标：
+
+1. **能力探测与环境健康**：确认 `codex --version`、`codex exec --help`（具备 `--sandbox workspace-write --approve-for-me` 与 `--sandbox read-only`）或 `agy --version` / `agy --help`，并运行 `forgecruise doctor --json`。
+2. **有界真实任务实测（编码 + 独立审查 + 真实测试）**：
+   ```bash
+   forgecruise do "新增一个纯函数工具并补充覆盖正常与边界输入的全新单元测试" \
+     --agent codex --trust-repo --json
+   ```
+   如实记录端到端 `duration_ms`、`review_rounds`、`autofix_rounds`、`added_test_files`、`touched_existing_test_files` 与最终 `status`；若同时评测 `agy`，先验证非 TTY 缺失 `--trust-repo` 时正确返回 `trust_required`，再单独记录 `agy` 的真实耗时与收敛表现。
+3. **合入与零残留复核**：运行 `forgecruise diff <ID> --stat` 与 `forgecruise merge <ID> --json`，确认主仓 `git status --porcelain == ""`、`git worktree list` 仅剩主工作区且未向纯净目标仓写入 `.forgecruise/`。
+
+---
+
+## 一、进阶上手：单仓 Spec 模式（L1–L2）与多项目控制面模式（L3–L4）
 
 ### 方式 A：单仓快速上手（适合单一业务仓库）
 
@@ -84,7 +133,7 @@ forgecruise serve --host 0.0.0.0 --port 8787
 ### 统一跨执行器 `(model, effort)` 阶段配置与超时续跑
 
 - **统一阶段模型与推理强度**：支持在 `workspace.yaml`、`config.yaml`、`local.yaml` 或环境变量中配置 `coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort` 以及 `review_policy.skeptic_verifier_model`/`review_policy.skeptic_verifier_effort`（推理强度取值 `none | low | medium | high | xhigh | max`），也支持在单份 `spec.md` frontmatter 中用 `coding_model`、`coding_effort`、`review_model`、`review_effort` 按需覆盖，控制面会将其统一映射至 `agy`、`codex` 与 `orca`。
-- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
+- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 3600`（60 分钟），独立审查默认 `review_timeout_sec: 1800`（30 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
 
 ### 两层收敛审查体系（Convergent Review）
 
@@ -221,12 +270,15 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
    - `kind: feat` 默认开启 `spec_review: true`，防止需求尚未收敛就消耗大量编码与审查轮次；
    - `kind: fix | refactor | perf` 默认 `spec_review: false`，标记 `ready` 后直接进入自动调度队列；
    - 若某次重构涉及核心接口调整，可显式在头部声明 `spec_review: true` 强制前置人工把关。
-2. **用 `allowed_paths` 收敛爆炸半径**：
-   - 留空 `[]` 代表允许修改 `protected_paths`（默认 `tests/`、`.github/`、`.forgecruise/`）以外的任意业务代码；
-   - 一旦填写具体目录或文件（如 `["forgecruise/api/"]`），Agent 只要触碰范围外文件就会在提交前被立即拦下。
-3. **禁止 Agent 私自改测试偷跑（`protected_paths`）**：
-   - 默认配置将 `tests/` 列为受保护路径，确保编码 Agent 不能通过删改既有断言让测试“假绿”；
-   - 当某项需求确实需要新增或同步更新某个测试文件时，由工程师显式写入 `authorized_protected_paths: ["tests/unit/test_api.py"]` 精确放行该文件。
+2. **用解耦四层语义边界（`boundary_policy`）平衡安全红线与工程吞吐**：
+   - **第 1 层（硬安全边界）**：`protected_paths` 始终在提交前硬拦截（除非在 `authorized_protected_paths` 中显式授权）；`verification_control_paths`（如 `conftest.py`、`pytest.ini`、`pyproject.toml`、`vitest.config.*`、`setupTests.*` 等测试框架与验证控制文件）始终被确定性标记并送入零经验独立审查；
+   - **第 2 层（操作感知测试完整性 `test_integrity_mode`: `audit` | `hard` | `off`）**：基于 `test_paths`（默认 `tests/`、`web/src/**/*.test.*`、`**/*.spec.*`）区分**新增测试文件（允许）**与**修改/删除既有测试文件**——在 `audit` 模式下交由零经验独立审查重点审计是否弱化断言（产出 `test_integrity` 发现），在 `hard` 模式下未经授权则 fail-closed 拦截至 Gate #2；
+   - **第 3 层（语义范围 `allowed_paths_mode`: `hard` | `advisory`）**：`hard` 模式下触碰 `allowed_paths` 之外的文件会暂停至 Gate #2；`advisory` 模式下 `allowed_paths` 作为范围提示，越界路径（`advisory_outside_allowed`）进入零经验独立审查执行 `scope_drift` 审计。在 `advisory` 模式下，`path_overlap_policy: defer` 仍提供尽力而为的粗粒度并发防冲突，真正的合入正确性由按分支串行化的 `MergeQueue.land()` `trial_merge_verify` 兜底；
+   - **第 4 层（卫生与体量预算）**：自动检测疑似拼写错误的顶层点目录/点文件（`dot_typo_roots`），并记录 `diff_stats`（文件数、增删行、二进制文件数及 `exceeds_budget` 警告，默认阈值 `max_files_warning: 25`、`max_lines_warning: 1200`）；
+   - **Fail-Closed 迁移 vs 新脚手架默认值**：存量项目未配置 `boundary_policy` 时保持既有硬策略（`protected_paths: ["tests/", ".github/", ".forgecruise/"]`、`allowed_paths_mode: hard`、`test_integrity_mode: audit`），绝不静默降级；新建脚手架项目（`forgecruise init` / `workspace init`）默认采用 `protected_paths: [".github/", ".forgecruise/"]` + `allowed_paths_mode: advisory` + `test_integrity_mode: audit`。存量仓库可按需将 `tests/` 移出 `protected_paths` 并显式配置 `boundary_policy` 平滑迁移。
+3. **防止 Agent 弱化既有测试同时允许自由补充新测试**：
+   - 既有配置保留 `tests/` 在 `protected_paths` 中时，需要显式写入 `authorized_protected_paths` 放行；
+   - 迁移至 `boundary_policy`（`protected_paths: [".github/", ".forgecruise/"]` + `test_integrity_mode: audit`）后，Agent 可直接新增测试文件，而对既有测试文件的修改/删除与验证控制文件变更会在 `Runs` 视图的 **Boundary & Integrity Telemetry** 条带中清晰区分 **Detected（已检出待审）** 与 **Audited by 0-Lesson Review（已通过零经验审查）**。
 4. **用 `depends_on` 串联多步变更**：
    - 大需求拆分为多份小 Spec（例如 `FIX-001` 铺底数据结构 → `FEAT-002` 暴露只读接口），下游填写 `depends_on: ["FIX-001"]`。调度器只会在上游彻底 `merged` 后才拉起下游工作区。
 5. **善用 `owner`、`dispatch_mode` 与团队只读控制台筛选**：
@@ -243,11 +295,15 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
   forgecruise spec approve <ID>
   ```
 
-### 节点 2：`path_boundary_violation`（路径越界拦截）
-- **触发时机**：控制面在提交与创建 PR 前扫描工作区（含未暂存与未跟踪的新文件），发现触碰了未授权的 `protected_paths` 或超出了 `allowed_paths`。
+### 节点 2：`path_boundary_violation`（路径越界与完整性拦截）
+- **触发时机**：控制面在提交与创建 PR 前扫描工作区（含未暂存与未跟踪的新文件），发现触碰未授权 `protected_paths`、触发硬性 `allowed_paths`/`test_integrity_mode` 拦截，或检出不可豁免的完整性红线（`spec_tampered`、`spec_restore_failed`、`symlink_escape`、`unsafe_path`、`unsupported_git_entry`、`uncommitted_or_incomplete_tree`、`untrusted_ignored_input`、`missing_boundary_evidence`、`worktree_not_retained`）。
 - **处置方式**：
-  1. 若 Agent 确实误改了无关文件：在契约 `Scope & Non-Goals` 中补充明确约束，执行 `forgecruise run retry <ID>` 重新在干净工作区运行；
-  2. 若该文件变更属于合理需求：由工程师编辑 `spec.md` 扩充 `allowed_paths` 或 `authorized_protected_paths`，再执行 `forgecruise run retry <ID>`。
+  1. **本地可豁免暂停（内容寻址无损续跑，零 `spec.md` 改写）**：当暂停仅由未授权受保护路径或硬性越界引起且无任何不可豁免原因时，在持有保留 worktree 与 SQLite 证据的**本机宿主机**执行控制台 `SpecDrawer` / `SpecsView` 提供的精确命令：
+     ```bash
+     forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>
+     ```
+     控制面会将 `BoundaryApprovalGrant` 绑定到完整 40 位 `head_sha`、`base_sha`、`spec_sha`、`policy_digest` 及每个放行文件的字面 Git blob OID 与权限模式，绝不修改 `spec.md`。后续派生提交（如 Auto-Fix）若未改动被放行文件可继续复用该授权，**一旦再次修改被放行路径会立刻 fail-closed 重新暂停**；单 Spec 的边界授权绝不会自动延续到 Promotion Spec，Promotion 需独立校验与重新授权。
+  2. **远端宿主机暂停或不可豁免失败**：跨机 `fc/state` 传回的远端暂停严禁在非宿主机器上远程豁免（`SpecDrawer` 会显式标注 `Remote host` 与 `Remote-Only Approval`）；对不可豁免完整性失败或确实误改无关文件的情况，请修复/收紧契约后执行 `forgecruise run retry <ID>` 在干净工作区重跑。
 
 ### 节点 3：`circuit_breaker_tripped`（有界自动修复熔断或 Git 冲突）
 - **触发时机**：经过 `max_autofix_rounds`（默认 `2` 轮）自动修复后，独立审查仍报出 `Blocker`/`Major` 问题、`verify_cmd` 仍返回非零退出码，或分支与 `target_branch` 发生真实 Git 合并冲突。

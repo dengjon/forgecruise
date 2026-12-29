@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -25,19 +25,23 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ApprovalPolicyConfig,
     GitHubAppConfig,
 )
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_HTTP_RETRY_ATTEMPTS,
     DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
+    NormalizedReviewerVerdict,
     SubprocessFn,
+    approval_time_floor,
     bound_ci_log,
     build_host_subprocess_env,
     check_branch_arg,
     check_refresh_target,
     default_http_request,
     ensure_remote_branch,
+    evaluate_pr_approval,
     execute_http_with_retry,
     push_remote_branch,
     run_host_git,
@@ -72,35 +76,37 @@ _OPEN_PR_PAGE_LIMIT = 100
 _MAX_GRAPHQL_PAGES = 50
 
 GH_PR_JSON_FIELDS = (
-    "number,url,headRefName,baseRefName,headRefOid,mergeCommit,state,"
+    "number,url,createdAt,headRefName,baseRefName,headRefOid,mergeCommit,state,"
     "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
 )
 
-_OPEN_PRS_GRAPHQL_QUERY = """
-query($owner: String!, $repo: String!, $endCursor: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequests(
-      states: [OPEN],
-      first: 100,
-      after: $endCursor,
-      orderBy: {field: CREATED_AT, direction: ASC}
-    ) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
+_PR_GRAPHQL_NODE_FIELDS = """
         number
         url
+        createdAt
         headRefName
         baseRefName
         headRefOid
+        mergeCommit {
+          oid
+        }
         state
         reviewDecision
         mergeStateStatus
-        latestReviews(first: 20) {
+        latestReviews: latestOpinionatedReviews(first: 100) {
+          pageInfo {
+            hasNextPage
+          }
           nodes {
             state
+            submittedAt
+            commit {
+              oid
+            }
+            author {
+              __typename
+              login
+            }
           }
         }
         commits(last: 1) {
@@ -128,10 +134,37 @@ query($owner: String!, $repo: String!, $endCursor: String) {
             }
           }
         }
-      }
-    }
-  }
-}
+""".strip()
+
+_OPEN_PRS_GRAPHQL_QUERY = f"""
+query($owner: String!, $repo: String!, $endCursor: String) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequests(
+      states: [OPEN],
+      first: 100,
+      after: $endCursor,
+      orderBy: {{field: CREATED_AT, direction: ASC}}
+    ) {{
+      pageInfo {{
+        hasNextPage
+        endCursor
+      }}
+      nodes {{
+        {_PR_GRAPHQL_NODE_FIELDS}
+      }}
+    }}
+  }}
+}}
+""".strip()
+
+_PR_BY_NUMBER_GRAPHQL_QUERY = f"""
+query($owner: String!, $repo: String!, $number: Int!) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequest(number: $number) {{
+      {_PR_GRAPHQL_NODE_FIELDS}
+    }}
+  }}
+}}
 """.strip()
 
 FAILED_CHECK_CONCLUSIONS = frozenset(
@@ -181,6 +214,9 @@ _ALREADY_EXISTS_PR_MARKERS: tuple[str, ...] = (
     "status 409",
 )
 
+_GH_TOKEN_KEYS = frozenset(
+    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+)
 _GH_EXTRA_ENV_ALLOW: frozenset[str] = frozenset(
     {
         "GH_CONFIG_DIR",
@@ -589,40 +625,227 @@ def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str
     return CheckStatus.PASSED, f"{len(items)} check(s) green"
 
 
-def _is_pr_approved(data: dict[str, Any]) -> bool:
-    review_decision = str(data.get("reviewDecision") or "").strip().upper()
-    if review_decision == "APPROVED":
-        return True
-    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
+def _review_author_lacks_type(review: Mapping[str, Any]) -> bool:
+    author = review.get("author") if "author" in review else review.get("user")
+    if not isinstance(author, Mapping):
         return False
-    if review_decision != "":
+    raw_login = author.get("login")
+    if not isinstance(raw_login, str) or not raw_login.strip():
+        return False
+    typename = str(author.get("__typename") or "").strip()
+    author_type = str(author.get("type") or "").strip()
+    has_bool_bot = isinstance(author.get("is_bot"), bool) or isinstance(author.get("isBot"), bool)
+    return not (typename or author_type or has_bool_bot)
+
+
+def _extract_review_commit_oid(review: Mapping[str, Any]) -> str | None:
+    commit_obj = review.get("commit")
+    if isinstance(commit_obj, Mapping):
+        raw_oid = commit_obj.get("oid")
+        if isinstance(raw_oid, str) and raw_oid.strip():
+            return raw_oid.strip()
+    raw_commit_id = review.get("commit_id")
+    if isinstance(raw_commit_id, str) and raw_commit_id.strip():
+        return raw_commit_id.strip()
+    return None
+
+
+def _needs_typed_review_hydration(data: Mapping[str, Any]) -> bool:
+    """Return True when `gh pr view`/`gh pr list` JSON lacks typed/commit-bound review info."""
+    review_decision = str(data.get("reviewDecision") or "").strip().upper()
+    if review_decision not in {"", "APPROVED"}:
         return False
 
     raw_reviews = data.get("latestReviews")
-    if isinstance(raw_reviews, dict):
-        raw_reviews = raw_reviews.get("nodes")
-    if not isinstance(raw_reviews, list):
+    if not isinstance(raw_reviews, list) or not raw_reviews:
         return False
 
-    has_approval = False
+    raw_head = data.get("headRefOid")
+    head_missing_or_malformed = not isinstance(raw_head, str) or not raw_head.strip()
+
+    has_approved = False
+    needs_hydration = False
     for review in raw_reviews:
-        if not isinstance(review, dict):
+        if not isinstance(review, Mapping):
             continue
-        review_state = str(review.get("state") or "").strip().upper()
-        if review_state == "CHANGES_REQUESTED":
+        state = str(review.get("state") or "").strip().upper()
+        if state == "CHANGES_REQUESTED":
             return False
-        if review_state == "APPROVED":
-            has_approval = True
-    return has_approval
+        # A later comment can hide either an approval or a still-active veto.
+        if state == "COMMENTED":
+            return True
+        if state == "APPROVED":
+            has_approved = True
+            if _review_author_lacks_type(review) or _extract_review_commit_oid(review) is None:
+                needs_hydration = True
+
+    if not has_approved:
+        return False
+
+    if head_missing_or_malformed:
+        return True
+    if "latestReviewsTruncated" not in data and len(raw_reviews) >= 100:
+        return True
+    return needs_hydration
+
+
+def _extract_github_review_verdict(
+    review: Mapping[str, Any],
+    *,
+    require_author_type: bool = False,
+    head_sha: str | None = None,
+) -> NormalizedReviewerVerdict:
+    review_state = str(review.get("state") or "").strip().upper()
+    blocking_veto = review_state == "CHANGES_REQUESTED"
+    normalized_head = (
+        head_sha.strip().lower() if isinstance(head_sha, str) and head_sha.strip() else None
+    )
+    review_commit_oid = _extract_review_commit_oid(review)
+    is_approved = (
+        review_state == "APPROVED"
+        and normalized_head is not None
+        and review_commit_oid is not None
+        and review_commit_oid.lower() == normalized_head
+    )
+
+    author = review.get("author") if "author" in review else review.get("user")
+    actors_list: list[str] = []
+    is_bot = False
+    ambiguous = False
+
+    if author is not None:
+        if not isinstance(author, Mapping):
+            ambiguous = True
+        else:
+            raw_login = author.get("login")
+            if raw_login is not None and not isinstance(raw_login, str):
+                ambiguous = True
+                login = ""
+            else:
+                login = raw_login.strip() if isinstance(raw_login, str) else ""
+
+            typename = str(author.get("__typename") or "").strip().lower()
+            author_type = str(author.get("type") or "").strip().lower()
+            has_bool_bot = isinstance(author.get("is_bot"), bool) or isinstance(
+                author.get("isBot"), bool
+            )
+            is_bot_flag = author.get("is_bot") is True or author.get("isBot") is True
+            login_lower = login.lower()
+            is_bot = (
+                typename == "bot"
+                or author_type == "bot"
+                or is_bot_flag
+                or login_lower.endswith("[bot]")
+                or login_lower.startswith("app/")
+            )
+            has_author_type = bool(typename or author_type or has_bool_bot)
+            if require_author_type and is_approved and not is_bot and not has_author_type:
+                ambiguous = True
+
+            if login:
+                actors_list.append(login)
+                if is_bot:
+                    base = login[4:] if login_lower.startswith("app/") else login
+                    slug = base[:-5] if base.lower().endswith("[bot]") else base
+                    for candidate in (base, slug, f"{slug}[bot]" if slug else ""):
+                        if candidate and candidate.lower() not in {a.lower() for a in actors_list}:
+                            actors_list.append(candidate)
+
+    return NormalizedReviewerVerdict(
+        actors=tuple(actors_list),
+        approved=is_approved,
+        blocking_veto=blocking_veto,
+        is_bot=is_bot,
+        ambiguous_actor=ambiguous,
+    )
+
+
+def _is_pr_approved(
+    data: dict[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> bool:
+    review_decision = str(data.get("reviewDecision") or "").strip().upper()
+    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
+        return False
+    if review_decision not in {"", "APPROVED"}:
+        return False
+
+    raw_head = data.get("headRefOid")
+    if not isinstance(raw_head, str) or not raw_head.strip():
+        return False
+    head_sha = raw_head.strip()
+
+    effective_policy = approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+    evidence_complete = not bool(data.get("latestReviewsTruncated"))
+    has_explicit_truncation_flag = "latestReviewsTruncated" in data
+    raw_reviews = data.get("latestReviews")
+
+    review_items: list[Any]
+    if isinstance(raw_reviews, Mapping):
+        page_info = raw_reviews.get("pageInfo")
+        if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not False:
+            evidence_complete = False
+        nodes = raw_reviews.get("nodes")
+        if not isinstance(nodes, list):
+            return False
+        total_count = raw_reviews.get("totalCount")
+        if isinstance(total_count, int) and total_count > len(nodes):
+            evidence_complete = False
+        review_items = nodes
+    elif isinstance(raw_reviews, list):
+        review_items = raw_reviews
+        if not has_explicit_truncation_flag and len(review_items) >= 100:
+            evidence_complete = False
+    else:
+        return False
+
+    verdicts: list[NormalizedReviewerVerdict] = []
+    for review in review_items:
+        if not isinstance(review, Mapping):
+            evidence_complete = False
+            continue
+        if str(review.get("state") or "").strip().upper() == "COMMENTED":
+            return False  # Unhydrated latestReviews cannot establish the active opinion.
+        verdicts.append(
+            _extract_github_review_verdict(
+                review,
+                require_author_type=effective_policy.ignore_bot_approvers,
+                head_sha=head_sha,
+            )
+        )
+
+    return evaluate_pr_approval(
+        verdicts,
+        policy=effective_policy,
+        bot_identities=bot_identities,
+        evidence_complete=evidence_complete,
+    )
 
 
 def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
     latest_reviews: list[dict[str, Any]] = []
+    latest_reviews_truncated = False
     raw_reviews = node.get("latestReviews")
-    if isinstance(raw_reviews, Mapping) and isinstance(raw_reviews.get("nodes"), list):
-        latest_reviews = [item for item in raw_reviews["nodes"] if isinstance(item, dict)]
+    if isinstance(raw_reviews, Mapping):
+        page_info = raw_reviews.get("pageInfo")
+        if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not False:
+            latest_reviews_truncated = True
+        nodes = raw_reviews.get("nodes")
+        if isinstance(nodes, list):
+            latest_reviews = [item for item in nodes if isinstance(item, dict)]
+            if len(latest_reviews) != len(nodes):
+                latest_reviews_truncated = True
+            total_count = raw_reviews.get("totalCount")
+            if isinstance(total_count, int) and total_count > len(latest_reviews):
+                latest_reviews_truncated = True
+        else:
+            latest_reviews_truncated = True
     elif isinstance(raw_reviews, list):
         latest_reviews = [item for item in raw_reviews if isinstance(item, dict)]
+        if len(latest_reviews) >= 100:
+            latest_reviews_truncated = True
 
     rollup_items: list[dict[str, Any]] = []
     commits = node.get("commits")
@@ -644,19 +867,27 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "number": node["number"],
+        "createdAt": node.get("createdAt"),
         "url": node.get("url") or "",
         "headRefName": node.get("headRefName") or "",
         "baseRefName": node.get("baseRefName") or "",
         "headRefOid": node.get("headRefOid") or "",
+        "mergeCommit": node.get("mergeCommit"),
         "state": node.get("state") or "OPEN",
         "reviewDecision": node.get("reviewDecision") or "",
         "latestReviews": latest_reviews,
+        "latestReviewsTruncated": latest_reviews_truncated,
         "mergeStateStatus": node.get("mergeStateStatus") or "CLEAN",
         "statusCheckRollup": rollup_items,
     }
 
 
-def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
+def _parse_gh_pr_payload(
+    data: dict[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> PullRequestInfo:
     raw_state = str(data.get("state") or "OPEN").upper()
     if raw_state == "MERGED":
         state = PullRequestState.MERGED
@@ -681,6 +912,10 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
         elif isinstance(merge_commit, str) and merge_commit.strip():
             merge_sha = merge_commit.strip()
 
+    bot_identities = tuple(bot_identities)
+    reviews = data.get("latestReviews")
+    if isinstance(reviews, Mapping):
+        reviews = reviews.get("nodes")
     return PullRequestInfo(
         number=int(data["number"]),
         url=str(data.get("url") or ""),
@@ -689,7 +924,25 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
         head_sha=str(data.get("headRefOid") or ""),
         merge_sha=merge_sha,
         state=state,
-        approved=_is_pr_approved(data),
+        approval_time_floor=max(
+            (
+                stamp
+                for item in (reviews if isinstance(reviews, list) else [])
+                if isinstance(item, Mapping)
+                and _is_pr_approved(
+                    {**data, "latestReviews": [item]},
+                    approval_policy=approval_policy,
+                    bot_identities=bot_identities,
+                )
+                and (stamp := approval_time_floor(None, [item.get("submittedAt")])) is not None
+            ),
+            default=approval_time_floor(data.get("createdAt")),
+        ),
+        approved=_is_pr_approved(
+            data,
+            approval_policy=approval_policy,
+            bot_identities=bot_identities,
+        ),
         checks_status=checks_status,
         checks_summary=checks_summary,
         mergeable=mergeable,
@@ -715,6 +968,8 @@ class GitHubCLIAdapter:
         read_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
         read_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
         sleep_fn: Callable[[float], None] | None = None,
+        approval_policy: ApprovalPolicyConfig | None = None,
+        bot_identities: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = shutil.which(gh_bin) or gh_bin
@@ -729,6 +984,16 @@ class GitHubCLIAdapter:
         self.read_retry_attempts = max(1, int(read_retry_attempts))
         self.read_retry_base_delay_sec = max(0.0, float(read_retry_base_delay_sec))
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self.approval_policy = (
+            approval_policy if approval_policy is not None else ApprovalPolicyConfig()
+        )
+        self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+
+    def _effective_bot_identities(self) -> tuple[str, ...]:
+        names: list[str] = list(self._extra_bot_identities)
+        if self.token_provider is not None and self.token_provider.config.bot_name:
+            names.append(self.token_provider.config.bot_name)
+        return tuple(names)
 
     def _known_secrets(self) -> tuple[str, ...]:
         if self.token_provider is None:
@@ -736,14 +1001,21 @@ class GitHubCLIAdapter:
         cached = self.token_provider.get_cached_token()
         return (cached,) if cached else ()
 
+    def _bot_env(self) -> dict[str, str]:
+        assert self.token_provider is not None
+        token = self.token_provider.get_token()
+        host = urllib.parse.urlsplit(self.token_provider.config.api_base_url).hostname
+        if host and host != "api.github.com" and not host.endswith(".ghe.com"):
+            return {"GH_ENTERPRISE_TOKEN": token}
+        return {"GH_TOKEN": token}
+
     def _build_gh_env(self, *, use_bot_token: bool) -> dict[str, str]:
         extra_env: dict[str, str] = {}
         strip_keys: set[str] = set()
         if self.token_provider is not None:
             if use_bot_token:
-                extra_env["GH_TOKEN"] = self.token_provider.get_token()
-            else:
-                strip_keys.update({"GH_TOKEN", "GITHUB_TOKEN"})
+                extra_env = self._bot_env()
+            strip_keys.update(_GH_TOKEN_KEYS - extra_env.keys())
         return build_host_subprocess_env(
             extra_allow=_GH_EXTRA_ENV_ALLOW,
             extra_env=extra_env,
@@ -816,7 +1088,7 @@ class GitHubCLIAdapter:
         extra_env: dict[str, str] = {}
         credential_helper: str | None = None
         if self.token_provider is not None:
-            extra_env["GH_TOKEN"] = self.token_provider.get_token()
+            extra_env = self._bot_env()
             credential_helper = "!gh auth git-credential"
         return run_host_git(
             self.repo_root,
@@ -825,12 +1097,52 @@ class GitHubCLIAdapter:
             runner_fn=self._runner_fn,
             extra_allow=_GH_EXTRA_ENV_ALLOW,
             extra_env=extra_env,
+            strip_env_keys=_GH_TOKEN_KEYS - extra_env.keys()
+            if self.token_provider is not None
+            else (),
             credential_helper=credential_helper,
             allow_ssh=self.token_provider is None,
             secrets=self._known_secrets(),
             timeout_sec=self.git_timeout_sec,
             check=check,
         )
+
+    def _fetch_pull_request_graphql(self, pr_number: int) -> dict[str, Any] | None:
+        proc = self._exec_gh(
+            [
+                self.gh_bin,
+                "api",
+                "graphql",
+                "-f",
+                f"query={_PR_BY_NUMBER_GRAPHQL_QUERY}",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                f"number={pr_number}",
+            ],
+            check=True,
+            use_bot_token=True,
+            retry_transient=True,
+        )
+        try:
+            payload = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise GitHostError(f"Invalid JSON from gh api graphql: {exc}") from exc
+
+        if isinstance(payload, dict) and payload.get("errors"):
+            raise GitHostError("Incomplete GitHub GraphQL response")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        repo_obj = data.get("repository") if isinstance(data, dict) else None
+        if not isinstance(repo_obj, Mapping) or "pullRequest" not in repo_obj:
+            raise GitHostError(f"Unexpected GraphQL response viewing Pull Request #{pr_number}")
+        pr_node = repo_obj.get("pullRequest")
+        if pr_node is None:
+            return None
+        if not isinstance(pr_node, Mapping) or "number" not in pr_node:
+            raise GitHostError(f"Unexpected GraphQL Pull Request node for #{pr_number}")
+        return _normalize_graphql_pr_node(pr_node)
 
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None
@@ -865,7 +1177,18 @@ class GitHubCLIAdapter:
 
         if not isinstance(payload, dict):
             raise GitHostError("Expected JSON object from gh pr view")
-        return _parse_gh_pr_payload(payload)
+        if _needs_typed_review_hydration(payload):
+            raw_number = payload.get("number")
+            if isinstance(raw_number, int) and not isinstance(raw_number, bool) and raw_number > 0:
+                hydrated = self._fetch_pull_request_graphql(raw_number)
+                if hydrated is None:
+                    return None
+                payload = hydrated
+        return _parse_gh_pr_payload(
+            payload,
+            approval_policy=self.approval_policy,
+            bot_identities=self._effective_bot_identities(),
+        )
 
     def _list_open_pull_requests_graphql(self, branch_prefix: str) -> list[PullRequestInfo]:
         results_by_num: dict[int, PullRequestInfo] = {}
@@ -911,7 +1234,11 @@ class GitHubCLIAdapter:
                 for node in nodes:
                     if not isinstance(node, Mapping) or "number" not in node:
                         continue
-                    pr = _parse_gh_pr_payload(_normalize_graphql_pr_node(node))
+                    pr = _parse_gh_pr_payload(
+                        _normalize_graphql_pr_node(node),
+                        approval_policy=self.approval_policy,
+                        bot_identities=self._effective_bot_identities(),
+                    )
                     if pr.state != PullRequestState.OPEN:
                         continue
                     if branch_prefix and not pr.branch_name.startswith(branch_prefix):
@@ -958,15 +1285,23 @@ class GitHubCLIAdapter:
         if len(payload) >= _OPEN_PR_PAGE_LIMIT:
             return self._list_open_pull_requests_graphql(branch_prefix)
 
+        matching_items = [
+            item
+            for item in payload
+            if isinstance(item, dict)
+            and str(item.get("state") or "OPEN").upper() == "OPEN"
+            and (not branch_prefix or str(item.get("headRefName") or "").startswith(branch_prefix))
+        ]
+        if any(_needs_typed_review_hydration(item) for item in matching_items):
+            return self._list_open_pull_requests_graphql(branch_prefix)
+
         results: list[PullRequestInfo] = []
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            pr = _parse_gh_pr_payload(item)
-            if pr.state != PullRequestState.OPEN:
-                continue
-            if branch_prefix and not pr.branch_name.startswith(branch_prefix):
-                continue
+        for item in matching_items:
+            pr = _parse_gh_pr_payload(
+                item,
+                approval_policy=self.approval_policy,
+                bot_identities=self._effective_bot_identities(),
+            )
             results.append(pr)
         results.sort(key=lambda item: item.number)
         return results
@@ -1291,6 +1626,11 @@ class GitHubCLIAdapter:
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` remotely via `gh pr merge` without colliding with local worktrees."""
+        if merge_strategy not in {MergeStrategy.SQUASH, MergeStrategy.MERGE, MergeStrategy.REBASE}:
+            raise GitHostError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by GitHub; use 'squash', 'merge', or 'rebase'."
+            )
         # Deliberately omit `--delete-branch` so `gh` never runs local `git branch -D` while a
         # linked worktree still holds the PR head branch; delete the remote ref via API instead.
         if merge_strategy == MergeStrategy.MERGE:

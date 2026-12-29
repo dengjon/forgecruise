@@ -14,7 +14,7 @@ class AgentRunner(Protocol):
 
 - **Built-in implementations**:
   - `MockRunner` (`forgecruise/runners/mock.py`): Zero-token deterministic runner with programmable `MockScenario` scripts for offline testing and demos.
-  - `CodexRunner` (`forgecruise/runners/codex.py`): Subprocess wrapper around `codex exec --json --full-auto` (for coding/autofix) and `codex exec --json --sandbox read-only` (for independent review), built on the shared stdin protocol and unified `(model, effort)` mapper in `forgecruise/runners/_protocol.py`.
+  - `CodexRunner` (`forgecruise/runners/codex.py`): Subprocess wrapper around `codex exec --json` using probed Codex 0.178+ coding flags (`--sandbox workspace-write --approve-for-me`, with `--full-auto` fallback) and `--sandbox read-only` for independent review, built on `forgecruise/detect.py` capability probing and the shared stdin protocol and unified `(model, effort)` mapper in `forgecruise/runners/_protocol.py`.
   - `AntigravityRunner` (`forgecruise/runners/antigravity.py`): Subprocess wrapper around `agy --output-format json` with `--sandbox --json-schema` for independent review, sharing `forgecruise/runners/_protocol.py`.
   - `OrcaAgentRunner` (`forgecruise/ade/orca.py`): Optional **Coding-only** ADE runner driving visible Orca chat/terminal sessions (`agent launch` / `agent send` / `agent wait` / `agent read`) with chat session continuity across Coding and Auto-Fix rounds, paired with a decoupled headless `review_runner` (`antigravity` or `codex`).
 - **Custom runner contract**:
@@ -48,12 +48,12 @@ class GitHostAdapter(Protocol):
 
 ### 3. `WorkspaceSandbox` & `WorktreeObserver`
 
-`WorkspaceSandbox` encapsulates worktree lifecycle (`prepare_worktree`, `cleanup_worktree`), deterministic path boundary & symlink checks (`check_path_boundaries`), hook-disabled commits (`commit_all`), and sanitized verification (`run_verify`). Optional ADE UI projection hooks live in a separate non-fatal `WorktreeObserver` protocol (`report_worktree_status`, `attach_worktree_reference`, `get_worktree_metadata`).
+`WorkspaceSandbox` encapsulates worktree lifecycle (`prepare_worktree`, `cleanup_worktree`), deterministic 4-layer path boundary, operation-aware test integrity, symlink/ignored-input sealing (`check_path_boundaries`, `build_boundary_approval_grant`, `verify_boundary_approval_grant`), hook-disabled commits (`commit_all`), and sanitized verification (`run_verify`). Optional ADE UI projection hooks live in a separate non-fatal `WorktreeObserver` protocol (`report_worktree_status`, `attach_worktree_reference`, `get_worktree_metadata`).
 
 - **Built-in implementations**:
-  - `GitWorktreeSandbox` (`forgecruise/workspace.py`): Hardened Git worktree sandbox enforcing `-c core.hooksPath=/dev/null`, symlink/boundary sealing, and `build_sanitized_env`.
-  - `OrcaWorktreeSandbox` & `OrcaWorktreeObserver` (`forgecruise/ade/orca.py`): Subclass of `GitWorktreeSandbox` creating background Orca-tracked worktrees plus a non-fatal `WorktreeObserver` projecting card status, `--unread` badges on `Needs You` gates, and GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`.
-- Custom sandboxes (such as rootless container or microVM wrappers) should reuse `evaluate_path_boundaries` and `build_sanitized_env` from `forgecruise/workspace.py`.
+  - `GitWorktreeSandbox` (`forgecruise/workspace.py`): Hardened Git worktree sandbox enforcing `-c core.hooksPath=/dev/null`, decoupled `BoundaryPolicyConfig` evaluation, content-addressed `BoundaryApprovalGrant` verification, non-waivable integrity sealing (`BoundaryNonWaivableReason`), and `build_sanitized_env`.
+  - `OrcaWorktreeSandbox` & `OrcaWorktreeObserver` (`forgecruise/ade/orca.py`): Subclass of `GitWorktreeSandbox` creating background Orca-tracked worktrees (propagating `boundary_policy`) plus a non-fatal `WorktreeObserver` projecting card status, `--unread` badges on `Needs You` gates, and GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`.
+- Custom sandboxes (such as rootless container or microVM wrappers) should reuse `evaluate_path_boundaries`, `detect_dot_typo_roots`, and `build_sanitized_env` from `forgecruise/workspace.py`.
 
 ### 4. `SpecStore`
 

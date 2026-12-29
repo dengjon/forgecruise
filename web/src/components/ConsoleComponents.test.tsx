@@ -1,9 +1,18 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HarnessSnapshot, RunDetail, RunRecord, SpecView } from "../api/client";
+import type {
+  HarnessSnapshot,
+  OverviewResponse,
+  RunDetail,
+  RunRecord,
+  SpecView,
+} from "../api/client";
 import { HarnessView } from "../views/HarnessView";
 import { RunsView } from "../views/RunsView";
+import { SpecsView } from "../views/SpecsView";
+import { classifyBoundaryApproval, isRemoteBoundaryPause } from "./BoundarySignals";
 import { SpecDrawer } from "./SpecDrawer";
+import { SpecTable } from "./SpecTable";
 import { StacksDagView } from "./StacksDagView";
 
 function makeSpec(overrides: Partial<SpecView>): SpecView {
@@ -98,21 +107,132 @@ describe("StacksDagView: multi-project default branches, promotion member isolat
     // Never renders "Standalone (multi)"
     expect(screen.queryByText(/Standalone \(multi\)/i)).not.toBeInTheDocument();
 
-    // Standalone section contains both ALPHA-1 (main) and BETA-1 (master)
+    // Standalone section contains both ALPHA-1 (main) and BETA-1 (master) with no branch progress meter
     const standalone = screen.getByLabelText("Stack Standalone (Default Branches)");
     expect(within(standalone).getByText("ALPHA-1")).toBeInTheDocument();
     expect(within(standalone).getByText("BETA-1")).toBeInTheDocument();
+    expect(within(standalone).queryByText(/merged$/i)).not.toBeInTheDocument();
 
-    // Promotion stack owned by PROMOTE-10 includes FEAT-10 but NOT FEAT-UNRELATED
+    // Promotion stack owned by PROMOTE-10 includes FEAT-10 (not FEAT-UNRELATED) and shows promotion arrow + progress
     const branchStacks = screen.getAllByLabelText("Stack alpha feat/stack-a");
     const promoStack = branchStacks.find(
       (section) => within(section).queryAllByText("PROMOTE-10").length > 0,
     )!;
     expect(promoStack).toBeTruthy();
-    expect(within(promoStack).getAllByText("PROMOTE-10").length).toBeGreaterThanOrEqual(1);
+    expect(within(promoStack).getByText("feat/stack-a -> main")).toBeInTheDocument();
+    expect(
+      within(promoStack).getByRole("button", { name: "PROMOTE-10" }),
+    ).toBeInTheDocument();
+    expect(within(promoStack).getByText("0/1 merged")).toBeInTheDocument();
     expect(within(promoStack).getByText("FEAT-10")).toBeInTheDocument();
     expect(
       within(promoStack).queryByText("FEAT-UNRELATED"),
+    ).not.toBeInTheDocument();
+
+    // Unpromoted lane for FEAT-UNRELATED shows plain branch name (never "-> main") while keeping merge progress
+    const unpromotedStack = branchStacks.find(
+      (section) => within(section).queryAllByText("PROMOTE-10").length === 0,
+    )!;
+    expect(unpromotedStack).toBeTruthy();
+    expect(within(unpromotedStack).getByText("FEAT-UNRELATED")).toBeInTheDocument();
+    expect(within(unpromotedStack).getByText("feat/stack-a")).toBeInTheDocument();
+    expect(
+      within(unpromotedStack).queryByText(/feat\/stack-a\s*->/i),
+    ).not.toBeInTheDocument();
+    expect(within(unpromotedStack).getByText("0/1 merged")).toBeInTheDocument();
+  });
+
+  it("renders unpromoted non-default branch lanes without a default-branch promotion arrow while keeping merge progress", () => {
+    const onSelectSpec = vi.fn();
+    const specs: SpecView[] = [
+      makeSpec({
+        id: "FIX-101",
+        project_default_branch: "master",
+        target_branch: "test/basic_func_v0.0.1",
+        status: "merged",
+        title: "Merged branch spec",
+      }),
+      makeSpec({
+        id: "FIX-102",
+        project_default_branch: "master",
+        target_branch: "test/basic_func_v0.0.1",
+        status: "ready",
+        title: "Pending branch spec",
+      }),
+      makeSpec({
+        id: "FIX-200",
+        project_default_branch: "master",
+        target_branch: "master",
+        status: "merged",
+        title: "Standalone master spec",
+      }),
+      makeSpec({
+        id: "FEAT-301",
+        project_default_branch: "master",
+        target_branch: "feat/release-line",
+        status: "merged",
+        title: "Promoted branch member",
+      }),
+      makeSpec({
+        id: "PROMOTE-301",
+        project_default_branch: "master",
+        target_branch: "master",
+        promote_from: "feat/release-line",
+        branch_member_ids: ["FEAT-301"],
+        branch_merged_count: 1,
+        branch_total_count: 1,
+        status: "ready",
+        title: "Promote release line to master",
+      }),
+    ];
+
+    render(
+      <StacksDagView
+        specs={specs}
+        defaultBranch="master"
+        onSelectSpec={onSelectSpec}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    // Unpromoted non-default branch lane renders plain branch badge without "-> master" and retains progress meter
+    const unpromotedLane = screen.getByLabelText("Stack test/basic_func_v0.0.1");
+    const unpromotedHeader = unpromotedLane.querySelector("header") as HTMLElement;
+    expect(
+      within(unpromotedHeader).getByText("test/basic_func_v0.0.1"),
+    ).toBeInTheDocument();
+    expect(
+      within(unpromotedHeader).queryByText(/->\s*master/i),
+    ).not.toBeInTheDocument();
+    expect(
+      unpromotedHeader.querySelector(".fc-pill-accent"),
+    ).toBeNull();
+    expect(
+      unpromotedHeader.querySelector(".fc-pill-neutral"),
+    ).not.toBeNull();
+    expect(within(unpromotedHeader).getByText("1/2 merged")).toBeInTheDocument();
+
+    // Explicit Promotion stack keeps accent promotion arrow, clickable PROMOTE-* button, and progress meter
+    const promoLane = screen.getByLabelText("Stack feat/release-line");
+    const promoHeader = promoLane.querySelector("header") as HTMLElement;
+    expect(
+      within(promoHeader).getByText("feat/release-line -> master"),
+    ).toBeInTheDocument();
+    expect(promoHeader.querySelector(".fc-pill-accent")).not.toBeNull();
+    expect(within(promoHeader).getByText("1/1 merged")).toBeInTheDocument();
+    const promoBtn = within(promoHeader).getByRole("button", {
+      name: "PROMOTE-301",
+    });
+    fireEvent.click(promoBtn);
+    expect(onSelectSpec).toHaveBeenCalledWith("PROMOTE-301", undefined);
+
+    // Standalone default-branch lane stays plain with no progress meter
+    const standaloneLane = screen.getByLabelText("Stack Standalone (master)");
+    expect(
+      within(standaloneLane).getByText("Standalone (master)"),
+    ).toBeInTheDocument();
+    expect(
+      within(standaloneLane).queryByText(/merged$/i),
     ).not.toBeInTheDocument();
   });
 
@@ -523,5 +643,1087 @@ describe("RunsView error/retry and HarnessView cross-project commands", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "FIX-10" }));
     expect(onSelectSpec).toHaveBeenCalledWith("FIX-10", "proj-alpha");
+  });
+});
+
+describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView, RunsView, and HarnessView", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders waivable local, non-waivable, and remote-host boundary_pause states in SpecDrawer and SpecsView", async () => {
+    const fullSha = "1111222233334444555566667777888899990000";
+    const waivableSpec = makeSpec({
+      id: "FEAT-027",
+      status: "needs_human",
+      active_gate: "path_boundary_violation",
+      needs_you: true,
+      gate_reason: "Diff touched protected path outside authorized_protected_paths.",
+      suggested_cli: `forgecruise run approve-boundary FEAT-027 --run-id run-101 --sha ${fullSha}`,
+      boundary_pause: {
+        remote_owned: false,
+        run_id: "run-101",
+        head_sha: fullSha,
+        executor_host: "workstation-local",
+        waivable: true,
+        nonwaivable_reasons: [],
+        offending_paths: [
+          ".github/workflows/ci.yml",
+          "tests/unit/test_guard.py",
+          "forgecruise/workspace.py",
+          "docs/overview.md",
+        ],
+        offending_count: 7,
+        has_active_approval: false,
+      },
+    });
+
+    const nonWaivableSpec = makeSpec({
+      id: "FIX-028",
+      status: "needs_human",
+      active_gate: "path_boundary_violation",
+      needs_you: true,
+      gate_reason: "Non-waivable integrity failure.",
+      suggested_cli: "forgecruise run retry FIX-028",
+      handoff_stage: "dispatch",
+      handoff_state: "needs_human",
+      executor_host: "workstation-local",
+      handoff: {
+        schema_version: "v1",
+        project_id: "forgecruise",
+        spec_id: "FIX-028",
+        spec_sha: "def",
+        stage: "dispatch",
+        state: "needs_human",
+        executor_host: "workstation-local",
+        head_sha: fullSha,
+        gate: "path_boundary_violation",
+        reason: "Non-waivable integrity failure.",
+        error_excerpt: "",
+        coding_ms: 1000,
+        local_review_ms: 0,
+        dispatch_rounds: 0,
+      },
+      boundary_pause: {
+        remote_owned: false,
+        run_id: "run-102",
+        head_sha: fullSha,
+        executor_host: "workstation-local",
+        waivable: false,
+        nonwaivable_reasons: [
+          "spec_tampered",
+          "symlink_escape",
+          "untrusted_ignored_input",
+        ],
+        offending_paths: ["specs/active/FIX-028/spec.md"],
+        offending_count: 1,
+        has_active_approval: false,
+      },
+    });
+
+    const remoteHostSpec = makeSpec({
+      id: "FEAT-029",
+      status: "needs_human",
+      active_gate: "path_boundary_violation",
+      needs_you: true,
+      gate_reason: "Paused on remote laptop.",
+      suggested_cli: "forgecruise run retry FEAT-029",
+      handoff_stage: "dispatch",
+      handoff_state: "needs_human",
+      executor_host: "laptop-alice",
+      handoff: {
+        schema_version: "v1",
+        project_id: "forgecruise",
+        spec_id: "FEAT-029",
+        spec_sha: "abc",
+        stage: "dispatch",
+        state: "needs_human",
+        executor_host: "laptop-alice",
+        gate: "path_boundary_violation",
+        reason: "Remote Gate #2 pause",
+        error_excerpt: "",
+        coding_ms: 1000,
+        local_review_ms: 0,
+        dispatch_rounds: 0,
+      },
+      boundary_pause: {
+        remote_owned: true,
+        run_id: "",
+        head_sha: fullSha,
+        executor_host: "laptop-alice",
+        waivable: false,
+        nonwaivable_reasons: ["missing_boundary_evidence"],
+        offending_paths: [],
+        offending_count: 0,
+        has_active_approval: false,
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const matched =
+          url.pathname.endsWith("/FIX-028")
+            ? nonWaivableSpec
+            : url.pathname.endsWith("/FEAT-029")
+              ? remoteHostSpec
+              : waivableSpec;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...matched,
+            body_markdown: `## Goal\nLoaded ${matched.id}\n`,
+          }),
+        } as Response;
+      }),
+    );
+
+    // 1. Waivable local pause in SpecDrawer
+    const { rerender } = render(
+      <SpecDrawer
+        spec={waivableSpec}
+        runs={[]}
+        allSpecs={[waivableSpec, nonWaivableSpec, remoteHostSpec]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Loaded FEAT-027")).toBeInTheDocument();
+    });
+    const pausePanel = screen.getByTestId("boundary-pause-panel");
+    expect(within(pausePanel).getByText("Local host · workstation-local")).toBeInTheDocument();
+    expect(within(pausePanel).getByText("Waivable · Local Actionable")).toBeInTheDocument();
+    expect(within(pausePanel).getByText(".github/workflows/ci.yml")).toBeInTheDocument();
+    expect(within(pausePanel).getByTestId("boundary-offending-overflow")).toHaveTextContent("+3 more");
+    expect(
+      screen.getByText(
+        `forgecruise run approve-boundary FEAT-027 --run-id run-101 --sha ${fullSha}`,
+      ),
+    ).toBeInTheDocument();
+
+    // 2. Local non-waivable pause (even with handoff envelope published) in SpecDrawer
+    expect(isRemoteBoundaryPause(waivableSpec.boundary_pause!)).toBe(false);
+    expect(isRemoteBoundaryPause(nonWaivableSpec.boundary_pause!)).toBe(false);
+    expect(isRemoteBoundaryPause(remoteHostSpec.boundary_pause!)).toBe(true);
+    expect(isRemoteBoundaryPause({ ...waivableSpec.boundary_pause!, remote_owned: true })).toBe(true);
+    expect(isRemoteBoundaryPause({ ...remoteHostSpec.boundary_pause!, remote_owned: false })).toBe(false);
+
+    rerender(
+      <SpecDrawer
+        spec={nonWaivableSpec}
+        runs={[]}
+        allSpecs={[waivableSpec, nonWaivableSpec, remoteHostSpec]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Loaded FIX-028")).toBeInTheDocument();
+    });
+    const nonWaivablePanel = screen.getByTestId("boundary-pause-panel");
+    expect(within(nonWaivablePanel).getByText("Local host · workstation-local")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText(/Remote host/i)).not.toBeInTheDocument();
+    expect(within(nonWaivablePanel).getByText("Non-waivable")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText("Remote-Only Approval")).not.toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText(/owner-host-only/i)).not.toBeInTheDocument();
+    expect(within(nonWaivablePanel).getByText("spec_tampered")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).getByText("symlink_escape")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).getByText("untrusted_ignored_input")).toBeInTheDocument();
+    expect(screen.getByText("forgecruise run retry FIX-028")).toBeInTheDocument();
+
+    // 3. Remote-host pause in SpecDrawer
+    rerender(
+      <SpecDrawer
+        spec={remoteHostSpec}
+        runs={[]}
+        allSpecs={[waivableSpec, nonWaivableSpec, remoteHostSpec]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Loaded FEAT-029")).toBeInTheDocument();
+    });
+
+    const remotePanel = screen.getByTestId("boundary-pause-panel");
+    expect(within(remotePanel).getByText("Remote host · laptop-alice")).toBeInTheDocument();
+    expect(within(remotePanel).getByText("Remote-Only Approval")).toBeInTheDocument();
+    expect(within(remotePanel).getByText("missing_boundary_evidence")).toBeInTheDocument();
+    expect(within(remotePanel).getByText(/owner-host-only/i)).toBeInTheDocument();
+    expect(screen.getByText("forgecruise run retry FEAT-029")).toBeInTheDocument();
+
+    // 4. Compact summary in SpecsView Needs You cards (caps offending paths at 3 + overflow)
+    render(
+      <SpecsView
+        specs={[waivableSpec, nonWaivableSpec, remoteHostSpec]}
+        runs={[]}
+        partition="active"
+        viewMode="table"
+        statusFilter=""
+        branchFilter=""
+        kindFilter=""
+        ownerFilter=""
+        ownerOptions={[]}
+        searchQuery=""
+        onPartitionChange={vi.fn()}
+        onViewModeChange={vi.fn()}
+        onStatusFilterChange={vi.fn()}
+        onBranchFilterChange={vi.fn()}
+        onKindFilterChange={vi.fn()}
+        onOwnerFilterChange={vi.fn()}
+        onSearchQueryChange={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    const needsYouSection = screen.getByLabelText("Needs You gates");
+    expect(within(needsYouSection).getByText("Waivable · Local Actionable")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("Non-waivable")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("Remote-Only Approval")).toBeInTheDocument();
+    expect(within(needsYouSection).getAllByText("Local host · workstation-local")).toHaveLength(2);
+    expect(within(needsYouSection).getByText("Remote host · laptop-alice")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("+4 more")).toBeInTheDocument();
+  });
+
+  it("renders detected vs audited boundary telemetry, current vs historical approvals, stale Gate #2 clearing, and styled finding categories in RunsView", async () => {
+    const baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const approvedSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const newerSha = "cccccccccccccccccccccccccccccccccccccccc";
+
+    const detectedRun: RunRecord = {
+      id: "run-detected",
+      spec_id: "FEAT-027",
+      phase: "in_review",
+      branch_name: "fc/feat-027",
+      target_branch: "main",
+      base_sha: baseSha,
+      head_sha: approvedSha,
+      autofix_round: 0,
+      max_autofix_rounds: 2,
+      pr_approved: false,
+      coding_ms: 1200,
+      review_ms: 0,
+      autofix_ms: 0,
+      verify_ms: 0,
+      stage: "full",
+      // Stale Gate #2 hints should be cleared once phase !== needs_human
+      needs_human_gate: "path_boundary_violation",
+      status_reason: "Resumed in review after boundary approval",
+      suggested_cli: `forgecruise run approve-boundary FEAT-027 --run-id run-detected --sha ${approvedSha}`,
+      boundary_check: {
+        passed: true,
+        reason: "",
+        audited_by_review: false,
+        waivable: false,
+        verification_control_files: ["pytest.ini"],
+        modified_or_deleted_test_files: ["tests/unit/test_auth.py"],
+        advisory_outside_allowed: ["docs/architecture.md"],
+        diff_stats: {
+          files_changed: 30,
+          insertions: 1400,
+          deletions: 120,
+          binary_files: 2,
+          exceeds_budget: true,
+          max_files_warning: 25,
+          max_lines_warning: 1200,
+        },
+      },
+      boundary_approval: {
+        run_id: "run-detected",
+        base_sha: baseSha,
+        head_sha: approvedSha,
+        spec_sha: "specsha1",
+        policy_digest: "policydigest1",
+        approved_entries: [{ path: "pytest.ini" }],
+      },
+    };
+
+    for (const phase of ["merged", "aborted", "needs_human"] as const) {
+      expect(classifyBoundaryApproval({ ...detectedRun, phase })?.kind).toBe("historical");
+    }
+    expect(classifyBoundaryApproval({
+      ...detectedRun,
+      boundary_check: { ...detectedRun.boundary_check!, passed: false },
+    })?.kind).toBe("historical");
+
+    const activeDescendantRun: RunRecord = {
+      ...detectedRun,
+      id: "run-descendant",
+      phase: "verifying",
+      head_sha: newerSha,
+      needs_human_gate: null,
+      suggested_cli: null,
+      boundary_check: {
+        ...detectedRun.boundary_check!,
+        audited_by_review: true,
+      },
+      boundary_approval: {
+        ...detectedRun.boundary_approval!,
+        run_id: "run-descendant",
+        head_sha: approvedSha,
+      },
+    };
+
+    const auditedHistoricalRun: RunRecord = {
+      ...detectedRun,
+      id: "run-audited",
+      phase: "merged",
+      head_sha: newerSha,
+      needs_human_gate: null,
+      suggested_cli: null,
+      boundary_check: {
+        ...detectedRun.boundary_check!,
+        audited_by_review: true,
+      },
+      boundary_approval: {
+        ...detectedRun.boundary_approval!,
+        run_id: "run-audited",
+        head_sha: approvedSha,
+      },
+    };
+
+    const findings: RunDetail["findings"] = [
+      {
+        id: "f-ti",
+        run_id: "run-audited",
+        round_num: 0,
+        severity: "major",
+        category: "test_integrity",
+        file_path: "tests/unit/test_auth.py",
+        line: 14,
+        title: "Weakened assertion in test_auth",
+        detail: "Removed status code assertion.",
+        delta: "new",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-sd",
+        run_id: "run-audited",
+        round_num: 0,
+        severity: "minor",
+        category: "scope_drift",
+        file_path: "docs/architecture.md",
+        line: 8,
+        title: "Unrequested doc rewrite",
+        detail: "Edited unrelated section outside allowed_paths.",
+        delta: "open",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: RunDetail;
+        if (url.pathname.endsWith("/run-audited")) {
+          payload = { ...auditedHistoricalRun, steps: [], findings };
+        } else if (url.pathname.endsWith("/run-descendant")) {
+          payload = { ...activeDescendantRun, steps: [], findings: [] };
+        } else {
+          payload = { ...detectedRun, steps: [], findings: [] };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    const { rerender } = render(
+      <RunsView
+        runs={[detectedRun, activeDescendantRun, auditedHistoricalRun]}
+        selectedRunId="run-detected"
+        onSelectRun={vi.fn()}
+        onSelectSpec={vi.fn()}
+      />,
+    );
+
+    // 1. Detected (not yet audited) + Current Active Grant + Budget Warning + Stale Gate #2 cleared
+    const telemetry = await screen.findByTestId("boundary-integrity-telemetry");
+    expect(within(telemetry).getByText("Detected (Not Yet Audited)")).toBeInTheDocument();
+    expect(within(telemetry).getByText("Current Active Grant")).toBeInTheDocument();
+    expect(within(telemetry).getByTestId("diff-budget-warning")).toHaveTextContent("Budget Warning");
+    expect(within(telemetry).getByText(/30 files · \+1400 \/ -120 · 2 bin/)).toBeInTheDocument();
+    expect(within(telemetry).getByText(/Verification control \(1\) · Detected/)).toBeInTheDocument();
+    expect(within(telemetry).getByText(/Modified\/deleted tests \(1\) · Detected/)).toBeInTheDocument();
+    expect(within(telemetry).getByText(/Advisory outside allowed \(1\) · Detected/)).toBeInTheDocument();
+    // Stale Gate #2 badge & approve-boundary CLI cleared once resumed
+    expect(screen.queryByText("Path Boundary Violation")).not.toBeInTheDocument();
+    expect(screen.queryByText(/approve-boundary/)).not.toBeInTheDocument();
+
+    // 2. Active descendant grant while run is live in verifying
+    rerender(
+      <RunsView
+        runs={[detectedRun, activeDescendantRun, auditedHistoricalRun]}
+        selectedRunId="run-descendant"
+        onSelectRun={vi.fn()}
+        onSelectSpec={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Current Active Grant (Descendant)")).toBeInTheDocument();
+    });
+
+    // 3. Audited by 0-Lesson Review + Historical Approval + styled test_integrity & scope_drift findings
+    rerender(
+      <RunsView
+        runs={[detectedRun, activeDescendantRun, auditedHistoricalRun]}
+        selectedRunId="run-audited"
+        onSelectRun={vi.fn()}
+        onSelectSpec={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Audited by 0-Lesson Review")).toBeInTheDocument();
+    });
+    const auditedTelemetry = screen.getByTestId("boundary-integrity-telemetry");
+    expect(within(auditedTelemetry).getByText("Historical Approval")).toBeInTheDocument();
+    expect(within(auditedTelemetry).getByText(/Verification control \(1\) · Audited/)).toBeInTheDocument();
+    expect(within(auditedTelemetry).getByText(/Modified\/deleted tests \(1\) · Audited/)).toBeInTheDocument();
+
+    const tiBadge = screen.getByText("test_integrity").closest("span");
+    const sdBadge = screen.getByText("scope_drift").closest("span");
+    expect(tiBadge).toHaveClass("fc-pill-rose");
+    expect(sdBadge).toHaveClass("fc-pill-amber");
+  });
+
+  it("displays OverviewResponse mixed policy badges and styled test_integrity/scope_drift clusters with quoted CLI in HarnessView", () => {
+    const overview: OverviewResponse = {
+      project_name: "multi-ws",
+      default_branch: "multi",
+      protected_branches: ["main"],
+      protected_paths: [".github/", ".forgecruise/"],
+      runner: "codex",
+      host: "github",
+      max_concurrent_runs: 2,
+      max_autofix_rounds: 2,
+      counts_by_status: {},
+      needs_you_count: 0,
+      active_runs_count: 0,
+      active_lessons_count: 0,
+      latest_event_id: 1,
+      default_dispatch_mode: "any",
+      handoff_mode: "none",
+      pr_creation_mode: "local_bot",
+      runtime_status: "ok",
+      worker_role: "all",
+      workspace_mode: "multi_project",
+      allowed_paths_mode: "mixed",
+      test_integrity_mode: "mixed",
+    };
+
+    const harness: HarnessSnapshot = {
+      telemetry: {
+        total_runs: 3,
+        merged_runs: 2,
+        active_runs: 0,
+        needs_human_runs: 1,
+        aborted_runs: 0,
+        first_pass_review_rate: 0.67,
+        avg_autofix_rounds: 1,
+        human_intervention_rate: 0.33,
+        findings_refuted_count: 0,
+        false_positive_filter_rate: 0,
+        blocking_findings_evaluated_count: 2,
+        human_intervened_runs_count: 1,
+        reviewed_runs_count: 3,
+        scope_downgraded_findings_count: 0,
+      },
+      clusters: [
+        {
+          cluster_key: "review:test_integrity",
+          category: "test_integrity",
+          count: 2,
+          project_id: "team app",
+          affected_specs: ["FIX-021"],
+          sample_title: "Weakened test assertion",
+          sample_reason: "Deleted failure check in test_api.py",
+        },
+        {
+          cluster_key: "review:scope_drift",
+          category: "scope_drift",
+          count: 1,
+          project_id: null,
+          affected_specs: [],
+          sample_title: "Advisory edits outside allowed_paths",
+          sample_reason: "Edited unrelated docs module",
+        },
+      ],
+      suggestions: [],
+      lessons: [],
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        overview={overview}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    const policyStrip = screen.getByTestId("harness-policy-badges");
+    expect(within(policyStrip).getByText("allowed_paths_mode: mixed")).toHaveClass("fc-pill-amber");
+    expect(within(policyStrip).getByText("test_integrity_mode: mixed")).toHaveClass("fc-pill-amber");
+
+    const tiCluster = document.querySelector('[data-failure-cluster="review:test_integrity"]') as HTMLElement;
+    expect(within(tiCluster).getByText("test_integrity").closest("span")).toHaveClass("fc-pill-rose");
+    expect(
+      within(tiCluster).getByText("forgecruise spec show FIX-021 -p 'team app'"),
+    ).toBeInTheDocument();
+
+    const sdCluster = document.querySelector('[data-failure-cluster="review:scope_drift"]') as HTMLElement;
+    expect(within(sdCluster).getByText("scope_drift").closest("span")).toHaveClass("fc-pill-amber");
+    expect(within(sdCluster).getByText("forgecruise harness diagnose")).toBeInTheDocument();
+  });
+
+  it("falls back to activeProject when latest_evidence.project_id is absent and reveals additional evidence items on expand", () => {
+    const onOpenRun = vi.fn();
+    const harness: HarnessSnapshot = {
+      telemetry: {
+        total_runs: 4,
+        merged_runs: 2,
+        active_runs: 0,
+        needs_human_runs: 2,
+        aborted_runs: 0,
+        first_pass_review_rate: 0.5,
+        avg_autofix_rounds: 1,
+        human_intervention_rate: 0.5,
+        findings_refuted_count: 0,
+        false_positive_filter_rate: 0,
+        blocking_findings_evaluated_count: 0,
+        human_intervened_runs_count: 2,
+        reviewed_runs_count: 4,
+        scope_downgraded_findings_count: 0,
+      },
+      clusters: [
+        {
+          cluster_key: "step:merge:merge_conflict",
+          category: "merge",
+          count: 2,
+          affected_deliveries: 2,
+          merged_deliveries: 2,
+          measured_ms: 12_000,
+          measured_count: 1,
+          affected_specs: ["FEAT-050", "FEAT-051"],
+          sample_title: "Merge conflict during trial merge",
+          sample_reason: "Trial merge conflicted with main.",
+          latest_evidence: [
+            {
+              project_id: null,
+              spec_id: "FEAT-051",
+              run_id: "run-latest-51",
+              step_id: "step-m-2",
+              step_kind: "merge",
+              outcome_code: "merge_conflict",
+              round_num: 0,
+              summary: "Conflict on forgecruise/engine/merge_queue.py",
+              excerpt: "CONFLICT (content): Merge conflict in merge_queue.py",
+              duration_ms: 12_000,
+              duration_measured: true,
+              occurred_at: "2026-12-26T07:05:00Z",
+            },
+            {
+              project_id: "explicit-proj",
+              spec_id: "FEAT-050",
+              run_id: "run-older-50",
+              step_id: "step-m-1",
+              step_kind: "merge",
+              outcome_code: "merge_conflict",
+              round_num: 0,
+              summary: "Earlier merge conflict",
+              excerpt: "CONFLICT (content): Merge conflict in store.py",
+              duration_ms: 0,
+              duration_measured: false,
+              occurred_at: "2026-12-26T06:00:00Z",
+            },
+          ],
+        },
+      ],
+      suggestions: [],
+      lessons: [],
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        activeProject="scoped-proj"
+        onSelectSpec={vi.fn()}
+        onOpenRun={onOpenRun}
+      />,
+    );
+
+    const cluster = document.querySelector(
+      '[data-failure-cluster="step:merge:merge_conflict"]',
+    ) as HTMLElement;
+
+    expect(
+      within(cluster).getByText("Later merged: 2/2 deliveries (100%)"),
+    ).toHaveClass("fc-pill-emerald");
+    expect(
+      within(cluster).getByText("Effort: 12s (1 measured step)"),
+    ).toBeInTheDocument();
+
+    // First evidence item visible by default; falls back to activeProject="scoped-proj"
+    fireEvent.click(
+      within(cluster).getByRole("button", {
+        name: "Inspect failing attempt run-latest-51",
+      }),
+    );
+    expect(onOpenRun).toHaveBeenCalledWith("run-latest-51", "scoped-proj");
+
+    // Second evidence item is hidden until expanded, then preserves explicit project_id
+    expect(
+      within(cluster).queryByRole("button", {
+        name: "Inspect failing attempt run-older-50",
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      within(cluster).getByRole("button", {
+        name: "Show 1 more failing attempt",
+      }),
+    );
+
+    const olderBtn = within(cluster).getByRole("button", {
+      name: "Inspect failing attempt run-older-50",
+    });
+    fireEvent.click(olderBtn);
+    expect(onOpenRun).toHaveBeenCalledWith("run-older-50", "explicit-proj");
+  });
+});
+
+describe("SpecTable: balanced column width budget, cell containment, and two-row Spec layout", () => {
+  it("reserves width for Status and Spec columns, clips cells with overflow-hidden, wraps gate pills, and separates metadata badges from spec title", () => {
+    const longProjectId = "very-long-monorepo-control-plane-project-identifier";
+    const longDepId = "FEAT-999-very-long-upstream-dependency-identifier";
+    const longFeatTitle =
+      "Prevent wide status badges and multi-project metadata pills from overlapping the adjacent Branch column";
+    const longPromoteTitle =
+      "Promote accumulated integration branch changes into the protected default release branch";
+
+    const specs: SpecView[] = [
+      makeSpec({
+        id: "FEAT-401",
+        project_id: longProjectId,
+        kind: "feat",
+        status: "needs_human",
+        active_gate: "circuit_breaker_tripped",
+        needs_you: true,
+        title: longFeatTitle,
+        target_branch: "feat/very-long-integration-target-branch-name",
+        depends_on: [longDepId],
+        unmet_dependencies: [longDepId],
+        owner: "engineer-alice",
+      }),
+      makeSpec({
+        id: "PROMOTE-402",
+        project_id: longProjectId,
+        kind: "feat",
+        status: "ready",
+        promote_from: "feat/very-long-integration-target-branch-name",
+        target_branch: "release/2026-q4-production-branch",
+        branch_merged_count: 1,
+        branch_total_count: 2,
+        title: longPromoteTitle,
+        owner: "release-bot",
+      }),
+    ];
+
+    render(
+      <SpecTable
+        specs={specs}
+        partition="active"
+        groupBy="flat"
+        nowMs={Date.now()}
+        showProjectBadge
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    const container = screen.getByTestId("spec-table");
+    const table = container.querySelector("table") as HTMLTableElement;
+    expect(table).toBeTruthy();
+    expect(table.className).toContain("min-w-[1190px]");
+
+    const headers = Array.from(table.querySelectorAll("thead th"));
+    expect(headers).toHaveLength(6);
+    expect(headers[0].textContent).toBe("Status");
+    expect(headers[0].className).toContain("w-[220px]");
+
+    const fixedWidthSum = [headers[0], headers[2], headers[3], headers[4], headers[5]].reduce(
+      (sum, th) => {
+        const match = th.className.match(/w-\[(\d+)px\]/);
+        return sum + (match ? Number(match[1]) : 0);
+      },
+      0,
+    );
+    expect(fixedWidthSum).toBe(860);
+    expect(1190 - fixedWidthSum).toBeGreaterThanOrEqual(330);
+
+    const rows = Array.from(table.querySelectorAll("tbody tr"));
+    expect(rows).toHaveLength(2);
+
+    // Row 1: needs_human + circuit_breaker_tripped FEAT spec
+    const featCells = Array.from(rows[0].querySelectorAll("td"));
+    expect(featCells).toHaveLength(6);
+    for (const cell of featCells) {
+      expect(cell.className).toContain("overflow-hidden");
+    }
+
+    const [statusTd, specTd, branchTd, depsTd] = featCells;
+    expect(statusTd.className).toContain("[&_.fc-pill]:max-w-full");
+    expect(statusTd.className).toContain("[&_.fc-pill]:whitespace-normal!");
+    expect(within(statusTd).getByText("Circuit Breaker Tripped")).toBeInTheDocument();
+
+    const projectText = within(specTd).getByText(longProjectId);
+    expect(projectText.tagName).toBe("SPAN");
+    expect(projectText.className).toContain("truncate");
+    const projectPill = projectText.closest("span.fc-pill") as HTMLElement;
+    expect(projectPill).toBeTruthy();
+    expect(projectPill.className).toContain("max-w-[140px]");
+    expect(projectPill.className).toContain("overflow-hidden");
+
+    const titleEl = within(specTd).getByText(longFeatTitle);
+    expect(titleEl.className).toContain("truncate");
+    expect(titleEl).toHaveAttribute("title", longFeatTitle);
+    const badgeRow = within(specTd).getByText("FEAT-401").parentElement as HTMLElement;
+    expect(badgeRow).not.toContainElement(titleEl);
+    expect(badgeRow.className).toContain("flex-wrap");
+
+    expect(branchTd.className).toContain("overflow-hidden");
+    const depButton = within(depsTd).getByRole("button", {
+      name: `Open upstream dependency ${longDepId}`,
+    });
+    expect(depButton.className).toContain("max-w-full");
+    expect(depButton.className).toContain("truncate");
+    expect(depButton.className).toContain("focus-visible:outline");
+
+    // Row 2: PROMOTE spec preserves Branch promotion pill containment
+    const promoteCells = Array.from(rows[1].querySelectorAll("td"));
+    const promoteSpecTd = promoteCells[1];
+    const promoteBranchTd = promoteCells[2];
+    expect(within(promoteSpecTd).getByText("PROMOTE")).toBeInTheDocument();
+    const promoteTitleEl = within(promoteSpecTd).getByText(longPromoteTitle);
+    expect(promoteTitleEl.className).toContain("truncate");
+    expect(
+      within(promoteSpecTd).getByText("PROMOTE-402").parentElement,
+    ).not.toContainElement(promoteTitleEl);
+
+    const promoBranchPill = within(promoteBranchTd)
+      .getByText(
+        "feat/very-long-integration-target-branch-name -> release/2026-q4-production-branch",
+      )
+      .closest("span.fc-pill") as HTMLElement;
+    expect(promoBranchPill).toBeTruthy();
+    expect(promoBranchPill.className).toContain("max-w-full");
+    expect(promoBranchPill.className).toContain("overflow-hidden");
+  });
+});
+
+describe("HarnessView lesson lifecycle health badges, (project_id, lesson_id) joins, and safe CLI", () => {
+  const baseTelemetry = {
+    total_runs: 4,
+    merged_runs: 4,
+    active_runs: 0,
+    needs_human_runs: 0,
+    aborted_runs: 0,
+    first_pass_review_rate: 1,
+    avg_autofix_rounds: 0,
+    human_intervention_rate: 0,
+    findings_refuted_count: 0,
+    false_positive_filter_rate: 0,
+    blocking_findings_evaluated_count: 0,
+    human_intervened_runs_count: 0,
+    reviewed_runs_count: 4,
+    scope_downgraded_findings_count: 0,
+  };
+
+  it("joins lesson_health strictly by (project_id, lesson_id), filters deprecated lessons, and renders safe shell-quoted commands", () => {
+    const harness: HarnessSnapshot = {
+      telemetry: baseTelemetry,
+      clusters: [],
+      suggestions: [],
+      lessons: [
+        {
+          id: "LES-001",
+          project_id: "alpha proj",
+          title: "Alpha graduating rule",
+          status: "active",
+          cue: "Alpha cue",
+          guidance: "Alpha guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-001",
+          project_id: "beta proj",
+          title: "Beta ineffective rule",
+          status: "active",
+          cue: "Beta cue",
+          guidance: "Beta guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-002",
+          project_id: "alpha proj",
+          title: "Deprecated rebounding rule",
+          status: "deprecated",
+          cue: "Rebound cue",
+          guidance: "Rebound guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-003",
+          project_id: "alpha proj",
+          title: "Deprecated safe archive rule",
+          status: "deprecated",
+          cue: "Archive cue",
+          guidance: "Archive guidance",
+          counterexample: "",
+        },
+        {
+          id: "LES-004",
+          project_id: "alpha proj",
+          title: "Archived promoted & superseded rule",
+          status: "archived",
+          cue: "Archived cue",
+          guidance: "Archived guidance",
+          counterexample: "",
+          promotion_target: "ruff:S603",
+          superseded_by: "LES-009",
+        },
+        {
+          id: "LES-005",
+          project_id: "alpha proj",
+          title: "Dormant & review due rule",
+          status: "active",
+          cue: "Dormant cue",
+          guidance: "Dormant guidance",
+          counterexample: "",
+        },
+      ],
+      lesson_health: [
+        {
+          lesson_id: "LES-001",
+          project_id: "alpha proj",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 7,
+          reviewed_inject_runs_count: 7,
+          reviewed_without_recurrence_count: 7,
+          recurrence_runs_count: 0,
+          recurrence_rate: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 210,
+          flags: ["graduation_ready"],
+        },
+        {
+          lesson_id: "LES-001",
+          project_id: "beta proj",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 4,
+          reviewed_inject_runs_count: 4,
+          reviewed_without_recurrence_count: 1,
+          recurrence_runs_count: 3,
+          recurrence_rate: 0.75,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 340,
+          flags: ["ineffective"],
+        },
+        {
+          lesson_id: "LES-002",
+          project_id: "alpha proj",
+          status: "deprecated",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 2,
+          reviewed_inject_runs_count: 2,
+          post_deprecate_runs_count: 2,
+          post_deprecate_recurrences: 1,
+          prompt_bytes: 180,
+          flags: ["deprecated_rebound"],
+        },
+        {
+          lesson_id: "LES-003",
+          project_id: "alpha proj",
+          status: "deprecated",
+          attribution_mode: "anchored",
+          evidence_scope: "project",
+          inject_runs_count: 1,
+          reviewed_inject_runs_count: 1,
+          post_deprecate_runs_count: 5,
+          post_deprecate_recurrences: 0,
+          prompt_bytes: 150,
+          flags: ["deprecated_safe_to_archive"],
+        },
+        {
+          lesson_id: "LES-005",
+          project_id: "alpha proj",
+          status: "active",
+          attribution_mode: "unanchored",
+          evidence_scope: "project",
+          inject_runs_count: 0,
+          reviewed_inject_runs_count: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 110,
+          flags: ["dormant", "review_due"],
+        },
+      ],
+    };
+
+    const { container } = render(
+      <HarnessView
+        harness={harness}
+        activeProject={null}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    // Verify collision-free (project_id, lesson_id) health join for alpha vs beta LES-001
+    const alphaCard = container.querySelector(
+      '[data-lesson-card="LES-001"][data-lesson-project="alpha proj"]',
+    ) as HTMLElement;
+    const betaCard = container.querySelector(
+      '[data-lesson-card="LES-001"][data-lesson-project="beta proj"]',
+    ) as HTMLElement;
+    expect(alphaCard).toBeTruthy();
+    expect(betaCard).toBeTruthy();
+
+    expect(within(alphaCard).getByText("Injected 7x")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Recurred 0x")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Prompt 210 B")).toBeInTheDocument();
+    expect(within(alphaCard).getByText("Graduation Ready")).toBeInTheDocument();
+    expect(
+      within(alphaCard).getByText("forgecruise lesson audit -p 'alpha proj'"),
+    ).toBeInTheDocument();
+    // Never emit a placeholder `promote --to` command
+    expect(alphaCard.textContent).not.toContain("promote --to");
+
+    expect(within(betaCard).getByText("Injected 4x")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Recurred 3x")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Prompt 340 B")).toBeInTheDocument();
+    expect(within(betaCard).getByText("Ineffective")).toBeInTheDocument();
+    expect(
+      within(betaCard).getByText("forgecruise lesson audit -p 'beta proj'"),
+    ).toBeInTheDocument();
+
+    // Verify deprecated rebound + safe-to-archive + promoted/superseded + dormant/review_due badges
+    const reboundCard = container.querySelector(
+      '[data-lesson-card="LES-002"]',
+    ) as HTMLElement;
+    expect(within(reboundCard).getByText("Rebound")).toBeInTheDocument();
+    expect(
+      within(reboundCard).getByText("deprecated").className,
+    ).toContain("fc-pill-rose");
+    expect(
+      within(reboundCard).getByText(
+        "forgecruise lesson activate LES-002 -p 'alpha proj'",
+      ),
+    ).toBeInTheDocument();
+
+    const archiveCard = container.querySelector(
+      '[data-lesson-card="LES-003"]',
+    ) as HTMLElement;
+    expect(within(archiveCard).getByText("Safe to Archive")).toBeInTheDocument();
+    expect(
+      within(archiveCard).getByText(
+        "forgecruise lesson archive LES-003 -p 'alpha proj'",
+      ),
+    ).toBeInTheDocument();
+
+    const lineageCard = container.querySelector(
+      '[data-lesson-card="LES-004"]',
+    ) as HTMLElement;
+    expect(within(lineageCard).getByText("Promoted -> ruff:S603")).toBeInTheDocument();
+    expect(within(lineageCard).getByText("Superseded by LES-009")).toBeInTheDocument();
+
+    const dormantCard = container.querySelector(
+      '[data-lesson-card="LES-005"]',
+    ) as HTMLElement;
+    expect(within(dormantCard).getByText("Dormant")).toBeInTheDocument();
+    expect(within(dormantCard).getByText("Review Due")).toBeInTheDocument();
+
+    // Filter strictly by `deprecated` status
+    const filterGroup = screen.getByRole("group", { name: "Filter lessons" });
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "deprecated" }));
+    expect(screen.getByText("Deprecated rebounding rule")).toBeInTheDocument();
+    expect(screen.getByText("Deprecated safe archive rule")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha graduating rule")).not.toBeInTheDocument();
+  });
+
+  it("displays explicit owner-filtered scope notice and suppresses global badges/commands", () => {
+    const harness: HarnessSnapshot = {
+      telemetry: baseTelemetry,
+      clusters: [],
+      suggestions: [],
+      lessons: [
+        {
+          id: "LES-010",
+          title: "Owner scoped lesson",
+          status: "active",
+          cue: "Cue",
+          guidance: "Guidance",
+          counterexample: "",
+        },
+      ],
+      lesson_health: [
+        {
+          lesson_id: "LES-010",
+          status: "active",
+          attribution_mode: "anchored",
+          evidence_scope: "owner_filtered",
+          inject_runs_count: 2,
+          reviewed_inject_runs_count: 2,
+          reviewed_without_recurrence_count: 2,
+          recurrence_runs_count: 0,
+          recurrence_rate: 0,
+          post_deprecate_runs_count: 0,
+          prompt_bytes: 160,
+          flags: ["graduation_ready", "dormant"],
+        },
+      ],
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        activeOwner="alice"
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getAllByText(
+        /Owner-scoped evidence — global dormancy, graduation, and archive signals suppressed/i,
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Injected 2x")).toBeInTheDocument();
+    expect(screen.queryByText("Graduation Ready")).not.toBeInTheDocument();
+    expect(screen.queryByText("Dormant")).not.toBeInTheDocument();
+    expect(screen.queryByText(/forgecruise lesson deprecate/)).not.toBeInTheDocument();
   });
 });

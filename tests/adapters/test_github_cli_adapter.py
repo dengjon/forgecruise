@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
+import http.client
+import io
 import json
+import socket
+import ssl
 import stat
 import subprocess
 from pathlib import Path
@@ -16,11 +21,13 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     GitHubAppConfig,
 )
+from forgecruise.hosts._common import _TrackedHTTPSConnection
 from forgecruise.hosts.github import (
     GH_PR_JSON_FIELDS,
     GitHostError,
     GitHubAppTokenProvider,
     GitHubCLIAdapter,
+    _default_http_post,
     _parse_gh_pr_payload,
     decode_private_key_material,
 )
@@ -91,6 +98,17 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
                 "headRefOid": "deadbeef1234",
                 "state": "OPEN",
                 "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",
+                "latestReviews": (
+                    [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "deadbeef1234"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ]
+                    if approved
+                    else []
+                ),
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": checks,
             }
@@ -241,6 +259,8 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "ambient-enterprise")
     monkeypatch.setenv(ENV_GITHUB_APP_PRIVATE_KEY, _dummy_pem())
     monkeypatch.setenv(
         ENV_GITHUB_APP_PRIVATE_KEY_B64,
@@ -275,6 +295,13 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
                 "headRefOid": "deadbeef",
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "deadbeef"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
             }
@@ -299,6 +326,8 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
     push_argv, push_env = calls[0]
     assert "credential.helper=!gh auth git-credential" in push_argv
     assert push_env is not None and push_env.get("GH_TOKEN") == "ghs_bot_live_token"
+    for _, env in calls:
+        assert env and "GITHUB_TOKEN" not in env and "GH_ENTERPRISE_TOKEN" not in env
     assert ENV_GITHUB_APP_PRIVATE_KEY not in push_env
     assert ENV_GITHUB_APP_PRIVATE_KEY_B64 not in push_env
 
@@ -502,6 +531,13 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
                 "headRefOid": remote_sha,
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": remote_sha},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
             }
@@ -593,22 +629,55 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         "statusCheckRollup": [],
     }
 
-    # 1. Empty reviewDecision + APPROVED in latestReviews -> approved=True
+    # 1. Empty reviewDecision + APPROVED by canonical human actor on head SHA -> approved=True
     pr_approved = _parse_gh_pr_payload(
         {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ],
         }
     )
     assert pr_approved.approved is True
+
+    # 1b. Anonymous positive review (missing author) fails closed -> approved=False
+    pr_anonymous = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [{"state": "APPROVED", "commit": {"oid": "cafebabe1234"}}],
+        }
+    )
+    assert pr_anonymous.approved is False
+
+    # 1c. Aggregate APPROVED without actor review evidence fails closed -> approved=False
+    pr_aggregate_only = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "APPROVED",
+            "latestReviews": [],
+        }
+    )
+    assert pr_aggregate_only.approved is False
 
     # 2. Empty reviewDecision + APPROVED and CHANGES_REQUESTED -> approved=False
     pr_mixed = _parse_gh_pr_payload(
         {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}],
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                },
+                {"state": "CHANGES_REQUESTED", "author": {"login": "bob", "__typename": "User"}},
+            ],
         }
     )
     assert pr_mixed.approved is False
@@ -632,7 +701,13 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         {
             **base_payload,
             "reviewDecision": "REVIEW_REQUIRED",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ],
         }
     )
     assert pr_review_required.approved is False
@@ -642,7 +717,13 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         {
             **base_payload,
             "reviewDecision": "CHANGES_REQUESTED",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ],
         }
     )
     assert pr_changes_requested.approved is False
@@ -655,8 +736,25 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         payload = {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "COMMENTED"}, {"state": "APPROVED"}],
+            "latestReviews": [
+                {"state": "COMMENTED", "author": {"login": "bob", "__typename": "User"}},
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                },
+            ],
         }
+        if argv[1:3] == ["api", "graphql"]:
+            # Bob has only commented. Alice's approval is the sole active opinion.
+            node = {
+                **payload,
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [payload["latestReviews"][1]],
+                },
+            }
+            payload = {"data": {"repository": {"pullRequest": node}}}
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
     adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_runner)
@@ -664,6 +762,7 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
     assert pr_info is not None
     assert pr_info.approved is True
     assert recorded_argvs[0][-1] == GH_PR_JSON_FIELDS
+    assert recorded_argvs[1][1:3] == ["api", "graphql"]
 
 
 def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) -> None:
@@ -693,7 +792,13 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "headRefOid": "cccc3333",
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
-                    "latestReviews": [],
+                    "latestReviews": [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "cccc3333"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
                 },
@@ -705,7 +810,13 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "headRefOid": "aaaa1111",
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
-                    "latestReviews": [],
+                    "latestReviews": [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "aaaa1111"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
                 },
@@ -1165,3 +1276,398 @@ def test_status_deterministic_error_does_not_retry(tmp_path: Path, detail: str) 
     with pytest.raises(GitHostError):
         adapter.set_commit_status(sha="deadbeef", state="success", context="verify")
     run.assert_called_once()
+
+
+class _FakeHTTPSocket:
+    def close(self) -> None:
+        return None
+
+
+class _FakeTokenHTTPResponse:
+    def __init__(
+        self,
+        status: int = 201,
+        body: bytes = b"{}",
+        headers: dict[str, str] | None = None,
+        reason: str = "Created",
+    ) -> None:
+        self.status = status
+        self.code = status
+        self.reason = reason
+        self.msg = reason
+        self.url = ""
+        msg = http.client.HTTPMessage()
+        for key, value in (headers or {}).items():
+            msg[key] = value
+        self.headers = msg
+        self._stream = io.BytesIO(body)
+
+    def info(self) -> http.client.HTTPMessage:
+        return self.headers
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._stream.read() if amt is None else self._stream.read(amt)
+
+    def readline(self, amt: int = -1) -> bytes:
+        return self._stream.readline(amt)
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> _FakeTokenHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _clear_github_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_github_app_default_http_post_retries_hop0_connection_refused_below_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_default_http_post retries hop-0 ConnectionRefusedError and recovers on HTTP 201."""
+    _clear_github_proxy_env(monkeypatch)
+    connect_calls = 0
+    post_headers_sent = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if connect_calls <= 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        conn.sock = _FakeHTTPSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal post_headers_sent
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        if bytes(data).startswith(b"POST "):
+            post_headers_sent += 1
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeTokenHTTPResponse:
+        return _FakeTokenHTTPResponse(
+            status=201,
+            body=json.dumps(
+                {
+                    "token": "ghs_recovered_after_proxy_restart",
+                    "expires_at": "2026-12-28T18:00:00Z",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    monkeypatch.setattr("forgecruise.hosts._common.time.sleep", sleeps.append)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    payload = _default_http_post(
+        "https://api.github.com/app/installations/200002/access_tokens",
+        {"Authorization": "Bearer jwt-token", "Accept": "application/vnd.github+json"},
+    )
+    assert payload["token"] == "ghs_recovered_after_proxy_restart"
+    assert connect_calls == 3
+    assert post_headers_sent == 1
+    assert sleeps == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_connects", "expected_posts"),
+    [
+        ("header_send_enetunreach", 1, 1),
+        ("getresponse_ehostunreach", 1, 1),
+        ("redirect_303_refused", 2, 1),
+        ("connect_timeout", 1, 0),
+        ("ssl_cert_error", 1, 0),
+        ("permanent_dns_eai_noname", 1, 0),
+    ],
+)
+def test_github_app_default_http_post_fails_closed_without_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_connects: int,
+    expected_posts: int,
+) -> None:
+    """_default_http_post fails closed with zero POST replay on post-send/redirect/DNS/SSL."""
+    _clear_github_proxy_env(monkeypatch)
+    connect_calls = 0
+    post_headers_sent = 0
+    sleeps: list[float] = []
+
+    def fake_connect(conn: http.client.HTTPSConnection) -> None:
+        nonlocal connect_calls
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        connect_calls += 1
+        if scenario == "connect_timeout":
+            raise TimeoutError("connect timed out")
+        if scenario == "ssl_cert_error":
+            raise ssl.SSLCertVerificationError("certificate verify failed")
+        if scenario == "permanent_dns_eai_noname":
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        if scenario == "redirect_303_refused" and connect_calls == 2:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Redirect target refused")
+        conn.sock = _FakeHTTPSocket()  # type: ignore[assignment]
+
+    def fake_send(conn: http.client.HTTPConnection, data: Any) -> None:
+        nonlocal post_headers_sent
+        assert isinstance(conn, _TrackedHTTPSConnection)
+        if bytes(data).startswith(b"POST "):
+            post_headers_sent += 1
+        if scenario == "header_send_enetunreach":
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+    def fake_getresponse(conn: http.client.HTTPConnection) -> _FakeTokenHTTPResponse:
+        if scenario == "getresponse_ehostunreach":
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+        if scenario == "redirect_303_refused":
+            return _FakeTokenHTTPResponse(
+                status=303,
+                body=b"",
+                headers={"Location": "https://api.github.com/app/installations/200002/status"},
+                reason="See Other",
+            )
+        raise AssertionError(f"Unexpected getresponse in scenario {scenario}")
+
+    monkeypatch.setattr("forgecruise.hosts._common.time.sleep", sleeps.append)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "send", fake_send)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    with pytest.raises(GitHostError):
+        _default_http_post(
+            "https://api.github.com/app/installations/200002/access_tokens",
+            {"Authorization": "Bearer jwt-token", "Accept": "application/vnd.github+json"},
+        )
+    assert connect_calls == expected_connects
+    assert post_headers_sent == expected_posts
+    assert sleeps == []
+
+
+def test_github_approval_commit_sha_binding_and_graphql_hydration(tmp_path: Path) -> None:
+    """Gate #4 approvals must bind to current headRefOid and hydrate commit OIDs via GraphQL."""
+    from forgecruise.hosts.github import (
+        _OPEN_PRS_GRAPHQL_QUERY,
+        _PR_BY_NUMBER_GRAPHQL_QUERY,
+        _needs_typed_review_hydration,
+    )
+
+    assert "commit {\n              oid\n            }" in _PR_BY_NUMBER_GRAPHQL_QUERY
+    assert "commit {\n              oid\n            }" in _OPEN_PRS_GRAPHQL_QUERY
+
+    base: dict[str, Any] = {
+        "number": 51,
+        "url": "https://github.com/example/repo/pull/51",
+        "headRefName": "fc/FIX-035-sha-binding",
+        "baseRefName": "main",
+        "headRefOid": "AbCdEf1234567890",
+        "state": "OPEN",
+        "reviewDecision": "APPROVED",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [],
+    }
+
+    review = {
+        "state": "APPROVED",
+        "commit": {"oid": "abcdef1234567890"},
+        "author": {"login": "alice", "__typename": "User"},
+        "submittedAt": "2026-12-20T13:00:00Z",
+    }
+    dated = _parse_gh_pr_payload({**base, "latestReviews": [review]})
+    assert dated.approved and dated.approval_time_floor is not None
+    assert dated.approval_time_floor.isoformat() == "2026-12-20T13:00:00+00:00"
+
+    from forgecruise.config import ApprovalPolicyConfig
+
+    other = {
+        **review,
+        "submittedAt": "2026-12-21T12:00:00Z",
+        "author": {"login": "bob", "__typename": "User"},
+    }
+    mixed = _parse_gh_pr_payload(
+        {**base, "latestReviews": [review, other]},
+        approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice"]),
+    )
+    assert mixed.approved and mixed.approval_time_floor == dated.approval_time_floor
+
+    # 1. Matching commit OID (case-insensitive) via commit.oid or commit_id -> approved=True
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "abcdef1234567890"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
+            }
+        ).approved
+        is True
+    )
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit_id": "abcdef1234567890",
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
+            }
+        ).approved
+        is True
+    )
+
+    # 2. Stale SHA, missing commit OID, or malformed headRefOid -> fail closed (approved=False)
+    for bad_review in (
+        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+        {
+            "state": "APPROVED",
+            "commit": {"oid": "0000000000000000"},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+        {
+            "state": "APPROVED",
+            "commit": {"oid": ""},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+        {
+            "state": "APPROVED",
+            "commit": {"oid": 12345},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+    ):
+        assert _parse_gh_pr_payload({**base, "latestReviews": [bad_review]}).approved is False
+
+    for bad_head in (None, "", "   ", 12345):
+        payload_bad_head = {
+            **base,
+            "headRefOid": bad_head,
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "abcdef1234567890"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ],
+        }
+        assert _needs_typed_review_hydration(payload_bad_head) is True
+        assert _parse_gh_pr_payload(payload_bad_head).approved is False
+
+    # 3. CHANGES_REQUESTED veto still blocks even with stale or missing commit OID
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "abcdef1234567890"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    },
+                    {
+                        "state": "CHANGES_REQUESTED",
+                        "commit": {"oid": "old0000000000000"},
+                        "author": {"login": "bob", "__typename": "User"},
+                    },
+                ],
+            }
+        ).approved
+        is False
+    )
+
+    # 4. End-to-end single-PR and list_open_pull_requests hydrate missing commit OID via GraphQL
+    graphql_review_oid = "0000stale0000000"
+    seen_cmds: list[list[str]] = []
+
+    def fake_gh(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(argv))
+        cli_item = {
+            **base,
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+            ],
+        }
+        if argv[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(cli_item), "")
+        if argv[1:3] == ["pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps([cli_item]), "")
+        if argv[1:3] == ["api", "graphql"]:
+            node = {
+                **base,
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": graphql_review_oid},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ],
+                },
+                "commits": {"nodes": []},
+            }
+            query_arg = next((arg for arg in argv if arg.startswith("query=")), "")
+            if "pullRequest(number:" in query_arg:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"data": {"repository": {"pullRequest": node}}}), ""
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequests": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [node],
+                                }
+                            }
+                        }
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected gh command: {argv}")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_gh)
+
+    # Stale commit OID from GraphQL -> rejected on BOTH get_pull_request and list_open_pull_requests
+    pr_stale = adapter.get_pull_request(branch_name="fc/FIX-035-sha-binding")
+    assert pr_stale is not None and pr_stale.approved is False
+    listed_stale = adapter.list_open_pull_requests("fc/")
+    assert len(listed_stale) == 1 and listed_stale[0].approved is False
+    assert sum(cmd[1:3] == ["api", "graphql"] for cmd in seen_cmds) == 2
+
+    # Matching commit OID from GraphQL -> approved on BOTH paths
+    graphql_review_oid = "abcdef1234567890"
+    seen_cmds.clear()
+    pr_fresh = adapter.get_pull_request(branch_name="fc/FIX-035-sha-binding")
+    assert pr_fresh is not None and pr_fresh.approved is True
+    listed_fresh = adapter.list_open_pull_requests("fc/")
+    assert len(listed_fresh) == 1 and listed_fresh[0].approved is True
+    assert sum(cmd[1:3] == ["api", "graphql"] for cmd in seen_cmds) == 2

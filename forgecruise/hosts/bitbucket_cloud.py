@@ -5,14 +5,20 @@ from __future__ import annotations
 import contextlib
 import json
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
+from forgecruise.config import ApprovalPolicyConfig
 from forgecruise.hosts._common import (
     GitHostError,
+    NormalizedReviewerVerdict,
+    approval_time_floor,
     bound_ci_log,
     check_refresh_target,
+    evaluate_pr_approval,
+    expand_bot_identities,
     push_remote_branch,
+    qualifying_approval_dates,
     truncate_utf8,
     validate_commit_sha,
     validate_http_url,
@@ -44,21 +50,70 @@ def _normalize_cloud_api_base(raw_base: str) -> str:
     return f"{stripped}/2.0"
 
 
-def _is_cloud_pr_approved(pr_data: Mapping[str, Any]) -> bool:
+def _is_cloud_pr_approved(
+    pr_data: Mapping[str, Any],
+    *,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    bot_identities: Iterable[str] = (),
+) -> bool:
     participants = pr_data.get("participants")
     if not isinstance(participants, list):
         return False
 
-    has_approval = False
+    bot_identities = tuple(bot_identities)
+    bot_accounts = approval_policy.bot_accounts if approval_policy else ()
+    bot_names = expand_bot_identities((*bot_identities, *bot_accounts))
+    verdicts: list[NormalizedReviewerVerdict] = []
     for entry in participants:
         if not isinstance(entry, Mapping):
-            continue
-        state = str(entry.get("state") or "").strip().lower()
-        if state == "changes_requested":
             return False
-        if entry.get("approved") is True or state == "approved":
-            has_approval = True
-    return has_approval
+        state = str(entry.get("state") or "").strip().lower()
+        blocking_veto = state == "changes_requested"
+        is_approved = (entry.get("approved") is True or state == "approved") and not blocking_veto
+
+        user = entry.get("user")
+        actors_list: list[str] = []
+        is_bot = False
+        ambiguous = False
+        if user is not None:
+            if not isinstance(user, Mapping):
+                ambiguous = True
+            else:
+                for key in ("uuid", "account_id"):
+                    raw_val = user.get(key)
+                    if raw_val is None:
+                        continue
+                    if not isinstance(raw_val, str):
+                        ambiguous = True
+                        continue
+                    cleaned = raw_val.strip()
+                    if cleaned:
+                        actors_list.append(cleaned)
+                user_type = str(user.get("type") or "").strip().lower()
+                # Mutable nicknames can exclude known bots, never authorize an approval.
+                nickname = str(user.get("nickname") or "").strip().lower()
+                is_bot = (
+                    user_type in {"bot", "app", "app_user", "service"}
+                    or nickname in bot_names
+                    or nickname.endswith("[bot]")
+                    or any(a.lower().endswith("[bot]") for a in actors_list)
+                )
+
+        verdicts.append(
+            NormalizedReviewerVerdict(
+                actors=tuple(actors_list),
+                approved=is_approved,
+                blocking_veto=blocking_veto,
+                is_bot=is_bot,
+                ambiguous_actor=ambiguous,
+            )
+        )
+
+    return evaluate_pr_approval(
+        verdicts,
+        policy=approval_policy,
+        bot_identities=bot_identities,
+    )
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
@@ -226,6 +281,13 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             raise GitHostError("Cannot verify abbreviated Bitbucket Cloud commit")
         return validate_commit_sha(sha)
 
+    def _approval_activity(self, repo_api: str, pr_id: int) -> Iterable[tuple[Any, Any]]:
+        activities, _ = self._paginate_values(f"{repo_api}/pullrequests/{pr_id}/activity")
+        for item in activities or ():
+            approval = item.get("approval")
+            if isinstance(approval, Mapping):
+                yield approval.get("user"), approval.get("date")
+
     def _hydrate_pr(self, pr_data: Mapping[str, Any]) -> PullRequestInfo:
         _api, web_base, workspace, repo_slug, repo_api = self._repo_prefix()
         pr_id = int(pr_data["id"])
@@ -247,7 +309,11 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 target_branch = str(br.get("name") or "")
 
         state = map_bitbucket_pr_state(pr_data.get("state"))
-        approved = _is_cloud_pr_approved(pr_data)
+        approved = _is_cloud_pr_approved(
+            pr_data,
+            approval_policy=self.approval_policy,
+            bot_identities=self._effective_bot_identities(),
+        )
         statuses, status_error = self._fetch_build_statuses(repo_api, head_sha)
         checks_status, checks_summary = rollup_bitbucket_build_statuses(
             statuses, status_error=status_error
@@ -273,6 +339,25 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             merge_sha=merge_sha,
             state=state,
             approved=approved,
+            approval_time_floor=approval_time_floor(
+                pr_data.get("created_on"),
+                qualifying_approval_dates(
+                    (
+                        item
+                        for item in pr_data["participants"]
+                        if _is_cloud_pr_approved(
+                            {"participants": [item]},
+                            approval_policy=self.approval_policy,
+                            bot_identities=self._effective_bot_identities(),
+                        )
+                    ),
+                    date_key="participated_on",
+                    actor_key="uuid",
+                    history=lambda: self._approval_activity(repo_api, pr_id),
+                )
+                if approved
+                else (),
+            ),
             checks_status=checks_status,
             checks_summary=checks_summary,
             mergeable=mergeable,
@@ -553,13 +638,19 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge Bitbucket Cloud PR `#pr_number` and refresh `origin/<target_branch>`."""
+        strategy_map = {
+            MergeStrategy.SQUASH: "squash",
+            MergeStrategy.MERGE: "merge_commit",
+            MergeStrategy.REBASE: "fast_forward",
+        }
+        bb_strategy = strategy_map.get(merge_strategy)
+        if bb_strategy is None:
+            raise GitHostError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by Bitbucket Cloud; use 'squash', 'merge', or 'rebase'."
+            )
         with self.repo_locks.merge_branch(target_branch):
             _api, _web, _ws, _slug, repo_api = self._repo_prefix()
-            strategy_map = {
-                MergeStrategy.SQUASH: "squash",
-                MergeStrategy.MERGE: "merge_commit",
-                MergeStrategy.REBASE: "fast_forward",
-            }
             if expected_head_sha is not None:
                 current = self._find_raw_pr(branch_name="", pr_number=pr_number)
                 destination = current.get("destination") if current else None
@@ -580,7 +671,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                     "type": "pullrequest",
                     "message": commit_title,
                     "close_source_branch": delete_source_branch,
-                    "merge_strategy": strategy_map[merge_strategy],
+                    "merge_strategy": bb_strategy,
                 },
             )
 

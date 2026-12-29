@@ -33,8 +33,9 @@ interface DagStack {
   key: string;
   projectId: string | null;
   title: string;
-  targetBranch: string;
+  targetBranch: string | null;
   isPromotionStack: boolean;
+  hasBranchProgress: boolean;
   promotionSpec: SpecView | null;
   mergedCount: number;
   totalCount: number;
@@ -145,6 +146,7 @@ function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack
         promo.target_branch ||
         resolveSpecDefaultBranch(promo, fallbackDefaultBranch),
       isPromotionStack: true,
+      hasBranchProgress: true,
       promotionSpec: promo,
       mergedCount,
       totalCount,
@@ -157,7 +159,6 @@ function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack
     projectScope: string;
     projectId: string | null;
     branch: string;
-    targetBranch: string;
   }
   const unpromotedBranches = new Map<string, BranchEntry>();
 
@@ -176,7 +177,6 @@ function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack
           projectScope,
           projectId,
           branch: spec.target_branch,
-          targetBranch: specDefaultBranch,
         });
       }
     }
@@ -208,8 +208,9 @@ function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack
       key: `stack:${entry.projectScope}:${entry.branch}`,
       projectId: entry.projectId,
       title: entry.branch,
-      targetBranch: entry.targetBranch,
-      isPromotionStack: true,
+      targetBranch: null,
+      isPromotionStack: false,
+      hasBranchProgress: true,
       promotionSpec: null,
       mergedCount: members.filter((m) => m.status === "merged").length,
       totalCount: members.length,
@@ -235,8 +236,9 @@ function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack
       title: singleDefault
         ? `Standalone (${singleDefault})`
         : "Standalone (Default Branches)",
-      targetBranch: singleDefault ?? "default",
+      targetBranch: null,
       isPromotionStack: false,
+      hasBranchProgress: false,
       promotionSpec: null,
       mergedCount: standalone.filter((s) => s.status === "merged").length,
       totalCount: standalone.length,
@@ -657,7 +659,7 @@ export function StacksDagView({
                     {stack.projectId}
                   </span>
                 ) : null}
-                {stack.isPromotionStack ? (
+                {stack.isPromotionStack && stack.targetBranch ? (
                   <span className="fc-pill fc-pill-accent fc-mono max-w-full overflow-hidden">
                     <GitMerge className="h-3 w-3 shrink-0" />
                     <span className="min-w-0 truncate">
@@ -665,9 +667,9 @@ export function StacksDagView({
                     </span>
                   </span>
                 ) : (
-                  <span className="fc-pill fc-pill-neutral fc-mono">
+                  <span className="fc-pill fc-pill-neutral fc-mono max-w-full overflow-hidden">
                     <GitBranch className="h-3 w-3 shrink-0" />
-                    {stack.title}
+                    <span className="min-w-0 truncate">{stack.title}</span>
                   </span>
                 )}
                 {stack.promotionSpec ? (
@@ -692,7 +694,7 @@ export function StacksDagView({
                 ) : null}
               </div>
 
-              {stack.isPromotionStack && (
+              {stack.hasBranchProgress && (
                 <div className="flex min-w-[180px] items-center gap-2.5">
                   <div className="fc-meter-track flex-1">
                     <div

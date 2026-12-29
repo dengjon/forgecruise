@@ -1953,7 +1953,8 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     git_repo_factory: Callable[[Path], Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from forgecruise.config import OrcaConfig, SandboxKind
+    import yaml
+    from forgecruise.config import OrcaConfig, SandboxKind, local_overrides_path
 
     repo = git_repo_factory(tmp_path / "orca-doctor-repo")
     fake_orca_bin = tmp_path / "orca-ide-mock"
@@ -1969,8 +1970,12 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
             runner=RunnerKind.ORCA,
             review_runner=RunnerKind.MOCK,
             host=HostKind.LOCAL,
-            orca=OrcaConfig(cli_bin=str(fake_orca_bin)),
+            orca=OrcaConfig(),
         ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": str(fake_orca_bin)}}),
+        encoding="utf-8",
     )
 
     seen_calls: list[list[str]] = []
@@ -2007,6 +2012,235 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     assert down_data["orca_status_ok"] is False
     assert "app.running=false" in str(down_data["orca_error"])
     assert all("open" not in cmd for cmd in seen_calls)
+
+
+def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import forgecruise.doctor as doctor_mod
+    import yaml
+    from forgecruise.config import OrcaConfig, SandboxKind, local_overrides_path
+    from forgecruise.models import ReasoningEffort
+
+    repo = git_repo_factory(tmp_path / "orca-doctor-hardened")
+    fake_orca_bin = tmp_path / "orca-ide-mock"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+
+    status_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {
+            "app": {"running": True},
+            "runtime": {"reachable": True, "state": "ready"},
+        },
+    }
+    installed_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {"agents": [{"id": "codex", "installed": True}, {"id": "claude"}]},
+    }
+
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "status", lambda self: status_payload)
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "agent_installed", lambda self: installed_payload)
+
+    def _save(
+        *,
+        runner: RunnerKind = RunnerKind.ORCA,
+        converge_runner: RunnerKind | None = None,
+        coding_model: str | None = None,
+        coding_effort: ReasoningEffort | None = None,
+        converge_model: str | None = None,
+        converge_effort: ReasoningEffort | None = None,
+        coding_agent: str = "codex",
+        cli_bin: str | None = str(fake_orca_bin),
+    ) -> None:
+        save_config(
+            repo,
+            ProjectConfig(
+                project_name="orca-doc-hardened",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=runner,
+                review_runner=RunnerKind.MOCK,
+                converge_runner=converge_runner,
+                coding_model=coding_model,
+                coding_effort=coding_effort,
+                converge_model=converge_model,
+                converge_effort=converge_effort,
+                host=HostKind.LOCAL,
+                orca=OrcaConfig(coding_agent=coding_agent),
+            ),
+        )
+        local_path = local_overrides_path(repo)
+        if cli_bin is not None:
+            local_path.write_text(
+                yaml.safe_dump({"orca": {"cli_bin": cli_bin}}),
+                encoding="utf-8",
+            )
+        elif local_path.exists():
+            local_path.unlink()
+
+    # 1. Runtime reachable=True & state=ready + installed coding_agent -> healthy
+    _save(coding_agent="codex", coding_model="gpt-5", coding_effort=ReasoningEffort.HIGH)
+    res_ok = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_ok.exit_code == 0, res_ok.stdout
+    assert json.loads(res_ok.stdout)["ok"] is True
+
+    # 2. runtime.reachable=false fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": False, "state": "ready"}},
+    }
+    res_unreach = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_unreach.exit_code == 1
+    data_unreach = json.loads(res_unreach.stdout)
+    assert data_unreach["ok"] is False
+    assert data_unreach["orca_status_ok"] is False
+    assert "runtime.reachable=false" in str(data_unreach["orca_error"])
+
+    # 3. runtime.state not in {"ready", "connected"} fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "starting"}},
+    }
+    res_state = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_state.exit_code == 1
+    data_state = json.loads(res_state.stdout)
+    assert data_state["ok"] is False
+    assert "runtime.state='starting'" in str(data_state["orca_error"])
+
+    # 4. Missing configured coding_agent in `agent installed` fails with installed IDs
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "connected"}},
+    }
+    _save(coding_agent="antigravity")
+    res_agent = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_agent.exit_code == 1
+    data_agent = json.loads(res_agent.stdout)
+    assert data_agent["ok"] is False
+    assert "antigravity" in str(data_agent["orca_error"])
+    assert "codex" in str(data_agent["orca_error"])
+
+    # 5. Best-effort degradation when `agent installed` returns no `agents` list
+    installed_payload = {"ok": True, "result": {}}
+    res_degrade = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_degrade.exit_code == 0, res_degrade.stdout
+    assert json.loads(res_degrade.stdout)["ok"] is True
+
+    # 6. Stage-aware (model, effort): sandbox=orca + headless runner + coding_effort=high PASSES
+    _save(runner=RunnerKind.MOCK, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_headless = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_headless.exit_code == 0, res_headless.stdout
+    assert json.loads(res_headless.stdout)["ok"] is True
+
+    # 7. Stage-aware (model, effort): runner=orca + coding_effort=high without coding_model FAILS
+    _save(runner=RunnerKind.ORCA, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_no_model = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_no_model.exit_code == 1
+    data_no_model = json.loads(res_no_model.stdout)
+    assert data_no_model["ok"] is False
+    assert "coding_model" in str(data_no_model["orca_error"])
+    assert "coding_effort: null" in str(data_no_model["orca_error"])
+
+    # 8. Stage-aware: converge_runner=orca + converge_effort=high without model FAILS
+    _save(
+        runner=RunnerKind.MOCK,
+        converge_runner=RunnerKind.ORCA,
+        coding_effort=ReasoningEffort.HIGH,
+        converge_model=None,
+        converge_effort=ReasoningEffort.HIGH,
+    )
+    res_conv = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_conv.exit_code == 1
+    data_conv = json.loads(res_conv.stdout)
+    assert data_conv["ok"] is False
+    assert "converge" in str(data_conv["orca_error"])
+    assert "converge_model" in str(data_conv["orca_error"])
+
+    # 9. Linux missing `orca-ide` surfaces shim & local.yaml hint
+    _save(runner=RunnerKind.MOCK, cli_bin=None)
+    monkeypatch.setattr(doctor_mod.sys, "platform", "linux")
+    monkeypatch.setattr(doctor_mod, "resolve_orca_cli_bin", lambda _bin: "orca-ide")
+    real_which = doctor_mod.shutil.which
+    monkeypatch.setattr(
+        doctor_mod.shutil,
+        "which",
+        lambda name: None if name == "orca-ide" else real_which(name),
+    )
+    res_hint = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_hint.exit_code == 1
+    data_hint = json.loads(res_hint.stdout)
+    assert data_hint["ok"] is False
+    assert "~/.config/orca/linux-orca-cli-shim/orca-ide" in str(data_hint["orca_error"])
+    assert "orca.cli_bin" in str(data_hint["orca_error"])
+    assert "local.yaml" in str(data_hint["orca_error"])
+
+
+def test_cli_doctor_reports_config_error_on_orca_runner_with_terminal_surface(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """`forgecruise doctor` fails closed with `config_error` for orca runner + terminal surface."""
+    from forgecruise.config import OrcaConfig, SandboxKind
+
+    repo = git_repo_factory(tmp_path / "doctor-orca-terminal")
+
+    for bad_cfg, stage_label in (
+        (
+            ProjectConfig(
+                project_name="orca-term-runner",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=RunnerKind.ORCA,
+                orca=OrcaConfig(surface="terminal"),
+            ),
+            "runner: orca",
+        ),
+        (
+            ProjectConfig(
+                project_name="orca-term-converge",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=RunnerKind.MOCK,
+                converge_runner=RunnerKind.ORCA,
+                orca=OrcaConfig(surface="terminal"),
+            ),
+            "converge_runner: orca",
+        ),
+    ):
+        save_config(repo, bad_cfg)
+        res = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+        assert res.exit_code == 2, res.stdout
+        data = json.loads(res.stdout)
+        assert data["ok"] is False
+        assert data["config_valid"] is False
+        assert stage_label in str(data["config_error"])
+        assert "orca.surface: chat" in str(data["config_error"])
+
+    # sandbox: orca + headless runner + surface: terminal keeps config_valid=True
+    import yaml
+    from forgecruise.config import local_overrides_path
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="orca-term-sandbox",
+            default_branch="main",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.MOCK,
+            orca=OrcaConfig(surface="terminal"),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/nonexistent/orca-ide"}}),
+        encoding="utf-8",
+    )
+    res_sandbox = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    data_sandbox = json.loads(res_sandbox.stdout)
+    assert data_sandbox["config_valid"] is True
+    assert data_sandbox["config_error"] is None
 
 
 def test_cli_run_once_drain_executes_multi_wave_parallel_and_dependent_dag(
@@ -2651,6 +2885,14 @@ def test_cli_doctor_exit2_effective_runners_spec_model_flags_and_lock_intents(
 
     # 5b. Live daemon holder (`mode="daemon"`) -> enqueues ControlIntent, returns accepted/pending
     with ProcessFileLock(lock_path, mode="daemon"):
+        with ProcessFileLock(ctx.state_dir / "intents.lock", mode="upgrade"):
+            for command in (
+                ["retry", spec_data["id"]],
+                ["approve-boundary", spec_data["id"], "--sha", "a" * 40],
+            ):
+                busy = cli_runner.invoke(app, ["run", *command, "--path", str(repo), "--json"])
+                assert busy.exit_code == 1
+                assert "intents.lock" in json.loads(busy.stdout)["error"]
         acc_retry = cli_runner.invoke(
             app, ["run", "retry", spec_data["id"], "--path", str(repo), "--json"]
         )
@@ -2787,7 +3029,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     (bad_spec_dir / "spec.md").unlink()
     bad_spec_dir.rmdir()
 
-    # 3. Secret redaction in `review --json` and Rich output (findings & verdicts)
+    # 3. Secret redaction in `review --json` and Rich output (findings, verdicts, ledger)
     secret_tok = "ghp_SecretToken1234567890abcdef"
     wt_dir = tmp_path / "fake-wt"
     wt_dir.mkdir()
@@ -2811,8 +3053,23 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
             pass
 
         def execute_review(self, **_kwargs: Any) -> ReviewResult:
+            from forgecruise.models import (
+                CodeAnchor,
+                LedgerResolutionVerdict,
+                ReviewCompletionStatus,
+            )
+
+            anchor = CodeAnchor(
+                side="head",
+                file_path="app/x.py",
+                start_line=1,
+                end_line=1,
+                quote=f"SECRET = '{secret_tok}'",
+            )
             return ReviewResult(
                 summary=f"Blocked by {secret_tok}",
+                incomplete_reason=f"Incomplete due to {secret_tok}",
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
                 output_log=f"log {secret_tok}",
                 findings=[
                     ReviewFinding(
@@ -2824,6 +3081,8 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                         detail=f"Detail {secret_tok}",
                         evidence_trace=f"Trace {secret_tok}",
                         disposition_reason=f"Reason {secret_tok}",
+                        changed_anchor=anchor,
+                        impact_anchor=anchor.model_copy(update={"quote": f"call('{secret_tok}')"}),
                     )
                 ],
                 verdicts=[
@@ -2831,6 +3090,15 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                         finding_id="f-1",
                         confirmed=True,
                         rationale=f"Confirmed {secret_tok}",
+                    )
+                ],
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id="f-1",
+                        status="unresolved",
+                        rationale=f"Still leaking {secret_tok}",
+                        still_blocking_detail=f"Bearer {secret_tok}",
+                        anchors=[anchor],
                     )
                 ],
             )
@@ -2849,7 +3117,13 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     assert "[REDACTED]" in rev_payload["findings"][0]["detail"]
     assert "[REDACTED]" in rev_payload["findings"][0]["evidence_trace"]
     assert "[REDACTED]" in rev_payload["findings"][0]["disposition_reason"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["changed_anchor"]["quote"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["impact_anchor"]["quote"]
     assert "[REDACTED]" in rev_payload["verdicts"][0]["rationale"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["rationale"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["still_blocking_detail"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["anchors"][0]["quote"]
+    assert "[REDACTED]" in rev_payload["incomplete_reason"]
 
     rev_rich = cli_runner.invoke(
         app,
@@ -2857,6 +3131,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     )
     assert rev_rich.exit_code == 1
     assert secret_tok not in rev_rich.output
+    assert "incomplete" in rev_rich.output.lower()
 
     # 4. Secret redaction in `pr handoff` (both success and PathBoundaryViolationError)
     class _FakeHandoffEngine:
@@ -3021,3 +3296,1707 @@ def test_cli_init_pr_template_is_opt_in_and_non_destructive(
     preserve_payload = json.loads(res_preserve.stdout)
     assert preserve_payload["pr_template_created"] is False
     assert tpl_path.read_text(encoding="utf-8") == custom_text
+
+
+def test_cli_run_drain_daemon_status_and_db_backup_end_to_end(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """End-to-end CLI tests for `run drain`, `run daemon-status --json`, and `db backup --json`."""
+    import os
+    import sqlite3
+    import subprocess
+    import time
+
+    from forgecruise.config import runtime_db_path, state_dir_path
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "cli-drain-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    state_dir = state_dir_path(repo)
+    lock_path = state_dir / "orchestrator.lock"
+    state_path = state_dir / "daemon_state.json"
+
+    # 1. `run daemon-status --json` on stopped repo is strictly read-only (creates no lock/state)
+    st_stopped = cli_runner.invoke(app, ["run", "daemon-status", *p_args, "--json"])
+    assert st_stopped.exit_code == 0, st_stopped.stdout
+    st_data = json.loads(st_stopped.stdout)
+    assert st_data["ok"] is True
+    assert st_data["alive"] is False
+    assert st_data["state"] == "stopped"
+    assert st_data["active_runs_count"] == 0
+    assert not lock_path.exists()
+    assert not state_path.exists()
+
+    # 2. `run drain` when already stopped -> exit 0 and enqueues ZERO orphan intents
+    drain_stopped = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+    assert drain_stopped.exit_code == 0, drain_stopped.stdout
+    drain_stopped_data = json.loads(drain_stopped.stdout)
+    assert drain_stopped_data["ok"] is True
+    assert drain_stopped_data["already_stopped"] is True
+    assert drain_stopped_data["drained"] is True
+    with RuntimeStore(runtime_db_path(repo), read_only=True) as ro_store:
+        assert ro_store.list_pending_intents() == []
+
+    # 3. `run drain` rejects non-daemon holder (`tick`) and workspace_daemon holder on project lock
+    with ProcessFileLock(lock_path, mode="tick", scope="project:cli-drain-repo"):
+        tick_drain = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+        assert tick_drain.exit_code == 1
+        assert "tick" in json.loads(tick_drain.stdout)["error"]
+
+    with ProcessFileLock(lock_path, mode="workspace_daemon", scope="project:cli-drain-repo"):
+        ws_holder_drain = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+        assert ws_holder_drain.exit_code == 1
+        assert "--all-projects" in json.loads(ws_holder_drain.stdout)["error"]
+
+    # 4. Live subprocess daemon -> `run daemon-status --json` sees running -> `run drain --wait`
+    #    drains cleanly with receipt verification and exit 0.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    daemon_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "forgecruise.cli.main",
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--interval",
+            "0.2",
+            "--json",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        live_status: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            res = cli_runner.invoke(app, ["run", "daemon-status", *p_args, "--json"])
+            assert res.exit_code == 0, res.stdout
+            live_status = json.loads(res.stdout)
+            if live_status.get("alive") and live_status.get("heartbeat") is not None:
+                break
+            time.sleep(0.05)
+        assert live_status.get("alive") is True
+        assert live_status.get("state") == "running"
+        assert live_status.get("pid") == daemon_proc.pid
+        assert live_status.get("stale_state_file") is False
+
+        with ProcessFileLock(state_dir / "intents.lock", mode="upgrade"):
+            busy = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+            assert busy.exit_code == 1
+            assert "intents.lock" in json.loads(busy.stdout)["error"]
+        drain_wait = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "drain",
+                "--wait",
+                "--timeout-sec",
+                "15",
+                "--poll-interval",
+                "0.05",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert drain_wait.exit_code == 0, drain_wait.stdout
+        drain_data = json.loads(drain_wait.stdout)
+        assert drain_data["ok"] is True
+        assert drain_data["already_stopped"] is False
+        assert drain_data["drained"] is True
+        assert drain_data["receipt"]["exit_reason"] == "drained"
+        assert drain_data["receipt"]["interrupted_in_flight"] == 0
+
+        d_stdout, d_stderr = daemon_proc.communicate(timeout=10.0)
+        assert daemon_proc.returncode == 0, f"stderr={d_stderr}\nstdout={d_stdout}"
+        assert json.loads(d_stdout)["drained"] is True
+    finally:
+        if daemon_proc.poll() is None:
+            daemon_proc.kill()
+            daemon_proc.wait(timeout=5.0)
+
+    # 5. `db backup --json` produces integrity-checked default backup & enforces overwrite/guards
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        store.append_event("cli.backup.test", "persisted for backup")
+
+    default_bak = cli_runner.invoke(app, ["db", "backup", *p_args, "--json"])
+    assert default_bak.exit_code == 0, default_bak.stdout
+    default_bak_data = json.loads(default_bak.stdout)
+    assert default_bak_data["ok"] is True
+    assert default_bak_data["integrity_ok"] is True
+    assert default_bak_data["size_bytes"] > 0
+    default_bak_path = Path(default_bak_data["backup_path"])
+    assert default_bak_path.is_file()
+    assert default_bak_path.parent == (state_dir / "backups").resolve()
+    assert default_bak_path.name.startswith("runtime-") and default_bak_path.name.endswith(".db")
+
+    conn = sqlite3.connect(str(default_bak_path))
+    try:
+        assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
+        msgs = [r[0] for r in conn.execute("SELECT message FROM events").fetchall()]
+        assert "persisted for backup" in msgs
+    finally:
+        conn.close()
+
+    explicit_out = tmp_path / "custom-backup.db"
+    first_custom = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), *p_args, "--json"]
+    )
+    assert first_custom.exit_code == 0, first_custom.stdout
+    assert explicit_out.is_file()
+
+    # Refuses occupied destination without --overwrite, succeeds with --overwrite
+    occupied = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), *p_args, "--json"]
+    )
+    assert occupied.exit_code == 1
+    assert "already exists" in json.loads(occupied.stdout)["error"]
+
+    overwritten = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), "--overwrite", *p_args, "--json"]
+    )
+    assert overwritten.exit_code == 0, overwritten.stdout
+    assert json.loads(overwritten.stdout)["integrity_ok"] is True
+
+    # Rejects -wal sidecar target
+    bad_sidecar = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(tmp_path / "bad.db-wal"), *p_args, "--json"]
+    )
+    assert bad_sidecar.exit_code == 1
+    assert "sidecar" in json.loads(bad_sidecar.stdout)["error"]
+
+
+def test_cli_doctor_surfaces_probed_runner_capabilities_and_readiness(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor --json` and table mode surface probed Codex/Agy capabilities cleanly."""
+    import os
+
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-caps-repo")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.178.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print(\n"
+        "        '--sandbox workspace-write read-only --approve-for-me '\n"
+        "        '--ephemeral --ignore-rules'\n"
+        "    )\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.4 [beta]')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="caps-demo",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    doc_json = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_json.exit_code == 0, doc_json.stdout
+    data = json.loads(doc_json.stdout)
+    assert data["ok"] is True
+    caps = data["runner_capabilities"]
+    assert set(caps.keys()) == {"codex", "antigravity"}
+    assert caps["codex"]["binary"] == str(fake_codex.resolve())
+    assert caps["codex"]["version"] == "codex-cli 0.178.0"
+    assert caps["codex"]["available"] is True
+    assert caps["codex"]["coding_flags"] == [
+        "--approve-for-me",
+        "--ephemeral",
+    ]
+    assert caps["codex"]["review_flags"] == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+    assert caps["codex"]["supports_readonly_review"] is True
+    assert caps["codex"]["requires_explicit_consent"] is False
+    assert caps["codex"]["error"] is None
+
+    assert caps["antigravity"]["binary"] == str(fake_agy.resolve())
+    assert caps["antigravity"]["version"] == "1.6.4 [beta]"
+    assert caps["antigravity"]["available"] is True
+    assert caps["antigravity"]["supports_readonly_review"] is True
+    assert caps["antigravity"]["requires_explicit_consent"] is True
+
+    doc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "180"})
+    assert doc_table.exit_code == 0, doc_table.stdout
+    assert "codex-cli 0.178.0" in doc_table.stdout
+    assert "explicit-consent" in doc_table.stdout
+
+    # Unsupported Codex flags fail doctor cleanly (exit 1) with redacted capability error
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.999.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print('ghp_SecretTokenInHelp1234567890 --json')\n"
+        "    sys.exit(2)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    bad_doc = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert bad_doc.exit_code == 1, bad_doc.stdout
+    assert "ghp_SecretTokenInHelp1234567890" not in bad_doc.stdout
+    bad_data = json.loads(bad_doc.stdout)
+    assert bad_data["ok"] is False
+    assert bad_data["runner_capabilities"]["codex"]["available"] is False
+    assert bad_data["runner_capabilities"]["codex"]["error"] is not None
+    assert "[REDACTED]" in bad_data["runner_capabilities"]["codex"]["error"]
+
+
+def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Progressive `--help` groups L0/L1-L2/L3-L4 cleanly while keeping `review` intact."""
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    help_res = cli_runner.invoke(app, ["--help"], env={"COLUMNS": "140"})
+    assert help_res.exit_code == 0, help_res.stdout
+    for panel in (
+        "Core Solo (Zero-Config)",
+        "Spec & Quality Workflow (L1–L2)",
+        "Multi-Project & Team (L3–L4)",
+    ):
+        assert panel in help_res.stdout
+
+    repo = git_repo_factory(tmp_path / "review-regression-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    spec_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "keep-review-contract",
+            "--allowed-path",
+            "app/",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert spec_res.exit_code == 0, spec_res.stdout
+    spec_id = json.loads(spec_res.stdout)["id"]
+
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[])
+    wt_dir, _base_sha = sandbox.prepare_worktree(spec_id, f"fc/{spec_id}-regression", "main")
+    (wt_dir / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hi {name}"\n',
+        encoding="utf-8",
+    )
+    sandbox.commit_all(wt_dir, "fix: update greeting")
+
+    rev_res = cli_runner.invoke(
+        app,
+        ["review", spec_id, "--worktree", str(wt_dir), *p_args, "--json"],
+    )
+    assert rev_res.exit_code == 0, rev_res.stdout
+    rev_data = json.loads(rev_res.stdout)
+    assert rev_data["ok"] is True
+    assert rev_data["passed"] is True
+    assert rev_data["spec_id"] == spec_id
+    assert rev_data["round"] == 0
+    assert rev_data["completion_status"] == "complete"
+    assert rev_data["worktree"] == str(wt_dir.resolve())
+
+
+def test_cli_doctor_council_readiness_matrix(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor` reports Council readiness cleanly without masking required runners."""
+    import os
+    import shutil
+
+    from forgecruise.config import CouncilMemberConfig, CouncilPolicyConfig, ReviewPolicyConfig
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-council-repo")
+    bin_dir = tmp_path / "council-bin"
+    bin_dir.mkdir()
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.5')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    # Ensure PATH has git + fake agy, and NO codex
+    real_which = shutil.which
+    git_dir = str(Path(real_which("git") or "/usr/bin/git").parent)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{git_dir}")
+    monkeypatch.setattr(
+        "forgecruise.doctor.shutil.which",
+        lambda name: (
+            str(fake_agy) if name == "agy" else (None if name == "codex" else real_which(name))
+        ),
+    )
+
+    # 1. Inapplicable Council: mode="auto" on MockRunner with empty members -> exit 0, inapplicable
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-mock",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_mock = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mock.exit_code == 0, res_mock.stdout
+    data_mock = json.loads(res_mock.stdout)
+    assert data_mock["ok"] is True
+    assert data_mock["council_ok"] is True
+    assert data_mock["council_readiness"]["applicable"] is False
+    assert data_mock["council_readiness"]["status"] == "inapplicable"
+
+    # 2. Healthy single CLI (agy) without required peer -> exit 0, status=ready
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-single",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_single = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_single.exit_code == 0, res_single.stdout
+    data_single = json.loads(res_single.stdout)
+    assert data_single["ok"] is True
+    assert data_single["council_readiness"]["status"] == "ready"
+
+    # 3. Degraded peer_runner warning: agy primary + [agy, codex], codex missing -> exit 0 + WARN
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-degraded",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_deg = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_deg.exit_code == 0, res_deg.stdout
+    data_deg = json.loads(res_deg.stdout)
+    assert data_deg["ok"] is True
+    assert data_deg["council_ok"] is True
+    assert data_deg["council_readiness"]["status"] == "degraded"
+    assert data_deg["council_readiness"]["degraded"] is True
+    assert "peer_runner" in (data_deg["council_readiness"]["warning"] or "")
+
+    res_deg_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_deg_table.exit_code == 0, res_deg_table.stdout
+    assert "Council Review" in res_deg_table.stdout
+    assert "WARN" in res_deg_table.stdout
+
+    # 4. Degraded Council warning MUST NEVER mask an independently required missing runner
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-no-mask",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_mask = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mask.exit_code == 1, res_mask.stdout
+    data_mask = json.loads(res_mask.stdout)
+    assert data_mask["ok"] is False
+    assert data_mask["council_readiness"]["status"] == "degraded"
+
+    # 5. fail_closed with missing Council member -> exit 1, council_ok=False, table FAIL
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-fail-closed",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="fail_closed",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_fc = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_fc.exit_code == 1, res_fc.stdout
+    data_fc = json.loads(res_fc.stdout)
+    assert data_fc["ok"] is False
+    assert data_fc["council_ok"] is False
+    assert data_fc["council_readiness"]["status"] == "unavailable"
+
+    res_fc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_fc_table.exit_code == 1
+    assert "FAIL" in res_fc_table.stdout
+
+
+def test_cli_daemon_webhook_listen_fail_closed_and_notifier_scope(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run daemon` enforces fail-closed `--webhook-listen` and only dispatches in daemon mode."""
+    import yaml
+    from forgecruise.config import local_overrides_path
+    from forgecruise.models import SpecKind, SpecStatus
+    from forgecruise.specs import FilesystemSpecStore
+
+    repo = git_repo_factory(tmp_path / "daemon-wh-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="wh-demo",
+            default_branch="main",
+            protected_branches=["main"],
+            protected_paths=[".github/", ".forgecruise/"],
+            default_verify_cmd=f"{sys.executable} -c 'print(1)'",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    events_log = tmp_path / "notif_events.jsonl"
+    sink_script = tmp_path / "record_notif.py"
+    sink_script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "line = sys.stdin.read().strip()\n"
+        "if line:\n"
+        f"    with open({str(events_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(line + '\\n')\n",
+        encoding="utf-8",
+    )
+    sink_script.chmod(0o755)
+
+    # 1. `--webhook-listen` without local.yaml webhook_trigger fails closed (exit 2)
+    no_cfg = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert no_cfg.exit_code == 2
+    assert "webhook_trigger" in json.loads(no_cfg.stdout)["error"]
+
+    # 2. Configure local.yaml notifications + webhook_trigger; missing env secret fails closed
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "enabled": True,
+                    "sinks": [{"type": "command", "argv": [str(sink_script)]}],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "FC_CLI_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("FC_CLI_WH_SECRET", raising=False)
+    no_secret = cli_runner.invoke(
+        app,
+        ["run", "daemon", "--path", str(repo), "--max-cycles", "1", "--json"],
+    )
+    assert no_secret.exit_code == 2
+    assert "FC_CLI_WH_SECRET" in json.loads(no_secret.stdout)["error"]
+
+    # 3. Standalone `run once` rejects `--webhook-listen` and does NOT dispatch notifications
+    bad_once = cli_runner.invoke(
+        app,
+        ["run", "once", "--path", str(repo), "--webhook-listen", "127.0.0.1:0"],
+    )
+    assert bad_once.exit_code != 0
+
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="oneshot-no-notify",
+        title="One-shot spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(s1.id, SpecStatus.READY)
+    once_res = cli_runner.invoke(app, ["run", "once", "--path", str(repo), "--json"])
+    assert once_res.exit_code == 0, once_res.stdout
+    assert not events_log.exists()
+
+    # 4. Daemon with secret env set starts webhook listener, executes spec, dispatches notification
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-notified",
+        title="Daemon spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(s2.id, SpecStatus.READY)
+    monkeypatch.setenv("FC_CLI_WH_SECRET", "cli-test-secret")
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    assert json.loads(daemon_res.stdout)["ok"] is True
+    assert events_log.is_file()
+    recorded = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines()]
+    assert any(ev["spec_id"] == s2.id and ev["event_type"] == "run.needs_human" for ev in recorded)
+
+    # 5. Multi-project `--all-projects` daemon enforces fail-closed `--webhook-listen` and
+    # dispatches workspace-scoped notifications without disturbing per-project scope
+    ws = tmp_path / "ws-wh-all"
+    ws_init = cli_runner.invoke(app, ["workspace", "init", "--path", str(ws), "--json"])
+    assert ws_init.exit_code == 0, ws_init.stdout
+    proj_repo = git_repo_factory(tmp_path / "ws-proj-repo")
+    proj_add = cli_runner.invoke(
+        app,
+        [
+            "project",
+            "add",
+            "svc",
+            "--repo-path",
+            str(proj_repo),
+            "--verify-cmd",
+            f"{sys.executable} -c 'print(1)'",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert proj_add.exit_code == 0, proj_add.stdout
+
+    ws_no_cfg = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--path",
+            str(ws),
+            "--max-cycles",
+            "1",
+            "--webhook-listen",
+            "127.0.0.1:0",
+            "--json",
+        ],
+    )
+    assert ws_no_cfg.exit_code == 2
+    assert "webhook_trigger" in json.loads(ws_no_cfg.stdout)["error"]
+
+    ws_events_log = tmp_path / "ws_notif_events.jsonl"
+    ws_sink = tmp_path / "ws_record_notif.py"
+    ws_sink.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "line = sys.stdin.read().strip()\n"
+        "if line:\n"
+        f"    with open({str(ws_events_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(line + '\\n')\n",
+        encoding="utf-8",
+    )
+    ws_sink.chmod(0o755)
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "enabled": True,
+                    "sinks": [{"type": "command", "argv": [str(ws_sink)]}],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "gitlab",
+                    "secret_env": "FC_CLI_WS_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("FC_CLI_WS_WH_SECRET", raising=False)
+    ws_no_sec = cli_runner.invoke(
+        app,
+        ["run", "daemon", "--all-projects", "--path", str(ws), "--max-cycles", "1", "--json"],
+    )
+    assert ws_no_sec.exit_code == 2
+    assert "FC_CLI_WS_WH_SECRET" in json.loads(ws_no_sec.stdout)["error"]
+
+    ws_spec_store = FilesystemSpecStore(ws / "projects" / "svc" / "specs", repo_root=ws)
+    ws_spec = ws_spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="ws-daemon-notified",
+        title="Workspace daemon spec",
+        spec_review=False,
+        allowed_paths=["app.py"],
+    )
+    ws_spec_store.set_status(ws_spec.id, SpecStatus.READY)
+    monkeypatch.setenv("FC_CLI_WS_WH_SECRET", "ws-secret")
+    ws_ok = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--path",
+            str(ws),
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--json",
+        ],
+    )
+    assert ws_ok.exit_code == 0, ws_ok.stdout
+    assert ws_events_log.is_file()
+    ws_recorded = [
+        json.loads(line) for line in ws_events_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        ev["project_id"] == "svc"
+        and ev["spec_id"] == ws_spec.id
+        and ev["event_type"] == "run.needs_human"
+        for ev in ws_recorded
+    )
+
+
+def test_cli_verify_and_doctor_host_vs_docker_run(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """End-to-end CLI tests for `forgecruise verify` and `doctor --json` under host & docker_run."""
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+        local_overrides_path,
+    )
+    from forgecruise.models import SpecKind, SpecStatus
+    from forgecruise.specs import FilesystemSpecStore
+
+    repo = git_repo_factory(tmp_path / "cli-docker-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cli-docker-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_verify_cmd="echo host-verify-ok",
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="docker-verify-cli",
+        title="Docker verify CLI",
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(spec.id, SpecStatus.READY)
+
+    # 1. Host mode: doctor --json reports mode=host without probing Docker; verify runs on host
+    doc_host = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_host.exit_code == 0, doc_host.stdout
+    doc_host_data = json.loads(doc_host.stdout)
+    assert doc_host_data["ok"] is True
+    assert doc_host_data["verify_executor_ok"] is True
+    assert doc_host_data["verify_executor"]["mode"] == "host"
+    assert doc_host_data["verify_executor"]["docker_checked"] is False
+
+    wt_dir = tmp_path / "wt-cli-docker"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            "fc/FEAT-001",
+            str(wt_dir),
+            "main",
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    ver_host = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_host.exit_code == 0, ver_host.stdout
+    ver_host_data = json.loads(ver_host.stdout)
+    assert ver_host_data["ok"] is True
+    assert ver_host_data["verify_executor_mode"] == "host"
+    assert "host-verify-ok" in ver_host_data["stdout"]
+
+    # 2. docker_run mode with real executable fake docker binary
+    image_id = "sha256:" + "d" * 64
+    pinned_image = f"ghcr.io/example/cli-verify@{image_id}"
+    record_file = tmp_path / "docker-argv.json"
+    fake_docker = tmp_path / "fake-docker-cli"
+    fake_docker.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['version']:\n"
+        "    print('28.2.0')\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['image', 'inspect']:\n"
+        f"    if args[-1] == {pinned_image!r}:\n"
+        f"        print({image_id!r})\n"
+        "        sys.exit(0)\n"
+        "    sys.stderr.write('Error: No such image\\n')\n"
+        "    sys.exit(1)\n"
+        "if args[:1] == ['run']:\n"
+        "    env_idx = args.index('--env-file') + 1\n"
+        "    env_lines = pathlib.Path(args[env_idx]).read_text(encoding='utf-8').splitlines()\n"
+        f"    pathlib.Path({str(record_file)!r}).write_text(\n"
+        "        json.dumps({'args': args, 'env_lines': env_lines}), encoding='utf-8'\n"
+        "    )\n"
+        "    print('docker-run-verify-ok')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    wt_root = tmp_path / "local-wt-root"
+    wt_root.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cli-docker-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_verify_cmd="echo container-cmd",
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=pinned_image,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {"docker_bin": str(fake_docker)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    doc_docker = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_docker.exit_code == 0, doc_docker.stdout
+    doc_docker_data = json.loads(doc_docker.stdout)
+    assert doc_docker_data["ok"] is True
+    assert doc_docker_data["verify_executor_ok"] is True
+    ve = doc_docker_data["verify_executor"]
+    assert ve["mode"] == "docker_run"
+    assert ve["daemon_reachable"] is True
+    assert ve["docker_server_version"] == "28.2.0"
+    assert ve["image_present"] is True
+    assert ve["image_id"] == image_id
+    assert ve["image_digest_pinned"] is True
+    assert ve["worktree_root_ok"] is True
+
+    ver_docker = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_docker.exit_code == 0, ver_docker.stdout
+    ver_docker_data = json.loads(ver_docker.stdout)
+    assert ver_docker_data["ok"] is True
+    assert ver_docker_data["verify_executor_mode"] == "docker_run"
+    assert "docker-run-verify-ok" in ver_docker_data["stdout"]
+
+    recorded = json.loads(record_file.read_text(encoding="utf-8"))
+    assert "--pull=never" in recorded["args"]
+    assert "--cap-drop=ALL" in recorded["args"]
+    assert image_id in recorded["args"]
+    assert "FORGECRUISE_VERIFY_EXECUTOR=docker_run" in recorded["env_lines"]
+    assert "FORGECRUISE_WORKTREE_DIR=/work" in recorded["env_lines"]
+
+    # Dirty worktree fails closed under docker_run via CLI `verify`
+    (wt_dir / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    ver_dirty = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_dirty.exit_code == 1
+    assert "clean committed Git checkout" in json.loads(ver_dirty.stdout)["error"]
+
+
+def test_cli_claim_applies_lesson_policy_and_handoff_preserves_provenance(
+    tmp_path: Path,
+) -> None:
+    """FEAT-069: `spec claim` obeys lesson_policy; `pr handoff` never re-selects lessons."""
+    import subprocess
+
+    from forgecruise.config import HandoffMode, LessonPolicyConfig
+    from forgecruise.handoff import GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import Lesson, LessonPriority, LessonStatus, SpecKind
+    from forgecruise.specs import FilesystemSpecStore
+
+    cli_runner = CliRunner()
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    repo = tmp_path / "claim-handoff-repo"
+    repo.mkdir()
+    subprocess.run([*git_cmd, "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git_cmd, "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run([*git_cmd, "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    (repo / "app").mkdir()
+    (repo / "app" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run([*git_cmd, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_cmd, "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git_cmd, "branch", "feat/dev"], cwd=repo, check=True)
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="claim-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            handoff_mode=HandoffMode.GIT_STATE,
+            default_verify_cmd="true",
+            lesson_policy=LessonPolicyConfig(max_injected_lessons=1, max_injected_bytes=6144),
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="claimed-fix",
+        title="Claimed fix",
+        target_branch="feat/dev",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec1.id)
+
+    lesson_store = FilesystemLessonStore(repo / "specs" / "lessons")
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Core rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Core rule guidance.",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Lower priority rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.LOW,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Low rule guidance.",
+        )
+    )
+
+    claim_res = cli_runner.invoke(app, ["spec", "claim", spec1.id, "--path", str(repo), "--json"])
+    assert claim_res.exit_code == 0, claim_res.stdout
+    claim_data = json.loads(claim_res.stdout)
+    # Policy max_injected_lessons=1 selects ONLY LES-001 (CORE).
+    assert [item["id"] for item in claim_data["lessons"]] == ["LES-001"]
+    assert claim_data["envelope"]["lessons_used"] == ["LES-001"]
+
+    # Activate LES-003 AFTER claim; handoff preserves claim provenance without re-selecting.
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Post-claim rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app",
+            guidance="Added after claim.",
+        )
+    )
+    lesson_store.deprecate_lesson("LES-001")
+
+    wt1 = tmp_path / "wt1"
+    subprocess.run(
+        [*git_cmd, "worktree", "add", "-B", claim_data["branch_name"], str(wt1), "feat/dev"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        [*git_cmd, "rev-parse", "HEAD"], cwd=wt1, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (wt1 / "app" / "core.py").write_text("X = 2\n", encoding="utf-8")
+
+    ho1 = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec1.id,
+            "--worktree",
+            str(wt1),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ho1.exit_code == 0, ho1.stdout
+    ho1_data = json.loads(ho1.stdout)
+    assert ho1_data["envelope"]["lessons_used"] == ["LES-001"]
+
+    # Unclaimed spec handoff MUST leave lessons_used=[] instead of fabricating from LessonInjector!
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unclaimed-fix",
+        title="Unclaimed fix",
+        target_branch="feat/dev",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    wt2 = tmp_path / "wt2"
+    subprocess.run(
+        [*git_cmd, "worktree", "add", "-B", f"fc/{spec2.id}-{spec2.slug}", str(wt2), "feat/dev"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (wt2 / "app" / "core.py").write_text("X = 3\n", encoding="utf-8")
+    ho2 = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec2.id,
+            "--worktree",
+            str(wt2),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ho2.exit_code == 0, ho2.stdout
+    assert json.loads(ho2.stdout)["envelope"]["lessons_used"] == []
+    channel = GitStateChannel(repo, single_repo=True)
+    env2 = channel.get_envelope(None, spec2.id)
+    assert env2 is not None and env2.lessons_used == []
+
+
+def test_cli_lesson_lifecycle_stats_audit_and_mutations(
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FEAT-070: End-to-end lesson stats, audit, deprecate, validate, promote, and supersede."""
+    import subprocess
+
+    from forgecruise.config import LessonPolicyConfig, load_config, save_config
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import (
+        FindingSeverity,
+        Lesson,
+        LessonPriority,
+        LessonStatus,
+        ReviewFinding,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+        StepKind,
+        StepStatus,
+        TimelineStep,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    cfg = load_config(temp_repo)
+    save_config(
+        temp_repo,
+        cfg.model_copy(
+            update={
+                "lesson_policy": LessonPolicyConfig(
+                    max_injected_lessons=1,
+                    max_injected_bytes=6144,
+                    ineffective_min_injections=1,
+                    graduation_min_injections=2,
+                )
+            }
+        ),
+    )
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="lesson-cli-check",
+        title="Exercise lesson CLI",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    lesson_store = FilesystemLessonStore(temp_repo / "specs" / "lessons")
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Guard app core",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app/",
+            guidance="Keep app deterministic.",
+            target_categories=["security"],
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Missing glob rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.LOW,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**", "nonexistent/dir/**"],
+            cue="Editing missing dir",
+            guidance="Avoid dead paths.",
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Replacement unified rule",
+            status=LessonStatus.CANDIDATE,
+            priority=LessonPriority.NORMAL,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Unified cue",
+            guidance="Unified guidance.",
+            created_at="2026-12-02T00:00:00Z",
+        )
+    )
+
+    p_args = ["--path", str(temp_repo)]
+
+    # 1. `lesson stats` works read-only even when runtime.db does not exist yet (no DB created!)
+    runtime_db = temp_repo / ".forgecruise" / "state" / "runtime.db"
+    assert not runtime_db.exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("lesson stats must never invoke git subprocesses")
+            ),
+        )
+        missing_stats = cli_runner.invoke(app, ["lesson", "stats", *p_args, "--json"])
+    assert missing_stats.exit_code == 0, missing_stats.stdout
+    assert not runtime_db.exists()
+    missing_payload = json.loads(missing_stats.stdout)
+    assert len(missing_payload) == 3
+    assert all(item["evidence_scope"] == "unavailable" for item in missing_payload)
+
+    # Seed runtime DB with an injection + recurrence for LES-001
+    with RuntimeStore(runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec.id,
+                phase=RunPhase.MERGED,
+                branch_name="fc/FIX-001",
+                target_branch="main",
+                changed_files=["app/core.py"],
+                lessons_used=["LES-001"],
+                started_at="2026-12-10T00:00:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+                started_at="2026-12-10T00:01:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+                started_at="2026-12-10T00:02:00Z",
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-1",
+                    run_id="run-001",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    title="Security recurrence",
+                )
+            ]
+        )
+
+    # 2. `lesson stats` table + JSON with zero subprocesses
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("lesson stats must never invoke git subprocesses")
+            ),
+        )
+        stats_json_res = cli_runner.invoke(app, ["lesson", "stats", *p_args, "--json"])
+        stats_tbl_res = cli_runner.invoke(app, ["lesson", "stats", *p_args])
+    assert stats_json_res.exit_code == 0, stats_json_res.stdout
+    assert stats_tbl_res.exit_code == 0, stats_tbl_res.stdout
+    stats_by_id = {item["lesson_id"]: item for item in json.loads(stats_json_res.stdout)}
+    assert stats_by_id["LES-001"]["inject_runs_count"] == 1
+    assert stats_by_id["LES-001"]["recurrence_runs_count"] == 1
+    assert stats_by_id["LES-001"]["reviewed_without_recurrence_count"] == 0
+    assert stats_by_id["LES-001"]["recurrence_rate"] == 1.0
+    assert "ineffective" in stats_by_id["LES-001"]["flags"]
+    assert stats_by_id["LES-001"]["matched_files_count"] is None
+    assert "LES-001" in stats_tbl_res.stdout
+    assert "100%" in stats_tbl_res.stdout
+
+    # 3. `lesson audit` runs Git glob/churn checks, overlapping globs, and budget simulation
+    audit_json_res = cli_runner.invoke(app, ["lesson", "audit", *p_args, "--json"])
+    audit_tbl_res = cli_runner.invoke(app, ["lesson", "audit", *p_args])
+    assert audit_json_res.exit_code == 0, audit_json_res.stdout
+    assert audit_tbl_res.exit_code == 0, audit_tbl_res.stdout
+    audit_data = json.loads(audit_json_res.stdout)
+    assert audit_data["evidence_scope"] == "project"
+    audit_by_id = {item["lesson_id"]: item for item in audit_data["lessons"]}
+    assert audit_by_id["LES-001"]["matched_files_count"] >= 1
+    assert audit_by_id["LES-001"]["churn_commits"] >= 1
+    assert "glob_partial_miss" in audit_by_id["LES-002"]["flags"]
+    assert audit_by_id["LES-002"]["unmatched_globs"] == ["nonexistent/dir/**"]
+    assert any(
+        pair["lesson_a"] == "LES-001" and pair["lesson_b"] == "LES-002"
+        for pair in audit_data["overlapping_globs"]
+    )
+    fix_budget = audit_data["budget_simulation"]["by_kind"]["fix"]
+    assert fix_budget["selected_ids"] == ["LES-001"]
+    assert fix_budget["dropped_ids"] == ["LES-002"]
+    assert fix_budget["within_budget"] is False
+    assert "Prompt Budget Simulation" in audit_tbl_res.stdout
+
+    # 4. `lesson deprecate` + `lesson list` shows Priority and deprecated status
+    dep_res = cli_runner.invoke(app, ["lesson", "deprecate", "LES-002", *p_args, "--json"])
+    assert dep_res.exit_code == 0, dep_res.stdout
+    dep_data = json.loads(dep_res.stdout)
+    assert dep_data["status"] == "deprecated"
+    assert dep_data["deprecated_at"] is not None
+    # Invalid transition: cannot deprecate candidate lesson
+    bad_dep = cli_runner.invoke(app, ["lesson", "deprecate", "LES-003", *p_args, "--json"])
+    assert bad_dep.exit_code == 1
+
+    list_tbl = cli_runner.invoke(app, ["lesson", "list", *p_args])
+    assert list_tbl.exit_code == 0, list_tbl.stdout
+    assert "Priority" in list_tbl.stdout
+    assert "deprecated" in list_tbl.stdout
+    assert "core" in list_tbl.stdout
+
+    # 5. `lesson validate` on active & deprecated, rejected on candidate
+    val_res = cli_runner.invoke(app, ["lesson", "validate", "LES-001", *p_args, "--json"])
+    assert val_res.exit_code == 0, val_res.stdout
+    assert json.loads(val_res.stdout)["last_validated_at"] is not None
+    bad_val = cli_runner.invoke(app, ["lesson", "validate", "LES-003", *p_args, "--json"])
+    assert bad_val.exit_code == 1
+
+    # 6. `lesson supersede` multi-source atomic replace (LES-001 + LES-002 -> LES-003)
+    sup_res = cli_runner.invoke(
+        app,
+        ["lesson", "supersede", "LES-001", "LES-002", "--by", "LES-003", *p_args, "--json"],
+    )
+    assert sup_res.exit_code == 0, sup_res.stdout
+    sup_data = json.loads(sup_res.stdout)
+    assert sup_data["new_lesson"]["id"] == "LES-003"
+    assert sup_data["new_lesson"]["status"] == "active"
+    assert {item["id"] for item in sup_data["superseded_lessons"]} == {"LES-001", "LES-002"}
+    assert all(
+        item["status"] == "archived" and item["superseded_by"] == "LES-003"
+        for item in sup_data["superseded_lessons"]
+    )
+    # Journal file never left inside Git-tracked specs/lessons/
+    assert not (temp_repo / "specs" / "lessons" / ".supersede-tx.json").exists()
+
+    # Invalid supersede: cannot supersede already-archived lesson
+    bad_sup = cli_runner.invoke(
+        app,
+        ["lesson", "supersede", "LES-001", "--by", "LES-003", *p_args, "--json"],
+    )
+    assert bad_sup.exit_code == 1
+
+    # 7. Single-source supersede with `--no-activate-new` on an already-active successor
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-004",
+            title="Active rule to replace",
+            status=LessonStatus.ACTIVE,
+            cue="Cue",
+            guidance="Guidance",
+        )
+    )
+    single_sup = cli_runner.invoke(
+        app,
+        [
+            "lesson",
+            "supersede",
+            "LES-004",
+            "--by",
+            "LES-003",
+            "--no-activate-new",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert single_sup.exit_code == 0, single_sup.stdout
+    single_sup_data = json.loads(single_sup.stdout)
+    assert single_sup_data["new_lesson"]["status"] == "active"
+    assert single_sup_data["superseded_lessons"][0]["superseded_by"] == "LES-003"
+
+    # 8. `lesson promote` archives lesson with promotion_target; rejects archived or empty --to
+    prom_res = cli_runner.invoke(
+        app,
+        ["lesson", "promote", "LES-003", "--to", "ruff:S603", *p_args, "--json"],
+    )
+    assert prom_res.exit_code == 0, prom_res.stdout
+    prom_data = json.loads(prom_res.stdout)
+    assert prom_data["status"] == "archived"
+    assert prom_data["promotion_target"] == "ruff:S603"
+
+    bad_prom = cli_runner.invoke(
+        app,
+        ["lesson", "promote", "LES-003", "--to", "ruff:S603", *p_args, "--json"],
+    )
+    assert bad_prom.exit_code == 1
+
+    # Verify every mutation emitted `lesson.updated` events in RuntimeStore
+    with RuntimeStore(runtime_db, read_only=True) as ro_store:
+        lesson_events = [
+            ev.message for ev in ro_store.list_events() if ev.event_type == "lesson.updated"
+        ]
+    assert any("Deprecated lesson LES-002" in msg for msg in lesson_events)
+    assert any("Validated lesson LES-001" in msg for msg in lesson_events)
+    assert any("Superseded LES-001, LES-002 by LES-003" in msg for msg in lesson_events)
+    assert any("Promoted lesson LES-003 to ruff:S603" in msg for msg in lesson_events)
+
+
+def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> None:
+    """Verify `lesson distill` uses local commit `--stat` only and falls back cleanly."""
+    import subprocess
+
+    from forgecruise.models import (
+        FindingDisposition,
+        FindingSeverity,
+        ReviewFinding,
+        RunPhase,
+        RunRecord,
+        SpecContract,
+        SpecKind,
+        SpecStatus,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test Bot"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (repo / "src" / "app.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    sensitive_suffix = "Z" * 110
+    (repo / "src" / f"ghp_{sensitive_suffix}.txt").write_text("test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "fix"], cwd=repo, check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Add an uncommitted dirty file in the working tree that MUST NEVER appear in distilled stat!
+    (repo / "src" / "dirty_uncommitted.py").write_text("SECRET_DIRTY = 1\n", encoding="utf-8")
+
+    init_res = cli_runner.invoke(app, ["init", "--path", str(repo), "--json"])
+    assert init_res.exit_code == 0, init_res.stdout
+
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.save_spec(
+        SpecContract(
+            id="FIX-010",
+            slug="app-fix",
+            title="Fix app bug",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            allowed_paths=["src/app.py"],
+            body_markdown="## Goal\nFix app.\n",
+        )
+    )
+
+    runtime_db = repo / ".forgecruise" / "state" / "runtime.db"
+    with RuntimeStore(runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-commit-stat",
+                spec_id="FIX-010",
+                phase=RunPhase.MERGED,
+                branch_name="fc/fix-010",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                autofix_round=1,
+                changed_files=["src/app.py"],
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-active",
+                    run_id="run-commit-stat",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="correctness",
+                    title="Guard zero division",
+                    detail="Check divisor before dividing.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+        # Second run with missing/unavailable commit SHA -> must fall back cleanly
+        store.create_run(
+            RunRecord(
+                id="run-missing-sha",
+                spec_id="FIX-010",
+                phase=RunPhase.MERGED,
+                branch_name="fc/fix-010-2",
+                target_branch="main",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                autofix_round=1,
+                changed_files=["src/app.py"],
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-active-2",
+                    run_id="run-missing-sha",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    title="Validate input range",
+                    detail="Reject negative inputs.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+
+    res_stat = cli_runner.invoke(
+        app,
+        ["lesson", "distill", "--run", "run-commit-stat", "--path", str(repo), "--json"],
+    )
+    assert res_stat.exit_code == 0, res_stat.stdout
+    les_stat = json.loads(res_stat.stdout)
+    assert "Aggregate committed change context (unverified):" in les_stat["guidance"]
+    assert "src/app.py" in les_stat["guidance"]
+    assert "[REDACTED]" in les_stat["guidance"]
+    assert sensitive_suffix[-30:] not in les_stat["guidance"]
+    assert "dirty_uncommitted.py" not in les_stat["guidance"]
+    assert "Verified fix" not in les_stat["guidance"]
+
+    res_fallback = cli_runner.invoke(
+        app,
+        ["lesson", "distill", "--run", "run-missing-sha", "--path", str(repo), "--json"],
+    )
+    assert res_fallback.exit_code == 0, res_fallback.stdout
+    les_fallback = json.loads(res_fallback.stdout)
+    assert "Validate input range" in les_fallback["title"]
+    assert "Aggregate committed change context" not in les_fallback["guidance"]
+
+    # A valid local commit pair must still be skipped before any promisor object reads.
+    from forgecruise.cli.main import _extract_local_commit_change_context
+    from forgecruise.models import RunDetail
+
+    subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=repo, check=True)
+    with RuntimeStore(runtime_db) as store:
+        run = store.get_run("run-commit-stat")
+        assert run is not None
+        detail = RunDetail.model_validate(run.model_dump())
+    assert _extract_local_commit_change_context(repo, detail) == (None, False)
+
+
+def test_run_git_stdout_bounded_waits_after_stdout_eof_and_enforces_limits() -> None:
+    """Verify `_run_git_stdout_bounded` waits for healthy exit after EOF and bounds size/time."""
+    import os
+
+    from forgecruise.cli.main import _run_git_stdout_bounded
+
+    env = dict(os.environ)
+
+    # 1. Child closes stdout before process exit completes -> must wait and return stdout cleanly
+    eof_then_exit = [
+        sys.executable,
+        "-c",
+        "import os, time; os.write(1, b'stat-ok\\n'); os.close(1); time.sleep(0.05)",
+    ]
+    assert (
+        _run_git_stdout_bounded(eof_then_exit, env=env, timeout_sec=2.0, max_bytes=1024)
+        == b"stat-ok\n"
+    )
+
+    # 2. Oversized stdout -> discarded gracefully (returns None)
+    oversize_cmd = [sys.executable, "-c", "import sys; sys.stdout.write('X' * 500)"]
+    assert _run_git_stdout_bounded(oversize_cmd, env=env, timeout_sec=2.0, max_bytes=100) is None
+
+    # 3. Child closes stdout then hangs past timeout -> killed and returns None
+    hang_after_eof = [
+        sys.executable,
+        "-c",
+        "import os, time; os.write(1, b'late\\n'); os.close(1); time.sleep(5.0)",
+    ]
+    assert (
+        _run_git_stdout_bounded(hang_after_eof, env=env, timeout_sec=0.15, max_bytes=1024) is None
+    )
+
+
+def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_store(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`spec retarget` must contend cleanly on `orchestrator.lock` before `_spec_lock`/DB."""
+    import importlib
+
+    cli_main = importlib.import_module("forgecruise.cli.main")
+    from forgecruise.config import state_dir_path
+    from forgecruise.scheduler import ProcessFileLock
+
+    cli_runner = CliRunner()
+    p_args = ["--path", str(temp_repo)]
+    create_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "retarget-lock-check",
+            "--title",
+            "Retarget lock check",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert create_res.exit_code == 0, create_res.stdout
+    spec_id = json.loads(create_res.stdout)["id"]
+
+    # Track lock acquisition order and verify RuntimeStore is not opened while contended
+    acquired_order: list[str] = []
+    orig_resource_lock = cli_main._resource_lock
+    orig_runtime_store = cli_main.RuntimeStore
+    store_opened = False
+
+    def spy_resource_lock(lock_path: Path, **kwargs: Any) -> Any:
+        acquired_order.append(lock_path.name)
+        return orig_resource_lock(lock_path, **kwargs)
+
+    def spy_runtime_store(*args: Any, **kwargs: Any) -> Any:
+        nonlocal store_opened
+        store_opened = True
+        return orig_runtime_store(*args, **kwargs)
+
+    monkeypatch.setattr(cli_main, "_resource_lock", spy_resource_lock)
+    monkeypatch.setattr(cli_main, "RuntimeStore", spy_runtime_store)
+
+    orch_lock_path = state_dir_path(temp_repo) / "orchestrator.lock"
+    with ProcessFileLock(orch_lock_path, mode="daemon"):
+        res = cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "retarget",
+                spec_id,
+                "--target-branch",
+                "feat/locked",
+                "--base-branch",
+                "main",
+                *p_args,
+                "--json",
+            ],
+        )
+    assert res.exit_code == 1
+    assert "already running" in json.loads(res.stdout)["error"]
+    assert acquired_order == ["orchestrator.lock"]
+    assert store_opened is False
+
+    # After release, retarget acquires orchestrator.lock BEFORE specs.lock and succeeds
+    acquired_order.clear()
+    ok_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "retarget",
+            spec_id,
+            "--target-branch",
+            "feat/locked",
+            "--base-branch",
+            "main",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_res.exit_code == 0, ok_res.stdout
+    assert acquired_order == ["orchestrator.lock", "specs.lock"]
+    assert store_opened is True

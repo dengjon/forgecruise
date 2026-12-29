@@ -9,12 +9,14 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from forgecruise.hosts._common import (
     DEFAULT_GIT_TIMEOUT_SEC,
     GitHostError,
+    approval_time_floor,
     check_branch_arg,
     check_refresh_target,
 )
@@ -177,6 +179,7 @@ class LocalPrStore:
             merge_sha=merge_sha,
             state=state,
             approved=bool(row["approved"]),
+            approval_time_floor=approval_time_floor(row["created_at"]),
             checks_status=CheckStatus(row["checks_status"]),
             checks_summary=row["checks_summary"],
             mergeable=True,
@@ -194,7 +197,7 @@ class LocalPrStore:
         refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Create or update an offline simulated Pull Request record under `BEGIN IMMEDIATE`."""
-        now = utc_now_iso()
+        now = datetime.now(UTC).isoformat()
         with self._write_tx():
             existing = self._conn.execute(
                 "SELECT * FROM local_prs WHERE branch_name = ?",
@@ -760,6 +763,11 @@ class LocalGitAdapter:
         expected_target_sha: str | None = None,
     ) -> str:
         """Merge open `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
+        if merge_strategy not in {MergeStrategy.SQUASH, MergeStrategy.MERGE, MergeStrategy.REBASE}:
+            raise LocalGitError(
+                f"MergeStrategy.{merge_strategy.name} ({merge_strategy.value!r}) is not supported "
+                "by LocalGitAdapter; use 'squash', 'merge', or 'rebase'."
+            )
         with self.repo_locks.merge_branch(target_branch):
             pr = self.pr_store.get_local_pr(pr_number=pr_number)
             if pr is None:

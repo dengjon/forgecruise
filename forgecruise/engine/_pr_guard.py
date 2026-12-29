@@ -11,7 +11,9 @@ from forgecruise.models import (
     RunPhase,
     RunRecord,
     SpecContract,
+    SpecKind,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     utc_now_iso,
 )
@@ -37,6 +39,8 @@ def pre_merge_error(
     pr: PullRequestInfo | None,
 ) -> str | None:
     """Recheck the exact PR after trial verification while the landing lock is held."""
+    if spec.kind == SpecKind.SPIKE:
+        return f"Refusing to merge non-mergeable SPIKE {spec.id}."
     if pr is None or pr.number != number or pr.state != PullRequestState.OPEN:
         return f"Cannot confirm open PR #{number} immediately before merge."
     if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
@@ -47,6 +51,11 @@ def pre_merge_error(
         or (pr.head_sha and pr.head_sha != run.head_sha)
     ):
         return f"PR #{number} head_sha changed before merge."
+    if runtime.has_stale_spike_approval(spec, run, pr):
+        return (
+            f"PR #{number} approval predates SPIKE conversion for {spec.id}; "
+            "fresh human PR approval required."
+        )
     if not runtime.is_pr_ready_to_merge(spec.target_branch, pr):
         return f"PR #{number} no longer ready to merge."
     return None
@@ -94,43 +103,94 @@ def record_external_merge(
 ) -> RunRecord:
     """Record an already-merged external PR immediately as `RunPhase.MERGED`."""
     if reason := external_merge_error(runtime, spec, run, pr):
+        if run.phase == RunPhase.NEEDS_HUMAN and run.status_reason == reason:
+            return run
         return runtime.pause_cb(spec, run, reason)
     now = utc_now_iso()
     merge_sha = (pr.merge_sha or "").strip() or "merged"
-    runtime.record_step(
-        run.id,
-        run.autofix_round,
-        StepKind.MERGE,
-        StepStatus.PASSED,
-        f"Observed PR #{pr.number} already merged into {spec.target_branch}",
-    )
+    is_spike = spec.kind == SpecKind.SPIKE
+    if is_spike:
+        violation_msg = (
+            f"WARNING [spike_external_merge_violation]: Non-mergeable SPIKE {spec.id} "
+            f"(PR #{pr.number}) was externally merged into {spec.target_branch} "
+            f"({merge_sha[:8]}) outside ForgeCruise."
+        )
+        runtime.record_step(
+            run.id,
+            run.autofix_round,
+            StepKind.MERGE,
+            StepStatus.FAILED,
+            violation_msg,
+            outcome_code="spike_external_merge_violation",
+            duration_ms=0,
+            duration_measured=False,
+        )
+    else:
+        runtime.record_step(
+            run.id,
+            run.autofix_round,
+            StepKind.MERGE,
+            StepStatus.PASSED,
+            f"Observed PR #{pr.number} already merged into {spec.target_branch}",
+            outcome_code=StepOutcomeCode.PASSED.value,
+            duration_ms=0,
+            duration_measured=False,
+        )
     if run.worktree_path:
         runtime.safe_report_worktree_status(
             run.worktree_path,
             status="completed",
-            comment=f"PR #{pr.number} merged into {spec.target_branch}.",
+            comment=(
+                f"SPIKE external merge violation: PR #{pr.number} merged into {spec.target_branch}."
+                if is_spike
+                else f"PR #{pr.number} merged into {spec.target_branch}."
+            ),
         )
         runtime.sandbox.cleanup_worktree(Path(run.worktree_path))
     finished = runtime.store.update_run(
         run.model_copy(
             update={
                 "phase": RunPhase.MERGED,
-                "pr_approved": True,
+                "pr_approved": not is_spike,
                 "merge_sha": merge_sha,
                 "needs_human_gate": None,
-                "status_reason": f"PR #{pr.number} merged into {spec.target_branch}.",
+                "had_human_intervention": True if is_spike else run.had_human_intervention,
+                "status_reason": (
+                    f"External merge violation (spike_external_merge_violation): non-mergeable "
+                    f"SPIKE PR #{pr.number} was merged into {spec.target_branch} outside "
+                    "ForgeCruise."
+                    if is_spike
+                    else f"PR #{pr.number} merged into {spec.target_branch}."
+                ),
                 "suggested_cli": None,
                 "finished_at": now,
             }
         )
     )
-    runtime.store.append_event(
-        "run.merged",
-        f"Observed PR #{pr.number} for {spec.id} merged into {spec.target_branch}.",
-        spec_id=spec.id,
-        run_id=run.id,
-        payload={"merge_sha": merge_sha, "pr_number": pr.number},
-    )
+    if is_spike:
+        runtime.store.append_event(
+            "spike_external_merge_violation",
+            (
+                f"Non-mergeable SPIKE {spec.id} (PR #{pr.number}) was externally merged "
+                f"into {spec.target_branch} ({merge_sha[:8]}) outside ForgeCruise."
+            ),
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={
+                "merge_sha": merge_sha,
+                "pr_number": pr.number,
+                "target_branch": spec.target_branch,
+                "spec_kind": spec.kind.value,
+            },
+        )
+    else:
+        runtime.store.append_event(
+            "run.merged",
+            f"Observed PR #{pr.number} for {spec.id} merged into {spec.target_branch}.",
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"merge_sha": merge_sha, "pr_number": pr.number},
+        )
     runtime.finalize_archived_spec(spec.id, spec=spec, run=finished)
     with contextlib.suppress(Exception):
         runtime.sync_specs()

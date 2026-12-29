@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -24,10 +24,12 @@ from starlette.types import Receive, Scope, Send
 
 from forgecruise import __version__
 from forgecruise.config import (
+    BoundaryPolicyConfig,
     ConfigError,
     HandoffMode,
     WorkspaceContext,
     WorkspaceMode,
+    deep_merge_config_dicts,
     find_workspace_root,
     list_workspace_projects,
     load_config,
@@ -37,14 +39,17 @@ from forgecruise.config import (
     resolve_workspace,
 )
 from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
-from forgecruise.harness.diagnostics import build_harness_snapshot
+from forgecruise.engine._helpers import resolve_effective_runner_identity
+from forgecruise.harness.diagnostics import build_harness_snapshot, merge_failure_clusters
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
+    AllowedPathsMode,
     FailureCluster,
     HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
+    LessonHealthSummary,
     LessonStatus,
     OverviewResponse,
     ProjectSummary,
@@ -57,31 +62,34 @@ from forgecruise.models import (
     SpecStatus,
     SpecView,
     Suggestion,
-    TimelineStep,
+    TestIntegrityMode,
 )
 from forgecruise.projections import (
     HandoffSnapshotResult,
     ReadOnlyStoreResult,
+    hydrate_cluster_evidence_excerpts,
     load_handoff_envelopes_readonly,
+    load_project_harness_data,
     matches_owner_filter,
     open_readonly_runtime_store,
     pick_newer_iso,
     query_project_harness_snapshot,
     query_project_spec_views,
-    read_project_specs,
     redact_harness_snapshot,
     redact_repo_url,
     redact_run_detail,
     redact_run_record,
     redact_runtime_event,
     redact_text,
+    resolve_lesson_evidence_scope,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
 from forgecruise.store import SSE_QUEUE_MAXSIZE, RuntimeStore
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SSE_POLL_INTERVAL_SEC = 0.15
+DEFAULT_SSE_POLL_INTERVAL_SEC = 0.5
+DEFAULT_SSE_INIT_WAIT_SEC = 0.15
 DEFAULT_SSE_HEARTBEAT_SEC = 1.5
 DEFAULT_SSE_MAX_BUFFER = 2000
 DEFAULT_SSE_MAX_CLIENTS = 64
@@ -113,6 +121,58 @@ def _normalize_filter(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _summarize_allowed_paths_mode(
+    modes: set[AllowedPathsMode],
+    fallback: AllowedPathsMode,
+) -> Literal["hard", "advisory", "mixed"]:
+    if not modes:
+        return "advisory" if fallback == AllowedPathsMode.ADVISORY else "hard"
+    if len(modes) > 1:
+        return "mixed"
+    only = next(iter(modes))
+    return "advisory" if only == AllowedPathsMode.ADVISORY else "hard"
+
+
+def _summarize_test_integrity_mode(
+    modes: set[TestIntegrityMode],
+    fallback: TestIntegrityMode,
+) -> Literal["audit", "hard", "off", "mixed"]:
+    if not modes:
+        if fallback == TestIntegrityMode.HARD:
+            return "hard"
+        if fallback == TestIntegrityMode.OFF:
+            return "off"
+        return "audit"
+    if len(modes) > 1:
+        return "mixed"
+    only = next(iter(modes))
+    if only == TestIntegrityMode.HARD:
+        return "hard"
+    if only == TestIntegrityMode.OFF:
+        return "off"
+    return "audit"
+
+
+def _resolve_workspace_fallback_boundary_policy(
+    ws_policy: BoundaryPolicyConfig,
+    local_overrides: Mapping[str, Any],
+) -> BoundaryPolicyConfig:
+    if "boundary_policy" not in local_overrides:
+        return ws_policy
+    raw_local = local_overrides["boundary_policy"]
+    if raw_local is None:
+        return BoundaryPolicyConfig()
+    if isinstance(raw_local, Mapping):
+        merged = deep_merge_config_dicts(
+            ws_policy.model_dump(mode="python"),
+            raw_local,
+            source="local.yaml.boundary_policy",
+        )
+        cleaned = {k: v for k, v in merged.items() if v is not None}
+        return BoundaryPolicyConfig.model_validate(cleaned)
+    return ws_policy
 
 
 def _is_active_run(run: RunRecord) -> bool:
@@ -523,6 +583,29 @@ class _AppRuntime:
             self._clients.discard(token)
             self._client_subs.pop(token, None)
 
+    @staticmethod
+    def _make_spec_owner_loader(
+        specs_root: Path,
+        control_root: Path,
+    ) -> Callable[[], dict[str, str | None]]:
+        """Build a single-tick lazy spec -> owner loader guarded by an explicit sentinel."""
+        loaded = False
+        owners: dict[str, str | None] = {}
+
+        def _load() -> dict[str, str | None]:
+            nonlocal loaded
+            if not loaded:
+                loaded = True
+                try:
+                    spec_store = FilesystemSpecStore(specs_root, repo_root=control_root)
+                    for spec in spec_store.list_specs(include_archived=True):
+                        owners[spec.id.upper()] = spec.owner
+                except Exception:
+                    pass
+            return owners
+
+        return _load
+
     def poll_once(self) -> list[RuntimeEvent]:
         """Execute ONE read-only SQLite + `fc/state` poll cycle across registered projects."""
         hook = self.poll_hook
@@ -542,15 +625,7 @@ class _AppRuntime:
                 tag_project_id = (
                     ctx.project_id if (self.is_workspace_mode or ctx.project_id) else None
                 )
-
-                # Build lightweight spec -> owner lookup for this project (corrupt-isolated)
-                spec_owners: dict[str, str | None] = {}
-                try:
-                    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                    for spec in spec_store.list_specs(include_archived=True):
-                        spec_owners[spec.id.upper()] = spec.owner
-                except Exception:
-                    pass
+                get_spec_owners = self._make_spec_owner_loader(ctx.specs_root, ctx.control_root)
 
                 # 1. Read-only SQLite WAL poll (never creates or writes DB)
                 store_res = self.open_store_for_context(ctx)
@@ -563,12 +638,20 @@ class _AppRuntime:
                         self._polled_stores[proj_key] = weakref.ref(store_res.store)
                         last_id = self._last_raw_id.get(proj_key, 0)
                         tip = store_res.store.latest_event_id()
+                        if tip < last_id:
+                            # Same-handle/same-inode DB reset or truncation invalidated cursor.
+                            last_id = 0
+                            reset_clients = True
                         # Seed the replay window in one pass. Never enqueue historical
                         # pages to subscribers that joined after the initial snapshot.
                         if tip - last_id > self.max_buffer:
                             last_id = tip - self.max_buffer
                             reset_clients = True
-                        batch = store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
+                        batch = (
+                            store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
+                            if tip > last_id
+                            else []
+                        )
                         for ev in batch:
                             if ev.id > last_id:
                                 last_id = ev.id
@@ -582,7 +665,7 @@ class _AppRuntime:
                                 str(redacted.payload["owner"])
                                 if isinstance(redacted.payload.get("owner"), str)
                                 else (
-                                    spec_owners.get(redacted.spec_id.upper())
+                                    get_spec_owners().get(redacted.spec_id.upper())
                                     if redacted.spec_id
                                     else None
                                 )
@@ -618,7 +701,7 @@ class _AppRuntime:
                         pending_handoff.append((proj_key, redact_runtime_event(ev), ev_owner))
                     for spec_id_upper, env in snap.envelopes.items():
                         key = (proj_key, spec_id_upper)
-                        ev_owner = env.owner or spec_owners.get(spec_id_upper)
+                        ev_owner = env.owner or get_spec_owners().get(spec_id_upper)
                         current = (_envelope_fingerprint(env), ev_owner)
                         prev = self._handoff_fingerprints.get(key)
                         self._handoff_fingerprints[key] = current
@@ -791,7 +874,7 @@ class _AppRuntime:
             # A blocked Git read must not block overview indefinitely. Cursor zero
             # replays the seeded buffer (or resets when history was evicted).
             if self._poller_thread is not None and self._poller_thread.is_alive():
-                self._init_done.wait(timeout=self.poll_interval_sec)
+                self._init_done.wait(timeout=min(self.poll_interval_sec, DEFAULT_SSE_INIT_WAIT_SEC))
             else:
                 self.ensure_initialized()
             with self._state_lock:
@@ -1036,7 +1119,7 @@ def _build_unified_app(
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
-            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
             store_res = runtime.open_store_for_context(ctx)
 
             handoff_snap: HandoffSnapshotResult = load_handoff_envelopes_readonly(ctx, ctx.config)
@@ -1128,13 +1211,27 @@ def _build_unified_app(
                 runtime_warnings=runtime_warnings,
                 handoff_snapshot_at=handoff_snapshot_at,
                 handoff_freshness=overall_handoff_freshness,
+                allowed_paths_mode=_summarize_allowed_paths_mode(
+                    {cfg.boundary_policy.allowed_paths_mode},
+                    cfg.boundary_policy.allowed_paths_mode,
+                ),
+                test_integrity_mode=_summarize_test_integrity_mode(
+                    {cfg.boundary_policy.test_integrity_mode},
+                    cfg.boundary_policy.test_integrity_mode,
+                ),
             )
 
         ws_cfg = load_workspace_config(runtime.workspace_root)
         local_cfg = load_local_overrides(runtime.workspace_root)
+        fallback_bp = _resolve_workspace_fallback_boundary_policy(
+            ws_cfg.boundary_policy,
+            local_cfg.overrides,
+        )
         distinct_branches = {ctx.config.default_branch for ctx in contexts}
         distinct_hosts = {ctx.config.host.value for ctx in contexts}
         distinct_runners = {ctx.config.runner.value for ctx in contexts}
+        distinct_allowed_modes = {ctx.config.boundary_policy.allowed_paths_mode for ctx in contexts}
+        distinct_test_modes = {ctx.config.boundary_policy.test_integrity_mode for ctx in contexts}
         default_branch = next(iter(distinct_branches)) if len(distinct_branches) == 1 else "multi"
         host_label = (
             next(iter(distinct_hosts))
@@ -1177,6 +1274,14 @@ def _build_unified_app(
             runtime_warnings=runtime_warnings,
             handoff_snapshot_at=handoff_snapshot_at,
             handoff_freshness=overall_handoff_freshness,
+            allowed_paths_mode=_summarize_allowed_paths_mode(
+                distinct_allowed_modes,
+                fallback_bp.allowed_paths_mode,
+            ),
+            test_integrity_mode=_summarize_test_integrity_mode(
+                distinct_test_modes,
+                fallback_bp.test_integrity_mode,
+            ),
         )
 
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
@@ -1356,81 +1461,61 @@ def _build_unified_app(
                 store=store_res.store,
                 owner=target_owner,
                 redact=True,
+                runtime_status=store_res.status,
             )
 
         all_runs: list[RunRecord] = []
         all_findings: list[ReviewFinding] = []
-        merged_clusters: dict[str, dict[str, Any]] = {}
+        all_events: list[RuntimeEvent] = []
+        per_project_clusters: list[FailureCluster] = []
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
+        all_lesson_health: list[LessonHealthSummary] = []
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
-            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            specs = read_project_specs(ctx)
-            resolved_spec_ids = {
-                s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            }
             store_res = runtime.open_store_for_context(ctx)
+            data = load_project_harness_data(
+                ctx,
+                store=store_res.store,
+                owner=target_owner,
+                project_id_override=proj_id,
+                include_steps=True,
+                include_lessons=True,
+                runtime_status=store_res.status,
+            )
+            all_lessons.extend(data.lessons)
+            all_runs.extend(data.runs)
+            all_findings.extend(data.findings)
+            all_events.extend(data.events)
 
-            runs: list[RunRecord] = []
-            findings: list[ReviewFinding] = []
-            steps: list[TimelineStep] = []
-            if store_res.store is not None:
-                try:
-                    raw_runs = store_res.store.list_runs()
-                    if target_owner is not None:
-                        matching_ids = {
-                            s.id for s in specs if matches_owner_filter(s.owner, target_owner)
-                        }
-                        raw_runs = [r for r in raw_runs if r.spec_id in matching_ids]
-                    runs = [r.model_copy(update={"project_id": proj_id}) for r in raw_runs]
-                    run_ids = {r.id for r in runs}
-                    findings = [
-                        f.model_copy(update={"project_id": proj_id})
-                        for f in store_res.store.list_all_findings()
-                        if f.run_id in run_ids
-                    ]
-                    steps = [s for s in store_res.store.list_all_steps() if s.run_id in run_ids]
-                except Exception as exc:
-                    logger.warning(
-                        "Isolated runtime DB read error for %s in get_harness: %s",
-                        proj_id,
-                        exc,
-                    )
-
-            lessons = [
-                lesson.model_copy(update={"project_id": proj_id})
-                for lesson in lesson_store.list_lessons(strict=False)
-            ]
-            all_lessons.extend(lessons)
-            all_runs.extend(runs)
-            all_findings.extend(findings)
+            coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
+            review_identity = resolve_effective_runner_identity(ctx.config, "review")
+            evidence_scope = resolve_lesson_evidence_scope(
+                runtime_status=data.runtime_status,
+                owner=target_owner,
+            )
 
             snap = build_harness_snapshot(
-                runs=runs,
-                findings=findings,
-                lessons=lessons,
-                steps=steps,
+                runs=data.runs,
+                findings=data.findings,
+                lessons=data.lessons,
+                steps=data.failed_steps,
+                all_steps=data.steps,
+                events=data.events,
+                specs_by_id=data.specs_by_id,
+                lesson_policy=ctx.config.lesson_policy,
+                coding_identity=coding_identity,
+                review_identity=review_identity,
                 cli_project_flag=ctx.cli_project_flag,
-                resolved_spec_ids=resolved_spec_ids,
+                resolved_spec_ids=data.resolved_spec_ids,
+                merged_spec_ids=data.merged_spec_ids,
                 project_id=proj_id,
+                evidence_scope=evidence_scope,
             )
-            for cluster in snap.clusters:
-                entry = merged_clusters.setdefault(
-                    cluster.cluster_key,
-                    {
-                        "category": cluster.category,
-                        "count": 0,
-                        "affected_specs": set(),
-                        "projects": set(),
-                        "sample_title": cluster.sample_title,
-                        "sample_reason": cluster.sample_reason,
-                    },
-                )
-                entry["count"] += cluster.count
-                entry["affected_specs"].update(cluster.affected_specs)
-                entry["projects"].add(proj_id)
+            hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
+            per_project_clusters.extend(hydrated_clusters)
+            all_lesson_health.extend(snap.lesson_health)
 
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1
@@ -1443,30 +1528,15 @@ def _build_unified_app(
                     )
                 )
 
-        telemetry = compute_telemetry(all_runs, all_findings)
-        clusters = sorted(
-            [
-                FailureCluster(
-                    cluster_key=key,
-                    project_id=(
-                        next(iter(data["projects"])) if len(data["projects"]) == 1 else None
-                    ),
-                    category=str(data["category"]),
-                    count=int(data["count"]),
-                    affected_specs=sorted(data["affected_specs"]),
-                    sample_title=str(data["sample_title"]),
-                    sample_reason=str(data["sample_reason"]),
-                )
-                for key, data in merged_clusters.items()
-            ],
-            key=lambda item: (-item.count, item.cluster_key),
-        )
+        telemetry = compute_telemetry(all_runs, all_findings, events=all_events)
+        clusters = merge_failure_clusters(per_project_clusters)
         return redact_harness_snapshot(
             HarnessSnapshot(
                 telemetry=telemetry,
                 clusters=clusters,
                 suggestions=merged_suggestions,
                 lessons=all_lessons,
+                lesson_health=all_lesson_health,
             )
         )
 

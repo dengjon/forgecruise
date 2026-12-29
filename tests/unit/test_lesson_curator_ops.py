@@ -1,0 +1,1393 @@
+"""Unit tests for FEAT-071: shared proposal_writer, LessonCurator gardening, and isolation."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+from forgecruise.config import (
+    ProjectConfig,
+    WorkspaceContext,
+    WorkspaceMode,
+    save_config,
+    state_dir_path,
+)
+from forgecruise.detect import RunnerCapabilities
+from forgecruise.harness.lessons import FilesystemLessonStore
+from forgecruise.models import (
+    FindingDisposition,
+    FindingSeverity,
+    Lesson,
+    LessonPriority,
+    LessonStatus,
+    ReviewFinding,
+    ReviewRequest,
+    RunPhase,
+    RunRecord,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    StepKind,
+    StepOutcomeCode,
+    StepStatus,
+    TimelineStep,
+)
+from forgecruise.ops.evaluator import (
+    EvaluationDecision,
+    LessonProposal,
+    build_evaluator_prompt,
+    build_strict_json_schema,
+)
+from forgecruise.ops.harness_brief import (
+    build_harness_evaluation_brief,
+)
+from forgecruise.ops.lesson_curator import (
+    MAX_GARDEN_STATE_BYTES,
+    GardenState,
+    LessonConflictNote,
+    LessonDeprecateRecommendation,
+    LessonEditProposal,
+    LessonGardenBrief,
+    LessonMaintenanceDecision,
+    LessonMergeProposal,
+    ProjectGardenState,
+    SubprocessLessonCurator,
+    build_curator_prompt,
+    build_lesson_garden_brief,
+    garden_lessons_and_materialize,
+    load_garden_state,
+    save_garden_state,
+)
+from forgecruise.ops.lifecycle import (
+    SelfEvolveState,
+    load_self_evolve_state,
+    save_self_evolve_state,
+)
+from forgecruise.ops.proposal_writer import (
+    CandidateLessonDraft,
+    SpecProposal,
+    _atomic_write_markdown_report,
+    materialize_candidate_lessons,
+    materialize_review_required_specs,
+)
+from forgecruise.projections import open_readonly_runtime_store, query_project_harness_snapshot
+from forgecruise.runners._protocol import (
+    RunnerExecutionError,
+    RunnerTimeoutError,
+    build_review_prompt,
+)
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_loop_script_module() -> ModuleType:
+    script_path = REPO_ROOT / "scripts" / "self_evolve_loop.py"
+    spec = importlib.util.spec_from_file_location("self_evolve_loop_garden_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo_with_remote(tmp_path: Path, branch: str = "main") -> tuple[Path, Path, str]:
+    bare = tmp_path / "origin.git"
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "--bare", "-b", branch)
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", branch)
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "forgecruise").mkdir(parents=True, exist_ok=True)
+    (repo / "forgecruise" / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "forgecruise" / "api.py").write_text("API = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", branch)
+    sha = _git(repo, "rev-parse", "HEAD")
+    return repo, bare, sha
+
+
+def _make_context(tmp_path: Path, *, target_repo: Path) -> WorkspaceContext:
+    ws_root = target_repo
+    cfg = ProjectConfig(project_name="demo-proj", default_branch="main")
+    save_config(ws_root, cfg)
+    specs_root = ws_root / "specs"
+    (specs_root / "active").mkdir(parents=True, exist_ok=True)
+    (specs_root / "archive").mkdir(parents=True, exist_ok=True)
+    (specs_root / "lessons").mkdir(parents=True, exist_ok=True)
+    state_dir = ws_root / ".forgecruise" / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return WorkspaceContext(
+        mode=WorkspaceMode.SINGLE_REPO,
+        workspace_root=ws_root,
+        control_root=ws_root,
+        target_repo=target_repo,
+        specs_root=specs_root,
+        lessons_dir=specs_root / "lessons",
+        state_dir=state_dir,
+        runtime_db=state_dir / "runtime.db",
+        worktrees_dir=state_dir / "worktrees",
+        config=cfg,
+        project_id=None,
+    )
+
+
+def _insert_run(
+    store: RuntimeStore,
+    *,
+    run_id: str,
+    spec_id: str,
+    phase: RunPhase = RunPhase.MERGED,
+    lessons_used: list[str] | None = None,
+    steps: list[TimelineStep] | None = None,
+    findings: list[ReviewFinding] | None = None,
+) -> None:
+    store.create_run(
+        RunRecord(
+            id=run_id,
+            spec_id=spec_id,
+            phase=phase,
+            branch_name=f"fc/{spec_id.lower()}",
+            target_branch="main",
+            lessons_used=list(lessons_used or []),
+            changed_files=["forgecruise/core.py"],
+            started_at="2026-12-20T10:00:00Z",
+            updated_at="2026-12-20T10:05:00Z",
+        )
+    )
+    for step in steps or []:
+        store.add_step(step)
+    if findings:
+        store.add_findings(list(findings))
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, int | None, bytes | None]]:
+    """Snapshot every path under `root` (type, size, file bytes) to prove zero mutation.
+
+    Excludes SQLite's transient `-shm`/`-wal` sidecars created by read-only WAL readers
+    while still verifying `runtime.db` bytes, all lock/state/report/spec/lesson files.
+    """
+    snap: dict[str, tuple[str, int | None, bytes | None]] = {}
+    if not root.exists():
+        return snap
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        rel_dir = base.relative_to(root).as_posix()
+        snap[rel_dir] = ("dir", None, None)
+        for fname in filenames:
+            if fname.endswith(("-shm", "-wal")):
+                continue
+            fpath = base / fname
+            rel_f = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                snap[rel_f] = ("symlink", None, os.readlink(fpath).encode("utf-8"))
+            else:
+                raw = fpath.read_bytes()
+                snap[rel_f] = ("file", len(raw), raw)
+    return snap
+
+
+class _StaticCurator:
+    def __init__(self, decision: LessonMaintenanceDecision) -> None:
+        self.decision = decision
+        self.calls: list[LessonGardenBrief] = []
+
+    def curate(self, brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+        self.calls.append(brief)
+        return self.decision
+
+
+class _StaticEvaluator:
+    def __init__(self, decision: EvaluationDecision) -> None:
+        self.decision = decision
+        self.calls: int = 0
+
+    def evaluate(self, _brief: Any) -> EvaluationDecision:
+        self.calls += 1
+        return self.decision
+
+
+# ======================================================================
+# 1. Sentinel Isolation Across Gardening, Evaluator, Diagnostics, Review
+# ======================================================================
+
+
+def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
+    repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+
+    sentinel_cue = "SENTINEL_CUE_UNIQUE_918273"
+    sentinel_guidance = "SENTINEL_GUIDANCE_UNIQUE_456123"
+    sentinel_counter = "SENTINEL_COUNTEREXAMPLE_UNIQUE_778899"
+    cand_guidance = "SENTINEL_CANDIDATE_GUIDANCE_334455"
+    short_cue = "测试后提交"
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Keep core module pure",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX, SpecKind.FEAT],
+            path_globs=["forgecruise/**"],
+            cue=sentinel_cue,
+            guidance=sentinel_guidance,
+            counterexample=sentinel_counter,
+            target_categories=["correctness"],
+            target_cluster_keys=["review:correctness"],
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Candidate rule",
+            status=LessonStatus.CANDIDATE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/**"],
+            cue=short_cue,
+            guidance=cand_guidance,
+            counterexample="Candidate counterexample text",
+        )
+    )
+
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec = spec_store.save_spec(
+        SpecContract(
+            id="FIX-001",
+            slug="core-fix",
+            title="Fix core invariant",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            allowed_paths=["forgecruise/core.py"],
+            body_markdown="## Goal\nFix core.\n",
+        )
+    )
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(
+            store,
+            run_id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            lessons_used=["LES-001"],
+            steps=[
+                TimelineStep(
+                    id="st-1",
+                    run_id="run-001",
+                    seq=1,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.PASSED,
+                    summary="coding",
+                    lessons_injected=["LES-001"],
+                ),
+                TimelineStep(
+                    id="st-2",
+                    run_id="run-001",
+                    seq=2,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.PASSED,
+                    summary="review clean",
+                    lessons_injected=[],
+                ),
+            ],
+            findings=[
+                ReviewFinding(
+                    id="f-1",
+                    run_id="run-001",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="correctness",
+                    file_path="forgecruise/core.py",
+                    title="Missing null guard",
+                    detail="Guard None input cleanly.",
+                )
+            ],
+        )
+
+    # 1. Run LessonCurator gardening where the model tries to echo ALL sentinels into a
+    #    graduation Spec proposal. Guardrails MUST strip every sentinel from the Spec!
+    garden_brief = build_lesson_garden_brief(ctx)
+    unsafe_metadata = [
+        {"slug": "fix-sentinel-guidance-unique-456123"},
+        {"slug": "修复-sentinel-guidance-unique-456123"},
+        {"target_branch": f"feat/{sentinel_cue}"},
+        {"base_branch": f"release/{sentinel_counter.lower()}"},
+        {"target_branch": "feat/sentinel-candidate-guidance-334455"},
+        {"path": f"tests/{sentinel_guidance}.py"},
+    ]
+    unsafe_proposals = [
+        SpecProposal(
+            slug=metadata.get("slug", f"guard-{index}"),
+            target_branch=metadata.get("target_branch"),
+            base_branch=metadata.get("base_branch"),
+            title=f"Unsafe guard {index}",
+            allowed_paths=[metadata.get("path", "forgecruise/core.py")],
+            goal="Add a guardrail",
+            in_scope=["Lint check"],
+            acceptance_criteria=["Lint fails on violation"],
+        )
+        for index, metadata in enumerate(unsafe_metadata)
+    ]
+    rogue_curator = _StaticCurator(
+        LessonMaintenanceDecision(
+            summary="Propose graduation guardrail",
+            graduation_spec_proposals=[
+                *unsafe_proposals,
+                SpecProposal(
+                    kind=SpecKind.FIX,
+                    slug="add-ruff-guardrail",
+                    title=f"Enforce core check ({sentinel_cue} {sentinel_guidance.lower()})",
+                    allowed_paths=["forgecruise/core.py"],
+                    goal=f"Add a lint rule without leaking {sentinel_guidance} {short_cue}",
+                    in_scope=[f"Add lint check avoiding {sentinel_counter}"],
+                    out_of_scope=[f"Do not touch {cand_guidance}"],
+                    acceptance_criteria=["Lint fails on violation"],
+                    rationale=f"Graduating invariant {sentinel_guidance} / {sentinel_cue}",
+                ),
+            ],
+        )
+    )
+    garden_res = garden_lessons_and_materialize(
+        ctx,
+        garden_brief,
+        rogue_curator,
+        watch_branch="main",
+        force_garden=True,
+        dry_run=False,
+    )
+    assert [item.title for item in garden_res.rejected] == [p.title for p in unsafe_proposals]
+    assert all("lesson text" in item.reason for item in garden_res.rejected)
+    assert len(garden_res.created_spec_ids) == 1
+    grad_spec = spec_store.get_spec(garden_res.created_spec_ids[0])
+    assert grad_spec.slug == "add-ruff-guardrail"
+    assert sentinel_guidance.lower() not in grad_spec.title
+    grad_raw = spec_store._canonical_spec_file_for(grad_spec).read_text(encoding="utf-8")
+    all_sentinels = (sentinel_cue, sentinel_guidance, sentinel_counter, cand_guidance, short_cue)
+    for sentinel in all_sentinels:
+        assert sentinel not in grad_spec.title
+        assert sentinel not in grad_spec.body_markdown
+        assert sentinel not in grad_raw
+
+    replacements = LessonMaintenanceDecision(
+        summary="Refine overlapping checks",
+        edit_proposals=[
+            LessonEditProposal(
+                target_lesson_id="LES-001",
+                title=sentinel_guidance,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/**"],
+                cue="Changing core",
+                guidance="Check the core module.",
+            )
+        ],
+        merge_proposals=[
+            LessonMergeProposal(
+                source_lesson_ids=["LES-001", "LES-002"],
+                title="Consolidate checks",
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=[f"tests/{cand_guidance}/*"],
+                cue="Changing tests",
+                guidance="Check the tests.",
+            )
+        ],
+    )
+    rejected = garden_lessons_and_materialize(
+        ctx, garden_brief, _StaticCurator(replacements), watch_branch="main", force_garden=True
+    )
+    assert not rejected.created_lesson_ids
+    assert len(rejected.rejected) == 2
+    assert all("lesson text" in item.reason for item in rejected.rejected)
+
+    # 2. Build 0-Lessons HarnessEvaluationBrief & evaluator prompt AFTER gardening
+    eval_brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=repo,
+        watch_branch="main",
+        daemon_status={"alive": False, "state": "stopped"},
+    )
+    eval_brief_json = json.dumps(eval_brief.model_dump(mode="json"))
+    eval_prompt = build_evaluator_prompt(eval_brief)
+    assert any(item.slug == grad_spec.slug for item in eval_brief.active_specs)
+    for sentinel in all_sentinels:
+        assert sentinel not in eval_brief_json
+        assert sentinel not in eval_prompt
+
+    # 3. Verify ReviewRequest + rendered review prompt + review timeline step stay 0-Lessons
+    review_req = ReviewRequest(
+        run_id="run-grad-1",
+        spec=grad_spec,
+        worktree_path=str(repo),
+        base_sha=base_sha,
+        head_sha=base_sha,
+        diff_text="diff --git a/forgecruise/core.py b/forgecruise/core.py\n+VALUE = 2\n",
+        round_num=0,
+    )
+    review_prompt = build_review_prompt(review_req)
+    review_req_json = json.dumps(review_req.model_dump(mode="json"))
+    for metadata in unsafe_metadata:
+        for value in metadata.values():
+            assert all(
+                value not in text
+                for text in (grad_raw, eval_brief_json, eval_prompt, review_req_json, review_prompt)
+            )
+    for sentinel in all_sentinels:
+        assert sentinel not in review_req_json
+        assert sentinel not in review_prompt
+
+    # 4. Verify review timeline step recorded `lessons_injected == []` and diagnostics work cleanly
+    ro = open_readonly_runtime_store(ctx.runtime_db)
+    assert ro.store is not None
+    try:
+        steps = ro.store.list_all_steps()
+        review_steps = [s for s in steps if s.kind == StepKind.REVIEW]
+        assert review_steps and all(s.lessons_injected == [] for s in review_steps)
+        snap = query_project_harness_snapshot(ctx, specs=[spec, grad_spec], store=ro.store)
+        assert len(snap.lesson_health) == 2
+    finally:
+        ro.store.close()
+
+
+@pytest.mark.parametrize(
+    ("cue", "guidance", "counterexample", "slug", "target_branch", "base_branch"),
+    [
+        (
+            "修改 feat 分支配置时必须检查",
+            "在 main 分支合并前运行完整测试",
+            "a = []",
+            "add-ruff-guardrail",
+            "feat/add-ruff-guardrail",
+            "main",
+        ),
+        (
+            "在 release 分支合入前必须检查",
+            "在 master 分支合并前运行完整测试",
+            "编写 pytest 用例时必须隔离临时目录",
+            "add-pytest-guardrail",
+            "release/v1.0",
+            "master",
+        ),
+        (
+            "修改 boundary_policy 配置时必须先评审",
+            "在 release 分支合入前必须检查",
+            "在 master 分支合并前运行完整测试",
+            "harden-boundary-policy",
+            "feat/checks",
+            "release/v1.0",
+        ),
+    ],
+)
+def test_graduation_ignores_short_slug_fragments_but_rejects_literal_lesson_text(
+    tmp_path: Path,
+    cue: str,
+    guidance: str,
+    counterexample: str,
+    slug: str,
+    target_branch: str,
+    base_branch: str,
+) -> None:
+    repo, _, _ = _init_git_repo_with_remote(tmp_path)
+    ctx = _make_context(tmp_path, target_repo=repo)
+    lesson = Lesson(
+        id="LES-001",
+        title="Branch checks",
+        status=LessonStatus.ACTIVE,
+        cue=cue,
+        guidance=guidance,
+        counterexample=counterexample,
+    )
+    FilesystemLessonStore(ctx.lessons_dir).save_lesson(lesson)
+    clean = SpecProposal(
+        slug=slug,
+        target_branch=target_branch,
+        base_branch=base_branch,
+        title="Enforce lint checks",
+        allowed_paths=["forgecruise/core.py"],
+        goal="Add a deterministic guardrail",
+        in_scope=["Lint check"],
+        acceptance_criteria=["Lint fails on violation"],
+    )
+    unsafe = clean.model_copy(update={"slug": lesson.counterexample, "title": "Literal echo"})
+    decision = LessonMaintenanceDecision(
+        summary="Propose lint checks", graduation_spec_proposals=[unsafe, clean]
+    )
+    result = garden_lessons_and_materialize(
+        ctx,
+        build_lesson_garden_brief(ctx),
+        _StaticCurator(decision),
+        watch_branch="main",
+        force_garden=True,
+    )
+    assert [item.title for item in result.rejected] == [unsafe.title]
+    assert "lesson text" in result.rejected[0].reason
+    (spec_id,) = result.created_spec_ids
+    spec = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).get_spec(spec_id)
+    assert spec.slug == clean.slug
+    assert spec.target_branch == clean.target_branch
+    assert spec.base_branch == clean.base_branch
+    assert spec.status == SpecStatus.REVIEW_REQUIRED
+
+
+# ======================================================================
+# 2. Strict Zero-Mutation `--dry-run` Filesystem Snapshot Test
+# ======================================================================
+
+
+def test_garden_dry_run_zero_mutation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Existing active rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/**"],
+            cue="Cue",
+            guidance="Guidance",
+        )
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        for i in range(6):
+            _insert_run(store, run_id=f"run-{i}", spec_id=f"FIX-00{i + 1}", phase=RunPhase.MERGED)
+
+    before_ws = _snapshot_tree(ctx.workspace_root)
+    before_repo = _snapshot_tree(repo)
+
+    # A) Direct invocation via module with fake evaluator + curator in --dry-run
+    loop_mod = _load_loop_script_module()
+    fake_eval = _StaticEvaluator(EvaluationDecision(summary="Eval dry run"))
+    fake_curator = _StaticCurator(
+        LessonMaintenanceDecision(
+            summary="Garden dry run",
+            edit_proposals=[
+                LessonEditProposal(
+                    target_lesson_id="LES-001",
+                    title="Refined rule",
+                    applies_to_kinds=[SpecKind.FIX],
+                    path_globs=["forgecruise/core.py"],
+                    cue="Narrower cue",
+                    guidance="Actionable refined guidance",
+                )
+            ],
+            deprecate_recommendations=[
+                LessonDeprecateRecommendation(lesson_id="LES-001", rationale="Test advisory")
+            ],
+            graduation_spec_proposals=[
+                SpecProposal(
+                    kind=SpecKind.FIX,
+                    slug="dry-run-grad",
+                    title="Dry run graduation",
+                    allowed_paths=["forgecruise/core.py"],
+                    goal="Goal",
+                    in_scope=["In scope"],
+                    acceptance_criteria=["Pass"],
+                )
+            ],
+        )
+    )
+    rc = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--dry-run",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=fake_eval,
+        curator=fake_curator,
+    )
+    assert rc == 0
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["ok"] is True
+    assert out_a["dry_run"] is True
+    gardens = out_a["cycles"][0]["gardens"]
+    assert len(gardens) == 1
+    assert gardens[0]["gardened"] is True
+    assert gardens[0]["dry_run"] is True
+    assert gardens[0]["created_lesson_ids"] == []
+    assert gardens[0]["created_spec_ids"] == []
+    assert len(gardens[0]["planned_lessons"]) == 1
+    assert len(gardens[0]["planned_specs"]) == 1
+    assert gardens[0]["report_path"] is None
+
+    assert _snapshot_tree(ctx.workspace_root) == before_ws
+    assert _snapshot_tree(repo) == before_repo
+
+    # B) Real subprocess CLI invocation with --garden-lessons --dry-run (zero runner invocation)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "self_evolve_loop.py"),
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--min-merges-for-eval",
+            "999999",
+            "--garden-lessons",
+            "--force-garden",
+            "--dry-run",
+            "--no-auto-restart",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out_b = json.loads(proc.stdout)
+    assert out_b["ok"] is True
+    assert out_b["cycles"][0]["gardens"][0]["gardened"] is True
+    assert out_b["cycles"][0]["gardens"][0]["decision"] is None
+    assert _snapshot_tree(ctx.workspace_root) == before_ws
+    assert _snapshot_tree(repo) == before_repo
+
+
+# ======================================================================
+# 3. Shared proposal_writer: Quota, Candidate-Only, DAG, Symlinks
+# ======================================================================
+
+
+def test_proposal_writer_locked_quota_candidate_only_dag_and_symlinks(tmp_path: Path) -> None:
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    active_1 = lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Original active lesson",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py"],
+            cue="Editing core.py",
+            guidance="Keep core.py pure.",
+        )
+    )
+    active_yaml_before = (ctx.lessons_dir / "LES-001.yaml").read_text(encoding="utf-8")
+
+    # Symlink trap at LES-002.yaml -> must refuse to overwrite symlink and reject safely
+    outside_target = tmp_path / "outside.yaml"
+    outside_target.write_text("do-not-touch\n", encoding="utf-8")
+    os.symlink(outside_target, ctx.lessons_dir / "LES-002.yaml")
+
+    # next_lesson_id scans *.yaml filenames including LES-002.yaml, so next ID is LES-003.
+    # CandidateLessonDraft with proposed_replaces=[LES-001] is a refined edit (not rejected as dup).
+    res_lessons = materialize_candidate_lessons(
+        ctx,
+        [
+            CandidateLessonDraft(
+                title="Original active lesson",  # Same title as target being replaced!
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/core.py"],
+                cue="Editing core.py",
+                guidance="Keep core.py pure AND validate inputs before returning.",
+                proposed_replaces=["LES-001"],
+                priority=LessonPriority.CORE,
+                target_categories=["correctness"],
+                target_cluster_keys=["review:correctness"],
+            ),
+            # No-op replacement identical to LES-001 -> rejected
+            CandidateLessonDraft(
+                title=active_1.title,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/core.py"],
+                cue=active_1.cue,
+                guidance=active_1.guidance,
+                proposed_replaces=["LES-001"],
+            ),
+            # Quota clamping (max_new_lessons=2)
+            LessonProposal(
+                title="Second new lesson",
+                applies_to_kinds=[SpecKind.FEAT],
+                path_globs=["forgecruise/api.py"],
+                cue="Editing api.py",
+                guidance="Keep endpoints GET-only.",
+            ),
+            LessonProposal(
+                title="Third lesson clamped by quota",
+                applies_to_kinds=[SpecKind.FEAT],
+                path_globs=["forgecruise/**"],
+                cue="Other cue",
+                guidance="Other guidance",
+            ),
+        ],
+        max_new_lessons=2,
+        dry_run=False,
+    )
+    assert res_lessons.created_lesson_ids == ["LES-003", "LES-004"]
+    assert len(res_lessons.rejected) == 2
+    assert "No-op" in res_lessons.rejected[0].reason
+    assert "Exceeded" in res_lessons.rejected[1].reason
+
+    # Existing active LES-001 YAML MUST remain byte-for-byte unchanged!
+    assert (ctx.lessons_dir / "LES-001.yaml").read_text(encoding="utf-8") == active_yaml_before
+    assert outside_target.read_text(encoding="utf-8") == "do-not-touch\n"
+
+    les_3 = lesson_store.get_lesson("LES-003")
+    assert les_3.status == LessonStatus.CANDIDATE
+    assert les_3.proposed_replaces == ["LES-001"]
+    assert les_3.priority == LessonPriority.CORE
+    assert les_3.target_categories == ["correctness"]
+
+    # Specs: staged DAG validation including earlier batch entry + quota clamping
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec_store.save_spec(
+        SpecContract(
+            id="FIX-001",
+            slug="existing-pending",
+            title="Existing pending spec",
+            kind=SpecKind.FIX,
+            status=SpecStatus.REVIEW_REQUIRED,
+            target_branch="main",
+            spec_review=True,
+            spec_approved=False,
+            allowed_paths=["forgecruise/api.py"],
+            body_markdown="## Goal\nPending.\n",
+        )
+    )
+
+    res_specs = materialize_review_required_specs(
+        ctx,
+        [
+            # 1. Valid -> becomes FIX-002
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="batch-parent",
+                title="First batch spec",
+                allowed_paths=["forgecruise/core.py"],
+                goal="First step",
+                in_scope=["Core change"],
+                acceptance_criteria=["Tests pass"],
+            ),
+            # 2. Depends on FIX-002 (earlier entry in SAME batch!) -> valid, becomes FIX-003
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="batch-child",
+                title="Second batch spec depending on first",
+                depends_on=["FIX-002"],
+                allowed_paths=["forgecruise/core.py"],
+                goal="Second step",
+                in_scope=["Follow-up"],
+                acceptance_criteria=["Tests pass"],
+            ),
+            # 3. Invalid dependency -> rejected pre-save with zero leftover files
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="missing-dep",
+                title="Missing dep spec",
+                depends_on=["FIX-999"],
+                allowed_paths=["forgecruise/core.py"],
+                goal="Invalid",
+                in_scope=["Bad"],
+                acceptance_criteria=["Rejected"],
+            ),
+            # 4. Clamped by max_pending_proposals=3 (1 existing + 2 new = 3)
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="quota-clamped",
+                title="Clamped by shared pending quota",
+                allowed_paths=["forgecruise/core.py"],
+                goal="Overflow",
+                in_scope=["Overflow"],
+                acceptance_criteria=["Clamped"],
+            ),
+        ],
+        watch_branch="main",
+        max_pending_proposals=3,
+        max_new_specs=3,
+        dry_run=False,
+    )
+    assert res_specs.created_spec_ids == ["FIX-002", "FIX-003"]
+    assert len(res_specs.rejected) == 2
+    assert not (ctx.specs_root / "active" / "FIX-004-missing-dep").exists()
+    created_s2 = spec_store.get_spec("FIX-002")
+    assert created_s2.status == SpecStatus.REVIEW_REQUIRED
+    assert created_s2.spec_review is True
+    assert created_s2.spec_approved is False
+
+    # Report writer rejects symlinked report directory
+    symlink_reports = tmp_path / "sym_reports"
+    real_outside = tmp_path / "outside_dir"
+    real_outside.mkdir()
+    os.symlink(real_outside, symlink_reports)
+    with pytest.raises(ValueError, match="symlink"):
+        _atomic_write_markdown_report(symlink_reports, filename="r.md", content="hello")
+
+
+# ======================================================================
+# 4. Brief Byte Budget, Omission Counts & Multiline Secret Redaction
+# ======================================================================
+
+
+def test_garden_brief_byte_budget_omission_counts_and_multiline_redaction(tmp_path: Path) -> None:
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_footer = "-----END " + "PRIVATE KEY-----"
+    secret_pem = (
+        f"{pem_header}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\nSECRET_BODY_LINE\n{pem_footer}"
+    )
+    secret_token = "ghp_" + "A" * 36
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    for idx in range(1, 6):
+        lesson_store.save_lesson(
+            Lesson(
+                id=f"LES-{idx:03d}",
+                title=f"Rule {idx}",
+                status=LessonStatus.ACTIVE,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/**"],
+                cue=f"Cue {idx}",
+                guidance=f"Guidance {idx} with leaked key:\n{secret_pem}\nand {secret_token}",
+                target_categories=["security"],
+                target_cluster_keys=["review:security"],
+            )
+        )
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        for i in range(4):
+            _insert_run(
+                store,
+                run_id=f"run-{i}",
+                spec_id="FIX-001",
+                phase=RunPhase.MERGED,
+                lessons_used=["LES-001"],
+                steps=[
+                    TimelineStep(
+                        id=f"c-{i}",
+                        run_id=f"run-{i}",
+                        seq=1,
+                        round_num=0,
+                        kind=StepKind.CODING,
+                        status=StepStatus.PASSED,
+                        summary="coding",
+                        lessons_injected=["LES-001"],
+                    ),
+                    TimelineStep(
+                        id=f"r-{i}",
+                        run_id=f"run-{i}",
+                        seq=2,
+                        round_num=0,
+                        kind=StepKind.REVIEW,
+                        status=StepStatus.FAILED,
+                        outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                        summary="blocked",
+                    ),
+                ],
+                findings=[
+                    ReviewFinding(
+                        id=f"f-{i}",
+                        run_id=f"run-{i}",
+                        round_num=0,
+                        severity=FindingSeverity.BLOCKER,
+                        category="security",
+                        file_path="forgecruise/core.py",
+                        title=f"Leaked key in run {i}",
+                        # Place multiline PEM right across the 240-char excerpt boundary!
+                        detail=("X" * 200) + "\n" + secret_pem + "\ntrailing detail",
+                        disposition=FindingDisposition.ACTIVE,
+                    )
+                ],
+            )
+
+    # Full brief: verify multiline PEM and token redacted BEFORE clipping!
+    full_brief = build_lesson_garden_brief(ctx, max_brief_bytes=65536)
+    full_json = json.dumps(full_brief.model_dump(mode="json"))
+    assert "SECRET_BODY_LINE" not in full_json
+    assert secret_token not in full_json
+    assert pem_header not in full_json
+    assert full_brief.ineffective_finding_excerpts
+
+    # Tight byte budget: verify final UTF-8 JSON size <= cap and whole items omitted with counts!
+    tight_cap = 1800
+    tight_brief = build_lesson_garden_brief(ctx, max_brief_bytes=tight_cap)
+    tight_bytes = len(
+        json.dumps(
+            tight_brief.model_dump(mode="json"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    assert tight_brief.truncated is True
+    assert tight_brief.omitted_items_count > 0
+    assert tight_bytes <= tight_cap
+
+
+# ======================================================================
+# 5. SubprocessLessonCurator Read-Only Sandbox, Schema & Error Redaction
+# ======================================================================
+
+
+def test_subprocess_lesson_curator_readonly_sandbox_and_error_redaction(tmp_path: Path) -> None:
+    # Verify strict OpenAI/Codex JSON schema compiles cleanly for LessonMaintenanceDecision
+    schema = build_strict_json_schema(LessonMaintenanceDecision)
+    assert schema["additionalProperties"] is False
+    assert "edit_proposals" in schema["properties"]
+    assert "merge_proposals" in schema["properties"]
+    assert "graduation_spec_proposals" in schema["properties"]
+
+    brief = LessonGardenBrief(project_id="demo")
+    prompt = build_curator_prompt(brief)
+    assert "LessonCurator" in prompt
+
+    captured: dict[str, Any] = {}
+
+    def _fake_codex_runner(
+        argv: list[str],
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        cwd = Path(kwargs["cwd"])
+        captured["argv"] = list(argv)
+        captured["cwd_mode"] = stat.S_IMODE(cwd.stat().st_mode)
+        captured["stdin"] = kwargs.get("input", "")
+        decision_json = json.dumps(
+            {
+                "summary": "All lessons healthy",
+                "edit_proposals": [],
+                "merge_proposals": [],
+                "deprecate_recommendations": [],
+                "conflict_notes": [],
+                "graduation_spec_proposals": [],
+            }
+        )
+        ndjson = "\n".join(
+            [
+                json.dumps({"type": "item.completed", "item": {"text": decision_json}}),
+                json.dumps({"type": "turn.completed"}),
+            ]
+        )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=ndjson, stderr="")
+
+    caps = RunnerCapabilities(
+        runner="codex",
+        available=True,
+        supports_readonly_review=True,
+        review_flags=["--sandbox", "read-only"],
+    )
+    curator = SubprocessLessonCurator(
+        runner_kind="codex",
+        binary="codex",
+        runner_fn=_fake_codex_runner,
+        capabilities=caps,
+    )
+    decision = curator.curate(brief)
+    assert decision.summary == "All lessons healthy"
+    assert captured["cwd_mode"] == 0o555
+    assert "--sandbox" in captured["argv"]
+    assert "read-only" in captured["argv"]
+    assert "--output-schema" in captured["argv"]
+
+    # Secret redaction on runner failure & timeout partial output paths (LES-012)
+    secret_tok = "ghp_" + "Z" * 36
+
+    def _failing_runner(
+        argv: list[str],
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd=argv,
+            timeout=30,
+            output=f"partial stdout with {secret_tok}",
+            stderr=f"stderr leaking {secret_tok}",
+        )
+
+    failing_curator = SubprocessLessonCurator(
+        runner_kind="codex",
+        binary="codex",
+        runner_fn=_failing_runner,
+        capabilities=caps,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_info:
+        failing_curator.curate(brief)
+    assert secret_tok not in str(exc_info.value)
+    assert secret_tok not in exc_info.value.partial_output
+
+    # Fail closed if Codex binary lacks read-only sandbox capability
+    no_ro_caps = RunnerCapabilities(
+        runner="codex",
+        available=True,
+        supports_readonly_review=False,
+        review_flags=[],
+        error="missing sandbox",
+    )
+    no_ro_curator = SubprocessLessonCurator(
+        runner_kind="codex",
+        binary="codex",
+        runner_fn=_fake_codex_runner,
+        capabilities=no_ro_caps,
+    )
+    with pytest.raises(RunnerExecutionError, match="read-only"):
+        no_ro_curator.curate(brief)
+
+    # Antigravity branch: MUST fail closed when capabilities lack read-only sandbox flags
+    agy_invoked = False
+
+    def _agy_runner_fn(
+        argv: list[str],
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal agy_invoked
+        agy_invoked = True
+        captured["agy_argv"] = list(argv)
+        captured["agy_cwd_mode"] = stat.S_IMODE(Path(kwargs["cwd"]).stat().st_mode)
+        envelope = {
+            "structured_output": {
+                "summary": "Antigravity curation ok",
+                "edit_proposals": [],
+                "merge_proposals": [],
+                "deprecate_recommendations": [],
+                "conflict_notes": [],
+                "graduation_spec_proposals": [],
+            }
+        }
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=json.dumps(envelope), stderr=""
+        )
+
+    agy_no_ro_caps = RunnerCapabilities(
+        runner="antigravity",
+        available=True,
+        supports_readonly_review=False,
+        review_flags=[],
+        error="missing sandbox",
+    )
+    agy_blocked = SubprocessLessonCurator(
+        runner_kind="antigravity",
+        binary="agy",
+        runner_fn=_agy_runner_fn,
+        capabilities=agy_no_ro_caps,
+    )
+    with pytest.raises(RunnerExecutionError, match="read-only"):
+        agy_blocked.curate(brief)
+    assert agy_invoked is False
+
+    # Antigravity branch: MUST use probed review_flags via probe_capabilities_fn
+    agy_probed = SubprocessLessonCurator(
+        runner_kind="antigravity",
+        binary="agy",
+        runner_fn=_agy_runner_fn,
+        probe_capabilities_fn=lambda: RunnerCapabilities(
+            runner="antigravity",
+            available=True,
+            supports_readonly_review=True,
+            review_flags=["--sandbox", "--readonly-probe-flag"],
+        ),
+    )
+    agy_decision = agy_probed.curate(brief)
+    assert agy_invoked is True
+    assert agy_decision.summary == "Antigravity curation ok"
+    assert captured["agy_cwd_mode"] == 0o555
+    assert "--sandbox" in captured["agy_argv"]
+    assert "--readonly-probe-flag" in captured["agy_argv"]
+
+
+# ======================================================================
+# 6. Independent Bounded garden_state.json & SelfEvolveState Rollback Compat
+# ======================================================================
+
+
+def test_garden_state_size_bound_and_self_evolve_state_rollback_compat(tmp_path: Path) -> None:
+    se_dir = tmp_path / "self_evolve"
+    se_dir.mkdir(parents=True, exist_ok=True)
+    garden_path = se_dir / "garden_state.json"
+    se_state_path = se_dir / "state.json"
+
+    # Populate many projects to exceed 32 KiB before compaction
+    projects: dict[str, ProjectGardenState] = {}
+    for idx in range(250):
+        ts = (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=idx)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        projects[f"project-{idx:04d}"] = ProjectGardenState(
+            last_gardened_at=ts,
+            last_gardened_merged_count=idx,
+            last_report_path=f"/reports/garden-project-{idx:04d}-{'a' * 120}.md",
+        )
+
+    save_garden_state(garden_path, GardenState(projects=projects), state_dir=se_dir)
+    assert garden_path.stat().st_size <= MAX_GARDEN_STATE_BYTES
+    loaded = load_garden_state(garden_path)
+    # Newest projects retained; oldest evicted
+    assert "project-0249" in loaded.projects
+    assert "project-0000" not in loaded.projects
+
+    # Symlink rejection on garden_state.json
+    sym_path = se_dir / "sym_garden.json"
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    os.symlink(outside, sym_path)
+    with pytest.raises(ValueError, match="symlink"):
+        load_garden_state(sym_path)
+
+    # Confirm SelfEvolveState (`state.json`, extra="forbid") stays untouched & rejects garden keys
+    save_self_evolve_state(se_state_path, SelfEvolveState(), state_dir=se_dir)
+    reloaded_se = load_self_evolve_state(se_state_path)
+    assert reloaded_se.schema_version == 1
+    assert "garden_state" not in reloaded_se.model_dump(mode="json")
+
+
+# ======================================================================
+# 7. Live Self-Evolve Loop Gardening: Cooldown, Merge, --no-auto-propose
+# ======================================================================
+
+
+def test_curator_failure_preserves_evaluator_cooldown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _, _ = _init_git_repo_with_remote(tmp_path)
+    ctx = _make_context(tmp_path, target_repo=repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="run-1", spec_id="FIX-001", phase=RunPhase.MERGED)
+
+    class FailingCurator:
+        def curate(self, brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            raise RunnerExecutionError("invalid response ghp_0123456789ABCDEF")
+
+    loop = _load_loop_script_module()
+    evaluator = _StaticEvaluator(EvaluationDecision(summary="Eval ok"))
+    args = [
+        "--workspace-path",
+        str(ctx.workspace_root),
+        "--engine-repo",
+        str(repo),
+        "--watch-branch",
+        "main",
+        "--mode",
+        "once",
+        "--garden-lessons",
+        "--force-garden",
+        "--min-merges-for-eval",
+        "1",
+        "--eval-interval",
+        "3600",
+        "--no-auto-restart",
+        "--no-fetch",
+        "--json",
+    ]
+    assert loop.main(args, evaluator=evaluator, curator=FailingCurator()) == 0
+    output = capsys.readouterr()
+    assert "ghp_0123456789ABCDEF" not in output.out + output.err
+    assert json.loads(output.out)["cycles"][0]["garden_errors"]
+    state_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    assert not (state_dir / "garden_state.json").exists()
+    assert load_self_evolve_state(state_dir / "state.json").last_merged_count == 1
+    assert evaluator.calls == 1
+
+    curator = _StaticCurator(LessonMaintenanceDecision(summary="Garden ok"))
+    assert loop.main(args, evaluator=evaluator, curator=curator) == 0
+    cycle = json.loads(capsys.readouterr().out)["cycles"][0]
+    assert "eval_interval_cooldown" in cycle["evaluations"][0]["skip_reason"]
+    assert evaluator.calls == 1
+    assert cycle["gardens"][0]["gardened"]
+
+
+def test_garden_self_evolve_loop_live_cooldown_and_no_auto_propose(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Overlap rule A",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py"],
+            cue="Cue A",
+            guidance="Guidance A",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Overlap rule B",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py"],
+            cue="Cue B",
+            guidance="Guidance B",
+        )
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        for i in range(6):
+            _insert_run(store, run_id=f"run-{i}", spec_id=f"FIX-00{i + 1}", phase=RunPhase.MERGED)
+
+    loop_mod = _load_loop_script_module()
+    fake_eval = _StaticEvaluator(EvaluationDecision(summary="Eval ok"))
+    fake_curator = _StaticCurator(
+        LessonMaintenanceDecision(
+            summary="Merge LES-001 and LES-002; advise deprecating LES-002",
+            merge_proposals=[
+                LessonMergeProposal(
+                    source_lesson_ids=["LES-001", "LES-002"],
+                    title="Unified core rule",
+                    applies_to_kinds=[SpecKind.FIX],
+                    path_globs=["forgecruise/core.py"],
+                    cue="Editing core.py",
+                    guidance="Consolidated guidance for core.py.",
+                )
+            ],
+            deprecate_recommendations=[
+                LessonDeprecateRecommendation(
+                    lesson_id="LES-002",
+                    rationale="Redundant after merge",
+                )
+            ],
+            conflict_notes=[
+                LessonConflictNote(
+                    lesson_ids=["LES-001", "LES-002"],
+                    analysis="Overlapping directives on core.py",
+                )
+            ],
+        )
+    )
+
+    # 1. --no-auto-propose writes advisory report + garden_state.json, but zero candidate lessons
+    rc_adv = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--no-auto-propose",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=fake_eval,
+        curator=fake_curator,
+    )
+    assert rc_adv == 0
+    out_adv = json.loads(capsys.readouterr().out)
+    g_adv = out_adv["cycles"][0]["gardens"][0]
+    assert g_adv["gardened"] is True
+    assert g_adv["created_lesson_ids"] == []
+    assert g_adv["report_path"] is not None
+    report_text = Path(g_adv["report_path"]).read_text(encoding="utf-8")
+    assert "forgecruise lesson deprecate LES-002" in report_text
+    assert "Overlapping directives" in report_text
+    # NEVER auto-deprecates!
+    assert lesson_store.get_lesson("LES-002").status == LessonStatus.ACTIVE
+
+    se_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    assert (se_dir / "garden_state.json").is_file()
+    # SelfEvolveState (`state.json`) stays cleanly loadable
+    assert load_self_evolve_state(se_dir / "state.json").schema_version == 1
+
+    # 2. Second run hits independent garden cooldown (skipped without calling curator!)
+    calls_before = len(fake_curator.calls)
+    rc_skip = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=fake_eval,
+        curator=fake_curator,
+    )
+    assert rc_skip == 0
+    out_skip = json.loads(capsys.readouterr().out)
+    g_skip = out_skip["cycles"][0]["gardens"][0]
+    assert g_skip["skipped"] is True
+    assert "garden_interval_cooldown" in (g_skip["skip_reason"] or "")
+    assert len(fake_curator.calls) == calls_before
+
+    # 3. --force-garden with auto-propose creates new candidate LES-003 with proposed_replaces
+    rc_live = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=fake_eval,
+        curator=fake_curator,
+    )
+    assert rc_live == 0
+    out_live = json.loads(capsys.readouterr().out)
+    g_live = out_live["cycles"][0]["gardens"][0]
+    assert g_live["gardened"] is True
+    assert g_live["created_lesson_ids"] == ["LES-003"]
+    merged_cand = lesson_store.get_lesson("LES-003")
+    assert merged_cand.status == LessonStatus.CANDIDATE
+    assert merged_cand.proposed_replaces == ["LES-001", "LES-002"]
+    assert lesson_store.get_lesson("LES-001").status == LessonStatus.ACTIVE
+    assert lesson_store.get_lesson("LES-002").status == LessonStatus.ACTIVE
+
+
+def test_scrub_lesson_case_and_whitespace() -> None:
+    from forgecruise.ops.lesson_curator import scrub_lesson_guidance_text
+
+    assert (
+        scrub_lesson_guidance_text("SECRET\n body", ["Secret Body"]) == "[omitted lesson guidance]"
+    )

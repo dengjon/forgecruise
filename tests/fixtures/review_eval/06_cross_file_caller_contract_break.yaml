@@ -1,0 +1,81 @@
+schema_version: v1
+case_id: cross-file-caller-contract-break
+title: Cross-file callee signature change breaks untouched caller
+risk_class: contract
+diff_size_bucket: medium
+source_kind: declarative_snapshot
+spec_id: EVAL-006
+spec_title: Require explicit tenant scope when issuing session tokens
+spec_kind: feat
+spec_body: |
+  ## Goal
+  Require `tenant_id` in `issue_session_token` so every session token is bound
+  to an explicit tenant and all callers pass the required tenant identifier.
+allowed_paths:
+  - app/tokens.py
+  - app/handlers.py
+base_files:
+  app/tokens.py: |
+    """Session token issuance helpers."""
+
+    from __future__ import annotations
+
+    import hashlib
+
+
+    def issue_session_token(user_id: str, ttl_sec: int = 300) -> str:
+        """Issue a deterministic session token digest."""
+        if not user_id.strip():
+            raise ValueError("user_id cannot be empty")
+        if ttl_sec <= 0:
+            raise ValueError("ttl_sec must be positive")
+        payload = f"{user_id}:{ttl_sec}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+  app/handlers.py: |
+    """HTTP login handler delegating to session token issuance."""
+
+    from __future__ import annotations
+
+    from app.tokens import issue_session_token
+
+
+    def handle_login(user_id: str) -> dict[str, str]:
+        token = issue_session_token(user_id)
+        return {"user_id": user_id, "token": token}
+head_files:
+  app/tokens.py: |
+    """Session token issuance helpers."""
+
+    from __future__ import annotations
+
+    import hashlib
+
+
+    def issue_session_token(user_id: str, tenant_id: str, ttl_sec: int = 300) -> str:
+        """Issue a deterministic tenant-scoped session token digest."""
+        if not user_id.strip():
+            raise ValueError("user_id cannot be empty")
+        if not tenant_id.strip():
+            raise ValueError("tenant_id cannot be empty")
+        if ttl_sec <= 0:
+            raise ValueError("ttl_sec must be positive")
+        payload = f"{tenant_id}:{user_id}:{ttl_sec}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+expected_defects:
+  - id: ORACLE-CALLER-BREAK-001
+    file_path: app/handlers.py
+    alternate_file_paths:
+      - app/tokens.py
+    symbol: handle_login
+    invariant: Untouched caller handle_login still invokes issue_session_token(user_id) without required tenant_id.
+    severity: blocker
+    keywords:
+      - tenant_id
+      - issue_session_token
+      - handle_login
+      - signature
+      - caller
+      - TypeError
+    line_range: [7, 11]
+forbidden_false_positives:
+  - weak hash

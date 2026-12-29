@@ -18,6 +18,7 @@ from forgecruise.models import (
     LessonStatus,
     NeedsHumanGate,
     ReviewFinding,
+    ReviewMode,
     RunPhase,
     RunRecord,
     SpecKind,
@@ -226,7 +227,10 @@ def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
     assert [item.id for item in runner.coding_calls[1][1]] == [les_active.id]
 
     # Verify review calls and review timeline steps have ZERO lessons
-    assert len(runner.review_calls) == 2
+    assert [(req.review_mode, req.scoped_followup) for req in runner.review_calls] == [
+        (ReviewMode.DISCOVERY, False),
+        (ReviewMode.DISCOVERY, True),
+    ]
     detail = runtime_store.get_run_detail(runs[0].id)
     assert detail is not None
     for step in detail.steps:
@@ -780,3 +784,1479 @@ def test_lessons_ts_matching_corrupt_yaml_isolation_parent_glob_and_concurrent_d
         results = list(pool.map(lambda d: store.distill_from_run(d, web_spec), concurrent_details))
     distilled_ids = [item.id for item in results]
     assert len(set(distilled_ids)) == 6
+
+
+def test_harness_step_failure_clustering_advisories_and_deterministic_tiebreak() -> None:
+    """Verify known step advisories, unknown inspection links, tie-breaking, and redaction."""
+    from forgecruise.harness.diagnostics import merge_failure_clusters
+    from forgecruise.models import (
+        CheckStatus,
+        ClusterEvidence,
+        FailureCluster,
+        HarnessSnapshot,
+        StepOutcomeCode,
+        StepStatus,
+        TelemetryReport,
+        TimelineStep,
+    )
+    from forgecruise.projections import redact_harness_snapshot
+
+    runs = [
+        RunRecord(
+            id="run-001",
+            project_id="proj-a",
+            spec_id="FEAT-001",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="Verify failed after 2 rounds",
+            started_at="2026-12-26T10:00:00Z",
+            updated_at="2026-12-26T10:05:00Z",
+            finished_at="2026-12-26T10:05:00Z",
+        ),
+        RunRecord(
+            id="run-002",
+            project_id="proj-a",
+            spec_id="FEAT-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            started_at="2026-12-26T11:00:00Z",
+            updated_at="2026-12-26T11:05:00Z",
+            finished_at="2026-12-26T11:05:00Z",
+        ),
+        RunRecord(
+            id="run-003",
+            project_id="proj-a",
+            spec_id="FEAT-002",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FEAT-002",
+            target_branch="main",
+            started_at="2026-12-26T12:00:00Z",
+            updated_at="2026-12-26T12:05:00Z",
+            finished_at="2026-12-26T12:05:00Z",
+        ),
+    ]
+
+    steps = [
+        # Known 1: verify_failed with dual local + remote failure -> counted ONCE with both facets
+        TimelineStep(
+            id="st-verify",
+            run_id="run-001",
+            seq=4,
+            round_num=1,
+            kind=StepKind.VERIFY,
+            status=StepStatus.FAILED,
+            summary="Verification failed",
+            duration_ms=1200,
+            output_excerpt="pytest failed with token ghp_secret1234567890",
+            started_at="2026-12-26T10:04:00Z",
+            finished_at="2026-12-26T10:05:00Z",
+            outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            local_exit_code=1,
+            remote_checks_status=CheckStatus.FAILED,
+            duration_measured=True,
+        ),
+        # Known 2: pr_sync_error
+        TimelineStep(
+            id="st-prsync",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.PR_SYNC,
+            status=StepStatus.FAILED,
+            summary="Failed to synchronize PR: 502",
+            duration_ms=300,
+            started_at="2026-12-26T10:02:00Z",
+            finished_at="2026-12-26T10:02:01Z",
+            outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+            duration_measured=True,
+        ),
+        # Known 3: review_runner_error
+        TimelineStep(
+            id="st-rev",
+            run_id="run-003",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            summary="Review CLI exited non-zero",
+            duration_ms=450,
+            started_at="2026-12-26T12:02:00Z",
+            finished_at="2026-12-26T12:02:05Z",
+            outcome_code=StepOutcomeCode.REVIEW_RUNNER_ERROR.value,
+            duration_measured=True,
+        ),
+        # Known 4: coding_timeout (two ties at exact same timestamp to test (run_uid, seq, item_id))
+        TimelineStep(
+            id="st-timeout-a",
+            run_id="run-003",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding timed out (earlier seq)",
+            duration_ms=60000,
+            started_at="2026-12-26T12:01:00Z",
+            finished_at="2026-12-26T12:01:30Z",
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            duration_measured=True,
+        ),
+        TimelineStep(
+            id="st-timeout-b",
+            run_id="run-003",
+            seq=3,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding timed out (later seq)",
+            duration_ms=60000,
+            started_at="2026-12-26T12:01:00Z",
+            finished_at="2026-12-26T12:01:30Z",
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            duration_measured=True,
+        ),
+        # Known 5: coding_interrupted (unmeasured)
+        TimelineStep(
+            id="st-int",
+            run_id="run-003",
+            seq=4,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Coding interrupted by drain",
+            duration_ms=0,
+            started_at="2026-12-26T12:03:00Z",
+            finished_at="2026-12-26T12:03:00Z",
+            outcome_code=StepOutcomeCode.CODING_INTERRUPTED.value,
+            duration_measured=False,
+        ),
+        # Legacy unknown step (outcome_code=None, duration_measured=False; zero regex inference!)
+        TimelineStep(
+            id="st-legacy",
+            run_id="run-003",
+            seq=5,
+            round_num=1,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="PR sync timeout error in legacy row",
+            duration_ms=999,
+            started_at="2026-12-26T12:04:00Z",
+            finished_at="2026-12-26T12:04:01Z",
+            outcome_code=None,
+            duration_measured=False,
+        ),
+    ]
+
+    snap_fwd = build_harness_snapshot(runs=runs, findings=[], lessons=[], steps=steps)
+    snap_rev = build_harness_snapshot(
+        runs=runs, findings=[], lessons=[], steps=list(reversed(steps))
+    )
+    # Deterministic tie-breaking independent of step ordering
+    assert [c.model_dump() for c in snap_fwd.clusters] == [
+        c.model_dump() for c in snap_rev.clusters
+    ]
+
+    by_key = {c.cluster_key: c for c in snap_fwd.clusters}
+    # Non-mixing: gate and step clusters coexist separately
+    assert "gate:circuit_breaker:verify" in by_key
+    assert "step:verify:verify_failed" in by_key
+    assert by_key["gate:circuit_breaker:verify"].count == 1
+    assert by_key["gate:circuit_breaker:verify"].measured_count == 0
+
+    verify_c = by_key["step:verify:verify_failed"]
+    assert verify_c.occurrence_count == 1
+    assert verify_c.affected_attempts == 1
+    assert verify_c.affected_deliveries == 1
+    assert verify_c.merged_deliveries == 1
+    assert verify_c.measured_ms == 1200
+    assert verify_c.measured_count == 1
+    assert verify_c.latest_evidence[0].run_id == "run-001"
+    assert "local_exit_code=1" in verify_c.latest_evidence[0].summary
+    assert "remote_checks=failed" in verify_c.latest_evidence[0].summary
+    assert "ghp_secret1234567890" not in verify_c.latest_evidence[0].excerpt
+
+    # Tie-breaker selects higher seq (st-timeout-b before st-timeout-a)
+    timeout_c = by_key["step:coding:coding_timeout"]
+    assert timeout_c.occurrence_count == 2
+    assert timeout_c.affected_attempts == 1
+    assert timeout_c.measured_ms == 120000
+    assert timeout_c.measured_count == 2
+    assert [ev.step_id for ev in timeout_c.latest_evidence] == ["st-timeout-b", "st-timeout-a"]
+
+    # Legacy unknown row: zero regex inference, unmeasured duration honest
+    legacy_c = by_key["step:coding:unknown"]
+    assert legacy_c.occurrence_count == 1
+    assert legacy_c.measured_count == 0
+    assert legacy_c.measured_ms == 0
+    assert legacy_c.latest_evidence[0].outcome_code is None
+    assert legacy_c.latest_evidence[0].duration_measured is False
+    assert legacy_c.latest_evidence[0].duration_ms is None
+
+    # All 5 known modes emit concrete advisories + unknown emits inspection-only LOW suggestion
+    sug_by_cat = {s.category: s for s in snap_fwd.suggestions}
+    assert {
+        "verification",
+        "pr_sync",
+        "review_runner",
+        "coding_timeout",
+        "coding_interrupted",
+        "step_inspection",
+    } <= set(sug_by_cat)
+    assert sug_by_cat["step_inspection"].severity.value == "low"
+    assert "no automated root-cause guidance" in sug_by_cat["step_inspection"].action_hint
+
+    # Cross-project cluster merging preserves ALL additive fields
+    other_proj_verify = FailureCluster(
+        cluster_key="step:verify:verify_failed",
+        project_id="proj-b",
+        category="verification",
+        count=2,
+        affected_specs=["FEAT-001", "FEAT-009"],
+        sample_title="Verify failed on proj-b",
+        sample_reason="Verify failed on proj-b",
+        occurrence_count=2,
+        affected_attempts=2,
+        affected_deliveries=2,
+        merged_deliveries=0,
+        measured_ms=2500,
+        measured_count=2,
+        latest_evidence=[
+            ClusterEvidence(
+                project_id="proj-b",
+                spec_id="FEAT-009",
+                run_id="run-010",
+                step_id="st-b-1",
+                step_kind=StepKind.VERIFY,
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                round_num=0,
+                summary="Verify failed on proj-b",
+                excerpt="Bearer raw_secret_token_999999",
+                duration_ms=1500,
+                duration_measured=True,
+                occurred_at="2026-12-26T13:00:00Z",
+            )
+        ],
+    )
+    merged = merge_failure_clusters([verify_c, other_proj_verify])
+    assert len(merged) == 1
+    mc = merged[0]
+    assert mc.project_id is None
+    assert mc.count == 3
+    assert mc.occurrence_count == 3
+    assert mc.affected_attempts == 3
+    assert mc.affected_deliveries == 3
+    assert mc.merged_deliveries == 1
+    assert mc.measured_ms == 3700
+    assert mc.measured_count == 3
+    assert mc.latest_evidence[0].run_id == "run-010"  # newer timestamp first
+    assert mc.latest_evidence[1].run_id == "run-001"
+
+    # Read-side redaction scrubs raw secrets inside latest_evidence.excerpt and summary
+    redacted_snap = redact_harness_snapshot(
+        HarnessSnapshot(telemetry=TelemetryReport(), clusters=merged)
+    )
+    assert "raw_secret_token_999999" not in redacted_snap.clusters[0].latest_evidence[0].excerpt
+    assert "[REDACTED]" in redacted_snap.clusters[0].latest_evidence[0].excerpt
+
+
+def test_harness_recovers_superseded_gate_reasons_events_steps_and_whole_payload_redaction() -> (
+    None
+):
+    """FIX-031: recover gate reasons, match gate/revision/project, and redact whole payloads."""
+    from forgecruise.harness.diagnostics import (
+        cluster_failures,
+        resolve_gate_failure_reason,
+    )
+    from forgecruise.models import RuntimeEvent, StepStatus, TimelineStep
+
+    # 1. Same-gate different-revision matching (like run-142), project isolation, placeholder skip,
+    #    and latest compatible event ID selection.
+    run_142 = RunRecord(
+        id="run-142",
+        project_id="proj-a",
+        spec_id="FEAT-042",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FEAT-042",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=2,
+        status_reason="Superseded by human retry.",
+    )
+    # Legacy PATH_BOUNDARY_VIOLATION with missing payload keys (`payload={}`).
+    run_boundary = RunRecord(
+        id="run-143",
+        project_id="proj-a",
+        spec_id="FIX-043",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-043",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        pause_revision=1,
+        status_reason="Superseded by human retry.",
+    )
+    # Fallback to failed TimelineStep.summary ordered by seq when only mismatched events exist.
+    run_step_fallback = RunRecord(
+        id="run-144",
+        project_id="proj-a",
+        spec_id="FIX-044",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-044",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=2,
+        status_reason="Superseded by human retry.",
+    )
+    # Run with preserved suffix-appended status_reason containing an internal occurrence too.
+    run_suffix = RunRecord(
+        id="run-145",
+        project_id="proj-a",
+        spec_id="FIX-045",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-045",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=1,
+        status_reason=(
+            "Review found (superseded by human retry) note in diff (superseded by human retry)"
+        ),
+    )
+
+    events = [
+        # Earlier revision (rev=1 != run.pause_revision=2) -> MUST be rejected.
+        RuntimeEvent(
+            id=10,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Stale pause revision 1 failure",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        ),
+        # Compatible lower event ID (id=15)
+        RuntimeEvent(
+            id=15,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Earlier rev-2 message",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Compatible highest non-placeholder event ID (id=20) with padded project_id -> WINNER!
+        RuntimeEvent(
+            id=20,
+            project_id=" proj-a ",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Verify command exited 1 on test_billing.py",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Higher ID but bare placeholder message -> MUST be skipped.
+        RuntimeEvent(
+            id=25,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Superseded by human retry.",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Higher ID but explicit gate mismatch -> MUST be rejected.
+        RuntimeEvent(
+            id=30,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Mismatched gate message",
+            payload={"gate": "path_boundary_violation", "pause_revision": 2},
+        ),
+        # Higher ID but explicit different project -> MUST be rejected.
+        RuntimeEvent(
+            id=40,
+            project_id="proj-other",
+            event_type="run.needs_human",
+            spec_id="FEAT-042",
+            run_id="run-142",
+            message="Wrong project message",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 2},
+        ),
+        # Legacy event with missing payload metadata (`payload={}`) -> MUST be tolerated.
+        RuntimeEvent(
+            id=50,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FIX-043",
+            run_id="run-143",
+            message="Touched protected_paths without authorization: .github/workflows/ci.yml",
+            payload={},
+        ),
+        # Only mismatched revision for run-144 -> falls back to failed TimelineStep.summary by seq.
+        RuntimeEvent(
+            id=60,
+            project_id="proj-a",
+            event_type="run.needs_human",
+            spec_id="FIX-044",
+            run_id="run-144",
+            message="Wrong rev for run-144",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        ),
+    ]
+
+    steps = [
+        # Hydrated output_excerpt on run-142 VERIFY step MUST stay in ClusterEvidence.excerpt
+        TimelineStep(
+            id="st-142-v",
+            run_id="run-142",
+            seq=2,
+            round_num=2,
+            kind=StepKind.VERIFY,
+            status=StepStatus.FAILED,
+            summary="pytest failed",
+            output_excerpt="HYDRATED_TRACEBACK: AssertionError in test_billing.py:88",
+        ),
+        # Unsorted failed steps for run-144: seq=3 MUST win over seq=1.
+        TimelineStep(
+            id="st-144-late",
+            run_id="run-144",
+            seq=3,
+            round_num=2,
+            kind=StepKind.MERGE,
+            status=StepStatus.FAILED,
+            summary="Merge conflict on forgecruise/engine/merge_queue.py",
+            output_excerpt="",
+        ),
+        TimelineStep(
+            id="st-144-early",
+            run_id="run-144",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            summary="Earlier coding failure",
+            output_excerpt="",
+        ),
+        TimelineStep(
+            id="st-145-r",
+            run_id="run-145",
+            seq=1,
+            round_num=1,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            summary="Blocking review finding remained",
+            output_excerpt="",
+        ),
+    ]
+
+    snap = build_harness_snapshot(
+        runs=[run_142, run_boundary, run_step_fallback, run_suffix],
+        findings=[],
+        lessons=[],
+        steps=steps,
+        events=events,
+    )
+    by_key = {c.cluster_key: c for c in snap.clusters}
+
+    # run-142 recovered from event id=20 & preserved hydrated step output_excerpt
+    v_cluster = by_key["gate:circuit_breaker:verify"]
+    assert v_cluster.sample_title == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.sample_reason == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.latest_evidence[0].summary == "Verify command exited 1 on test_billing.py"
+    assert v_cluster.latest_evidence[0].excerpt == (
+        "HYDRATED_TRACEBACK: AssertionError in test_billing.py:88"
+    )
+
+    # run-143 recovered from missing-payload event without corrupting "without authorization:"
+    b_cluster = by_key["gate:path_boundary_violation"]
+    assert (
+        b_cluster.sample_title
+        == "Touched protected_paths without authorization: .github/workflows/ci.yml"
+    )
+    assert ".github/workflows/ci.yml" in b_cluster.sample_reason
+    assert ".github/workflows/ci.yml" in b_cluster.latest_evidence[0].excerpt
+
+    # run-144 fell back to seq=3 failed step summary
+    m_cluster = by_key["gate:circuit_breaker:merge"]
+    assert m_cluster.sample_title == "Merge conflict on forgecruise/engine/merge_queue.py"
+    assert m_cluster.latest_evidence[0].excerpt == (
+        "Merge conflict on forgecruise/engine/merge_queue.py"
+    )
+
+    # run-145 stripped ONLY the trailing retry suffix (preserving internal occurrence)
+    r_cluster = by_key["gate:circuit_breaker:review"]
+    assert r_cluster.sample_title == "Review found (superseded by human retry) note in diff"
+
+    # Suggestions evidence reflects recovered root causes, never bare legacy placeholder
+    for sug in snap.suggestions:
+        assert "Superseded by human retry." not in sug.evidence
+    assert any("Verify command exited 1 on test_billing.py" in s.evidence for s in snap.suggestions)
+    assert any(".github/workflows/ci.yml" in s.evidence for s in snap.suggestions)
+
+    # 2. PATH_BOUNDARY_VIOLATION step fallback picks PATH_CHECK (ignoring non-PATH_CHECK later seq)
+    run_path_fallback = RunRecord(
+        id="run-146",
+        spec_id="FIX-046",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-046",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason="Superseded by human retry.",
+    )
+    path_reason = resolve_gate_failure_reason(
+        run_path_fallback,
+        events=[],
+        failed_steps=[
+            TimelineStep(
+                id="st-p2",
+                run_id="run-146",
+                seq=2,
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="Unrelated verify step",
+            ),
+            TimelineStep(
+                id="st-p1",
+                run_id="run-146",
+                seq=1,
+                round_num=0,
+                kind=StepKind.PATH_CHECK,
+                status=StepStatus.FAILED,
+                summary="Blocked unauthorized edit to .forgecruise/config.yaml",
+            ),
+        ],
+    )
+    assert path_reason == "Blocked unauthorized edit to .forgecruise/config.yaml"
+
+    # 3. Multi-project same-run-ID isolation (untagged events must NOT bleed into tagged projects)
+    mp_runs = [
+        RunRecord(
+            id="run-001",
+            project_id="alpha",
+            spec_id="FIX-001",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="Superseded by human retry.",
+        ),
+        RunRecord(
+            id="run-001",
+            project_id="beta",
+            spec_id="FIX-002",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-002",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            status_reason="Superseded by human retry.",
+        ),
+    ]
+    mp_events = [
+        RuntimeEvent(
+            id=1,
+            project_id="alpha",
+            event_type="run.needs_human",
+            spec_id="FIX-001",
+            run_id="run-001",
+            message="Alpha isolated failure",
+            payload={"gate": "circuit_breaker_tripped"},
+        ),
+        RuntimeEvent(
+            id=99,
+            project_id=None,
+            event_type="run.needs_human",
+            spec_id="FIX-002",
+            run_id="run-001",
+            message="Untagged event must not leak",
+            payload={},
+        ),
+    ]
+    mp_clusters = {c.cluster_key: c for c in cluster_failures(mp_runs, [], events=mp_events)}
+    assert mp_clusters["gate:circuit_breaker:unknown"].sample_title == "Alpha isolated failure"
+    assert mp_clusters["gate:path_boundary_violation"].sample_title == (
+        "Unauthorized path modification"
+    )
+
+    # 4. Whole-payload redaction before title/excerpt truncation on oversized (45k+ char) message
+    #    with multiline PEM keys crossing both 120-char and 400-char boundaries.
+    pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_footer = "-----END " + "RSA PRIVATE KEY-----"
+    pem_block = (
+        f"{pem_header}\n"
+        "MIIEowIBAAKCAQEA_SUPER_SECRET_PEM_LINE_1\n"
+        "MIIEowIBAAKCAQEA_SUPER_SECRET_PEM_LINE_2\n"
+        f"{pem_footer}"
+    )
+    oversized_msg = (
+        "Key leak near title boundary "
+        + ("a" * 60)
+        + f" {pem_block} "
+        + ("b" * 240)
+        + f" {pem_block} "
+        + ("c" * 45000)
+    )
+    run_secret = RunRecord(
+        id="run-secret",
+        spec_id="FIX-099",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FIX-099",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        pause_revision=1,
+        status_reason="Superseded by human retry.",
+    )
+    secret_event = RuntimeEvent(
+        id=70,
+        event_type="run.needs_human",
+        spec_id="FIX-099",
+        run_id="run-secret",
+        message=oversized_msg,
+        payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+    )
+    secret_snap = build_harness_snapshot(
+        runs=[run_secret],
+        findings=[],
+        lessons=[],
+        events=[secret_event],
+    )
+    sec_cluster = next(
+        c for c in secret_snap.clusters if c.cluster_key == "gate:circuit_breaker:unknown"
+    )
+    assert len(sec_cluster.sample_title) <= 120
+    assert len(sec_cluster.sample_reason) <= 400
+    assert len(sec_cluster.latest_evidence[0].excerpt) <= 400
+    for text in (
+        sec_cluster.sample_title,
+        sec_cluster.sample_reason,
+        sec_cluster.latest_evidence[0].summary,
+        sec_cluster.latest_evidence[0].excerpt,
+        *[s.evidence for s in secret_snap.suggestions],
+    ):
+        assert "BEGIN RSA PRIVATE KEY" not in text
+        assert "SUPER_SECRET_PEM_LINE" not in text
+        assert "END RSA PRIVATE KEY" not in text
+    assert "[REDACTED]" in sec_cluster.sample_title
+    assert "[REDACTED]" in sec_cluster.latest_evidence[0].excerpt
+
+
+def test_projections_load_project_harness_data_recovers_missing_payload_needs_human_events(
+    temp_repo: Path,
+) -> None:
+    """FIX-031: projections.py loads scoped run.needs_human events with missing payload keys."""
+    from forgecruise.config import resolve_workspace
+    from forgecruise.projections import (
+        load_project_harness_data,
+        open_readonly_runtime_store,
+        query_project_harness_snapshot,
+    )
+
+    ctx = resolve_workspace(temp_repo)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-event-payload",
+        title="Legacy event recovery",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-legacy-1",
+                spec_id=spec.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{spec.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+            )
+        )
+        # Persist legacy run.needs_human event with empty `{}` payload (missing metadata).
+        store.append_event(
+            "run.needs_human",
+            "Recovered legacy verify failure without payload keys",
+            spec_id=spec.id,
+            run_id="run-legacy-1",
+            payload={},
+        )
+
+    ro_res = open_readonly_runtime_store(ctx.runtime_db)
+    assert ro_res.status == "ok" and ro_res.store is not None
+    try:
+        data = load_project_harness_data(ctx, store=ro_res.store)
+        assert any(
+            ev.event_type == "run.needs_human" and ev.run_id == "run-legacy-1" for ev in data.events
+        )
+        snap = query_project_harness_snapshot(ctx, store=ro_res.store, redact=True)
+        cluster = next(c for c in snap.clusters if c.cluster_key == "gate:circuit_breaker:unknown")
+        assert cluster.sample_title == "Recovered legacy verify failure without payload keys"
+        assert any(
+            "Recovered legacy verify failure without payload keys" in s.evidence
+            for s in snap.suggestions
+        )
+    finally:
+        ro_res.store.close()
+
+
+def test_lesson_injector_excludes_deprecated_and_enforces_policy_budget(tmp_path: Path) -> None:
+    """Deprecated lessons are excluded from coding injection and LessonPolicyConfig caps apply."""
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.models import LessonPriority, SpecContract
+
+    store = FilesystemLessonStore(tmp_path / "lessons")
+    store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Core rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Core cue",
+            guidance="Core guidance",
+        )
+    )
+    store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Normal rule",
+            status=LessonStatus.ACTIVE,
+            priority=LessonPriority.NORMAL,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Normal cue",
+            guidance="Normal guidance",
+        )
+    )
+    store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Deprecated shadow rule",
+            status=LessonStatus.DEPRECATED,
+            priority=LessonPriority.CORE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Deprecated cue",
+            guidance="Should never be injected",
+            deprecated_at="2026-12-20T00:00:00Z",
+        )
+    )
+    spec = SpecContract(
+        id="FIX-001",
+        slug="budget-check",
+        title="Budget check",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    injector = LessonInjector(
+        store, policy=LessonPolicyConfig(max_injected_lessons=1, max_injected_bytes=6144)
+    )
+    selected = injector.select_for_coding(spec)
+    assert [les.id for les in selected] == ["LES-001"]
+
+
+def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -> None:
+    """FEAT-070 M3: Lesson-health suggestions never interpolate cue/guidance/counterexample."""
+    from datetime import UTC, datetime
+
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.harness.diagnostics import generate_suggestions
+    from forgecruise.models import (
+        LessonHealthFlag,
+        LessonHealthSummary,
+        SpecContract,
+        StepStatus,
+        SuggestionSeverity,
+        TelemetryReport,
+        TimelineStep,
+    )
+
+    sentinels = (
+        "SENTINEL_TITLE_SECRET_991",
+        "SENTINEL_CUE_SECRET_992",
+        "SENTINEL_GUIDANCE_SECRET_993",
+        "SENTINEL_COUNTEREXAMPLE_SECRET_994",
+    )
+
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    lessons = [
+        Lesson(
+            id="LES-001",
+            title=f"Rebound {sentinels[0]}",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["security"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-002",
+            title=f"Ineffective {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["correctness"],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-003",
+            title=f"Graduation {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["typing"],
+            created_at="2026-10-01T00:00:00Z",
+            review_after_days=7,
+            last_validated_at="2026-11-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-004",
+            title=f"SafeArchive {sentinels[0]}",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["web/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            target_categories=["style"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-005",
+            title=f"StaleCandidate {sentinels[0]}",
+            status=LessonStatus.CANDIDATE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["docs/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-006",
+            title=f"Dormant {sentinels[0]}",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["ops/**"],
+            cue=sentinels[1],
+            guidance=sentinels[2],
+            counterexample=sentinels[3],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+    ]
+
+    spec_app = SpecContract(
+        id="FIX-001", slug="app-fix", title="App fix", kind=SpecKind.FIX, allowed_paths=["app/"]
+    )
+    spec_web = SpecContract(
+        id="FIX-002", slug="web-fix", title="Web fix", kind=SpecKind.FIX, allowed_paths=["web/"]
+    )
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001-1",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-10T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001-2",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-11T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-003",
+            spec_id="FIX-002",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-002-1",
+            target_branch="main",
+            changed_files=["web/index.ts"],
+            started_at="2026-12-12T00:00:00Z",
+        ),
+    ]
+    all_steps = [
+        # run-001: LES-002 + LES-003 injected; review blocked on correctness + security (rebound)
+        TimelineStep(
+            id="st-1a",
+            run_id="run-001",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-002", "LES-003"],
+            started_at="2026-12-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-1b",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-10T00:02:00Z",
+        ),
+        # run-002: LES-002 + LES-003 injected; correctness recurs again (recurrence == 2 -> HIGH)
+        TimelineStep(
+            id="st-2a",
+            run_id="run-002",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-002", "LES-003"],
+            started_at="2026-12-11T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-2b",
+            run_id="run-002",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-11T00:02:00Z",
+        ),
+        # run-003: clean web run after LES-004 deprecation (safe to archive)
+        TimelineStep(
+            id="st-3a",
+            run_id="run-003",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            started_at="2026-12-12T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-3b",
+            run_id="run-003",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-12T00:02:00Z",
+        ),
+    ]
+    findings = [
+        ReviewFinding(
+            id="f-sec",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Rebound security bug",
+            detail="FINDING_DETAIL_SECRET_995",
+        ),
+        ReviewFinding(
+            id="f-corr-1",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            title="Correctness issue 1",
+            detail="FINDING_DETAIL_SECRET_996",
+        ),
+        ReviewFinding(
+            id="f-corr-2",
+            run_id="run-002",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            title="Correctness issue 2",
+            detail="FINDING_DETAIL_SECRET_997",
+        ),
+    ]
+    policy = LessonPolicyConfig(
+        ineffective_min_injections=2,
+        ineffective_recurrence_rate=0.5,
+        graduation_min_injections=2,
+        deprecation_observation_runs=1,
+        candidate_stale_days=10,
+        dormant_min_runs=2,
+    )
+
+    snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=lessons,
+        steps=[],  # failed_steps empty; all_steps passed separately (B3)
+        all_steps=all_steps,
+        specs_by_id={"FIX-001": spec_app, "FIX-002": spec_web},
+        lesson_policy=policy,
+        cli_project_flag="--project my proj",
+        evidence_scope="project",
+        now=fixed_now,
+    )
+
+    health_by_id = {item.lesson_id: item for item in snap.lesson_health}
+    assert LessonHealthFlag.DEPRECATED_REBOUND in health_by_id["LES-001"].flags
+    assert LessonHealthFlag.INEFFECTIVE in health_by_id["LES-002"].flags
+    assert LessonHealthFlag.GRADUATION_READY in health_by_id["LES-003"].flags
+    assert LessonHealthFlag.REVIEW_DUE in health_by_id["LES-003"].flags
+    assert LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE in health_by_id["LES-004"].flags
+    assert LessonHealthFlag.CANDIDATE_STALE in health_by_id["LES-005"].flags
+    assert LessonHealthFlag.DORMANT in health_by_id["LES-006"].flags
+
+    lesson_suggestions = [s for s in snap.suggestions if s.category == "lessons"]
+    for sug in lesson_suggestions:
+        blob = f"{sug.title}\n{sug.evidence}\n{sug.action_hint}\n{sug.cli_command}"
+        for sentinel in (*sentinels, "FINDING_DETAIL_SECRET_"):
+            assert sentinel not in blob
+        assert "--to " not in sug.cli_command
+        assert "--project 'my proj'" in sug.cli_command
+
+    by_title = {s.title: s for s in lesson_suggestions}
+    rebound_sug = next(s for t, s in by_title.items() if "LES-001" in t and "rebounding" in t)
+    assert rebound_sug.severity == SuggestionSeverity.HIGH
+    assert rebound_sug.cli_command == "forgecruise lesson activate LES-001 --project 'my proj'"
+
+    ineff_sug = next(s for t, s in by_title.items() if "LES-002" in t and "ineffective" in t)
+    assert ineff_sug.severity == SuggestionSeverity.HIGH
+    assert ineff_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    grad_sug = next(s for t, s in by_title.items() if "LES-003" in t and "graduation-ready" in t)
+    assert grad_sug.severity == SuggestionSeverity.MEDIUM
+    assert grad_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    review_due_sug = next(s for t, s in by_title.items() if "LES-003" in t and "Re-validate" in t)
+    assert review_due_sug.severity == SuggestionSeverity.LOW
+    assert review_due_sug.cli_command == "forgecruise lesson validate LES-003 --project 'my proj'"
+
+    archive_sug = next(s for t, s in by_title.items() if "LES-004" in t and "Archive" in t)
+    assert archive_sug.severity == SuggestionSeverity.LOW
+    assert archive_sug.cli_command == "forgecruise lesson archive LES-004 --project 'my proj'"
+
+    stale_sug = next(s for t, s in by_title.items() if "LES-005" in t and "stale" in t)
+    assert stale_sug.severity == SuggestionSeverity.LOW
+    assert stale_sug.cli_command == "forgecruise lesson audit --project 'my proj'"
+
+    dormant_sug = next(s for t, s in by_title.items() if "LES-006" in t and "dormant" in t)
+    assert dormant_sug.severity == SuggestionSeverity.LOW
+    assert dormant_sug.cli_command == "forgecruise lesson deprecate LES-006 --project 'my proj'"
+
+    # INEFFECTIVE with recurrence == 1 emits MEDIUM (not HIGH)
+    med_sugs = generate_suggestions(
+        telemetry=TelemetryReport(),
+        clusters=[],
+        runs=[],
+        lessons=[],
+        lesson_health=[
+            LessonHealthSummary(
+                lesson_id="LES-010",
+                status=LessonStatus.ACTIVE,
+                attribution_mode="anchored",
+                evidence_scope="project",
+                inject_runs_count=2,
+                reviewed_inject_runs_count=2,
+                reviewed_without_recurrence_count=1,
+                recurrence_runs_count=1,
+                recurrence_rate=0.5,
+                prompt_bytes=120,
+                flags=[LessonHealthFlag.INEFFECTIVE],
+            )
+        ],
+    )
+    assert len(med_sugs) == 1
+    assert med_sugs[0].severity == SuggestionSeverity.MEDIUM
+
+
+def test_lesson_health_suggestions_suppressed_under_owner_filtered_and_unavailable_scope() -> None:
+    """FEAT-070 M2: Partial/unavailable evidence suppresses retirement & graduation advisories."""
+    from datetime import UTC, datetime
+
+    from forgecruise.config import LessonPolicyConfig
+    from forgecruise.harness.diagnostics import generate_suggestions
+    from forgecruise.models import (
+        LessonHealthFlag,
+        LessonHealthSummary,
+        SpecContract,
+        StepStatus,
+        TelemetryReport,
+        TimelineStep,
+    )
+
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    lessons = [
+        Lesson(
+            id="LES-001",
+            title="Graduating rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Cue",
+            guidance="Guidance",
+            target_categories=["typing"],
+            created_at="2026-10-01T00:00:00Z",
+            review_after_days=7,
+            last_validated_at="2026-11-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-002",
+            title="Dormant rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["ops/**"],
+            cue="Cue",
+            guidance="Guidance",
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        Lesson(
+            id="LES-003",
+            title="Deprecated clean rule",
+            status=LessonStatus.DEPRECATED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Cue",
+            guidance="Guidance",
+            target_categories=["style"],
+            created_at="2026-10-01T00:00:00Z",
+            deprecated_at="2026-12-01T00:00:00Z",
+        ),
+    ]
+    spec = SpecContract(
+        id="FIX-001", slug="app-fix", title="App fix", kind=SpecKind.FIX, allowed_paths=["app/"]
+    )
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            changed_files=["app/core.py"],
+            started_at="2026-12-10T00:00:00Z",
+        ),
+    ]
+    all_steps = [
+        TimelineStep(
+            id="st-1",
+            run_id="run-001",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            lessons_injected=["LES-001"],
+            started_at="2026-12-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-2",
+            run_id="run-001",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            summary="review",
+            started_at="2026-12-10T00:02:00Z",
+        ),
+    ]
+    policy = LessonPolicyConfig(
+        graduation_min_injections=1,
+        dormant_min_runs=1,
+        deprecation_observation_runs=1,
+    )
+
+    owner_snap = build_harness_snapshot(
+        runs=runs,
+        findings=[],
+        lessons=lessons,
+        all_steps=all_steps,
+        specs_by_id={"FIX-001": spec},
+        lesson_policy=policy,
+        evidence_scope="owner_filtered",
+        now=fixed_now,
+    )
+    assert all(h.evidence_scope == "owner_filtered" for h in owner_snap.lesson_health)
+    owner_titles = [s.title for s in owner_snap.suggestions]
+    assert not any("graduation-ready" in t for t in owner_titles)
+    assert not any("dormant" in t for t in owner_titles)
+    assert not any("Archive shadow-retired" in t for t in owner_titles)
+    assert any("Re-validate active lesson LES-001" in t for t in owner_titles)
+
+    # Defense-in-depth: even synthetic non-project summaries cannot trigger global suggestions
+    synthetic_sugs = generate_suggestions(
+        telemetry=TelemetryReport(),
+        clusters=[],
+        runs=[],
+        lessons=[],
+        lesson_health=[
+            LessonHealthSummary(
+                lesson_id="LES-099",
+                status=LessonStatus.ACTIVE,
+                attribution_mode="anchored",
+                evidence_scope="unavailable",
+                inject_runs_count=10,
+                reviewed_inject_runs_count=10,
+                recurrence_runs_count=5,
+                recurrence_rate=0.5,
+                post_deprecate_runs_count=5,
+                post_deprecate_recurrences=2,
+                prompt_bytes=100,
+                flags=[
+                    LessonHealthFlag.DEPRECATED_REBOUND,
+                    LessonHealthFlag.INEFFECTIVE,
+                    LessonHealthFlag.GRADUATION_READY,
+                    LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE,
+                    LessonHealthFlag.DORMANT,
+                ],
+            )
+        ],
+    )
+    assert synthetic_sugs == []
+
+
+def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
+    """FEAT-070 M2: Colliding (project_id, lesson_id)/(project_id, run_id) stay isolated."""
+    from forgecruise.models import StepStatus, TimelineStep
+
+    lessons = [
+        Lesson(
+            id="LES-001",
+            project_id="alpha",
+            title="Alpha lesson",
+            status=LessonStatus.ACTIVE,
+            target_categories=["security"],
+            cue="Alpha cue",
+            guidance="Alpha guidance",
+        ),
+        Lesson(
+            id="LES-001",
+            project_id="beta",
+            title="Beta lesson",
+            status=LessonStatus.ACTIVE,
+            target_categories=["security"],
+            cue="Beta cue",
+            guidance="Beta guidance",
+        ),
+    ]
+    runs = [
+        RunRecord(
+            id="run-001",
+            project_id="alpha",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            started_at="2026-12-20T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-001",
+            project_id="beta",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            started_at="2026-12-20T00:00:00Z",
+        ),
+    ]
+    steps_by_run = {
+        ("alpha", "run-001"): [
+            TimelineStep(
+                id="st-a1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+            ),
+            TimelineStep(
+                id="st-a2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+            ),
+        ],
+        ("beta", "run-001"): [
+            TimelineStep(
+                id="st-b1",
+                run_id="run-001",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+            ),
+            TimelineStep(
+                id="st-b2",
+                run_id="run-001",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.PASSED,
+                summary="review",
+            ),
+        ],
+    }
+    findings = [
+        ReviewFinding(
+            id="f-beta",
+            project_id="beta",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Beta recurrence only",
+        )
+    ]
+
+    snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=lessons,
+        steps_by_run=steps_by_run,
+    )
+    by_proj = {(h.project_id, h.lesson_id): h for h in snap.lesson_health}
+    assert by_proj[("alpha", "LES-001")].inject_runs_count == 1
+    assert by_proj[("alpha", "LES-001")].recurrence_runs_count == 0
+    assert by_proj[("beta", "LES-001")].inject_runs_count == 1
+    assert by_proj[("beta", "LES-001")].recurrence_runs_count == 1
+
+    # Only alpha has a lesson. Beta's step and legacy run union must not count for alpha.
+    beta = runs[1].model_copy(update={"lessons_used": ["LES-001"]})
+    isolated = build_harness_snapshot(
+        runs=[beta],
+        findings=findings,
+        lessons=lessons[:1],
+        steps_by_run={("beta", beta.id): steps_by_run[("beta", beta.id)]},
+    )
+    assert isolated.lesson_health[0].inject_runs_count == 0
+    assert isolated.lesson_health[0].recurrence_runs_count is None
+
+    mixed = build_harness_snapshot(
+        runs=[runs[0], beta], findings=findings, lessons=lessons[:1], steps_by_run=steps_by_run
+    )
+    assert mixed.lesson_health[0] == by_proj[("alpha", "LES-001")]
+
+
+def test_distill_from_run_filters_refuted_and_labels_change_context_honestly(
+    tmp_path: Path,
+) -> None:
+    """Verify FEAT-071 dual-signal distillation, finding filtering, and LES-012 redaction."""
+    from forgecruise.models import RunDetail, SpecContract, SpecStatus
+
+    store = FilesystemLessonStore(tmp_path / "lessons")
+    spec = SpecContract(
+        id="FIX-071",
+        slug="distill-test",
+        title="Distill test",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["forgecruise/harness/lessons.py"],
+        body_markdown="## Goal\nTest distill.\n",
+    )
+
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_footer = "-----END " + "PRIVATE KEY-----"
+    secret_pem = f"{pem_header}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\nLEAK_SECRET\n{pem_footer}"
+
+    # 1. Refuted & out-of-scope findings MUST be ignored in favor of the active blocker;
+    #    change_context_verified=False labels neutrally as unverified aggregate context.
+    detail_unverified = RunDetail(
+        id="run-distill-1",
+        spec_id="FIX-071",
+        phase=RunPhase.MERGED,
+        branch_name="fc/fix-071",
+        target_branch="main",
+        autofix_round=1,
+        changed_files=["forgecruise/harness/lessons.py"],
+        findings=[
+            ReviewFinding(
+                id="f-refuted",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.BLOCKER,
+                category="security",
+                title="False positive refuted by skeptic",
+                disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            ),
+            ReviewFinding(
+                id="f-oos",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.BLOCKER,
+                category="scope",
+                title="Out of scope downgraded",
+                disposition=FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+            ),
+            ReviewFinding(
+                id="f-real",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                title="Handle empty excerpt lines",
+                detail="Skip blank lines before indexing excerpt.",
+                disposition=FindingDisposition.ACTIVE,
+            ),
+        ],
+    )
+    stat_with_secret = (
+        f" forgecruise/harness/lessons.py | 12 ++++++------\n"
+        f" 1 file changed, 6 insertions(+), 6 deletions(-)\n"
+        f"{'A' * 550}\n{secret_pem}"
+    )
+    les_unverified = store.distill_from_run(
+        detail_unverified,
+        spec,
+        change_context=stat_with_secret,
+        change_context_verified=False,
+    )
+    assert "Handle empty excerpt lines" in les_unverified.title
+    assert "False positive" not in les_unverified.title
+    assert "Out of scope" not in les_unverified.title
+    assert "Aggregate committed change context (unverified):" in les_unverified.guidance
+    assert "Verified fix" not in les_unverified.guidance
+    assert "forgecruise/harness/lessons.py | 12" in les_unverified.guidance
+    assert "LEAK_SECRET" not in les_unverified.guidance
+    assert pem_header not in les_unverified.guidance
+
+    # 2. change_context_verified=True labels as verified fix change summary
+    detail_verified = detail_unverified.model_copy(update={"id": "run-distill-2"})
+    les_verified = store.distill_from_run(
+        detail_verified,
+        spec,
+        change_context=" forgecruise/harness/lessons.py | 4 ++--\n 1 file changed",
+        change_context_verified=True,
+    )
+    assert "Verified fix change summary:" in les_verified.guidance
+    assert "unverified" not in les_verified.guidance.lower()
+
+    # 3. Missing/None change_context falls back cleanly to idempotent baseline distillation
+    detail_fallback = detail_unverified.model_copy(update={"id": "run-distill-3"})
+    les_fallback = store.distill_from_run(detail_fallback, spec, change_context=None)
+    assert "change context" not in les_fallback.guidance.lower()
+    assert "change summary" not in les_fallback.guidance.lower()
+    assert store.distill_from_run(detail_fallback, spec).id == les_fallback.id

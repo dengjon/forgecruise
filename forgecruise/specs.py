@@ -18,7 +18,8 @@ from uuid import uuid4
 import yaml
 from pydantic import ValidationError
 
-from forgecruise.config import SpecIdStrategy
+from forgecruise._yaml import safe_load_yaml
+from forgecruise.config import ProjectConfig, SpecIdStrategy, validate_branch_policy_for_spec
 from forgecruise.models import (
     BaseSyncStrategy,
     DispatchMode,
@@ -139,7 +140,7 @@ def parse_spec_markdown(
     yaml_block, body = _split_frontmatter(raw, label=label)
 
     try:
-        loaded: Any = yaml.safe_load(yaml_block)
+        loaded: Any = safe_load_yaml(yaml_block)
     except yaml.YAMLError as exc:
         raise SpecValidationError(f"Invalid YAML frontmatter in {label}: {exc}") from exc
 
@@ -186,6 +187,8 @@ def render_spec_markdown(spec: SpecContract) -> str:
         "base_branch",
         "promote_from",
         "merge_strategy",
+        "backport_of",
+        "fast_verify_cmd",
         "owner",
         "coding_timeout_sec",
         "review_timeout_sec",
@@ -206,6 +209,10 @@ def render_spec_markdown(spec: SpecContract) -> str:
         frontmatter_dict.pop("base_sync_strategy", None)
     if not frontmatter_dict.get("spec_approved"):
         frontmatter_dict.pop("spec_approved", None)
+    if not frontmatter_dict.get("merge_after"):
+        frontmatter_dict.pop("merge_after", None)
+    if not frontmatter_dict.get("backport_targets"):
+        frontmatter_dict.pop("backport_targets", None)
     if not frontmatter_dict.get("reviewers"):
         frontmatter_dict.pop("reviewers", None)
     if frontmatter_dict.get("dispatch_mode") == DispatchMode.ANY.value:
@@ -247,12 +254,52 @@ class FilesystemSpecStore:
         self.archive_dir = self.specs_root / "archive"
         self.lessons_dir = self.specs_root / "lessons"
         self._lock = threading.RLock()
+        self._guarded_specs: dict[Path, list[tuple[object, SpecContract]]] = {}
 
     @contextmanager
     def locked(self) -> Iterator[None]:
         """Acquire the store's reentrant lock for compound read/sync operations."""
         with self._lock:
             yield
+
+    def _canonical_spec_key(self, spec_path: Path) -> Path:
+        """Return canonical exact `spec_path` key without following in-repo symlinks."""
+        norm_candidate = Path(os.path.normpath(str(spec_path.absolute())))
+        norm_root = Path(os.path.normpath(str(self.repo_root.absolute())))
+        resolved_root = self.repo_root.resolve(strict=False)
+        if norm_candidate.is_relative_to(norm_root):
+            return resolved_root / norm_candidate.relative_to(norm_root)
+        if norm_candidate.is_relative_to(resolved_root):
+            return norm_candidate
+        return spec_path.resolve(strict=False)
+
+    def _get_guarded_snapshot_unlocked(self, canonical_path: Path) -> SpecContract | None:
+        entries = self._guarded_specs.get(canonical_path)
+        if not entries:
+            return None
+        return entries[-1][1].model_copy(deep=True)
+
+    def register_guarded_spec(self, spec_path: Path, snapshot: SpecContract) -> object:
+        """Register an immutable trusted `SpecContract` snapshot for exact `spec_path`."""
+        key = self._canonical_spec_key(spec_path)
+        token = object()
+        stored = snapshot.model_copy(deep=True)
+        with self._lock:
+            self._guarded_specs.setdefault(key, []).append((token, stored))
+        return token
+
+    def unregister_guarded_spec(self, spec_path: Path, token: object) -> None:
+        """Idempotently remove a previously registered guarded snapshot by exact `token`."""
+        key = self._canonical_spec_key(spec_path)
+        with self._lock:
+            entries = self._guarded_specs.get(key)
+            if not entries:
+                return
+            remaining = [item for item in entries if item[0] is not token]
+            if remaining:
+                self._guarded_specs[key] = remaining
+            else:
+                self._guarded_specs.pop(key, None)
 
     def _validate_path(self, path: Path) -> None:
         """Check each component before following any link in a checkout."""
@@ -285,7 +332,14 @@ class FilesystemSpecStore:
         try:
             return path.relative_to(self.repo_root).as_posix()
         except ValueError:
-            return path.as_posix()
+            try:
+                return (
+                    path.resolve(strict=False)
+                    .relative_to(self.repo_root.resolve(strict=False))
+                    .as_posix()
+                )
+            except ValueError:
+                return path.as_posix()
 
     def _derive_safe_slug(self, spec: SpecContract) -> str:
         try:
@@ -293,14 +347,64 @@ class FilesystemSpecStore:
         except SpecValidationError:
             return spec.id.lower()
 
+    def parse_spec_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        spec_path: Path,
+        archived: bool | None = None,
+    ) -> SpecContract:
+        """Parse exact raw `spec.md` bytes using the store's path and slug validation rules."""
+        label = self._rel_path(spec_path)
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpecValidationError(f"Invalid UTF-8 in Spec file {label}: {exc}") from exc
+        if archived is None:
+            canonical = self._canonical_spec_key(spec_path)
+            archived = canonical.parent.parent == self._canonical_spec_key(self.archive_dir)
+        spec = parse_spec_markdown(raw, file_path=label, archived=archived)
+        entry_name = spec_path.parent.name
+        prefix = f"{spec.id}-"
+        if entry_name == spec.id:
+            derived_slug = self._derive_safe_slug(spec)
+        elif entry_name.startswith(prefix):
+            raw_slug = entry_name[len(prefix) :]
+            derived_slug = raw_slug if raw_slug.strip("-") else self._derive_safe_slug(spec)
+        else:
+            raise SpecValidationError(
+                f"Directory {entry_name!r} does not match Spec ID {spec.id!r}"
+            )
+        return spec.model_copy(update={"slug": derived_slug})
+
+    def _load_spec_file_unlocked(self, spec_file: Path, *, archived: bool) -> SpecContract:
+        guarded = self._get_guarded_snapshot_unlocked(self._canonical_spec_key(spec_file))
+        if guarded is not None:
+            return guarded
+        self._validate_path(spec_file)
+        return self.parse_spec_bytes(
+            spec_file.read_bytes(),
+            spec_path=spec_file,
+            archived=archived,
+        )
+
+    def _load_spec_file(self, spec_file: Path, *, archived: bool) -> SpecContract:
+        """Load a single `spec.md`, serving the exact active guarded snapshot when present."""
+        with self._lock:
+            return self._load_spec_file_unlocked(spec_file, archived=archived)
+
     def _read_frontmatter_id(self, spec_file: Path) -> str | None:
         """Read and normalize the frontmatter `id` from `spec_file`, or return None."""
+        with self._lock:
+            guarded = self._get_guarded_snapshot_unlocked(self._canonical_spec_key(spec_file))
+            if guarded is not None:
+                return guarded.id.strip().upper() or None
         if not spec_file.is_file():
             return None
         try:
             raw = spec_file.read_text(encoding="utf-8")
             yaml_block, _body = _split_frontmatter(raw, label=self._rel_path(spec_file))
-            loaded: Any = yaml.safe_load(yaml_block)
+            loaded: Any = safe_load_yaml(yaml_block)
         except (OSError, SpecValidationError, yaml.YAMLError):
             return None
         if not isinstance(loaded, dict):
@@ -318,56 +422,71 @@ class FilesystemSpecStore:
         archived: bool,
     ) -> Path | None:
         """Locate the actual on-disk `spec.md` for `spec_id` in the requested bucket."""
-        bucket = self.archive_dir if archived else self.active_dir
-        self._validate_path(bucket)
-        if not bucket.is_dir():
+        with self._lock:
+            bucket = self.archive_dir if archived else self.active_dir
+            self._validate_path(bucket)
+            resolved_bucket = self._canonical_spec_key(bucket)
+            target_id = spec_id.strip().upper()
+            prefix = f"{target_id}-"
+            if bucket.is_dir():
+                for entry in sorted(bucket.iterdir(), key=lambda p: p.name):
+                    if entry.name == target_id or entry.name.startswith(prefix):
+                        logical_spec_key = resolved_bucket / entry.name / "spec.md"
+                        guarded = self._get_guarded_snapshot_unlocked(logical_spec_key)
+                        if guarded is not None:
+                            if guarded.id.strip().upper() == target_id:
+                                return entry / "spec.md"
+                            continue
+                    if entry.is_symlink():
+                        raise SpecValidationError(f"Symlink in Spec path: {entry}")
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    if entry.name == target_id or entry.name.startswith(prefix):
+                        spec_file = entry / "spec.md"
+                        self._validate_path(spec_file)
+                        if (
+                            spec_file.is_file()
+                            and self._read_frontmatter_id(spec_file) == target_id
+                        ):
+                            return spec_file
+            for guarded_key in sorted(self._guarded_specs):
+                if guarded_key.name == "spec.md" and guarded_key.parent.parent == resolved_bucket:
+                    guarded = self._get_guarded_snapshot_unlocked(guarded_key)
+                    if guarded is not None and guarded.id.strip().upper() == target_id:
+                        return bucket / guarded_key.parent.name / "spec.md"
             return None
-        target_id = spec_id.strip().upper()
-        prefix = f"{target_id}-"
-        for entry in sorted(bucket.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink():
-                raise SpecValidationError(f"Symlink in Spec path: {entry}")
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            if entry.name == target_id or entry.name.startswith(prefix):
-                spec_file = entry / "spec.md"
-                self._validate_path(spec_file)
-                if spec_file.is_file() and self._read_frontmatter_id(spec_file) == target_id:
-                    return spec_file
-        return None
 
     def _scan_bucket(self, bucket_dir: Path, *, archived: bool) -> list[SpecContract]:
-        self._validate_path(bucket_dir)
-        if not bucket_dir.is_dir():
-            return []
-        found: list[SpecContract] = []
-        for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink():
-                raise SpecValidationError(f"Symlink in Spec path: {entry}")
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            spec_file = entry / "spec.md"
-            self._validate_path(spec_file)
-            if not spec_file.is_file():
-                continue
-            raw = spec_file.read_text(encoding="utf-8")
-            spec = parse_spec_markdown(
-                raw,
-                file_path=self._rel_path(spec_file),
-                archived=archived,
-            )
-            prefix = f"{spec.id}-"
-            if entry.name == spec.id:
-                derived_slug = self._derive_safe_slug(spec)
-            elif entry.name.startswith(prefix):
-                raw_slug = entry.name[len(prefix) :]
-                derived_slug = raw_slug if raw_slug.strip("-") else self._derive_safe_slug(spec)
-            else:
-                raise SpecValidationError(
-                    f"Directory {entry.name!r} does not match Spec ID {spec.id!r}"
-                )
-            found.append(spec.model_copy(update={"slug": derived_slug}))
-        return found
+        with self._lock:
+            self._validate_path(bucket_dir)
+            resolved_bucket = self._canonical_spec_key(bucket_dir)
+            found: list[SpecContract] = []
+            emitted_guarded: set[Path] = set()
+            if bucket_dir.is_dir():
+                for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+                    logical_spec_key = resolved_bucket / entry.name / "spec.md"
+                    guarded = self._get_guarded_snapshot_unlocked(logical_spec_key)
+                    if guarded is not None:
+                        found.append(guarded)
+                        emitted_guarded.add(logical_spec_key)
+                        continue
+                    if entry.is_symlink():
+                        raise SpecValidationError(f"Symlink in Spec path: {entry}")
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    spec_file = entry / "spec.md"
+                    self._validate_path(spec_file)
+                    if not spec_file.is_file():
+                        continue
+                    found.append(self._load_spec_file_unlocked(spec_file, archived=archived))
+            for guarded_key in sorted(self._guarded_specs):
+                if guarded_key in emitted_guarded:
+                    continue
+                if guarded_key.name == "spec.md" and guarded_key.parent.parent == resolved_bucket:
+                    guarded = self._get_guarded_snapshot_unlocked(guarded_key)
+                    if guarded is not None:
+                        found.append(guarded)
+            return found
 
     def list_specs(self, *, include_archived: bool = True) -> list[SpecContract]:
         """List specs from `active/` (and optionally `archive/`), ensuring unique IDs."""
@@ -453,10 +572,14 @@ class FilesystemSpecStore:
         reviewers: list[str] | None = None,
         dispatch_mode: DispatchMode | str = DispatchMode.ANY,
         depends_on: list[str] | None = None,
+        merge_after: list[str] | None = None,
+        backport_targets: list[str] | None = None,
+        backport_of: str | None = None,
         spec_review: bool | None = None,
         allowed_paths: list[str] | None = None,
         authorized_protected_paths: list[str] | None = None,
         verify_cmd: str | None = None,
+        fast_verify_cmd: str | None = None,
         coding_timeout_sec: int | None = None,
         review_timeout_sec: int | None = None,
         max_coding_continuations: int | None = None,
@@ -554,11 +677,15 @@ class FilesystemSpecStore:
                     integration_review=integration_review,
                     base_sync_strategy=resolved_base_sync,
                     depends_on=depends_on or [],
+                    merge_after=merge_after or [],
+                    backport_targets=backport_targets or [],
+                    backport_of=backport_of,
                     spec_review=resolved_review,
                     spec_approved=False,
                     allowed_paths=allowed_paths or [],
                     authorized_protected_paths=authorized_protected_paths or [],
                     verify_cmd=verify_cmd,
+                    fast_verify_cmd=fast_verify_cmd,
                     owner=owner,
                     reviewers=reviewers or [],
                     dispatch_mode=resolved_dispatch_mode,
@@ -609,6 +736,7 @@ class FilesystemSpecStore:
         *,
         target_branch: str,
         base_branch: str | None = None,
+        config: ProjectConfig | None = None,
     ) -> list[SpecContract]:
         """Atomically retarget mutable pre-execution Specs onto `target_branch`."""
         if not spec_ids:
@@ -668,6 +796,10 @@ class FilesystemSpecStore:
                     raise SpecValidationError(
                         f"Spec validation failed for {spec.id}: {exc}"
                     ) from exc
+                if config is not None and (
+                    policy_error := validate_branch_policy_for_spec(config, candidate)
+                ):
+                    raise SpecValidationError(policy_error)
                 updated_by_id[spec.id] = candidate
 
             candidate_all = [updated_by_id.get(item.id, item) for item in all_specs]
@@ -705,6 +837,7 @@ class FilesystemSpecStore:
         wait_for_branch_specs: bool = True,
         base_sync_strategy: BaseSyncStrategy | str = BaseSyncStrategy.TRIAL_MERGE,
         verify_cmd: str | None = None,
+        fast_verify_cmd: str | None = None,
         owner: str | None = None,
         reviewers: list[str] | None = None,
         dispatch_mode: DispatchMode | str = DispatchMode.ANY,
@@ -723,6 +856,10 @@ class FilesystemSpecStore:
             raise SpecValidationError(
                 f"promote_from ({clean_promote_from!r}) "
                 f"cannot equal target_branch ({clean_target!r})"
+            )
+        if kind == SpecKind.SPIKE:
+            raise SpecValidationError(
+                f"Promotion Spec cannot use kind 'spike' (promote_from={clean_promote_from!r})"
             )
 
         with self._lock:
@@ -780,6 +917,7 @@ class FilesystemSpecStore:
                 depends_on=resolved_depends_on,
                 spec_review=spec_review,
                 verify_cmd=verify_cmd,
+                fast_verify_cmd=fast_verify_cmd,
                 body_markdown=resolved_body,
             )
             graph_errors = self.validate_dependency_graph()
@@ -918,7 +1056,7 @@ class FilesystemSpecStore:
                 current = parent_of.get(current)
             return False
 
-        # 4. Validate depends_on existence, closed targets, and transitive branch compatibility
+        # 4. Validate depends_on, merge_after, backport_of, and implicit promotion deadlocks
         for spec in all_specs:
             spec_is_terminal = spec.archived or spec.status in {
                 SpecStatus.CLOSED,
@@ -934,6 +1072,19 @@ class FilesystemSpecStore:
                         errors.append(f"Spec {spec.id} depends on closed Spec {dep_id}")
                     continue
                 if spec_is_terminal:
+                    continue
+                if (
+                    dep.is_promotion
+                    and dep.wait_for_branch_specs
+                    and dep.promote_from == spec.target_branch
+                    and not dep.archived
+                    and dep.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                ):
+                    errors.append(
+                        f"Implicit promotion deadlock: Spec {spec.id} "
+                        f"(target_branch={spec.target_branch!r}) cannot depend on "
+                        f"Promotion Spec {dep.id} (promote_from={dep.promote_from!r})"
+                    )
                     continue
 
                 t_a = dep.target_branch
@@ -953,16 +1104,77 @@ class FilesystemSpecStore:
                         f"{dep.id} (target_branch={t_a!r}): incompatible branch lineage"
                     )
 
-        # 5. 3-color DFS cycle detection on Spec `depends_on` edges
+            for ma_id in spec.merge_after:
+                ma_spec = by_id.get(ma_id)
+                if ma_spec is None:
+                    errors.append(f"Spec {spec.id} has merge_after unknown Spec {ma_id}")
+                    continue
+                if ma_spec.status == SpecStatus.CLOSED:
+                    if not spec_is_terminal:
+                        errors.append(f"Spec {spec.id} has merge_after closed Spec {ma_id}")
+                    continue
+                if spec_is_terminal:
+                    continue
+                if (
+                    ma_spec.is_promotion
+                    and ma_spec.wait_for_branch_specs
+                    and ma_spec.promote_from == spec.target_branch
+                    and not ma_spec.archived
+                    and ma_spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                ):
+                    errors.append(
+                        f"Implicit promotion deadlock: Spec {spec.id} "
+                        f"(target_branch={spec.target_branch!r}) cannot merge_after "
+                        f"Promotion Spec {ma_spec.id} (promote_from={ma_spec.promote_from!r})"
+                    )
+
+            if spec.backport_of is not None and spec.backport_of not in by_id:
+                errors.append(
+                    f"Spec {spec.id} has backport_of referencing unknown Spec {spec.backport_of}"
+                )
+
+        # 5. 3-color DFS cycle detection across combined `depends_on ∪ merge_after`
+        # plus implicit promotion edges (`PROMO -> member` for active promotions).
+        implicit_promo_edges: dict[str, list[str]] = {}
+        active_members_by_branch: dict[str, list[str]] = {}
+        for spec in all_specs:
+            if not spec.archived and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                active_members_by_branch.setdefault(spec.target_branch, []).append(spec.id)
+        for spec in all_specs:
+            if (
+                spec.is_promotion
+                and spec.wait_for_branch_specs
+                and spec.promote_from is not None
+                and not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                implicit_promo_edges[spec.id] = sorted(
+                    mid
+                    for mid in active_members_by_branch.get(spec.promote_from, [])
+                    if mid != spec.id
+                )
+
         color: dict[str, int] = {spec_id: 0 for spec_id in by_id}
         stack: list[str] = []
+
+        def _combined_neighbors(node_id: str) -> list[str]:
+            node = by_id[node_id]
+            seen_nb: set[str] = set()
+            ordered: list[str] = []
+            for nb in (
+                *node.depends_on,
+                *node.merge_after,
+                *implicit_promo_edges.get(node_id, ()),
+            ):
+                if nb in by_id and nb not in seen_nb:
+                    seen_nb.add(nb)
+                    ordered.append(nb)
+            return ordered
 
         def dfs(node_id: str) -> None:
             color[node_id] = 1
             stack.append(node_id)
-            for dep_id in by_id[node_id].depends_on:
-                if dep_id not in by_id:
-                    continue
+            for dep_id in _combined_neighbors(node_id):
                 dep_state = color[dep_id]
                 if dep_state == 1:
                     cycle_start = stack.index(dep_id)
@@ -979,7 +1191,7 @@ class FilesystemSpecStore:
 
         return errors
 
-    def check_spec(self, spec_id: str) -> list[str]:
+    def check_spec(self, spec_id: str, *, config: ProjectConfig | None = None) -> list[str]:
         """Return a list of validation issues for `spec_id` (empty list means valid)."""
         with self._lock:
             all_specs = self.list_specs(include_archived=True)
@@ -992,6 +1204,10 @@ class FilesystemSpecStore:
             issues: list[str] = []
             if not spec.body_markdown.strip():
                 issues.append(f"Spec {spec.id} markdown body cannot be empty")
+            if config is not None:
+                policy_err = validate_branch_policy_for_spec(config, spec)
+                if policy_err is not None:
+                    issues.append(policy_err)
 
             graph_errors = self.validate_dependency_graph(all_specs)
             for err in graph_errors:
@@ -999,10 +1215,10 @@ class FilesystemSpecStore:
                     issues.append(err)
             return issues
 
-    def mark_ready(self, spec_id: str) -> SpecContract:
+    def mark_ready(self, spec_id: str, *, config: ProjectConfig | None = None) -> SpecContract:
         """Transition a validated Spec to `review_required` (if unapproved) or `ready`."""
         with self._lock:
-            issues = self.check_spec(spec_id)
+            issues = self.check_spec(spec_id, config=config)
             if issues:
                 raise SpecValidationError("; ".join(issues))
 
@@ -1021,10 +1237,10 @@ class FilesystemSpecStore:
             )
             return self.save_spec(spec.model_copy(update={"status": next_status}))
 
-    def approve_spec(self, spec_id: str) -> SpecContract:
+    def approve_spec(self, spec_id: str, *, config: ProjectConfig | None = None) -> SpecContract:
         """Record human spec approval and advance `draft`/`review_required` Spec to `ready`."""
         with self._lock:
-            issues = self.check_spec(spec_id)
+            issues = self.check_spec(spec_id, config=config)
             if issues:
                 raise SpecValidationError("; ".join(issues))
 
@@ -1042,6 +1258,87 @@ class FilesystemSpecStore:
             return self.save_spec(
                 spec.model_copy(update={"spec_approved": True, "status": next_status})
             )
+
+    def convert_spec(
+        self,
+        spec_id: str,
+        *,
+        to_kind: SpecKind,
+        config: ProjectConfig | None = None,
+    ) -> tuple[SpecContract, str]:
+        """Convert a non-terminal `SPIKE` Spec into a mergeable kind under lock."""
+        with self._lock:
+            candidate, old_spec_sha = self.prepare_conversion(
+                spec_id, to_kind=to_kind, config=config
+            )
+            return self.save_conversion(candidate), old_spec_sha
+
+    def save_conversion(self, candidate: SpecContract) -> SpecContract:
+        """Date the conversion at publication, after any remote handoff invalidation."""
+        return self.save_spec(
+            candidate.model_copy(update={"spike_converted_at": datetime.now(UTC).isoformat()})
+        )
+
+    def prepare_conversion(
+        self,
+        spec_id: str,
+        *,
+        to_kind: SpecKind,
+        config: ProjectConfig | None = None,
+    ) -> tuple[SpecContract, str]:
+        """Validate only. Hold locked() through handoff invalidation and save_conversion()."""
+        if to_kind == SpecKind.SPIKE:
+            raise SpecValidationError(
+                "Target conversion kind must be one of: feat, fix, perf, refactor."
+            )
+        with self._lock:
+            all_specs = self.list_specs(include_archived=True)
+            by_id = {item.id: item for item in all_specs}
+            target = spec_id.strip().upper()
+            if target not in by_id:
+                raise SpecNotFoundError(f"Spec {target!r} not found under {self.specs_root}")
+            spec = by_id[target]
+            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                raise SpecValidationError(
+                    f"Cannot convert terminal Spec {spec.id} (status={spec.status.value})."
+                )
+            if spec.status == SpecStatus.ACTIVE:
+                raise SpecValidationError(f"Cannot convert active Spec {spec.id}.")
+            if spec.kind != SpecKind.SPIKE:
+                raise SpecValidationError(
+                    f"Spec {spec.id} has kind {spec.kind.value!r}; only 'spike' Specs can be "
+                    "converted."
+                )
+
+            old_spec_sha = compute_spec_sha(spec)
+            updates: dict[str, Any] = {
+                "kind": to_kind,
+                "converted_from_spike_sha": old_spec_sha,
+            }
+            if to_kind == SpecKind.FEAT or spec.spec_review:
+                updates["spec_review"] = True
+                updates["spec_approved"] = False
+                if spec.status != SpecStatus.DRAFT:
+                    updates["status"] = SpecStatus.REVIEW_REQUIRED
+            elif spec.status == SpecStatus.NEEDS_HUMAN:
+                updates["status"] = SpecStatus.READY
+
+            candidate = spec.model_copy(update=updates)
+            if config is not None:
+                policy_err = validate_branch_policy_for_spec(config, candidate)
+                if policy_err is not None:
+                    raise SpecValidationError(policy_err)
+
+            candidate_all = [candidate if item.id == spec.id else item for item in all_specs]
+            graph_errors = [
+                err
+                for err in self.validate_dependency_graph(candidate_all)
+                if _exact_spec_id_in_text(spec.id, err)
+            ]
+            if graph_errors:
+                raise SpecValidationError("; ".join(graph_errors))
+
+            return candidate, old_spec_sha
 
     def set_status(self, spec_id: str, status: SpecStatus) -> SpecContract:
         """Update `status` field in frontmatter while preserving all other contract fields."""

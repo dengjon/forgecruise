@@ -28,12 +28,15 @@ from forgecruise.config import (
     ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
+    ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
+    ApprovalPolicyConfig,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
     HostAuthConfig,
     HostKind,
+    LocalOverridesConfig,
     PrCreationMode,
     ProjectConfig,
     PrReportConfig,
@@ -1137,22 +1140,17 @@ def test_create_promotion_spec_auto_discovery_and_rollback(temp_repo: Path) -> N
 def test_review_policy_config_layers_and_review_request_isolation(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # Default policy values & validation bounds
+    # Default policy values & backward-compatible deprecated knob handling
     default_policy = ReviewPolicyConfig()
     assert default_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert default_policy.require_evidence_trace is False
+    assert default_policy.skeptic_verifier_mode == "auto"
     assert default_policy.enforce_monotonic_convergence is True
     assert default_policy.max_stagnant_rounds == 1
-
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_stagnant_rounds=6)
 
     # ReviewRequest strictly forbids lessons and session_ref (epistemic isolation)
     assert "lessons" not in ReviewRequest.model_fields
     assert "session_ref" not in ReviewRequest.model_fields
-    assert ReviewMode.DELTA_VERIFY.value == "delta_verify"
+    assert ReviewMode.DISCOVERY.value == "discovery"
     assert ReviewMode.SKEPTIC_VERIFY.value == "skeptic_verify"
 
     # Multi-layer inheritance: workspace.yaml -> project config.yaml -> local.yaml
@@ -1160,9 +1158,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FULL,
-            require_evidence_trace=True,
-            enforce_monotonic_convergence=True,
-            max_stagnant_rounds=3,
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_model="gemini-pro",
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1181,15 +1178,15 @@ def test_review_policy_config_layers_and_review_request_isolation(
 
     ctx_no_local = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert ctx_no_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_no_local.config.review_policy.require_evidence_trace is True
-    assert ctx_no_local.config.review_policy.max_stagnant_rounds == 3
+    assert ctx_no_local.config.review_policy.skeptic_verifier_mode == "blocking_only"
+    assert ctx_no_local.config.review_policy.skeptic_verifier_model == "gemini-pro"
 
     local_overrides_path(ws_root).write_text(
         yaml.safe_dump(
             {
-                "review_policy": {"enforce_monotonic_convergence": False},
+                "review_policy": {"skeptic_verifier_mode": "off"},
                 "projects": {
-                    "demo": {"review_policy": {"max_stagnant_rounds": 4}},
+                    "demo": {"review_policy": {"skeptic_verifier_model": "gpt-5"}},
                 },
             }
         ),
@@ -1197,18 +1194,19 @@ def test_review_policy_config_layers_and_review_request_isolation(
     )
     ctx_with_local = load_workspace_project_context(ws_root, "demo", apply_overrides=True)
     assert ctx_with_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
-    assert ctx_with_local.config.review_policy.require_evidence_trace is True
-    assert ctx_with_local.config.review_policy.enforce_monotonic_convergence is False
-    assert ctx_with_local.config.review_policy.max_stagnant_rounds == 4
+    assert ctx_with_local.config.review_policy.skeptic_verifier_mode == "off"
+    assert ctx_with_local.config.review_policy.skeptic_verifier_model == "gpt-5"
 
 
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     temp_repo: Path, tmp_path: Path
 ) -> None:
+    import warnings
+
     from forgecruise.config import resolve_workspace
     from forgecruise.factory import build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
-    from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
+    from forgecruise.models import FindingVerificationVerdict, ReviewResult
     from forgecruise.runners.antigravity import AntigravityRunner
     from forgecruise.runners.codex import CodexRunner
 
@@ -1217,26 +1215,66 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     assert default_policy.skeptic_verifier_runner is None
     assert default_policy.skeptic_verifier_model is None
     assert default_policy.skeptic_verifier_effort is None
-    assert default_policy.shard_large_diffs is True
-    assert default_policy.shard_diff_threshold_bytes == 48 * 1024
-    assert default_policy.max_review_shards == 6
-    assert default_policy.max_parallel_shards == 3
 
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=600 * 1024)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=17)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=9)
+    # Deprecated sharding / Tier-1 coverage keys are tolerated with DeprecationWarning
+    legacy_payload = {
+        "max_inline_diff_bytes": 128 * 1024,
+        "shard_large_diffs": True,
+        "shard_diff_threshold_bytes": 96 * 1024,
+        "max_review_shards": 8,
+        "max_parallel_shards": 3,
+        "max_coverage_recovery_shards": 6,
+        "fail_closed_on_tier1_truncation": True,
+        "skeptic_verifier_mode": "blocking_only",
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_legacy = ReviewPolicyConfig.model_validate(legacy_payload)
+    assert loaded_legacy.skeptic_verifier_mode == "blocking_only"
+    assert any(
+        issubclass(w.category, DeprecationWarning) and "max_inline_diff_bytes" in str(w.message)
+        for w in caught
+    )
+
+    # Deprecated keys also load cleanly from config.yaml and local.yaml without crashing
+    cfg_path = temp_repo / ".forgecruise" / "config.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    raw_cfg["review_policy"] = {
+        "max_inline_diff_bytes": 65536,
+        "fail_closed_on_tier1_truncation": False,
+        "max_stagnant_rounds": 2,
+    }
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    local_path = temp_repo / ".forgecruise" / "local.yaml"
+    local_path.write_text(
+        yaml.safe_dump(
+            {
+                "review_policy": {
+                    "shard_large_diffs": False,
+                    "max_review_shards": 4,
+                    "max_parallel_shards": 2,
+                    "max_coverage_recovery_shards": 3,
+                    "shard_diff_threshold_bytes": 32768,
+                    "skeptic_verifier_mode": "off",
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    try:
+        with warnings.catch_warnings(record=True) as yaml_warnings:
+            warnings.simplefilter("always")
+            loaded_cfg = load_config(temp_repo, apply_overrides=True)
+        assert loaded_cfg.review_policy.skeptic_verifier_mode == "off"
+        assert any(
+            issubclass(w.category, DeprecationWarning) and "max_stagnant_rounds" in str(w.message)
+            for w in yaml_warnings
+        )
+    finally:
+        local_path.unlink(missing_ok=True)
 
     # Model shapes
-    shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)
     verdict = FindingVerificationVerdict(
         finding_id="run-001-r0-f1",
         confirmed=False,
@@ -1244,7 +1282,7 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         rationale="Already guarded.",
     )
     res = ReviewResult(summary="ok", verdicts=[verdict])
-    assert shard.index == 1 and res.verdicts[0].finding_id == "run-001-r0-f1"
+    assert res.verdicts[0].finding_id == "run-001-r0-f1"
 
     # CLI _build_engine wires dedicated skeptic_verifier_runner from review_policy
     cfg = load_config(temp_repo).model_copy(
@@ -1281,13 +1319,12 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
-    # Multi-project layered merge preserves shard/skeptic fields
+    # Multi-project layered merge preserves skeptic fields and tolerates deprecated keys
     ws_root = tmp_path / "ws-skeptic"
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="blocking_only",
             skeptic_verifier_runner=RunnerKind.CODEX,
-            max_review_shards=8,
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1298,16 +1335,21 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {"max_parallel_shards": 4},
+                "review_policy": {
+                    "final_audit_max_subcalls": 6,
+                    "max_stagnant_rounds": 3,
+                    "max_parallel_shards": 4,
+                },
             }
         ),
         encoding="utf-8",
     )
-    merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    with warnings.catch_warnings(record=True) as ws_warnings:
+        warnings.simplefilter("always")
+        merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
     assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
-    assert merged_ctx.config.review_policy.max_review_shards == 8
-    assert merged_ctx.config.review_policy.max_parallel_shards == 4
+    assert any(issubclass(w.category, DeprecationWarning) for w in ws_warnings)
 
 
 def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(
@@ -1421,13 +1463,13 @@ def test_timeout_and_continuation_config_defaults_bounds_and_layer_precedence(
 ) -> None:
     # 1. Defaults on ProjectConfig and WorkspaceConfig
     default_proj = ProjectConfig()
-    assert default_proj.coding_timeout_sec == 1800
-    assert default_proj.review_timeout_sec == 900
+    assert default_proj.coding_timeout_sec == 3600
+    assert default_proj.review_timeout_sec == 1800
     assert default_proj.max_coding_continuations == 2
 
     default_ws = WorkspaceConfig()
-    assert default_ws.coding_timeout_sec == 1800
-    assert default_ws.review_timeout_sec == 900
+    assert default_ws.coding_timeout_sec == 3600
+    assert default_ws.review_timeout_sec == 1800
     assert default_ws.max_coding_continuations == 2
 
     # 2. Validation bounds: 30..7200 and 0..5
@@ -1697,13 +1739,15 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert stripped.coding_agent == "codex"
     assert stripped.cli_bin is None
 
-    # Removed duplicate OrcaConfig.{coding_model, coding_effort} raise clear ConfigError
+    # Removed duplicate OrcaConfig.{coding_model, coding_effort} rejected via extra="forbid"
+    from pydantic import ValidationError
+
     for legacy_orca in (
         {"coding_model": "gpt-5"},
         {"coding_effort": "high"},
         {"coding_model": "gpt-5", "coding_effort": "high"},
     ):
-        with pytest.raises(ConfigError, match="coding_model|coding_effort"):
+        with pytest.raises(ValidationError, match="coding_model|coding_effort"):
             OrcaConfig(**legacy_orca)  # type: ignore[arg-type]
 
     for bad_orca in (
@@ -1819,10 +1863,139 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
             load_workspace_project_context(ws_root, "svc", env=bad_env)
 
 
+def test_orca_terminal_surface_rejected_after_all_config_layers_but_sandbox_allowed(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Reject `runner: orca` and `converge_runner: orca` with `surface: terminal` post-merge."""
+    from forgecruise.config import ENV_RUNNER, OrcaConfig, SandboxKind
+
+    # 1. Single-repo: runner=orca or converge_runner=orca + surface=terminal fails closed
+    for cfg_data, expected_label in (
+        ({"runner": "orca", "orca": {"surface": "terminal"}}, "runner: orca"),
+        (
+            {"runner": "mock", "converge_runner": "orca", "orca": {"surface": "terminal"}},
+            "converge_runner: orca",
+        ),
+    ):
+        repo_bad = tmp_path / f"single-{expected_label.replace(': ', '-')}"
+        (repo_bad / ".forgecruise").mkdir(parents=True)
+        (repo_bad / ".forgecruise" / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": "p", **cfg_data}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.surface: chat") as exc_info:
+            load_config(repo_bad, env={})
+        assert expected_label in str(exc_info.value)
+
+    # 2. Single-repo: valid base (`sandbox: orca` + headless `codex` + `surface: terminal`),
+    #    then `local.yaml` or `FORGECRUISE_RUNNER=orca` activates `runner: orca` -> ConfigError
+    repo_layered = tmp_path / "single-layered"
+    (repo_layered / ".forgecruise").mkdir(parents=True)
+    (repo_layered / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "layered",
+                "sandbox": "orca",
+                "runner": "codex",
+                "orca": {"surface": "terminal"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_headless = load_config(repo_layered, env={})
+    assert loaded_headless.sandbox == SandboxKind.ORCA
+    assert loaded_headless.runner == RunnerKind.CODEX
+    assert loaded_headless.orca is not None and loaded_headless.orca.surface == "terminal"
+
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        load_config(repo_layered, env={ENV_RUNNER: "orca"})
+
+    local_overrides_path(repo_layered).write_text(
+        yaml.safe_dump({"converge_runner": "orca"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="converge_runner: orca"):
+        load_config(repo_layered, env={})
+
+    # 3. Single-repo: invalid base fixed by local.yaml (`surface: chat`) or env (`codex`) passes
+    repo_fixed = tmp_path / "single-fixed"
+    (repo_fixed / ".forgecruise").mkdir(parents=True)
+    (repo_fixed / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "fixed",
+                "runner": "orca",
+                "orca": {"surface": "terminal"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fixed_via_env = load_config(repo_fixed, env={ENV_RUNNER: "codex"})
+    assert fixed_via_env.runner == RunnerKind.CODEX
+
+    local_overrides_path(repo_fixed).write_text(
+        yaml.safe_dump({"orca": {"surface": "chat"}}),
+        encoding="utf-8",
+    )
+    fixed_via_local = load_config(repo_fixed, env={})
+    assert fixed_via_local.runner == RunnerKind.ORCA
+    assert fixed_via_local.orca is not None and fixed_via_local.orca.surface == "chat"
+
+    # 4. Multi-project workspace: validation runs AFTER workspace + project + local + env merge
+    ws_root = tmp_path / "ws-orca-surface"
+    ws_cfg = WorkspaceConfig(
+        sandbox=SandboxKind.ORCA,
+        runner=RunnerKind.ORCA,
+        orca=OrcaConfig(surface="terminal"),
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "svc", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="orca.surface: chat"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Local project override setting `surface: chat` resolves cleanly
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"projects": {"svc": {"orca": {"surface": "chat"}}}}),
+        encoding="utf-8",
+    )
+    ctx_ok = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_ok.config.orca is not None and ctx_ok.config.orca.surface == "chat"
+
+    # Local project override switching `converge_runner: orca` with terminal surface fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "runner": "antigravity",
+                "projects": {"svc": {"converge_runner": "orca"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="converge_runner: orca"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Headless runner + sandbox: orca + surface: terminal succeeds cleanly
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"runner": "antigravity"}),
+        encoding="utf-8",
+    )
+    ctx_headless = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_headless.config.sandbox == SandboxKind.ORCA
+    assert ctx_headless.config.runner == RunnerKind.ANTIGRAVITY
+    assert ctx_headless.config.orca is not None and ctx_headless.config.orca.surface == "terminal"
+
+
 def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key with actionable ConfigError
+    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key via extra="forbid"
+    from pydantic import ValidationError
+
     for bad_key, bad_val in (
         ("poc_gate_mode", "blocking_only"),
         ("poc_path_globs", ["forgecruise/**"]),
@@ -1832,7 +2005,7 @@ def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db
         ("poc_max_findings_per_round", 5),
         ("poc_test_cmd_template", "pytest -q {test_path}"),
     ):
-        with pytest.raises(ConfigError, match="host PoC"):
+        with pytest.raises(ValidationError, match=bad_key):
             ReviewPolicyConfig.model_validate({bad_key: bad_val})
 
     # 2. Single-repo config.yaml with poc_* raises ConfigError
@@ -2178,3 +2351,1652 @@ def test_pr_report_config_defaults_layered_overrides_and_validation(
     )
     with pytest.raises(ConfigError, match="bogus_flag"):
         load_workspace_project_context(ws_root, "svc", env={})
+
+
+def test_verify_env_and_retry_config_validation_and_source_layering(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Verify policy defaults, bounds, allowlist, local-only source guards, and key-only errors."""
+    from pydantic import ValidationError
+
+    # 1. Safe defaults
+    cfg = ProjectConfig()
+    assert cfg.verify_env_allowlist == []
+    assert cfg.verify_transient_retries == 0
+    assert cfg.verify_total_budget_sec is None
+    assert cfg.verify_proxy_url is None
+    assert cfg.verify_cache_dir is None
+
+    # 2. Retry bounds 0..3 and budget bounds
+    for ok_retries in (0, 1, 2, 3):
+        assert ProjectConfig(verify_transient_retries=ok_retries).verify_transient_retries == (
+            ok_retries
+        )
+    for bad_retries in (-1, 4, True):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_transient_retries=bad_retries)  # type: ignore[arg-type]
+
+    assert ProjectConfig(verify_total_budget_sec=120).verify_total_budget_sec == 120
+    for bad_budget in (0, -5, True):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_total_budget_sec=bad_budget)  # type: ignore[arg-type]
+
+    # 3. Allowlist accepts exact 8 keys (deduplicated) and rejects any other key
+    valid_allow = ProjectConfig(
+        verify_env_allowlist=[
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "npm_config_cache",
+            "npm_config_prefer_offline",
+            "HTTP_PROXY",
+        ]
+    )
+    assert len(valid_allow.verify_env_allowlist) == 8
+    for forbidden in ("LD_PRELOAD", "NODE_OPTIONS", "NPM_TOKEN", "PATH", "HOME", "GH_TOKEN"):
+        with pytest.raises(ConfigError, match=forbidden):
+            ProjectConfig(verify_env_allowlist=[forbidden])
+
+    # 4. Key-only error messages on invalid proxy URL or cache dir (never leak values/credentials)
+    for bad_proxy_val in (
+        "http://user:topsecret99@127.0.0.1:10808",
+        "http://[topsecret99]:8080",
+        "http://topsecret99[bad:8080",
+        "http://host\u2100topsecret99:8080",
+    ):
+        with pytest.raises(ConfigError) as proxy_exc:
+            ProjectConfig(verify_proxy_url=bad_proxy_val)
+        assert "verify_proxy_url" in str(proxy_exc.value)
+        assert "topsecret99" not in str(proxy_exc.value)
+        assert "127.0.0.1" not in str(proxy_exc.value)
+        assert bad_proxy_val not in str(proxy_exc.value)
+
+    with pytest.raises(ConfigError) as cache_exc:
+        ProjectConfig(verify_cache_dir="../relative_secret_cache")
+    assert "verify_cache_dir" in str(cache_exc.value)
+    assert "relative_secret_cache" not in str(cache_exc.value)
+
+    # 5. Single-repo config.yaml rejects local-only proxy/cache keys; local.yaml accepts them
+    single_repo = tmp_path / "single-repo"
+    single_repo.mkdir()
+    bad_single_cfg = single_repo / ".forgecruise" / "config.yaml"
+    bad_single_cfg.parent.mkdir(parents=True, exist_ok=True)
+    bad_single_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "verify_proxy_url": "http://127.0.0.1:10808",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_proxy_url") as single_exc:
+        load_config(single_repo)
+    assert "10808" not in str(single_exc.value)
+
+    bad_single_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "verify_env_allowlist": ["HTTP_PROXY", "npm_config_cache"],
+                "verify_transient_retries": 1,
+                "verify_total_budget_sec": 450,
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_proxy_url": "http://127.0.0.1:10808",
+                "verify_cache_dir": "/var/cache/fc-npm",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_single = load_config(single_repo, env={})
+    assert loaded_single.verify_env_allowlist == ["HTTP_PROXY", "npm_config_cache"]
+    assert loaded_single.verify_transient_retries == 1
+    assert loaded_single.verify_total_budget_sec == 450
+    assert loaded_single.verify_proxy_url == "http://127.0.0.1:10808"
+    assert loaded_single.verify_cache_dir == "/var/cache/fc-npm"
+
+    # 6. Multi-project workspace.yaml & project config.yaml reject local-only fields
+    ws_root = tmp_path / "ws-verify"
+    ws_cfg = WorkspaceConfig(
+        verify_env_allowlist=["HTTP_PROXY", "HTTPS_PROXY"],
+        verify_transient_retries=1,
+        verify_total_budget_sec=600,
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "web")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_cache_dir": "/var/cache/forbidden-in-shared",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_cache_dir") as proj_exc:
+        load_workspace_project_context(ws_root, "web", env={})
+    assert "forbidden-in-shared" not in str(proj_exc.value)
+
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig.model_validate({"verify_proxy_url": "http://127.0.0.1:10808"})
+    with pytest.raises(ConfigError, match="verify_cache_dir"):
+        WorkspaceConfig.model_validate({"defaults": {"verify_cache_dir": "/var/cache/npm"}})
+
+    # 7. Valid layered resolution: workspace -> project -> local global -> local projects.<id>
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_env_allowlist": [
+                    "HTTP_PROXY",
+                    "npm_config_cache",
+                    "npm_config_prefer_offline",
+                ],
+                "verify_transient_retries": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_proxy_url": "http://127.0.0.1:10808",
+                "verify_cache_dir": "/var/cache/global-npm",
+                "projects": {
+                    "web": {
+                        "verify_cache_dir": "/var/cache/web-npm",
+                        "verify_total_budget_sec": 420,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_layered = load_workspace_project_context(ws_root, "web", env={})
+    assert ctx_layered.config.verify_env_allowlist == [
+        "HTTP_PROXY",
+        "npm_config_cache",
+        "npm_config_prefer_offline",
+    ]
+    assert ctx_layered.config.verify_transient_retries == 2
+    assert ctx_layered.config.verify_total_budget_sec == 420
+    assert ctx_layered.config.verify_proxy_url == "http://127.0.0.1:10808"
+    assert ctx_layered.config.verify_cache_dir == "/var/cache/web-npm"
+
+    # Invalid proxy URL in local.yaml reports key name only (including urlsplit ValueError cases)
+    for bad_local_proxy in (
+        "http://user:pw_leak_test@127.0.0.1:8080",
+        "http://[pw_leak_test]:8080",
+        "http://pw_leak_test[bad:8080",
+    ):
+        local_overrides_path(ws_root).write_text(
+            yaml.safe_dump({"verify_proxy_url": bad_local_proxy}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError) as local_bad_exc:
+            load_workspace_project_context(ws_root, "web", env={})
+        assert "verify_proxy_url" in str(local_bad_exc.value)
+        assert "pw_leak_test" not in str(local_bad_exc.value)
+        assert bad_local_proxy not in str(local_bad_exc.value)
+
+
+def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `auto_resolve_conflicts` / `max_conflict_resolve_rounds` & promotion exclusion."""
+    from forgecruise.engine._conflict_resolve import (
+        is_conflict_auto_resolve_eligible,
+        is_promotion_spec,
+    )
+    from forgecruise.models import SpecContract
+    from pydantic import ValidationError
+
+    # Defaults on ProjectConfig & WorkspaceConfig
+    default_cfg = ProjectConfig()
+    assert default_cfg.auto_resolve_conflicts is True
+    assert default_cfg.max_conflict_resolve_rounds == 2
+
+    ws_cfg = WorkspaceConfig(auto_resolve_conflicts=False, max_conflict_resolve_rounds=3)
+    assert ws_cfg.auto_resolve_conflicts is False
+    assert ws_cfg.max_conflict_resolve_rounds == 3
+
+    # Range & bool rejection
+    for bad_rounds in (-1, 4, True, False):
+        with pytest.raises((ValidationError, ValueError)):
+            ProjectConfig(max_conflict_resolve_rounds=bad_rounds)  # type: ignore[arg-type]
+
+    for valid_rounds in (0, 1, 2, 3):
+        cfg_ok = ProjectConfig(max_conflict_resolve_rounds=valid_rounds)
+        assert cfg_ok.max_conflict_resolve_rounds == valid_rounds
+
+    # Layered resolution via workspace.yaml -> project config.yaml -> local.yaml
+    ws_root = tmp_path / "ws-conflict-cfg"
+    save_workspace_config(
+        ws_root, WorkspaceConfig(auto_resolve_conflicts=True, max_conflict_resolve_rounds=3)
+    )
+    proj_dir = project_dir_path(ws_root, ws_cfg, "core")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "core",
+                "repo_path": str(temp_repo),
+                "max_conflict_resolve_rounds": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "core", env={})
+    assert ctx.config.auto_resolve_conflicts is True
+    assert ctx.config.max_conflict_resolve_rounds == 1
+
+    # Unconditional exclusion of semantic promotions, PROMOTE-* specs, and empty allowed_paths
+    regular_spec = SpecContract(
+        id="FEAT-058",
+        slug="auto-resolve",
+        title="Regular feature",
+        kind=SpecKind.FEAT,
+        allowed_paths=["app/"],
+    )
+    empty_allowed_spec = regular_spec.model_copy(update={"allowed_paths": []})
+    semantic_promo = SpecContract(
+        id="FEAT-099",
+        slug="semantic-promo",
+        title="Semantic promotion without PROMOTE prefix",
+        kind=SpecKind.FEAT,
+        promote_from="feat/integration",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    prefix_promo = SpecContract(
+        id="PROMOTE-010",
+        slug="prefix-promo",
+        title="PROMOTE prefix spec",
+        kind=SpecKind.FEAT,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    assert is_promotion_spec(regular_spec) is False
+    assert is_promotion_spec(semantic_promo) is True
+    assert is_promotion_spec(prefix_promo) is True
+
+    assert is_conflict_auto_resolve_eligible(default_cfg, regular_spec) is True
+    assert is_conflict_auto_resolve_eligible(default_cfg, empty_allowed_spec) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, prefix_promo) is False
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"auto_resolve_conflicts": False}), regular_spec
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"max_conflict_resolve_rounds": 0}), regular_spec
+        )
+        is False
+    )
+
+
+def test_safe_load_yaml_loader_resolution_fallback_and_wrappers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify `_yaml.safe_load_yaml` parity across `CSafeLoader` and `SafeLoader` fallback."""
+    from forgecruise._yaml import _resolve_safe_loader, safe_load_yaml
+
+    # 1. Dynamic loader selection: prefer CSafeLoader when present, fall back cleanly when absent
+    if hasattr(yaml, "CSafeLoader"):
+        assert _resolve_safe_loader() is yaml.CSafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.delattr(yaml, "CSafeLoader", raising=False)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.setattr(yaml, "CSafeLoader", None)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    # 2. Exercise identical safe parsing, Unicode/BOM, unsafe tag rejection, and wrapper errors
+    #    on both CSafeLoader (when installed) and monkeypatched SafeLoader fallback.
+    modes: list[str] = ["fallback_safe"]
+    if hasattr(yaml, "CSafeLoader"):
+        modes.insert(0, "csafe")
+
+    sample_doc = (
+        "\ufeff"
+        "id: FIX-001\n"
+        "title: '中文 / 日本語 / 🚀'\n"
+        "count: 42\n"
+        "ratio: 1.5\n"
+        "enabled: true\n"
+        "optional: null\n"
+        "items:\n"
+        "  - alpha\n"
+        "  - beta\n"
+        "dup: first\n"
+        "dup: second\n"
+    )
+    valid_spec_raw = (
+        "\ufeff---\n"
+        "id: FIX-001\n"
+        "title: 'Unicode Spec 测试'\n"
+        "kind: fix\n"
+        "status: draft\n"
+        "target_branch: main\n"
+        "allowed_paths:\n"
+        "  - forgecruise/\n"
+        "---\n\n"
+        "## Goal\n"
+        "Verify safe YAML loading.\n"
+    )
+    bad_spec_raw = "---\nid: [unclosed\n---\n\n## Goal\nMalformed.\n"
+    unsafe_spec_raw = "---\nid: !!python/object/apply:os.system ['id']\n---\n\n## Goal\nUnsafe.\n"
+
+    parsed_by_mode: dict[str, object] = {}
+    for mode in modes:
+        with monkeypatch.context() as mp:
+            if mode == "fallback_safe":
+                mp.delattr(yaml, "CSafeLoader", raising=False)
+                assert _resolve_safe_loader() is yaml.SafeLoader
+            else:
+                assert _resolve_safe_loader() is yaml.CSafeLoader
+
+            # Mappings, lists, scalars, Unicode, BOM, and last-key-wins semantics
+            parsed = safe_load_yaml(sample_doc)
+            assert parsed == {
+                "id": "FIX-001",
+                "title": "中文 / 日本語 / 🚀",
+                "count": 42,
+                "ratio": 1.5,
+                "enabled": True,
+                "optional": None,
+                "items": ["alpha", "beta"],
+                "dup": "second",
+            }
+            parsed_by_mode[mode] = parsed
+
+            # Empty / comment-only inputs -> None
+            assert safe_load_yaml("") is None
+            assert safe_load_yaml("   \n# comment only\n") is None
+
+            # Unsafe YAML construction tags rejected on both loader paths
+            for unsafe_raw in (
+                "!!python/object/apply:os.system ['echo pwned']",
+                "!!python/tuple [1, 2]",
+            ):
+                with pytest.raises(yaml.YAMLError):
+                    safe_load_yaml(unsafe_raw)
+
+            # Spec parsing + _read_frontmatter_id wrapper behavior
+            spec = parse_spec_markdown(valid_spec_raw, slug="unicode-spec")
+            assert spec.id == "FIX-001"
+            assert spec.title == "Unicode Spec 测试"
+
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(bad_spec_raw, slug="bad-spec")
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(unsafe_spec_raw, slug="unsafe-spec")
+
+            repo_dir = tmp_path / f"yaml-mode-{mode}"
+            repo_dir.mkdir()
+            spec_store = FilesystemSpecStore(repo_dir / "specs", repo_root=repo_dir)
+            spec_store.ensure_dirs()
+            good_file = spec_store.active_dir / "FIX-001-unicode" / "spec.md"
+            good_file.parent.mkdir(parents=True)
+            good_file.write_text(valid_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(good_file) == "FIX-001"
+
+            bad_file = spec_store.active_dir / "FIX-002-bad" / "spec.md"
+            bad_file.parent.mkdir(parents=True)
+            bad_file.write_text(bad_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(bad_file) is None
+
+            unsafe_file = spec_store.active_dir / "FIX-003-unsafe" / "spec.md"
+            unsafe_file.parent.mkdir(parents=True)
+            unsafe_file.write_text(unsafe_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(unsafe_file) is None
+
+            # Config loading + ConfigError wrapping on malformed/unsafe YAML
+            cfg_file = repo_dir / ".forgecruise" / "config.yaml"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(
+                "\ufeffproject_name: 'demo-中文'\ndefault_branch: main\n",
+                encoding="utf-8",
+            )
+            loaded_cfg = load_config(repo_dir, apply_overrides=False)
+            assert loaded_cfg.project_name == "demo-中文"
+
+            cfg_file.write_text("project_name: [unclosed\n", encoding="utf-8")
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+            cfg_file.write_text(
+                "project_name: !!python/object/apply:os.system ['id']\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+    if len(parsed_by_mode) == 2:
+        assert parsed_by_mode["csafe"] == parsed_by_mode["fallback_safe"]
+
+
+def test_council_unavailable_seat_policy_config_validation_and_no_fallback_models(
+    tmp_path: Path,
+) -> None:
+    """CouncilPolicyConfig validates unavailable_seat_policy and forbids model fallback keys."""
+    from forgecruise.config import (
+        CouncilMemberConfig,
+        CouncilPolicyConfig,
+        ReviewPolicyConfig,
+        deep_merge_config_dicts,
+    )
+    from pydantic import ValidationError
+
+    # 1. Default is peer_runner; whitespace/case normalization works
+    default_cfg = CouncilPolicyConfig()
+    assert default_cfg.unavailable_seat_policy == "peer_runner"
+
+    normalized = CouncilPolicyConfig.model_validate(
+        {"mode": " BLOCKING ", "unavailable_seat_policy": " FAIL_CLOSED "}
+    )
+    assert normalized.mode == "blocking"
+    assert normalized.unavailable_seat_policy == "fail_closed"
+
+    with pytest.raises(ValidationError):
+        CouncilPolicyConfig.model_validate({"unavailable_seat_policy": "downgrade_model"})
+
+    # 2. Strict no-model-downgrade invariant: fallback_models / model_candidates forbidden
+    for forbidden_key in ("fallback_models", "model_candidates"):
+        with pytest.raises(ValidationError):
+            CouncilMemberConfig.model_validate(
+                {"runner": "codex", "model": "gpt-6.3-astra", forbidden_key: ["gpt-6-luna"]}
+            )
+        with pytest.raises(ValidationError):
+            CouncilPolicyConfig.model_validate({forbidden_key: ["gpt-6-luna"]})
+
+    # 3. Layered deep_merge_config_dicts override & council: null / members: [] preservation
+    base = {
+        "review_policy": {
+            "council": {
+                "mode": "blocking",
+                "unavailable_seat_policy": "peer_runner",
+                "members": [{"runner": "codex", "model": "gpt-6.3-astra"}],
+            }
+        }
+    }
+    override = {
+        "review_policy": {
+            "council": {
+                "unavailable_seat_policy": "fail_closed",
+                "members": [],
+            }
+        }
+    }
+    merged = deep_merge_config_dicts(base, override)
+    rp = ReviewPolicyConfig.model_validate(merged["review_policy"])
+    assert rp.council.mode == "blocking"
+    assert rp.council.unavailable_seat_policy == "fail_closed"
+    assert rp.council.members == []
+
+    null_council = ReviewPolicyConfig.model_validate({"council": None})
+    assert null_council.council.unavailable_seat_policy == "peer_runner"
+    assert null_council.council.members == []
+
+
+def test_verify_timeout_sec_validation_normalization_precedence_and_legacy_compat(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Validate verify_timeout_sec bounds, YAML int coercion, legacy compat, and precedence."""
+    from pydantic import ValidationError
+
+    # 1. Backward-compatible defaults (300s) and LocalOverridesConfig does not shadow defaults
+    assert ProjectConfig().verify_timeout_sec == 300
+    assert WorkspaceConfig().verify_timeout_sec == 300
+    assert "verify_timeout_sec" not in LocalOverridesConfig.model_fields
+    assert LocalOverridesConfig().verify_timeout_sec is None
+
+    # 2. Boundary values (29/30/3600/3601) and coexistence with smaller verify_total_budget_sec
+    assert ProjectConfig(verify_timeout_sec=30).verify_timeout_sec == 30
+    assert ProjectConfig(verify_timeout_sec=3600).verify_timeout_sec == 3600
+    cfg_smaller_budget = ProjectConfig(verify_timeout_sec=600, verify_total_budget_sec=240)
+    assert cfg_smaller_budget.verify_timeout_sec == 600
+    assert cfg_smaller_budget.verify_total_budget_sec == 240
+
+    for bad_val in (29, 3601, True, False, None, 600.5, "600.5", "abc", float("inf")):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_timeout_sec=bad_val)  # type: ignore[arg-type]
+
+    # 3. Integral string and integral float YAML normalization
+    assert ProjectConfig.model_validate({"verify_timeout_sec": "600"}).verify_timeout_sec == 600
+    assert ProjectConfig.model_validate({"verify_timeout_sec": " 450 "}).verify_timeout_sec == 450
+    assert ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec == 600
+    assert type(ProjectConfig.model_validate({"verify_timeout_sec": 600.0}).verify_timeout_sec) is (
+        int
+    )
+
+    # 4. Unknown-key rejection on ProjectConfig, WorkspaceConfig, and LocalOverridesConfig
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ValidationError):
+        WorkspaceConfig.model_validate({"verify_timeout_seconds": 600})
+    with pytest.raises(ConfigError, match="verify_timeout_seconds"):
+        LocalOverridesConfig.model_validate({"verify_timeout_seconds": 600})
+
+    # 5. Single-repo legacy config without key -> 300, local override, env override, disabled
+    single_repo = tmp_path / "single-verify-timeout"
+    single_cfg_path = single_repo / ".forgecruise" / "config.yaml"
+    single_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "legacy-single", "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 300
+
+    # Explicit config value is NOT shadowed when local.yaml omits verify_timeout_sec
+    single_cfg_path.write_text(
+        yaml.safe_dump({"project_name": "single", "verify_timeout_sec": "480"}),
+        encoding="utf-8",
+    )
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"owner_filter": "dennis"}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 480
+
+    # Local override wins over config.yaml; env wins over local.yaml; apply_overrides=False skips
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600.0}),
+        encoding="utf-8",
+    )
+    assert load_config(single_repo, env={}).verify_timeout_sec == 600
+    assert load_config(single_repo, env={ENV_VERIFY_TIMEOUT_SEC: "900"}).verify_timeout_sec == 900
+    assert (
+        load_config(
+            single_repo,
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "900"},
+        ).verify_timeout_sec
+        == 480
+    )
+
+    # Null in local.yaml fails closed
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump({"verify_timeout_sec": None}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_timeout_sec"):
+        load_config(single_repo, env={})
+
+    # 6. Multi-project precedence:
+    #    workspace defaults -> project -> global local -> case-insensitive project local -> env
+    ws_root = tmp_path / "ws-verify-timeout"
+    ws_cfg_path = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    # Legacy workspace + project omitting verify_timeout_sec -> default 300
+    ws_cfg_path.write_text(yaml.safe_dump({"projects_dir": "projects"}), encoding="utf-8")
+    proj_dir = ws_root / "projects" / "web"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "web", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 300
+
+    # Layer 1: workspace defaults block
+    ws_cfg_path.write_text(
+        yaml.safe_dump({"projects_dir": "projects", "defaults": {"verify_timeout_sec": 420}}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 420
+
+    # Layer 2: project config overrides workspace defaults
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_timeout_sec": 540,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Unrelated local.yaml does not shadow project value
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"owner_filter": "alice"}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 540
+
+    # Layer 3a: global local override
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_timeout_sec": 600}),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 600
+
+    # Layer 3b: case-insensitive project local override beats global local
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_timeout_sec": 600,
+                "projects": {
+                    "WEB": {
+                        "verify_timeout_sec": "720",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "web", env={}).config.verify_timeout_sec == 720
+
+    # Layer 4: FORGECRUISE_VERIFY_TIMEOUT_SEC beats project local
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 1200
+    )
+
+    # Overrides disabled returns project-level value (540)
+    assert (
+        load_workspace_project_context(
+            ws_root,
+            "web",
+            apply_overrides=False,
+            env={ENV_VERIFY_TIMEOUT_SEC: "1200"},
+        ).config.verify_timeout_sec
+        == 540
+    )
+
+    # Invalid / out-of-range env values raise ConfigError naming ENV_VERIFY_TIMEOUT_SEC
+    for bad_env_val in ("29", "3601", "not-an-int", "600.5", "true"):
+        with pytest.raises(ConfigError, match=ENV_VERIFY_TIMEOUT_SEC):
+            load_workspace_project_context(
+                ws_root,
+                "web",
+                env={ENV_VERIFY_TIMEOUT_SEC: bad_env_val},
+            )
+
+
+def test_approval_policy_config_defaults_layered_inheritance_and_validation(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Verify ApprovalPolicyConfig defaults, blank-entry rejection, and multi-layer merging."""
+    from pydantic import ValidationError
+
+    # 1. Defaults and canonical stripping/deduplication
+    cfg = ProjectConfig()
+    assert cfg.approval_policy == ApprovalPolicyConfig()
+    assert cfg.approval_policy.authorized_approvers == []
+    assert cfg.approval_policy.ignore_bot_approvers is True
+    assert cfg.approval_policy.bot_accounts == []
+
+    deduped = ApprovalPolicyConfig(
+        authorized_approvers=[" Alice ", "alice", "BOB"],
+        bot_accounts=[" svc-bot ", "SVC-BOT", "ci[bot]"],
+    )
+    assert deduped.authorized_approvers == ["Alice", "BOB"]
+    assert deduped.bot_accounts == ["svc-bot", "ci[bot]"]
+
+    # 2. Blank / whitespace-only entries rejected before normalization (never collapse to allow-all)
+    for bad_list in ([""], ["   "], ["alice", "  "], ["\t\n"]):
+        with pytest.raises(ValidationError, match="authorized_approvers"):
+            ApprovalPolicyConfig(authorized_approvers=bad_list)
+        with pytest.raises(ValidationError, match="bot_accounts"):
+            ApprovalPolicyConfig(bot_accounts=bad_list)
+
+    # 3. `approval_policy: null` resets to defaults; unknown nested keys and scalars fail closed
+    assert ProjectConfig.model_validate({"approval_policy": None}).approval_policy == (
+        ApprovalPolicyConfig()
+    )
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"approval_policy": {"unknown_key": True}})
+    with pytest.raises(ConfigError, match="approval_policy"):
+        ProjectConfig.model_validate({"approval_policy": True})
+
+    # 4. MergeStrategy.SQUASH_FF_ONLY supported in ProjectConfig and Spec frontmatter
+    ff_cfg = ProjectConfig(default_merge_strategy=MergeStrategy.SQUASH_FF_ONLY)
+    assert ff_cfg.default_merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+    ff_spec = parse_spec_markdown(
+        """---
+id: FEAT-062
+title: Bitbucket squash ff only
+kind: feat
+merge_strategy: squash_ff_only
+---
+
+## Goal
+Use squash_ff_only.
+"""
+    )
+    assert ff_spec.merge_strategy == MergeStrategy.SQUASH_FF_ONLY
+
+    # 5. Workspace flat + defaults -> project -> local global -> local per-project inheritance
+    ws_root = tmp_path / "ws-approval"
+    ws_cfg_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "approval_policy": {
+                        "authorized_approvers": ["ws-default-lead"],
+                        "ignore_bot_approvers": False,
+                        "bot_accounts": ["ws-bot"],
+                    }
+                },
+                # Flat workspace key overrides `defaults` block selectively
+                "approval_policy": {
+                    "ignore_bot_approvers": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj_dir = ws_root / "projects" / "svc"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "approval_policy": {
+                    # List replaces as a unit, while bot_accounts & ignore_bot_approvers inherit
+                    "authorized_approvers": ["alice", "bob"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_proj = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_proj.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_proj.config.approval_policy.ignore_bot_approvers is True
+    assert ctx_proj.config.approval_policy.bot_accounts == ["ws-bot"]
+
+    # Local global + per-project (case-insensitive) partial overrides
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "approval_policy": {
+                    "bot_accounts": ["local-global-bot"],
+                },
+                "projects": {
+                    "SVC": {
+                        "approval_policy": {
+                            "ignore_bot_approvers": False,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.approval_policy.authorized_approvers == ["alice", "bob"]
+    assert ctx_local.config.approval_policy.ignore_bot_approvers is False
+    assert ctx_local.config.approval_policy.bot_accounts == ["local-global-bot"]
+
+    # Explicit empty list clears inherited allowlist; null nested field resets to default
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "projects": {
+                    "svc": {
+                        "approval_policy": {
+                            "authorized_approvers": [],
+                            "bot_accounts": None,
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_cleared = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_cleared.config.approval_policy.authorized_approvers == []
+    assert ctx_cleared.config.approval_policy.bot_accounts == []
+    assert ctx_cleared.config.approval_policy.ignore_bot_approvers is True
+
+    # Top-level `approval_policy: null` in local resets entire section to defaults
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": None}),
+        encoding="utf-8",
+    )
+    ctx_reset = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_reset.config.approval_policy == ApprovalPolicyConfig()
+
+    # Unknown nested key in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"bogus": True}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+    # Blank entry in local.yaml fails closed
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"approval_policy": {"authorized_approvers": ["   "]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="approval_policy"):
+        load_workspace_project_context(ws_root, "svc", env={})
+
+
+def test_verify_profiles_and_local_only_verify_env_passthrough_layering(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `verify_profiles` rules, list replacement, and `verify_env_passthrough` guards."""
+    from forgecruise.config import VerifyProfileRule
+    from pydantic import ValidationError
+
+    # 1. VerifyProfileRule validation (extra=forbid, non-empty name/branches, unique names, bounds)
+    with pytest.raises(ValidationError):
+        VerifyProfileRule.model_validate({"name": "p1", "branches": ["main"], "unknown_key": 1})
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="   ", branches=["main"])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=[])
+    with pytest.raises(ValidationError):
+        VerifyProfileRule(name="p1", branches=["  "])
+    for bad_timeout in (29, 3601, True, False):
+        with pytest.raises(ValidationError):
+            VerifyProfileRule(
+                name="p1",
+                branches=["main"],
+                timeout_sec=bad_timeout,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValidationError, match="Duplicate verify_profiles"):
+        ProjectConfig(
+            verify_profiles=[
+                VerifyProfileRule(name="dup", branches=["main"]),
+                VerifyProfileRule(name="dup", branches=["dev/*"]),
+            ]
+        )
+
+    # 2. Workspace flat/defaults -> project list replacement -> local.yaml override
+    ws_root = tmp_path / "ws-vprof"
+    ws_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "verify_profiles": [
+                        {
+                            "name": "ws-default",
+                            "branches": ["main"],
+                            "default_verify_cmd": "pytest -q",
+                            "timeout_sec": "420",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj_dir = ws_root / "projects" / "app"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "app", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    ctx_inherited = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_inherited.config.verify_profiles] == ["ws-default"]
+    assert ctx_inherited.config.verify_profiles[0].timeout_sec == 420
+
+    # Project list replaces workspace list as a unit
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "app",
+                "repo_path": str(temp_repo),
+                "verify_profiles": [
+                    {
+                        "name": "proj-rel",
+                        "branches": ["release/*"],
+                        "converge_verify_cmd": "pytest -m release",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"verify_env_passthrough": ["ROS_DISTRO"]}),
+        encoding="utf-8",
+    )
+    ctx_replaced = load_workspace_project_context(ws_root, "app", env={})
+    assert [r.name for r in ctx_replaced.config.verify_profiles] == ["proj-rel"]
+    assert ctx_replaced.config.verify_env_passthrough == ["ROS_DISTRO"]
+
+    # save_config never serializes local-only keys into tracked config.yaml
+    single_repo = tmp_path / "single-save"
+    single_repo.mkdir()
+    save_config(
+        single_repo,
+        ProjectConfig(
+            project_name="saved",
+            verify_env_passthrough=["ROS_DISTRO"],
+            verify_proxy_url="http://127.0.0.1:8080",
+        ),
+    )
+    saved_text = (single_repo / ".forgecruise" / "config.yaml").read_text(encoding="utf-8")
+    assert "verify_env_passthrough" not in saved_text
+    assert "verify_proxy_url" not in saved_text
+    assert load_config(single_repo, env={}).verify_env_passthrough == []
+
+    # WorkspaceConfig(defaults=ProjectConfig()) succeeds when local-only fields are unset,
+    # round-trips cleanly, and still rejects explicitly populated/set local-only fields.
+    ws_from_default_model = WorkspaceConfig(defaults=ProjectConfig())
+    assert ws_from_default_model.defaults.verify_env_passthrough == []
+    assert "verify_env_passthrough" not in ws_from_default_model.defaults.model_fields_set
+
+    ws_roundtrip = WorkspaceConfig(defaults=ws_from_default_model.defaults)
+    assert ws_roundtrip.defaults.verify_env_passthrough == []
+
+    ws_custom_timeout = WorkspaceConfig(defaults=ProjectConfig(verify_timeout_sec=180))
+    assert ws_custom_timeout.defaults.verify_timeout_sec == 180
+    assert ws_custom_timeout.defaults.verify_env_passthrough == []
+
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=["ROS_DISTRO"]))
+    with pytest.raises(ConfigError, match="verify_env_passthrough"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_env_passthrough=[]))
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig(defaults=ProjectConfig(verify_proxy_url="http://127.0.0.1:8080"))
+
+
+def test_branch_policy_and_new_spec_fields_validation(temp_repo: Path) -> None:
+    """Validate BranchPolicyRule, SpecKind.SPIKE, merge_after, and backport_targets/of."""
+    from forgecruise.config import BranchPolicyRule
+
+    cfg = ProjectConfig(
+        branch_policies=[
+            BranchPolicyRule(
+                branches=["release/*"],
+                allowed_kinds=[SpecKind.FIX],
+                allow_promotion=False,
+                require_human_approval=True,
+                auto_merge=False,
+                merge_strategy=MergeStrategy.REBASE,
+                promotion_merge_strategy=MergeStrategy.MERGE,
+                default_backport_targets=["main"],
+            )
+        ]
+    )
+    save_config(temp_repo, cfg)
+    reloaded = load_config(temp_repo)
+    assert len(reloaded.branch_policies) == 1
+    assert reloaded.branch_policies[0].allowed_kinds == [SpecKind.FIX]
+    assert reloaded.branch_policies[0].default_backport_targets == ["main"]
+
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, reloaded), repo_root=temp_repo)
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="spike-validation",
+        title="Spike defaults and validation",
+        target_branch="main",
+        backport_targets=["release/1.0"],
+    )
+    assert spike.kind == SpecKind.SPIKE
+    assert spike.spec_review is False
+
+    # backport_of unknown spec fails check_spec
+    bad_bp = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bad-bp",
+        title="Bad backport ref",
+        backport_of="FIX-999",
+    )
+    assert any("backport_of" in err for err in spec_store.check_spec(bad_bp.id))
+
+
+def test_local_only_notifications_and_webhook_trigger_layering(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """`notifications` and `webhook_trigger` merge from local.yaml and reject tracked configs."""
+    ws_root = tmp_path / "ws-notif-layer"
+    save_workspace_config(ws_root, WorkspaceConfig(projects_dir="projects"))
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(projects_dir="projects"), "api")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "api", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "notifications": {
+                    "stall_threshold_sec": 90,
+                    "dedupe_window_sec": 45,
+                    "sinks": [
+                        {
+                            "type": "webhook",
+                            "url": "https://hooks.example.com/events",
+                            "secret_env": "HOOK_SECRET",
+                        }
+                    ],
+                },
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "GH_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 8799,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx = load_workspace_project_context(ws_root, "api", env={})
+    assert ctx.config.notifications is not None
+    assert ctx.config.notifications.stall_threshold_sec == 90
+    assert ctx.config.webhook_trigger is not None
+    assert ctx.config.webhook_trigger.bind_port == 8799
+    assert "HOOK_SECRET" in ctx.config.configured_credential_env_keys()
+    assert "GH_WH_SECRET" in ctx.config.configured_credential_env_keys()
+
+    # Forbid webhook/notifier secret env keys in verify_env_passthrough
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_env_passthrough": ["CUSTOM_SIGNING_ENV"],
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "github",
+                    "secret_env": "CUSTOM_SIGNING_ENV",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="CUSTOM_SIGNING_ENV"):
+        load_workspace_project_context(ws_root, "api", env={})
+
+
+def test_guarded_spec_registry_deep_copy_stacked_idempotent_and_exact_path_isolation(
+    temp_repo: Path,
+) -> None:
+    """Guarded snapshots serve exact-path deep copies across tamper vectors only for exact path."""
+    import shutil
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+
+    guarded_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001",
+        slug="alpha",
+        title="Guarded primary spec",
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    sibling_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001-002",
+        slug="beta",
+        title="Distinct prefix-sharing sibling",
+        verify_cmd="pytest -q",
+        spec_review=False,
+    )
+    # Non-guarded directory without spec.md must continue to be ignored cleanly.
+    (spec_store.active_dir / "empty-scratch-dir").mkdir(parents=True, exist_ok=True)
+
+    guarded_path = spec_store.resolve_spec_path(guarded_spec)
+    sibling_path = spec_store.resolve_spec_path(sibling_spec)
+    original_guarded_bytes = guarded_path.read_bytes()
+    original_sibling_bytes = sibling_path.read_bytes()
+
+    snap_in = spec_store.get_spec("FIX-001")
+    token1 = spec_store.register_guarded_spec(guarded_path, snap_in)
+    # Mutating caller's input after registration must not mutate stored snapshot.
+    snap_in.allowed_paths.append("mutated-by-caller/")
+    assert "mutated-by-caller/" not in spec_store.get_spec("FIX-001").allowed_paths
+
+    # Deep copy on read: mutating returned contract must not pollute subsequent reads.
+    first_read = spec_store.get_spec("FIX-001")
+    first_read.allowed_paths.append("mutated-by-reader/")
+    assert "mutated-by-reader/" not in spec_store.get_spec("FIX-001").allowed_paths
+
+    # Stacked / reentrant registration on the exact same canonical path.
+    token2 = spec_store.register_guarded_spec(
+        guarded_path.resolve(), first_read.model_copy(update={"allowed_paths": []})
+    )
+
+    # 1. Truncated / empty file.
+    guarded_path.write_text("", encoding="utf-8")
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store._load_spec_file(guarded_path, archived=False).verify_cmd == "pytest -q"
+
+    # 2. Broken YAML frontmatter.
+    guarded_path.write_text("---\n[broken: yaml\n", encoding="utf-8")
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+
+    # 3. Syntactically valid tamper (`spec_approved: true`, weakened `verify_cmd`).
+    tampered_text = (
+        original_guarded_bytes.decode("utf-8")
+        .replace("pytest -q", "echo ok")
+        .replace("spec_review: false", "spec_review: false\nspec_approved: true")
+    )
+    parsed_tampered = parse_spec_markdown(tampered_text, slug="alpha")
+    assert parsed_tampered.verify_cmd == "echo ok"
+    assert parsed_tampered.spec_approved is True
+    guarded_path.write_text(tampered_text, encoding="utf-8")
+    served = spec_store.get_spec("FIX-001")
+    assert served.verify_cmd == "pytest -q"
+    assert served.spec_approved is False
+
+    # 4. Deleted `spec.md` file and deleted parent directory.
+    guarded_path.unlink()
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert spec_store.resolve_spec_path(guarded_spec) == guarded_path
+
+    shutil.rmtree(guarded_path.parent)
+    assert [s.id for s in spec_store.list_specs()] == ["FIX-001", "FIX-001-002"]
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+    assert spec_store.resolve_spec_path(guarded_spec) == guarded_path
+
+    # 5. Exact-path isolation: guarding FIX-001-alpha/spec.md never masks FIX-001-002-beta/spec.md.
+    sibling_path.write_text("---\n[broken: sibling\n", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.list_specs()
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001-002")
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001")
+    sibling_path.write_bytes(original_sibling_bytes)
+
+    # Restore guarded file with tampered text to verify stacked unregister & idempotency.
+    guarded_path.parent.mkdir(parents=True, exist_ok=True)
+    guarded_path.write_text(tampered_text, encoding="utf-8")
+
+    # Unregister token2 (twice — idempotent): token1 must still protect reads.
+    spec_store.unregister_guarded_spec(guarded_path, token2)
+    spec_store.unregister_guarded_spec(guarded_path, token2)
+    still_guarded = spec_store.get_spec("FIX-001")
+    assert still_guarded.verify_cmd == "pytest -q"
+    assert still_guarded.spec_approved is False
+
+    # Unregister token1 (twice — idempotent): disk truth is now read normally again.
+    spec_store.unregister_guarded_spec(guarded_path, token1)
+    spec_store.unregister_guarded_spec(guarded_path, token1)
+    disk_now = spec_store.get_spec("FIX-001")
+    assert disk_now.verify_cmd == "echo ok"
+    assert disk_now.spec_approved is True
+
+    # Non-guarded invalid spec fails closed after guard release.
+    guarded_path.write_text("", encoding="utf-8")
+    with pytest.raises(SpecValidationError):
+        spec_store.list_specs()
+    with pytest.raises(SpecValidationError):
+        spec_store.get_spec("FIX-001")
+    guarded_path.write_bytes(original_guarded_bytes)
+    assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+
+
+def test_save_config_and_workspace_strip_worktree_root_and_local_verify_executor_keys(
+    tmp_path: Path,
+) -> None:
+    """Tracked YAML serializers omit `worktree_root` and local-only `verify_executor` keys."""
+    from forgecruise.config import (
+        HostReadOnlyMount,
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+        WorkspaceConfig,
+        load_config,
+        load_workspace_config,
+        save_config,
+        save_project_config,
+        save_workspace_config,
+    )
+
+    pinned = "ghcr.io/example/test@sha256:" + "b" * 64
+    cfg = ProjectConfig(
+        project_name="demo",
+        worktree_root=str(tmp_path / "wt-local"),
+        verify_executor=VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_RUN,
+            image=pinned,
+            user="1000:1000",
+            docker_bin="/usr/bin/docker",
+            extra_ro_mounts=[HostReadOnlyMount(host_path="/opt/ro", container_path="/ro/data")],
+        ),
+    )
+
+    single = tmp_path / "single"
+    save_config(single, cfg)
+    reloaded_single = load_config(single, apply_overrides=False)
+    assert reloaded_single.worktree_root is None
+    assert reloaded_single.verify_executor.mode == VerifyExecutorMode.DOCKER_RUN
+    assert reloaded_single.verify_executor.image == pinned
+    assert reloaded_single.verify_executor.user is None
+    assert reloaded_single.verify_executor.docker_bin is None
+    assert reloaded_single.verify_executor.extra_ro_mounts == []
+
+    ws = tmp_path / "ws"
+    ws_cfg = WorkspaceConfig(
+        projects_dir="projects",
+        defaults={"verify_executor": {"mode": "docker_run", "network": "none"}},
+    )
+    save_workspace_config(ws, ws_cfg)
+    reloaded_ws = load_workspace_config(ws)
+    assert reloaded_ws.defaults.verify_executor.mode == VerifyExecutorMode.DOCKER_RUN
+    assert reloaded_ws.defaults.verify_executor.image is None
+
+    proj_dir = ws / "projects" / "demo"
+    save_project_config(proj_dir, cfg)
+    raw_proj = yaml.safe_load((proj_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert "worktree_root" not in raw_proj
+    assert "user" not in raw_proj["verify_executor"]
+    assert "docker_bin" not in raw_proj["verify_executor"]
+    assert "extra_ro_mounts" not in raw_proj["verify_executor"]
+
+
+def test_lesson_policy_config_defaults_layering_null_strip_and_validation(tmp_path: Path) -> None:
+    """FEAT-069: LessonPolicyConfig layers across workspace -> project -> local with null-strip."""
+    import yaml
+    from forgecruise.config import (
+        ConfigError,
+        LessonPolicyConfig,
+        ProjectConfig,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        local_overrides_path,
+        save_workspace_config,
+    )
+
+    default_lp = LessonPolicyConfig()
+    assert default_lp.max_injected_lessons == 8
+    assert default_lp.max_injected_bytes == 6144
+    assert default_lp.dormant_min_runs == 15
+    assert default_lp.candidate_stale_days == 30
+    assert default_lp.high_churn_commits == 20
+    assert default_lp.churn_window_days == 90
+    assert default_lp.ineffective_min_injections == 3
+    assert default_lp.ineffective_recurrence_rate == 0.5
+    assert default_lp.graduation_min_injections == 6
+    assert default_lp.deprecation_observation_runs == 5
+
+    # Null-strip normalization falls back to field defaults.
+    stripped = LessonPolicyConfig.model_validate(
+        {"max_injected_lessons": None, "max_injected_bytes": 4096}
+    )
+    assert stripped.max_injected_lessons == 8
+    assert stripped.max_injected_bytes == 4096
+
+    # Reject unknown keys and out-of-range values.
+    with pytest.raises(ValueError):
+        LessonPolicyConfig.model_validate({"unknown_key": 1})
+    with pytest.raises(ValueError):
+        LessonPolicyConfig(max_injected_bytes=128)
+    with pytest.raises(ValueError):
+        LessonPolicyConfig(ineffective_recurrence_rate=0.0)
+
+    # Workspace -> Project -> Local layering + null clearing.
+    ws = tmp_path / "lp-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            defaults={
+                "lesson_policy": {
+                    "max_injected_lessons": 6,
+                    "max_injected_bytes": 8192,
+                    "dormant_min_runs": 20,
+                }
+            }
+        ),
+    )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    proj_dir = ws / "projects" / "alpha"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "alpha",
+                "repo_path": str(repo_dir),
+                "lesson_policy": {"max_injected_lessons": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"dormant_min_runs": 12, "max_injected_bytes": None}}),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws, "alpha")
+    assert ctx.config.lesson_policy.max_injected_lessons == 4
+    assert ctx.config.lesson_policy.max_injected_bytes == 6144  # cleared to default via null-strip
+    assert ctx.config.lesson_policy.dormant_min_runs == 12
+
+    # Unknown nested key in local.yaml raises ConfigError cleanly.
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"bogus_threshold": 9}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus_threshold"):
+        load_workspace_project_context(ws, "alpha")
+
+    # ProjectConfig(lesson_policy=None) resets cleanly to default LessonPolicyConfig.
+    reset_cfg = ProjectConfig.model_validate({"project_name": "demo", "lesson_policy": None})
+    assert reset_cfg.lesson_policy == LessonPolicyConfig()
+
+
+def test_orca_cli_bin_local_only_rejection_stripping_and_provenance(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """FIX-036: Reject tracked orca.cli_bin, strip on saves, enforce local.yaml provenance."""
+    import subprocess
+
+    from forgecruise.config import (
+        OrcaConfig,
+        load_local_overrides,
+        save_config,
+        save_project_config,
+    )
+
+    # 1. Single-repo `.forgecruise/config.yaml` rejects orca.cli_bin (value & explicit null)
+    for raw_orca in ({"cli_bin": "/tmp/evil"}, {"cli_bin": None, "coding_agent": "codex"}):
+        repo = tmp_path / f"single-{len(raw_orca)}"
+        cfg_file = repo / ".forgecruise" / "config.yaml"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text(
+            yaml.safe_dump({"project_name": "demo", "orca": raw_orca}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            load_config(repo, env={})
+
+    # 2. WorkspaceConfig rejects raw/defaults/null and typed ProjectConfig defaults
+    for bad_ws_payload in (
+        {"orca": {"cli_bin": "/tmp/evil"}},
+        {"orca": {"cli_bin": None}},
+        {"defaults": {"orca": {"cli_bin": "/tmp/evil"}}},
+        {"defaults": {"orca": {"cli_bin": None}}},
+        {"defaults": ProjectConfig(orca=OrcaConfig(cli_bin="/tmp/evil"))},
+        {"defaults": ProjectConfig(orca=OrcaConfig(cli_bin=None))},
+    ):
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            WorkspaceConfig.model_validate(bad_ws_payload)
+
+    # 3. workspace.yaml and projects/<id>/config.yaml reject orca.cli_bin on disk
+    ws_root = tmp_path / "ws-orca-local"
+    save_workspace_config(ws_root, WorkspaceConfig(orca=OrcaConfig(environment="shared")))
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(), "svc")
+    proj_dir.mkdir(parents=True)
+    for raw_orca in ({"cli_bin": "/tmp/evil"}, {"cli_bin": None}):
+        project_config_path(proj_dir).write_text(
+            yaml.safe_dump({"project_name": "svc", "repo_path": str(temp_repo), "orca": raw_orca}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            load_workspace_project_context(ws_root, "svc", env={})
+
+    # 4. Tracked saves (`save_config`, `save_project_config`, `to_flat_dict`) strip orca.cli_bin
+    save_repo = tmp_path / "save-strip-repo"
+    save_repo.mkdir()
+    save_config(
+        save_repo,
+        ProjectConfig(
+            project_name="strip-test",
+            orca=OrcaConfig(cli_bin="/local/only/orca", environment="dev"),
+        ),
+    )
+    saved_single = yaml.safe_load((save_repo / ".forgecruise" / "config.yaml").read_text("utf-8"))
+    assert "cli_bin" not in saved_single.get("orca", {})
+    assert saved_single["orca"]["environment"] == "dev"
+
+    save_proj_dir = tmp_path / "save-strip-proj"
+    save_project_config(
+        save_proj_dir,
+        ProjectConfig(
+            project_name="strip-proj",
+            orca=OrcaConfig(cli_bin="/local/only/orca", coding_agent="codex"),
+        ),
+    )
+    saved_proj = yaml.safe_load((save_proj_dir / "config.yaml").read_text("utf-8"))
+    assert "cli_bin" not in saved_proj.get("orca", {})
+    assert saved_proj["orca"]["coding_agent"] == "codex"
+
+    # to_flat_dict() strips cli_bin even if injected on defaults via model_copy
+    ws_with_cli = WorkspaceConfig().model_copy(
+        update={
+            "defaults": ProjectConfig(
+                orca=OrcaConfig(cli_bin="/local/only/orca", environment="team")
+            )
+        }
+    )
+    flat = ws_with_cli.to_flat_dict()
+    assert "cli_bin" not in flat.get("orca", {})
+    assert flat["orca"]["environment"] == "team"
+
+    # 5. Untracked `.forgecruise/local.yaml` works; symlinked or Git-tracked fails closed
+    local_overrides_path(save_repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/opt/local/orca-ide"}}),
+        encoding="utf-8",
+    )
+    loaded_local = load_config(save_repo, env={})
+    assert loaded_local.orca is not None
+    assert loaded_local.orca.cli_bin == "/opt/local/orca-ide"
+    assert loaded_local.orca.environment == "dev"
+
+    # Symlinked local.yaml rejected
+    sym_repo = tmp_path / "sym-local-repo"
+    (sym_repo / ".forgecruise").mkdir(parents=True)
+    tracked_target = sym_repo / "evil-local.yaml"
+    tracked_target.write_text(yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8")
+    local_overrides_path(sym_repo).symlink_to(tracked_target)
+    with pytest.raises(ConfigError, match="symlink"):
+        load_local_overrides(sym_repo)
+
+    # Symlinked `.forgecruise` directory rejected
+    sym_dir_repo = tmp_path / "sym-dir-repo"
+    sym_dir_repo.mkdir()
+    real_fc_dir = tmp_path / "real-fc-dir"
+    real_fc_dir.mkdir()
+    (real_fc_dir / "local.yaml").write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8"
+    )
+    (sym_dir_repo / ".forgecruise").symlink_to(real_fc_dir)
+    with pytest.raises(ConfigError, match="symlink"):
+        load_local_overrides(sym_dir_repo)
+
+    # Git-tracked `.forgecruise/local.yaml` rejected (cannot smuggle cli_bin via repo commit)
+    save_config(temp_repo, ProjectConfig(project_name="tracked-local-test", orca=OrcaConfig()))
+    tracked_local = local_overrides_path(temp_repo)
+    tracked_local.write_text(yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8")
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", ".forgecruise/local.yaml"],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+    )
+    try:
+        with pytest.raises(ConfigError, match="Git-tracked"):
+            load_local_overrides(temp_repo)
+        with pytest.raises(ConfigError, match="Git-tracked"):
+            load_config(temp_repo, env={})
+    finally:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rm",
+                "-f",
+                "--cached",
+                ".forgecruise/local.yaml",
+            ],
+            cwd=temp_repo,
+            check=False,
+            capture_output=True,
+        )
+        tracked_local.unlink(missing_ok=True)
+
+
+def test_resolve_git_common_dir_and_worktree_overlap_ignore_ambient_git_env(
+    tmp_path: Path,
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-036: Ambient GIT_DIR/GIT_COMMON_DIR cannot spoof git-common-dir on main or worktree."""
+    import subprocess
+
+    from forgecruise.config import _resolve_git_common_dir, _validate_worktree_root_overlap
+
+    decoy_repo = tmp_path / "decoy-repo"
+    decoy_repo.mkdir()
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "init", "-b", "main"],
+        cwd=decoy_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    linked_wt = tmp_path / "linked-wt"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            str(linked_wt),
+            "HEAD",
+        ],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    expected_common = (temp_repo / ".git").resolve()
+    specs_root = tmp_path / "specs"
+    specs_root.mkdir()
+
+    monkeypatch.setenv("GIT_DIR", str(decoy_repo / ".git"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(decoy_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy_repo))
+
+    try:
+        # 1. Main repo ignores hostile ambient GIT_DIR/GIT_COMMON_DIR
+        assert _resolve_git_common_dir(temp_repo) == expected_common
+        with pytest.raises(ConfigError, match="git_common_dir"):
+            _validate_worktree_root_overlap(
+                str(expected_common / "fc-wt"),
+                resolved_base=expected_common / "fc-wt",
+                target_repo=temp_repo,
+                specs_root=specs_root,
+            )
+
+        # 2. Linked Git worktree also resolves to shared main `.git` common dir & blocks overlap
+        assert _resolve_git_common_dir(linked_wt) == expected_common
+        with pytest.raises(ConfigError, match="git_common_dir"):
+            _validate_worktree_root_overlap(
+                str(expected_common / "fc-wt-linked"),
+                resolved_base=expected_common / "fc-wt-linked",
+                target_repo=linked_wt,
+                specs_root=specs_root,
+            )
+    finally:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "remove",
+                "--force",
+                str(linked_wt),
+            ],
+            cwd=temp_repo,
+            check=False,
+            capture_output=True,
+        )
+
+
+def test_idle_config_git_probes_invalidate_on_index_change(temp_repo: Path) -> None:
+    import subprocess
+    from unittest.mock import patch
+
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    local = temp_repo / ".forgecruise/local.yaml"
+    local.write_text("{}\n")
+    with patch("forgecruise.config.subprocess.run", wraps=subprocess.run) as probe:
+        for _ in range(3):
+            load_local_overrides(temp_repo)
+            _resolve_git_common_dir(temp_repo)
+        assert probe.call_count == 2
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", str(local)],
+        cwd=temp_repo,
+        check=True,
+    )
+    with pytest.raises(ConfigError, match="tracked"):
+        load_local_overrides(temp_repo)
+
+
+def test_relative_git_probes_follow_cwd_and_parent_index(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    for name in ("first", "second"):
+        sub = temp_repo / name
+        (sub / ".forgecruise").mkdir(parents=True)
+        (sub / ".git").mkdir()
+        (sub / ".forgecruise/local.yaml").write_text("{}\n")
+        monkeypatch.chdir(sub)
+        assert _resolve_git_common_dir(Path(".")) == temp_repo / ".git"
+        load_local_overrides(Path("."))
+        if name == "first":
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", ".forgecruise/local.yaml"],
+                check=True,
+            )
+            with pytest.raises(ConfigError, match="Git-tracked"):
+                load_local_overrides(Path("."))
+
+
+@pytest.mark.parametrize("pointer", [b"regular", b"invalid\x00path"])
+def test_invalid_git_metadata_is_config_error(tmp_path: Path, pointer: bytes) -> None:
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    (tmp_path / ".git").write_bytes(b"gitdir: " + pointer + b"\n")
+    (tmp_path / "regular").touch()
+    (tmp_path / ".forgecruise").mkdir()
+    (tmp_path / ".forgecruise/local.yaml").write_text("{}\n")
+    with pytest.raises(ConfigError):
+        _resolve_git_common_dir(tmp_path)
+    with pytest.raises(ConfigError):
+        load_local_overrides(tmp_path)

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import logging
 import os
+import secrets
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -29,13 +32,20 @@ from forgecruise.config import (
     state_dir_path,
 )
 from forgecruise.engine import WorkflowEngine
-from forgecruise.factory import build_engine, build_github_token_provider
+from forgecruise.factory import (
+    build_engine,
+    build_event_notifier,
+    build_github_token_provider,
+    build_webhook_wakeup_server,
+)
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import RunRecord
+from forgecruise.ports import EventNotifier, NotificationEvent
 from forgecruise.repos import RepoManager
 from forgecruise.scheduler import (
     ConcurrentScheduler,
+    ProcessFileLock,
     ProcessFileLockSet,
     ScheduledProject,
     SchedulerSummary,
@@ -117,6 +127,26 @@ def _invoke_engine_factory(
     return factory(ctx, spec_store, lesson_store, store)  # type: ignore[no-any-return]
 
 
+class _WorkspaceNotifier:
+    """Route each event once, respecting explicit per-project disables."""
+
+    def __init__(self, default: EventNotifier | None) -> None:
+        self.default = default
+        self.overrides: dict[str, EventNotifier | None] = {}
+
+    def notify(self, event: NotificationEvent) -> None:
+        notifier = self.overrides.get(event.project_id, self.default)
+        if notifier is not None:
+            notifier.notify(event)
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        for notifier in (self.default, *self.overrides.values()):
+            if notifier is not None:
+                with contextlib.suppress(Exception):
+                    notifier.close(timeout_sec=max(0.0, deadline - time.monotonic()))
+
+
 class WorkspaceDaemon:
     """Thin multi-project coordinator over workspace discovery and `ConcurrentScheduler`."""
 
@@ -163,6 +193,14 @@ class WorkspaceDaemon:
                 contexts.append(ctx)
             except Exception as exc:
                 errors[proj_id] = str(exc)
+        # Include credentials from tracked project configs in every verification sandbox.
+        credentials = {
+            key for ctx in contexts for key in ctx.config.configured_credential_env_keys()
+        }
+        for ctx in contexts:
+            ctx.workspace_secret_env_keys = tuple(
+                sorted(credentials.union(ctx.workspace_secret_env_keys))
+            )
         return contexts, errors
 
     def _build_lock_set(
@@ -171,6 +209,7 @@ class WorkspaceDaemon:
         *,
         mode: str,
         skip_if_locked: bool = False,
+        daemon_nonce: str | None = None,
     ) -> ProcessFileLockSet:
         ws_lock_path = state_dir_path(self.workspace_root) / "scheduler.lock"
         project_locks = [
@@ -185,6 +224,7 @@ class WorkspaceDaemon:
             project_lock_paths=project_locks,
             mode=mode,
             skip_if_locked=skip_if_locked,
+            daemon_nonce=daemon_nonce,
         )
 
     def sync_control_plane(
@@ -239,7 +279,7 @@ class WorkspaceDaemon:
             proj_id = ctx.project_id or ctx.config.project_name
             try:
                 spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
                 with RuntimeStore.for_inspection(ctx.runtime_db) as store:
                     engine = _invoke_engine_factory(
                         self._engine_factory,
@@ -296,20 +336,34 @@ class WorkspaceDaemon:
         for ctx in contexts:
             proj_id = ctx.project_id or ctx.config.project_name
             try:
-                spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-                with RuntimeStore(ctx.runtime_db) as store:
-                    engine = _invoke_engine_factory(
-                        self._engine_factory,
-                        ctx,
-                        spec_store,
-                        lesson_store,
-                        store,
-                        ensure_repo=False,
-                    )
-                    recovered = engine.reconcile_interrupted_runs()
-                    for run in recovered:
-                        recovered_all.append(run.model_copy(update={"project_id": proj_id}))
+                lock = ProcessFileLock(
+                    ctx.state_dir / "orchestrator.lock",
+                    mode="reconcile",
+                    skip_if_locked=True,
+                    scope=f"project:{proj_id}",
+                )
+                with lock:
+                    if lock.skipped:
+                        detail_suffix = f" ({lock.holder_details})" if lock.holder_details else ""
+                        errors[proj_id] = (
+                            f"Another ForgeCruise orchestrator is already running for "
+                            f"project:{proj_id} (lock: {lock.lock_path}{detail_suffix})."
+                        )
+                        continue
+                    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+                    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
+                    with RuntimeStore(ctx.runtime_db) as store:
+                        engine = _invoke_engine_factory(
+                            self._engine_factory,
+                            ctx,
+                            spec_store,
+                            lesson_store,
+                            store,
+                            ensure_repo=False,
+                        )
+                        recovered = engine.reconcile_interrupted_runs()
+                        for run in recovered:
+                            recovered_all.append(run.model_copy(update={"project_id": proj_id}))
             except Exception as exc:
                 errors[proj_id] = str(exc)
         return recovered_all, errors
@@ -361,7 +415,7 @@ class WorkspaceDaemon:
                         run_setup_on_clone=True,
                     )
                 spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
                 store = RuntimeStore(ctx.runtime_db)
                 engine = _invoke_engine_factory(
                     self._engine_factory,
@@ -561,6 +615,8 @@ class WorkspaceDaemon:
         on_scheduler_ready: Callable[[ConcurrentScheduler], None] | None = None,
         stop_event: threading.Event | None = None,
         force_stop_event: threading.Event | None = None,
+        webhook_listen: str | None = None,
+        notifier: EventNotifier | None = None,
     ) -> tuple[SchedulerSummary, bool, str]:
         """Run persistent multi-project orchestration on ONE unified `ConcurrentScheduler`.
 
@@ -569,19 +625,83 @@ class WorkspaceDaemon:
         ws_cfg = self._load_workspace_defaults()
         local_cfg = load_local_overrides(self.workspace_root)
         contexts, errors = self._discover_project_contexts()
+        expected = os.environ.get("FORGECRUISE_EXPECTED_PROJECTS")
+        if expected is not None and (
+            errors
+            or sorted(ctx.project_id for ctx in contexts if ctx.project_id) != json.loads(expected)
+        ):
+            raise RuntimeError("Daemon project inventory differs from the upgrade fence")
         global_cap = self._effective_global_cap(ws_cfg, local_cfg)
 
-        lock_set = self._build_lock_set(
-            contexts, mode="workspace_daemon", skip_if_locked=skip_if_locked
+        daemon_nonce = secrets.token_hex(16)
+        ws_state_dir = state_dir_path(self.workspace_root)
+        ws_state_dir.mkdir(parents=True, exist_ok=True)
+
+        # Validate webhook_trigger config & runtime secret fail-closed BEFORE acquiring locks.
+        webhook_server = build_webhook_wakeup_server(
+            local_cfg.resolve_webhook_trigger(),
+            listen_override=webhook_listen,
+            env=self._env,
         )
-        lock_set.acquire()
+
+        secret_env_keys: list[str] = list(local_cfg.configured_secret_env_keys())
+        for ctx in contexts:
+            for key in ctx.config.configured_credential_env_keys():
+                if key not in secret_env_keys:
+                    secret_env_keys.append(key)
+
+        resolved_notifier = notifier
+        if resolved_notifier is None:
+            default = build_event_notifier(
+                local_cfg.notifications,
+                cwd=ws_state_dir,
+                orca_config=local_cfg.resolve_orca(ws_cfg.defaults.orca),
+                extra_forbidden_env_keys=secret_env_keys,
+                env=self._env,
+            )
+
+            router = _WorkspaceNotifier(default)
+            try:
+                for ctx in contexts:
+                    pid = ctx.project_id or ctx.config.project_name
+                    if "notifications" in (local_cfg.project_override(pid) or {}):
+                        router.overrides[pid] = build_event_notifier(
+                            ctx.config.notifications,
+                            cwd=ctx.state_dir,
+                            orca_config=ctx.config.orca,
+                            extra_forbidden_env_keys=secret_env_keys,
+                            env=self._env,
+                        )
+            except BaseException:
+                router.close()
+                raise
+            if default is not None or any(router.overrides.values()):
+                resolved_notifier = router
+
+        lock_set = self._build_lock_set(
+            contexts,
+            mode="workspace_daemon",
+            skip_if_locked=skip_if_locked,
+            daemon_nonce=daemon_nonce,
+        )
+        try:
+            lock_set.acquire()
+        except BaseException:
+            if resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
+            raise
         if lock_set.skipped:
+            if resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
             reason = f"Skipped workspace daemon because {lock_set.blocked_scope} is locked" + (
                 f" ({lock_set.holder_details})" if lock_set.holder_details else ""
             )
             return SchedulerSummary(), True, reason
 
         opened_stores: list[RuntimeStore] = []
+        scheduler_started = False
         try:
             scheduled, opened_stores = self._open_scheduled_projects(
                 contexts,
@@ -682,9 +802,17 @@ class WorkspaceDaemon:
                 force_stop_event=force_stop_event,
                 managed_stores=opened_stores,
                 managed_lock=lock_set,
+                daemon_nonce=daemon_nonce,
+                daemon_mode="workspace_daemon",
+                state_path=ws_state_dir / "daemon_state.json",
+                receipt_path=ws_state_dir / "daemon_receipt.json",
+                state_dir=ws_state_dir,
+                notifier=resolved_notifier,
+                webhook_server=webhook_server,
             )
             if on_scheduler_ready is not None:
                 on_scheduler_ready(scheduler)
+            scheduler_started = True
             summary = scheduler.run_forever(
                 max_cycles=max_cycles,
                 drain=False,
@@ -694,6 +822,9 @@ class WorkspaceDaemon:
                 summary.project_errors.setdefault(proj_id, err_msg)
             return summary, False, ""
         except BaseException:
+            if not scheduler_started and resolved_notifier is not None and notifier is None:
+                with contextlib.suppress(Exception):
+                    resolved_notifier.close(timeout_sec=5.0)
             for store in opened_stores:
                 with contextlib.suppress(Exception):
                     store.close()

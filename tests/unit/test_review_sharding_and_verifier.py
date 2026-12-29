@@ -1,8 +1,7 @@
-"""Unit tests for Round-0 diff sharding, deduplication, and independent Skeptic Verifier."""
+"""Unit tests for pinned-ref Round-0 review, deduplication, and independent Skeptic Verifier."""
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import threading
 import time
@@ -31,7 +30,6 @@ from forgecruise.review import (
     ReviewOrchestrator,
     apply_skeptic_verdicts,
     merge_and_dedupe_shard_findings,
-    partition_diff_shards,
     split_unified_diff_by_file,
 )
 from forgecruise.runners._protocol import (
@@ -143,55 +141,6 @@ def test_split_unified_diff_by_file_preserves_standard_rename_delete_and_binary(
     assert "".join(chunk for _, chunk in parts) == diff_text
     assert split_unified_diff_by_file("") == []
     assert split_unified_diff_by_file("   \n\t\n") == []
-
-
-def test_partition_diff_shards_clusters_by_module_handles_oversized_and_caps_shards() -> None:
-    file_diffs = [
-        ("forgecruise/hosts/github.py", _make_file_diff("forgecruise/hosts/github.py", 1200)),
-        ("forgecruise/api/app.py", _make_file_diff("forgecruise/api/app.py", 1200)),
-        ("forgecruise/hosts/local.py", _make_file_diff("forgecruise/hosts/local.py", 1200)),
-        ("forgecruise/api/routes.py", _make_file_diff("forgecruise/api/routes.py", 1200)),
-        ("tests/unit/test_a.py", _make_file_diff("tests/unit/test_a.py", 1200)),
-        ("tests/unit/test_b.py", _make_file_diff("tests/unit/test_b.py", 1200)),
-    ]
-
-    shards_a = partition_diff_shards(file_diffs, max_shard_bytes=3200, max_shards=6)
-    shards_b = partition_diff_shards(list(reversed(file_diffs)), max_shard_bytes=3200, max_shards=6)
-
-    # Fully deterministic regardless of input order
-    assert shards_a == shards_b
-    assert len(shards_a) == 3
-    assert [s.index for s in shards_a] == [1, 2, 3]
-    assert all(s.total == 3 for s in shards_a)
-
-    # Module affinity keeps sibling files together in the same shard
-    shard_file_sets = [set(s.files) for s in shards_a]
-    assert {"forgecruise/api/app.py", "forgecruise/api/routes.py"} in shard_file_sets
-    assert {"forgecruise/hosts/github.py", "forgecruise/hosts/local.py"} in shard_file_sets
-    assert {"tests/unit/test_a.py", "tests/unit/test_b.py"} in shard_file_sets
-
-    # Single oversized file (> max_shard_bytes) is preserved gracefully without dropping
-    with_oversized = [
-        ("forgecruise/huge.py", _make_file_diff("forgecruise/huge.py", 9000)),
-        ("forgecruise/small_a.py", _make_file_diff("forgecruise/small_a.py", 800)),
-        ("forgecruise/small_b.py", _make_file_diff("forgecruise/small_b.py", 800)),
-    ]
-    oversized_shards = partition_diff_shards(with_oversized, max_shard_bytes=3000, max_shards=4)
-    flattened = sorted(path for shard in oversized_shards for path in shard.files)
-    assert flattened == [
-        "forgecruise/huge.py",
-        "forgecruise/small_a.py",
-        "forgecruise/small_b.py",
-    ]
-    assert any(shard.files == ["forgecruise/huge.py"] for shard in oversized_shards)
-
-    # Hard cap on max_shards merges excess buckets without dropping any file
-    capped = partition_diff_shards(file_diffs, max_shard_bytes=1600, max_shards=2)
-    assert len(capped) == 2
-    assert sorted(path for shard in capped for path in shard.files) == sorted(
-        path for path, _ in file_diffs
-    )
-    assert partition_diff_shards([], max_shard_bytes=4096, max_shards=4) == []
 
 
 def test_merge_and_dedupe_shard_findings_keeps_highest_severity_and_richest_trace() -> None:
@@ -343,36 +292,25 @@ def test_apply_skeptic_verdicts_refutes_downgrades_prevents_escalation_and_fails
     assert by_id["f5"].disposition == FindingDisposition.REFUTED_BY_VERIFIER
 
 
-def test_orchestrator_sharded_parallel_round0_and_readonly_guard(temp_repo: Path) -> None:
+def test_orchestrator_pinned_ref_large_round0_and_readonly_guard(temp_repo: Path) -> None:
     assert "lessons" not in inspect.signature(ReviewOrchestrator.execute_review).parameters
 
     cfg = load_config(temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     spec = _sample_spec()
-    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-014-shard", "main")
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-014-pinned", "main")
     try:
-        big_body_a = "\n".join(f"A_{i} = {i}" for i in range(600)) + "\n"
-        big_body_b = "\n".join(f"B_{i} = {i}" for i in range(600)) + "\n"
+        big_body_a = "\n".join(f"A_{i:05d} = '{'a' * 80}'" for i in range(3200)) + "\n"
+        big_body_b = "\n".join(f"B_{i:05d} = '{'b' * 80}'" for i in range(3200)) + "\n"
         (wt_path / "app" / "alpha" / "early.py").parent.mkdir(parents=True, exist_ok=True)
         (wt_path / "app" / "alpha" / "early.py").write_text(big_body_a, encoding="utf-8")
         (wt_path / "app" / "omega" / "late.py").parent.mkdir(parents=True, exist_ok=True)
         (wt_path / "app" / "omega" / "late.py").write_text(big_body_b, encoding="utf-8")
-        head_sha = sandbox.commit_all(wt_path, "feat: large multi-module change")
+        head_sha = sandbox.commit_all(wt_path, "feat: >512 KiB multi-module change")
         diff_text = sandbox.get_diff(wt_path, base_sha)
-        assert len(diff_text.encode("utf-8")) > 10_000
+        assert len(diff_text.encode("utf-8")) > 512 * 1024
 
-        active_threads: set[int] = set()
-        barrier = threading.Barrier(2)
-
-        class ParallelMockRunner(MockRunner):
-            def run_review(self, request: ReviewRequest) -> ReviewResult:
-                if request.review_mode == ReviewMode.SHARD:
-                    active_threads.add(threading.get_ident())
-                    with contextlib.suppress(threading.BrokenBarrierError):
-                        barrier.wait(timeout=2.0)
-                return super().run_review(request)
-
-        runner = ParallelMockRunner(
+        runner = MockRunner(
             {
                 spec.id: MockScenario(
                     findings_by_round={
@@ -389,7 +327,7 @@ def test_orchestrator_sharded_parallel_round0_and_readonly_guard(temp_repo: Path
                                 file_path="app/omega/late.py",
                                 line=10,
                                 title="Late module defect",
-                                detail="Bug in late file beyond 48KB offset.",
+                                detail="Bug in late file beyond 512KB offset.",
                             ),
                         ]
                     }
@@ -397,16 +335,7 @@ def test_orchestrator_sharded_parallel_round0_and_readonly_guard(temp_repo: Path
             }
         )
 
-        orch = ReviewOrchestrator(
-            sandbox=sandbox,
-            runner=runner,
-            policy=ReviewPolicyConfig(
-                shard_large_diffs=True,
-                shard_diff_threshold_bytes=8192,
-                max_review_shards=4,
-                max_parallel_shards=2,
-            ),
-        )
+        orch = ReviewOrchestrator(sandbox=sandbox, runner=runner, policy=ReviewPolicyConfig())
         res = orch.execute_review(
             run_id="run-010",
             spec=spec,
@@ -419,12 +348,14 @@ def test_orchestrator_sharded_parallel_round0_and_readonly_guard(temp_repo: Path
         )
 
         assert res.passed is False
-        # Both shards ran in parallel on separate worker threads
-        assert len(active_threads) == 2
-        shard_calls = [c for c in runner.review_calls if c.review_mode == ReviewMode.SHARD]
-        assert len(shard_calls) == 2
-        assert {c.shard_index for c in shard_calls} == {1, 2}
-        assert all(c.shard_total == 2 for c in shard_calls)
+        assert len(runner.review_calls) == 1
+        req = runner.review_calls[0]
+        assert req.review_mode == ReviewMode.DISCOVERY
+        assert req.include_working_tree is False
+        assert {e.path for e in req.diff_manifest} == {
+            "app/alpha/early.py",
+            "app/omega/late.py",
+        }
         # Bugs in BOTH early and late files surfaced together in Round 0
         assert {f.file_path for f in res.findings} == {
             "app/alpha/early.py",
@@ -432,24 +363,18 @@ def test_orchestrator_sharded_parallel_round0_and_readonly_guard(temp_repo: Path
         }
         assert [f.id for f in res.findings] == ["run-010-r0-f1", "run-010-r0-f2"]
 
-        # Read-only snapshot guard trips if any shard mutates the worktree
-        class MutatingShardRunner(MockRunner):
+        # Read-only snapshot guard trips if reviewer mutates the worktree
+        class MutatingReviewRunner(MockRunner):
             def run_review(self, request: ReviewRequest) -> ReviewResult:
-                if request.shard_index == 2:
-                    (request.worktree_path / "app" / "rogue_shard.py").write_text(
-                        "TAMPER = 1\n", encoding="utf-8"
-                    )
+                (request.worktree_path / "app" / "rogue_review.py").write_text(
+                    "TAMPER = 1\n", encoding="utf-8"
+                )
                 return ReviewResult(summary="Clean", findings=[])
 
         rogue_orch = ReviewOrchestrator(
             sandbox=sandbox,
-            runner=MutatingShardRunner(),
-            policy=ReviewPolicyConfig(
-                shard_large_diffs=True,
-                shard_diff_threshold_bytes=8192,
-                max_review_shards=4,
-                max_parallel_shards=2,
-            ),
+            runner=MutatingReviewRunner(),
+            policy=ReviewPolicyConfig(),
         )
         with pytest.raises(ReadOnlyReviewViolationError, match="mutated read-only worktree"):
             rogue_orch.execute_review(
@@ -508,14 +433,25 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         )
         assert mock_res.passed is False
         assert len(mock_runner.review_calls) == 1
-        assert mock_runner.review_calls[0].review_mode == ReviewMode.FULL
+        assert mock_runner.review_calls[0].review_mode == ReviewMode.DISCOVERY
 
-        # 2. Non-mock LLM runner with mode="auto" automatically runs Skeptic Verifier
+        # 2. Non-mock LLM runner with mode="auto":
+        #    - Same-model / unknown-default skips zero-signal self-audit cleanly
+        #    - Heterogeneous verifier model runs Skeptic Verifier automatically
         class FakeLLMRunner:
-            def __init__(self, *, refute: bool = True, fail_verifier: bool = False) -> None:
+            def __init__(
+                self,
+                *,
+                refute: bool = True,
+                fail_verifier: bool = False,
+                model: str | None = None,
+                runner_kind: str = "fakellm",
+            ) -> None:
                 self.calls: list[ReviewRequest] = []
                 self.refute = refute
                 self.fail_verifier = fail_verifier
+                self.model = model
+                self.runner_kind = runner_kind
 
             def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
                 return CodingResult(summary="noop")
@@ -551,11 +487,39 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
                     duration_ms=40,
                 )
 
-        llm_refute = FakeLLMRunner(refute=True)
+        # 2a. Same runner + unknown default model skips Skeptic under mode="auto"
+        same_default_llm = FakeLLMRunner(refute=True, model=None)
+        same_default_orch = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=same_default_llm,
+            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+        )
+        res_skipped = same_default_orch.execute_review(
+            run_id="run-020b",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=["app/calc.py"],
+        )
+        assert res_skipped.passed is False
+        assert [c.review_mode for c in same_default_llm.calls] == [ReviewMode.DISCOVERY]
+        assert "identity_certainty=unknown" in res_skipped.output_log
+        assert res_skipped.skeptic_summary is not None
+        assert res_skipped.skeptic_summary.invoked is False
+        assert res_skipped.skeptic_summary.skip_reason == "unknown_default"
+
+        # 2b. Heterogeneous model runs Skeptic Verifier automatically under mode="auto"
+        llm_refute = FakeLLMRunner(refute=True, model="reviewer-model-a")
         llm_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=llm_refute,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="auto",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_refuted = llm_orch.execute_review(
             run_id="run-021",
@@ -569,7 +533,7 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         )
         assert res_refuted.passed is True
         assert [c.review_mode for c in llm_refute.calls] == [
-            ReviewMode.FULL,
+            ReviewMode.DISCOVERY,
             ReviewMode.SKEPTIC_VERIFY,
         ]
         assert res_refuted.duration_ms == 65
@@ -579,11 +543,14 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert len(res_refuted.verdicts) == 1
 
         # 3. Transient verifier error fails safe by preserving original blocking finding
-        llm_flaky = FakeLLMRunner(fail_verifier=True)
+        llm_flaky = FakeLLMRunner(fail_verifier=True, model="reviewer-model-a")
         flaky_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=llm_flaky,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="auto",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_failsafe = flaky_orch.execute_review(
             run_id="run-022",
@@ -600,9 +567,9 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert res_failsafe.findings[0].disposition == FindingDisposition.ACTIVE
         assert "Fail-safe fallback" in res_failsafe.output_log
 
-        # 4. Separate skeptic_verifier_runner and mode="off"
-        primary_llm = FakeLLMRunner(refute=False)
-        dedicated_verifier = FakeLLMRunner(refute=True)
+        # 4. Separate heterogeneous skeptic_verifier_runner (distinct runner kind) and mode="off"
+        primary_llm = FakeLLMRunner(refute=False, runner_kind="codex")
+        dedicated_verifier = FakeLLMRunner(refute=True, runner_kind="antigravity")
         split_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=primary_llm,
@@ -624,11 +591,14 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert len(dedicated_verifier.calls) == 1
         assert dedicated_verifier.calls[0].review_mode == ReviewMode.SKEPTIC_VERIFY
 
-        off_llm = FakeLLMRunner(refute=True)
+        off_llm = FakeLLMRunner(refute=True, model="reviewer-model-a")
         off_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=off_llm,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="off"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="off",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_off = off_orch.execute_review(
             run_id="run-024",
@@ -718,23 +688,23 @@ def test_review_retry_limit(error: RunnerExecutionError, delays: list[float]) ->
     assert stop.wait.call_args_list == [call(delay) for delay in delays]
 
 
-def test_shard_retry_only_repeats_failed_shard(
+def test_full_review_retries_once_on_transient_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("forgecruise.review._REVIEW_RETRY_DELAYS", (0, 0))
-    calls: list[int | None] = []
+    calls: list[ReviewMode] = []
 
     def review(request: ReviewRequest) -> ReviewResult:
-        calls.append(request.shard_index)
-        if request.shard_index == 2 and calls.count(2) == 1:
+        calls.append(request.review_mode)
+        if len(calls) == 1:
             raise TransientRunnerError("reset")
         return ReviewResult(summary="ok")
 
     runner = Mock(run_review=review)
     orch = ReviewOrchestrator(
-        sandbox=Mock(),
+        sandbox=Mock(spec=["snapshot_worktree_state"]),
         runner=runner,
-        policy=ReviewPolicyConfig(shard_large_diffs=True, shard_diff_threshold_bytes=8192),
+        policy=ReviewPolicyConfig(),
     )
     files = ["a.py", "b.py"]
     diff = "".join(f"diff --git a/{name} b/{name}\n+{'x' * 6000}\n" for name in files)
@@ -749,7 +719,7 @@ def test_shard_retry_only_repeats_failed_shard(
         changed_files=files,
     )
     assert result.passed
-    assert calls.count(1) == 1 and calls.count(2) == 2
+    assert calls == [ReviewMode.DISCOVERY, ReviewMode.DISCOVERY]
 
 
 def test_review_cancellation_interrupts_backoff() -> None:

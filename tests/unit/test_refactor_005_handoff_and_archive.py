@@ -681,3 +681,12 @@ def test_run_full_stage_distinct_profiles_publishes_needs_human_under_cas(
         assert env is not None
         assert env.state == HandoffState.NEEDS_HUMAN
         assert env.stage == HandoffStage.CONVERGE
+
+
+def test_v1_envelope_omits_absent_conversion_evidence() -> None:
+    from forgecruise.handoff import _render_envelope_json
+
+    env = _env("FIX-123")
+    assert "conversion_approval" not in json.loads(_render_envelope_json(env))
+    env.conversion_approval = "key"
+    assert json.loads(_render_envelope_json(env))["conversion_approval"] == "key"

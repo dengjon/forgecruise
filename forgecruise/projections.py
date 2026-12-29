@@ -6,26 +6,40 @@ import contextlib
 import re
 import shlex
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
+    BoundaryPauseSummary,
+    ClusterEvidence,
+    CodeAnchor,
+    FailureCluster,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
     HarnessSnapshot,
+    LedgerResolutionVerdict,
     Lesson,
+    LessonHealthSummary,
     NeedsHumanGate,
+    PathBoundaryCheck,
+    PendingBackport,
+    ReviewFinding,
     RunDetail,
     RunPhase,
     RunRecord,
     RunStage,
     RuntimeEvent,
     SpecContract,
+    SpecKind,
     SpecStatus,
     SpecView,
+    StepStatus,
+    TimelineStep,
 )
 
 if TYPE_CHECKING:
@@ -161,6 +175,95 @@ def _project_review_gate_status(spec: SpecContract) -> SpecContract:
     return spec
 
 
+_MAX_BOUNDARY_PAUSE_PATHS = 20
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _has_active_grant_for_pause(latest_run: RunRecord, all_offending: list[str]) -> bool:
+    """Return True iff the stored grant still has at least one non-offending approved entry."""
+    grant = latest_run.boundary_approval
+    if grant is None:
+        return False
+    if latest_run.base_sha is not None and grant.base_sha != latest_run.base_sha:
+        return False
+    if not grant.approved_entries:
+        return False
+    offending_set = set(all_offending)
+    return any(entry.path not in offending_set for entry in grant.approved_entries)
+
+
+def _build_boundary_pause_summary(
+    *,
+    latest_run: RunRecord | None,
+    use_handoff: bool,
+    envelope: HandoffEnvelope | None,
+) -> BoundaryPauseSummary | None:
+    """Build bounded read-only Gate #2 summary without ever inferring waivable=True from NULL."""
+    if use_handoff and envelope is not None:
+        if (
+            latest_run is not None
+            and latest_run.boundary_check is not None
+            and envelope.head_sha is not None
+            and latest_run.head_sha == envelope.head_sha
+            and latest_run.phase == RunPhase.NEEDS_HUMAN
+            and latest_run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            and not latest_run.boundary_check.passed
+            and latest_run.executor_host == envelope.executor_host
+        ):
+            bc = latest_run.boundary_check
+            all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
+            has_approval = _has_active_grant_for_pause(latest_run, all_offending)
+            return BoundaryPauseSummary(
+                run_id=latest_run.id,
+                head_sha=envelope.head_sha,
+                executor_host=envelope.executor_host,
+                waivable=bc.waivable,
+                nonwaivable_reasons=list(bc.nonwaivable_reasons),
+                offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
+                offending_count=len(all_offending),
+                has_active_approval=has_approval,
+            )
+        return BoundaryPauseSummary(
+            run_id="",
+            head_sha=envelope.head_sha,
+            executor_host=envelope.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    if latest_run is None:
+        return None
+
+    local_bc = latest_run.boundary_check
+    if local_bc is None or local_bc.passed:
+        return BoundaryPauseSummary(
+            run_id=latest_run.id,
+            head_sha=latest_run.head_sha,
+            executor_host=latest_run.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
+    has_approval = _has_active_grant_for_pause(latest_run, all_offending)
+    return BoundaryPauseSummary(
+        run_id=latest_run.id,
+        head_sha=latest_run.head_sha,
+        executor_host=latest_run.executor_host,
+        waivable=local_bc.waivable,
+        nonwaivable_reasons=list(local_bc.nonwaivable_reasons),
+        offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
+        offending_count=len(all_offending),
+        has_active_approval=has_approval,
+    )
+
+
 def project_spec_views(
     specs: list[SpecContract],
     *,
@@ -171,6 +274,8 @@ def project_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    handoff_mode: str = "none",
+    local_host_id: str | None = None,
 ) -> list[SpecView]:
     """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
     if not specs:
@@ -296,6 +401,11 @@ def project_spec_views(
             for dep_id in spec.depends_on
             if dep_id not in by_id or _effective_status(by_id[dep_id]) != SpecStatus.MERGED
         ]
+        pending_merge_after = [
+            ma_id
+            for ma_id in spec.merge_after
+            if ma_id not in by_id or _effective_status(by_id[ma_id]) != SpecStatus.MERGED
+        ]
 
         branch_member_ids: list[str] = []
         branch_merged_count = 0
@@ -361,7 +471,12 @@ def project_spec_views(
                 active_gate = envelope.gate
                 gate_reason = envelope.reason
                 if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-                    suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                    if spec.kind == SpecKind.SPIKE:
+                        suggested_cli = (
+                            f"forgecruise spec convert {quoted_spec} --to feat{safe_project_flag}"
+                        )
+                    else:
+                        suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
                 elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                     suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                 else:
@@ -372,7 +487,15 @@ def project_spec_views(
                 suggested_cli = latest_run.suggested_cli
                 if suggested_cli is None:
                     if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-                        suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                        if spec.kind == SpecKind.SPIKE:
+                            suggested_cli = (
+                                f"forgecruise spec convert {quoted_spec} "
+                                f"--to feat{safe_project_flag}"
+                            )
+                        else:
+                            suggested_cli = (
+                                f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                            )
                     elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                         suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                     else:
@@ -401,6 +524,57 @@ def project_spec_views(
         if use_handoff and envelope is not None:
             effective_updated_at = pick_newer_iso(effective_updated_at, envelope.updated_at)
 
+        boundary_pause = (
+            _build_boundary_pause_summary(
+                latest_run=latest_run,
+                use_handoff=use_handoff,
+                envelope=envelope,
+            )
+            if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            else None
+        )
+
+        if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION and boundary_pause is not None:
+            is_git_state = str(handoff_mode).strip().lower() != "none"
+            is_local_owner = (not is_git_state and not use_handoff) or (
+                local_host_id is not None
+                and boundary_pause.executor_host is not None
+                and boundary_pause.executor_host == local_host_id
+            )
+            is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
+            boundary_pause = boundary_pause.model_copy(update={"remote_owned": is_remote_owned})
+            if is_remote_owned:
+                # Non-owner hosts must never emit an executable retry command that could
+                # race with the owning host resuming its retained worktree.
+                host = boundary_pause.executor_host or ""
+                safe_host = redact_text(host)
+                host_hint = (
+                    f" {safe_host}"
+                    if safe_host == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
+                    else ""
+                )
+                suggested_cli = (
+                    f"# Run on owner host{host_hint}: "
+                    f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+                )
+            elif (
+                boundary_pause.waivable
+                and boundary_pause.run_id
+                and boundary_pause.head_sha
+                and _FULL_HEX_SHA_RE.fullmatch(boundary_pause.head_sha)
+            ):
+                suggested_cli = (
+                    f"forgecruise run approve-boundary {quoted_spec} "
+                    f"--run-id {shlex.quote(boundary_pause.run_id)} "
+                    f"--sha {shlex.quote(boundary_pause.head_sha)}{safe_project_flag}"
+                )
+            else:
+                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+            if boundary_pause.executor_host is not None:
+                boundary_pause = boundary_pause.model_copy(
+                    update={"executor_host": redact_text(boundary_pause.executor_host)}
+                )
+
         base_payload = spec.model_dump()
         base_payload["status"] = effective_status
         if not include_body:
@@ -411,6 +585,7 @@ def project_spec_views(
                 **base_payload,
                 dependents=sorted(dependents_map.get(spec.id, [])),
                 unmet_dependencies=unmet,
+                pending_merge_after=pending_merge_after,
                 active_gate=active_gate,
                 gate_reason=gate_reason,
                 suggested_cli=suggested_cli,
@@ -430,12 +605,17 @@ def project_spec_views(
                 landed_on_default_branch=landed_on_default_branch,
                 handoff_stage=handoff_stage,
                 handoff_state=handoff_state,
-                executor_host=executor_host,
+                executor_host=redact_optional_text(executor_host),
                 dispatch_error_excerpt=dispatch_error_excerpt,
-                handoff=projected_handoff,
+                handoff=(
+                    redact_handoff_envelope(projected_handoff)
+                    if projected_handoff is not None
+                    else None
+                ),
                 is_live=is_live,
                 needs_you=needs_you,
                 project_default_branch=default_branch,
+                boundary_pause=boundary_pause,
             )
         )
     return views
@@ -449,6 +629,8 @@ def build_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    handoff_mode: str = "none",
+    local_host_id: str | None = None,
 ) -> list[SpecView]:
     """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
     if not specs:
@@ -465,7 +647,56 @@ def build_spec_views(
         default_branch=default_branch,
         handoff_envelopes=handoff_envelopes,
         include_body=include_body,
+        handoff_mode=handoff_mode,
+        local_host_id=local_host_id,
     )
+
+
+def compute_pending_backports(specs: Sequence[SpecContract]) -> list[PendingBackport]:
+    """Compute pending backports purely from active + archived Git Spec contracts.
+
+    Only `MERGED` source Specs with `backport_targets` produce pending backports, and a
+    `(source_spec_id, target_branch)` pair is cleared ONLY when a matching backport Spec
+    (`backport_of == source.id` and `target_branch == target`) is itself `MERGED`.
+    """
+    if not specs:
+        return []
+
+    merged_pairs: set[tuple[str, str]] = set()
+    in_progress_by_pair: dict[tuple[str, str], list[str]] = {}
+
+    for item in specs:
+        if item.backport_of is None:
+            continue
+        pair = (item.backport_of.strip().upper(), item.target_branch)
+        if item.status == SpecStatus.MERGED:
+            merged_pairs.add(pair)
+        elif item.status != SpecStatus.CLOSED:
+            in_progress_by_pair.setdefault(pair, []).append(item.id)
+
+    pending: list[PendingBackport] = []
+    for source in sorted(specs, key=lambda item: item.id):
+        if source.status != SpecStatus.MERGED or not source.backport_targets:
+            continue
+        for target_branch in source.backport_targets:
+            if target_branch == source.target_branch:
+                continue
+            pair = (source.id.strip().upper(), target_branch)
+            if pair in merged_pairs:
+                continue
+            pending.append(
+                PendingBackport(
+                    source_spec_id=source.id,
+                    source_title=source.title,
+                    source_kind=source.kind,
+                    source_branch=source.target_branch,
+                    target_branch=target_branch,
+                    in_progress_spec_ids=sorted(set(in_progress_by_pair.get(pair, ()))),
+                )
+            )
+
+    pending.sort(key=lambda item: (item.source_spec_id, item.target_branch))
+    return pending
 
 
 # ----------------------------------------------------------------------
@@ -476,7 +707,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     r"|PRIVATE-TOKEN:\s*\S+"
-    r"|Authorization:\s*\S+(?:\s+\S+)?"
+    r"|(?<!\bwithout\s)Authorization:\s*\S+(?:\s+\S+)?"
     r"|(?-i:Bearer)\s+[A-Za-z0-9._\-+/=]{6,}"
     r"|\bBasic\s+(?-i:(?=[A-Za-z0-9+/]*[0-9A-Z+/=]))(?-i:[a-zA-Z0-9+/]{6,}={0,2})"
     r"|gh[pousr]_[A-Za-z0-9_]{10,}"
@@ -535,10 +766,44 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     """Return a copy of `env` with secrets redacted in diagnostic excerpts and reasons."""
     return env.model_copy(
         update={
+            "executor_host": redact_text(env.executor_host),
             "reason": redact_text(env.reason),
             "verify_profile": redact_optional_text(env.verify_profile),
             "error_excerpt": redact_text(env.error_excerpt),
             "pr_url": redact_optional_text(env.pr_url),
+        }
+    )
+
+
+def redact_path_boundary_check(check: PathBoundaryCheck) -> PathBoundaryCheck:
+    """Return a copy of `check` with secrets redacted across reason and path diagnostics."""
+    return check.model_copy(
+        update={
+            "reason": redact_text(check.reason),
+            "changed_files": [redact_text(p) for p in check.changed_files],
+            "unauthorized_protected": [redact_text(p) for p in check.unauthorized_protected],
+            "outside_allowed": [redact_text(p) for p in check.outside_allowed],
+            "advisory_outside_allowed": [redact_text(p) for p in check.advisory_outside_allowed],
+            "added_test_files": [redact_text(p) for p in check.added_test_files],
+            "modified_or_deleted_test_files": [
+                redact_text(p) for p in check.modified_or_deleted_test_files
+            ],
+            "verification_control_files": [
+                redact_text(p) for p in check.verification_control_files
+            ],
+            "file_statuses": [
+                st.model_copy(update={"path": redact_text(st.path)}) for st in check.file_statuses
+            ],
+        }
+    )
+
+
+def redact_boundary_pause_summary(pause: BoundaryPauseSummary) -> BoundaryPauseSummary:
+    """Return a copy of `pause` with secrets redacted across host and offending paths."""
+    return pause.model_copy(
+        update={
+            "executor_host": redact_optional_text(pause.executor_host),
+            "offending_paths": [redact_text(p) for p in pause.offending_paths],
         }
     )
 
@@ -548,22 +813,90 @@ def redact_spec_view(view: SpecView) -> SpecView:
     return view.model_copy(
         update={
             "gate_reason": redact_text(view.gate_reason),
+            "suggested_cli": redact_optional_text(view.suggested_cli),
+            "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
+            "fast_verify_cmd": redact_optional_text(view.fast_verify_cmd),
             "title": redact_text(view.title),
             "body_markdown": redact_text(view.body_markdown),
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
             "pr_url": redact_optional_text(view.pr_url),
             "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
+            "boundary_pause": (
+                redact_boundary_pause_summary(view.boundary_pause)
+                if view.boundary_pause is not None
+                else None
+            ),
         }
     )
 
 
+def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
+    grant = run.boundary_approval
+    return {
+        "executor_host": redact_optional_text(run.executor_host),
+        "changed_files": [redact_text(path) for path in run.changed_files],
+        "boundary_approval": grant.model_copy(
+            update={
+                "approved_entries": [
+                    entry.model_copy(update={"path": redact_text(entry.path)})
+                    for entry in grant.approved_entries
+                ]
+            }
+        )
+        if grant
+        else None,
+        "boundary_check": redact_path_boundary_check(run.boundary_check)
+        if run.boundary_check
+        else None,
+    }
+
+
 def redact_run_record(run: RunRecord) -> RunRecord:
-    """Return a copy of `run` with secrets redacted from reason and URL fields."""
+    """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
     return run.model_copy(
         update={
             "status_reason": redact_text(run.status_reason),
             "pr_url": redact_optional_text(run.pr_url),
+            **_redacted_run_fields(run),
+        }
+    )
+
+
+def redact_code_anchor(anchor: CodeAnchor) -> CodeAnchor:
+    """Return a copy of `anchor` with secrets redacted from its quoted snippet."""
+    return anchor.model_copy(update={"quote": redact_text(anchor.quote)})
+
+
+def redact_review_finding(finding: ReviewFinding) -> ReviewFinding:
+    """Return a copy of `finding` with secrets redacted across text and anchor quotes."""
+    return finding.model_copy(
+        update={
+            "title": redact_text(finding.title),
+            "detail": redact_text(finding.detail),
+            "evidence_trace": redact_text(finding.evidence_trace),
+            "disposition_reason": redact_text(finding.disposition_reason),
+            "changed_anchor": (
+                redact_code_anchor(finding.changed_anchor)
+                if finding.changed_anchor is not None
+                else None
+            ),
+            "impact_anchor": (
+                redact_code_anchor(finding.impact_anchor)
+                if finding.impact_anchor is not None
+                else None
+            ),
+        }
+    )
+
+
+def redact_ledger_resolution(resolution: LedgerResolutionVerdict) -> LedgerResolutionVerdict:
+    """Return a copy of `resolution` with secrets redacted across rationale, details & anchors."""
+    return resolution.model_copy(
+        update={
+            "rationale": redact_text(resolution.rationale),
+            "still_blocking_detail": redact_optional_text(resolution.still_blocking_detail),
+            "anchors": [redact_code_anchor(anchor) for anchor in resolution.anchors],
         }
     )
 
@@ -580,21 +913,12 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         )
         for step in detail.steps
     ]
-    findings = [
-        finding.model_copy(
-            update={
-                "title": redact_text(finding.title),
-                "detail": redact_text(finding.detail),
-                "evidence_trace": redact_text(finding.evidence_trace),
-                "disposition_reason": redact_text(finding.disposition_reason),
-            }
-        )
-        for finding in detail.findings
-    ]
+    findings = [redact_review_finding(finding) for finding in detail.findings]
     return detail.model_copy(
         update={
             "status_reason": redact_text(detail.status_reason),
             "pr_url": redact_optional_text(detail.pr_url),
+            **_redacted_run_fields(detail),
             "steps": steps,
             "findings": findings,
         }
@@ -618,6 +942,30 @@ def redact_lesson(lesson: Lesson) -> Lesson:
             "cue": redact_text(lesson.cue),
             "guidance": redact_text(lesson.guidance),
             "counterexample": redact_text(lesson.counterexample),
+            "promotion_target": redact_optional_text(lesson.promotion_target),
+            "path_globs": [redact_text(g) for g in lesson.path_globs],
+            "target_categories": [redact_text(c) for c in lesson.target_categories],
+            "target_cluster_keys": [redact_text(k) for k in lesson.target_cluster_keys],
+        }
+    )
+
+
+def redact_lesson_health_summary(summary: LessonHealthSummary) -> LessonHealthSummary:
+    """Return a copy of `summary` with secrets redacted from free-form metadata fields."""
+    return summary.model_copy(
+        update={
+            "project_id": redact_optional_text(summary.project_id),
+            "unmatched_globs": [redact_text(g) for g in summary.unmatched_globs],
+        }
+    )
+
+
+def redact_cluster_evidence(evidence: ClusterEvidence) -> ClusterEvidence:
+    """Return a copy of `evidence` with secrets redacted from summary and excerpt."""
+    return evidence.model_copy(
+        update={
+            "summary": redact_text(evidence.summary),
+            "excerpt": redact_text(evidence.excerpt),
         }
     )
 
@@ -629,6 +977,9 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
             update={
                 "sample_title": redact_text(cluster.sample_title),
                 "sample_reason": redact_text(cluster.sample_reason),
+                "latest_evidence": [
+                    redact_cluster_evidence(item) for item in cluster.latest_evidence
+                ],
             }
         )
         for cluster in snapshot.clusters
@@ -636,7 +987,10 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
     suggestions = [
         sug.model_copy(
             update={
+                "title": redact_text(sug.title),
                 "evidence": redact_text(sug.evidence),
+                "action_hint": redact_text(sug.action_hint),
+                "cli_command": redact_text(sug.cli_command),
             }
         )
         for sug in snapshot.suggestions
@@ -646,6 +1000,9 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
             "clusters": clusters,
             "suggestions": suggestions,
             "lessons": [redact_lesson(item) for item in snapshot.lessons],
+            "lesson_health": [
+                redact_lesson_health_summary(item) for item in snapshot.lesson_health
+            ],
         }
     )
 
@@ -793,6 +1150,8 @@ def query_project_spec_views(
                 default_branch=effective_cfg.default_branch,
                 handoff_envelopes=resolved_envelopes,
                 include_body=include_body,
+                handoff_mode=effective_cfg.handoff_mode.value,
+                local_host_id=effective_cfg.resolved_host_id(),
             )
         except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError) as exc:
             # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
@@ -809,6 +1168,8 @@ def query_project_spec_views(
             default_branch=effective_cfg.default_branch,
             handoff_envelopes=resolved_envelopes,
             include_body=include_body,
+            handoff_mode=effective_cfg.handoff_mode.value,
+            local_host_id=effective_cfg.resolved_host_id(),
         )
 
     if ctx.project_id is not None:
@@ -830,6 +1191,212 @@ def query_project_spec_views(
     return views
 
 
+LEGACY_RETRY_SUPERSEDED_REASON = "Superseded by human retry."
+RETRY_SUPERSEDED_SUFFIX = " (superseded by human retry)"
+
+_HARNESS_EVENT_TYPES: tuple[str, ...] = (
+    "review.skeptic_verified",
+    "review.skeptic_skipped",
+    "review.coverage_truncated",
+    "run.needs_human",
+)
+
+
+@dataclass(frozen=True)
+class ProjectHarnessData:
+    """Bounded read-only runtime inputs loaded for Harness telemetry & incident diagnostics."""
+
+    runs: list[RunRecord]
+    findings: list[ReviewFinding]
+    failed_steps: list[TimelineStep]
+    events: list[RuntimeEvent]
+    lessons: list[Lesson]
+    resolved_spec_ids: set[str]
+    merged_spec_ids: set[str]
+    steps: list[TimelineStep] = field(default_factory=list)
+    specs_by_id: dict[str, SpecContract] = field(default_factory=dict)
+    runtime_status: str = "ok"
+
+
+def load_project_harness_data(
+    ctx: WorkspaceContext,
+    *,
+    specs: list[SpecContract] | None = None,
+    store: RuntimeStore | None = None,
+    owner: str | None = None,
+    project_id_override: str | None = None,
+    include_steps: bool = True,
+    include_lessons: bool = True,
+    runtime_status: str | None = None,
+) -> ProjectHarnessData:
+    """Fetch scoped runs, chunked findings/steps/events in `mode=ro` with zero full-table scans."""
+    from forgecruise.harness.lessons import FilesystemLessonStore
+
+    effective_project_id = (
+        project_id_override if project_id_override is not None else ctx.project_id
+    )
+    all_specs = read_project_specs(ctx) if specs is None else specs
+    specs_by_id = {spec.id: spec for spec in all_specs}
+    resolved_spec_ids = {
+        spec.id for spec in all_specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+    }
+    merged_spec_ids = {spec.id for spec in all_specs if spec.status == SpecStatus.MERGED}
+
+    clean_owner = owner.strip() if owner and owner.strip() else None
+    runs: list[RunRecord] = []
+    findings: list[ReviewFinding] = []
+    steps: list[TimelineStep] = []
+    failed_steps: list[TimelineStep] = []
+    events: list[RuntimeEvent] = []
+    eff_runtime_status = (
+        runtime_status if runtime_status is not None else ("ok" if store is not None else "missing")
+    )
+
+    if store is not None:
+        try:
+            if clean_owner is not None:
+                matching_ids = sorted(
+                    {spec.id for spec in all_specs if matches_owner_filter(spec.owner, clean_owner)}
+                )
+                raw_runs = store.list_runs(spec_ids=matching_ids) if matching_ids else []
+            else:
+                raw_runs = store.list_runs()
+
+            runs = [
+                (
+                    run.model_copy(update={"project_id": effective_project_id})
+                    if effective_project_id is not None
+                    else run
+                )
+                for run in raw_runs
+            ]
+            scoped_run_ids = [run.id for run in runs]
+            if scoped_run_ids:
+                raw_findings = store.list_findings_for_runs(
+                    scoped_run_ids,
+                    include_details=False,
+                )
+                findings = [
+                    (
+                        f.model_copy(update={"project_id": effective_project_id})
+                        if effective_project_id is not None
+                        else f
+                    )
+                    for f in raw_findings
+                ]
+                if include_steps:
+                    steps = store.list_steps_for_runs(
+                        scoped_run_ids,
+                        include_excerpts=False,
+                    )
+                    failed_steps = [step for step in steps if step.status == StepStatus.FAILED]
+                raw_events = store.list_events_by_types(
+                    _HARNESS_EVENT_TYPES,
+                    run_ids=scoped_run_ids,
+                )
+                events = [
+                    (
+                        ev.model_copy(update={"project_id": effective_project_id})
+                        if effective_project_id is not None
+                        else ev
+                    )
+                    for ev in raw_events
+                ]
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
+            runs = []
+            findings = []
+            steps = []
+            failed_steps = []
+            events = []
+            eff_runtime_status = "error"
+
+    lessons: list[Lesson] = []
+    if include_lessons:
+        lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
+        raw_lessons = lesson_store.list_lessons(strict=False)
+        lessons = [
+            (
+                lesson.model_copy(update={"project_id": effective_project_id})
+                if effective_project_id is not None
+                else lesson
+            )
+            for lesson in raw_lessons
+        ]
+
+    return ProjectHarnessData(
+        runs=runs,
+        findings=findings,
+        failed_steps=failed_steps,
+        events=events,
+        lessons=lessons,
+        resolved_spec_ids=resolved_spec_ids,
+        merged_spec_ids=merged_spec_ids,
+        steps=steps,
+        specs_by_id=specs_by_id,
+        runtime_status=eff_runtime_status,
+    )
+
+
+def hydrate_cluster_evidence_excerpts(
+    store: RuntimeStore | None,
+    clusters: list[FailureCluster],
+    *,
+    max_chars: int = 400,
+) -> list[FailureCluster]:
+    """Fetch bounded redacted `output_excerpt` ONLY for selected `latest_evidence` step IDs."""
+    if store is None or not clusters:
+        return clusters
+
+    selected_step_ids: list[str] = []
+    seen: set[str] = set()
+    for cluster in clusters:
+        for ev in cluster.latest_evidence:
+            if ev.step_id and ev.step_id not in seen:
+                seen.add(ev.step_id)
+                selected_step_ids.append(ev.step_id)
+
+    if not selected_step_ids:
+        return clusters
+
+    try:
+        excerpts_by_step = store.get_step_excerpts(selected_step_ids, max_chars=max_chars)
+    except (sqlite3.Error, ValueError, TypeError):
+        return clusters
+
+    if not excerpts_by_step:
+        return clusters
+
+    hydrated: list[FailureCluster] = []
+    for cluster in clusters:
+        updated_evidence: list[ClusterEvidence] = []
+        changed = False
+        for ev in cluster.latest_evidence:
+            if ev.step_id and excerpts_by_step.get(ev.step_id):
+                updated_evidence.append(
+                    ev.model_copy(update={"excerpt": excerpts_by_step[ev.step_id]})
+                )
+                changed = True
+            else:
+                updated_evidence.append(ev)
+        hydrated.append(
+            cluster.model_copy(update={"latest_evidence": updated_evidence}) if changed else cluster
+        )
+    return hydrated
+
+
+def resolve_lesson_evidence_scope(
+    *,
+    runtime_status: str,
+    owner: str | None,
+) -> Literal["project", "owner_filtered", "unavailable"]:
+    """Map runtime store status and optional owner filter to honest `evidence_scope`."""
+    if runtime_status != "ok":
+        return "unavailable"
+    if owner is not None and owner.strip():
+        return "owner_filtered"
+    return "project"
+
+
 def query_project_harness_snapshot(
     ctx: WorkspaceContext,
     *,
@@ -837,58 +1404,45 @@ def query_project_harness_snapshot(
     store: RuntimeStore | None = None,
     owner: str | None = None,
     redact: bool = True,
+    runtime_status: str | None = None,
 ) -> HarnessSnapshot:
     """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
+    from forgecruise.engine._helpers import resolve_effective_runner_identity
     from forgecruise.harness.diagnostics import build_harness_snapshot
-    from forgecruise.harness.lessons import FilesystemLessonStore
 
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-    specs = read_project_specs(ctx) if specs is None else specs
-    resolved_spec_ids = {
-        spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-    }
-
-    clean_owner = owner.strip() if owner and owner.strip() else None
-    runs = []
-    findings = []
-    steps = []
-    if store is not None:
-        try:
-            runs = store.list_runs()
-            if ctx.project_id is not None:
-                runs = [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
-            if clean_owner is not None:
-                matching_ids = {
-                    spec.id for spec in specs if matches_owner_filter(spec.owner, clean_owner)
-                }
-                runs = [run for run in runs if run.spec_id in matching_ids]
-            run_ids = {run.id for run in runs}
-            findings = [
-                (
-                    f.model_copy(update={"project_id": ctx.project_id})
-                    if ctx.project_id is not None
-                    else f
-                )
-                for f in store.list_all_findings()
-                if f.run_id in run_ids
-            ]
-            steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
-        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
-            runs = []
-            findings = []
-            steps = []
-
-    lessons = lesson_store.list_lessons(strict=False)
-    if ctx.project_id is not None:
-        lessons = [lesson.model_copy(update={"project_id": ctx.project_id}) for lesson in lessons]
+    data = load_project_harness_data(
+        ctx,
+        specs=specs,
+        store=store,
+        owner=owner,
+        include_steps=True,
+        include_lessons=True,
+        runtime_status=runtime_status,
+    )
+    coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
+    review_identity = resolve_effective_runner_identity(ctx.config, "review")
+    evidence_scope = resolve_lesson_evidence_scope(
+        runtime_status=data.runtime_status,
+        owner=owner,
+    )
 
     snapshot = build_harness_snapshot(
-        runs=runs,
-        findings=findings,
-        lessons=lessons,
-        steps=steps,
+        runs=data.runs,
+        findings=data.findings,
+        lessons=data.lessons,
+        steps=data.failed_steps,
+        all_steps=data.steps,
+        events=data.events,
+        specs_by_id=data.specs_by_id,
+        lesson_policy=ctx.config.lesson_policy,
+        coding_identity=coding_identity,
+        review_identity=review_identity,
         cli_project_flag=ctx.cli_project_flag,
-        resolved_spec_ids=resolved_spec_ids,
+        resolved_spec_ids=data.resolved_spec_ids,
+        merged_spec_ids=data.merged_spec_ids,
         project_id=ctx.project_id,
+        evidence_scope=evidence_scope,
     )
+    hydrated_clusters = hydrate_cluster_evidence_excerpts(store, snapshot.clusters)
+    snapshot = snapshot.model_copy(update={"clusters": hydrated_clusters})
     return redact_harness_snapshot(snapshot) if redact else snapshot

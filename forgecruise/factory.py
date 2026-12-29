@@ -2,21 +2,44 @@
 
 from __future__ import annotations
 
+import os
 import threading
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
-from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeObserver, OrcaWorktreeSandbox
+from pydantic import ValidationError
+
+from forgecruise.ade.orca import (
+    OrcaAgentRunner,
+    OrcaCLIClient,
+    OrcaWorktreeObserver,
+    OrcaWorktreeSandbox,
+)
 from forgecruise.config import (
+    NOTIFICATION_EVENT_TYPES,
+    CommandSinkConfig,
     ConfigError,
     HandoffMode,
     HostKind,
+    NotificationConfig,
+    OrcaBotSinkConfig,
     OrcaConfig,
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyExecutorMode,
+    WebhookSinkConfig,
+    WebhookTriggerConfig,
     WorkspaceContext,
     WorkspaceMode,
+    validate_orca_surface_compatibility,
 )
+from forgecruise.detect import RunnerCapabilities
 from forgecruise.engine import WorkflowEngine
+from forgecruise.engine._helpers import (
+    default_headless_review_kind,
+    resolve_stage_runner_config,
+)
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.bitbucket import BitbucketAdapter
@@ -24,6 +47,14 @@ from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHu
 from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import ReasoningEffort
+from forgecruise.notifications import (
+    CommandSink,
+    CompositeEventNotifier,
+    NotificationSink,
+    OrcaBotSink,
+    SinkRegistration,
+    WebhookSink,
+)
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
@@ -31,6 +62,13 @@ from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+from forgecruise.verify_executors import (
+    DockerExecVerifyExecutor,
+    DockerRunVerifyExecutor,
+    HostVerifyExecutor,
+    VerifyExecutor,
+)
+from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
 
@@ -39,6 +77,26 @@ def build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | 
     if cfg.host == HostKind.GITHUB and cfg.github_app is not None:
         return GitHubAppTokenProvider(cfg.github_app)
     return None
+
+
+def build_verify_executor(ctx: WorkspaceContext) -> VerifyExecutor:
+    """Construct the configured `VerifyExecutor`, failing closed on unimplemented modes."""
+    exec_cfg = ctx.config.verify_executor
+    if exec_cfg.mode == VerifyExecutorMode.HOST:
+        return HostVerifyExecutor(exec_cfg)
+    if exec_cfg.mode == VerifyExecutorMode.DOCKER_RUN:
+        return DockerRunVerifyExecutor(
+            exec_cfg,
+            state_dir=ctx.state_dir,
+            verify_cache_dir=ctx.config.verify_cache_dir,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
+        )
+    if exec_cfg.mode == VerifyExecutorMode.DOCKER_EXEC:
+        return DockerExecVerifyExecutor(
+            exec_cfg,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
+        )
+    raise ConfigError(f"Unsupported verify_executor.mode: {exec_cfg.mode!r}")
 
 
 def build_sandbox(
@@ -51,6 +109,11 @@ def build_sandbox(
 ) -> WorkspaceSandbox:
     """Construct configured `WorkspaceSandbox` (`git` or `orca`) with locks & semaphores."""
     cfg = ctx.config
+    verify_executor = build_verify_executor(ctx)
+    verify_scratch_root = ctx.resolved_verify_scratch_root
+    verify_forbidden_keys = tuple(
+        dict.fromkeys((*cfg.configured_credential_env_keys(), *ctx.workspace_secret_env_keys))
+    )
     resolved_author_name = (
         author_name
         or (cfg.github_app.bot_name if cfg.github_app else None)
@@ -67,12 +130,23 @@ def build_sandbox(
         orca_sandbox = OrcaWorktreeSandbox(
             ctx.target_repo,
             protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
             orca_config=cfg.orca,
             worktrees_root=ctx.worktrees_dir,
             state_dir=ctx.state_dir,
+            verify_scratch_root=verify_scratch_root,
+            verify_executor=verify_executor,
             project_id=ctx.project_id,
             include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+            verify_timeout_sec=cfg.verify_timeout_sec,
+            verify_env_allowlist=cfg.verify_env_allowlist,
+            verify_env_passthrough=cfg.verify_env_passthrough,
+            verify_env_forbidden_keys=verify_forbidden_keys,
+            verify_proxy_url=cfg.verify_proxy_url,
+            verify_cache_dir=cfg.verify_cache_dir,
+            verify_transient_retries=cfg.verify_transient_retries,
+            verify_total_budget_sec=cfg.verify_total_budget_sec,
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
@@ -85,11 +159,22 @@ def build_sandbox(
     return GitWorktreeSandbox(
         ctx.target_repo,
         protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
         worktrees_root=ctx.worktrees_dir,
         state_dir=ctx.state_dir,
+        verify_scratch_root=verify_scratch_root,
+        verify_executor=verify_executor,
         project_id=ctx.project_id,
         include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        verify_timeout_sec=cfg.verify_timeout_sec,
+        verify_env_allowlist=cfg.verify_env_allowlist,
+        verify_env_passthrough=cfg.verify_env_passthrough,
+        verify_env_forbidden_keys=verify_forbidden_keys,
+        verify_proxy_url=cfg.verify_proxy_url,
+        verify_cache_dir=cfg.verify_cache_dir,
+        verify_transient_retries=cfg.verify_transient_retries,
+        verify_total_budget_sec=cfg.verify_total_budget_sec,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
         repo_locks=repo_locks,
@@ -99,14 +184,7 @@ def build_sandbox(
 
 def _default_headless_review_kind(cfg: ProjectConfig) -> RunnerKind:
     """Resolve a headless `RunnerKind` paired with `coding_runner: orca` (never `orca`)."""
-    coding_agent = (
-        (cfg.orca.coding_agent if cfg.orca is not None else "antigravity").strip().lower()
-    )
-    if coding_agent == RunnerKind.CODEX.value:
-        return RunnerKind.CODEX
-    if coding_agent == RunnerKind.MOCK.value:
-        return RunnerKind.MOCK
-    return RunnerKind.ANTIGRAVITY
+    return default_headless_review_kind(cfg)
 
 
 def build_worktree_observer(sandbox: WorkspaceSandbox) -> WorktreeObserver | None:
@@ -125,11 +203,39 @@ def build_runner(
     review_timeout_sec: int | None = None,
     orca_config: OrcaConfig | None = None,
     sandbox: WorkspaceSandbox | None = None,
+    capabilities: RunnerCapabilities | None = None,
+    explicit_consent: bool = True,
+    allow_shell_inspection: bool = True,
 ) -> AgentRunner:
-    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`."""
+    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`.
+
+    Never falls back implicitly to `MockRunner` or switches providers silently, and
+    gates auto-approving providers (`antigravity`) behind `explicit_consent`.
+    """
+    requested_kind = (
+        runner_kind.value if isinstance(runner_kind, RunnerKind) else str(runner_kind).strip()
+    )
+    if capabilities is not None:
+        cap_runner = capabilities.runner.strip().lower()
+        if cap_runner == "agy":
+            cap_runner = RunnerKind.ANTIGRAVITY.value
+        if cap_runner != requested_kind.lower():
+            raise ConfigError(
+                f"Runner capability mismatch: requested {requested_kind!r} "
+                f"but capabilities belong to {capabilities.runner!r}"
+            )
+
     if runner_kind == RunnerKind.ORCA:
+        resolved_orca = orca_config or OrcaConfig()
+        if resolved_orca.surface == "terminal":
+            raise ConfigError(
+                "Invalid runner configuration: `runner: orca` / `converge_runner: orca` cannot "
+                "be combined with `orca.surface: terminal`. OrcaAgentRunner requires "
+                "`orca.surface: chat` (or use `sandbox: orca` with a headless coding runner "
+                "such as `antigravity` or `codex`)."
+            )
         return OrcaAgentRunner(
-            orca_config=orca_config or OrcaConfig(),
+            orca_config=resolved_orca,
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
@@ -137,20 +243,50 @@ def build_runner(
             sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
         )
     if runner_kind == RunnerKind.ANTIGRAVITY:
+        if not explicit_consent:
+            raise ConfigError(
+                "Runner 'antigravity' requires explicit user consent because it uses "
+                "non-interactive auto-approval (`--dangerously-skip-permissions`)."
+            )
         return AntigravityRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
     if runner_kind == RunnerKind.CODEX:
+        if (
+            capabilities is not None
+            and capabilities.requires_explicit_consent
+            and not explicit_consent
+        ):
+            raise ConfigError(f"Runner {requested_kind!r} requires explicit user consent.")
         return CodexRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
-    return MockRunner()
+    if runner_kind == RunnerKind.MOCK:
+        return MockRunner()
+    raise ConfigError(
+        f"Unsupported runner kind {runner_kind!r}; refusing implicit fallback to mock "
+        "or another provider."
+    )
+
+
+def _configured_bot_identities(cfg: ProjectConfig) -> tuple[str, ...]:
+    """Collect configured bot names from `host_auth` and `github_app`."""
+    names: list[str] = []
+    if cfg.host_auth and cfg.host_auth.bot_name:
+        names.append(cfg.host_auth.bot_name)
+    if cfg.github_app and cfg.github_app.bot_name:
+        names.append(cfg.github_app.bot_name)
+    return tuple(names)
 
 
 def build_host(
@@ -162,6 +298,7 @@ def build_host(
 ) -> GitHostAdapter:
     """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
     cfg = ctx.config
+    bot_identities = _configured_bot_identities(cfg)
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else build_github_token_provider(cfg)
@@ -170,6 +307,8 @@ def build_host(
             ctx.target_repo,
             token_provider=resolved_provider,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
@@ -177,6 +316,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
@@ -184,6 +325,8 @@ def build_host(
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
             repo_locks=repo_locks,
+            approval_policy=cfg.approval_policy,
+            bot_identities=bot_identities,
         )
     if cfg.host == HostKind.LOCAL:
         return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
@@ -232,6 +375,29 @@ def _build_stage_runner(
     return None
 
 
+def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None:
+    """Build independent runner instances per configured `review_policy.council.members` entry."""
+    members = cfg.review_policy.council.members
+    if not members:
+        return None
+    runners: list[AgentRunner] = []
+    for member in members:
+        if member.runner not in (RunnerKind.ANTIGRAVITY, RunnerKind.CODEX):
+            raise ConfigError(
+                f"Invalid Council member runner {member.runner.value!r}: "
+                "Council requires headless `antigravity` or `codex`."
+            )
+        runners.append(
+            build_runner(
+                member.runner,
+                model=member.model,
+                effort=member.effort,
+                review_timeout_sec=cfg.review_timeout_sec,
+            )
+        )
+    return runners
+
+
 def build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore | None = None,
@@ -247,10 +413,13 @@ def build_engine(
     if store is None:
         raise ValueError("RuntimeStore `store` is required to construct WorkflowEngine")
     cfg = ctx.config
+    validate_orca_surface_compatibility(cfg, source="effective project configuration")
     resolved_spec_store = spec_store or FilesystemSpecStore(
         ctx.specs_root, repo_root=ctx.control_root
     )
-    resolved_lesson_store = lesson_store or FilesystemLessonStore(ctx.lessons_dir)
+    resolved_lesson_store = lesson_store or FilesystemLessonStore(
+        ctx.lessons_dir, tx_dir=ctx.state_dir
+    )
     token_provider = build_github_token_provider(cfg)
     resolved_locks = repo_locks if repo_locks is not None else GitRepoLocks()
     resolved_verify_sem = (
@@ -281,73 +450,87 @@ def build_engine(
 
     sandbox = build_sandbox(ctx, repo_locks=resolved_locks, verify_semaphore=resolved_verify_sem)
     worktree_observer = build_worktree_observer(sandbox)
+    coding_kind, coding_model, coding_effort, _ = resolve_stage_runner_config(
+        cfg, "coding", execution_stage="dispatch"
+    )
     runner = build_runner(
-        cfg.runner,
-        model=cfg.coding_model,
-        effort=cfg.coding_effort,
+        coding_kind,
+        model=coding_model,
+        effort=coding_effort,
         coding_timeout_sec=cfg.coding_timeout_sec,
         review_timeout_sec=cfg.review_timeout_sec,
         orca_config=cfg.orca,
         sandbox=sandbox,
     )
-    # Guarantee `coding_runner: orca` always pairs with a headless `review_runner`
-    effective_review_kind = (
-        cfg.review_runner
-        if cfg.review_runner is not None
-        else (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else None)
+    rev_kind, rev_model, rev_effort, _ = resolve_stage_runner_config(
+        cfg, "review", execution_stage="dispatch"
     )
-    review_runner = _build_stage_runner(
-        stage_kind=effective_review_kind,
-        base_kind=cfg.runner,
-        stage_model=cfg.review_model
-        or (
-            cfg.coding_model
-            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-            else None
-        ),
-        stage_effort=cfg.review_effort
-        or (
-            cfg.coding_effort
-            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-            else None
-        ),
-        base_model=cfg.coding_model,
-        base_effort=cfg.coding_effort,
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=False,
+    review_runner: AgentRunner | None = None
+    if rev_kind == RunnerKind.ORCA:
+        raise ConfigError("Orca cannot perform independent review")
+    if (
+        cfg.review_runner is not None
+        or cfg.runner == RunnerKind.ORCA
+        or rev_kind != coding_kind
+        or rev_model != coding_model
+        or rev_effort != coding_effort
+    ):
+        review_runner = build_runner(
+            rev_kind,
+            model=rev_model,
+            effort=rev_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+
+    conv_kind, conv_model, conv_effort, _ = resolve_stage_runner_config(
+        cfg, "converge", execution_stage="converge"
     )
-    converge_runner = _build_stage_runner(
-        stage_kind=cfg.converge_runner,
-        base_kind=cfg.runner,
-        stage_model=cfg.converge_model,
-        stage_effort=cfg.converge_effort,
-        base_model=cfg.coding_model,
-        base_effort=cfg.coding_effort,
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=True,
-    )
+    converge_runner: AgentRunner | None = None
+    if (
+        cfg.converge_runner is not None
+        or conv_kind != coding_kind
+        or conv_model != coding_model
+        or conv_effort != coding_effort
+    ):
+        converge_runner = build_runner(
+            conv_kind,
+            model=conv_model,
+            effort=conv_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
     if isinstance(converge_runner, OrcaAgentRunner) and review_runner is None:
         review_runner = runner
+
     review_policy = cfg.review_policy
-    base_review_kind = cfg.review_runner or (
-        _default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner
+    ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
+        cfg, "skeptic_verifier", execution_stage="dispatch"
     )
-    skeptic_verifier_runner = _build_stage_runner(
-        stage_kind=review_policy.skeptic_verifier_runner,
-        base_kind=base_review_kind,
-        stage_model=review_policy.skeptic_verifier_model,
-        stage_effort=review_policy.skeptic_verifier_effort,
-        base_model=cfg.review_model
-        or (cfg.coding_model if base_review_kind == cfg.runner else None),
-        base_effort=(
-            cfg.review_effort or (cfg.coding_effort if base_review_kind == cfg.runner else None)
-        ),
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=False,
-    )
+    if ver_kind == RunnerKind.ORCA:
+        raise ConfigError("Orca cannot perform skeptic verification")
+    skeptic_verifier_runner: AgentRunner | None = None
+    if (
+        review_policy.skeptic_verifier_runner is not None
+        or ver_kind != rev_kind
+        or ver_model != rev_model
+        or ver_effort != rev_effort
+    ):
+        skeptic_verifier_runner = build_runner(
+            ver_kind,
+            model=ver_model,
+            effort=ver_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+
+    council_member_runners = build_council_member_runners(cfg)
 
     handoff_channel: GitStateChannel | None = None
     control_plane_syncer: ControlPlaneSyncer | None = None
@@ -360,7 +543,7 @@ def build_engine(
         control_plane_syncer = ControlPlaneSyncer(ctx.workspace_root, specs_root=ctx.specs_root)
 
     host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
-    injector = LessonInjector(resolved_lesson_store)
+    injector = LessonInjector(resolved_lesson_store, policy=cfg.lesson_policy)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
         config=cfg,
@@ -374,6 +557,7 @@ def build_engine(
         skeptic_verifier_runner=skeptic_verifier_runner,
         review_runner=review_runner,
         converge_runner=converge_runner,
+        council_member_runners=council_member_runners,
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
         project_id=ctx.project_id or cfg.project_name,
@@ -383,12 +567,125 @@ def build_engine(
     )
 
 
+def build_event_notifier(
+    config: NotificationConfig | None,
+    *,
+    cwd: Path,
+    orca_config: OrcaConfig | None = None,
+    extra_forbidden_env_keys: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> CompositeEventNotifier | None:
+    """Construct a daemon-owned `CompositeEventNotifier` from machine-local `NotificationConfig`."""
+    if config is None or not config.enabled or not config.sinks:
+        return None
+
+    source_env = os.environ if env is None else env
+    forbidden_keys: list[str] = [
+        k.strip() for k in extra_forbidden_env_keys if isinstance(k, str) and k.strip()
+    ]
+    for sink_cfg in config.sinks:
+        if (
+            isinstance(sink_cfg, WebhookSinkConfig)
+            and sink_cfg.secret_env
+            and sink_cfg.secret_env not in forbidden_keys
+        ):
+            forbidden_keys.append(sink_cfg.secret_env)
+
+    secret_values: list[str] = []
+    for key in forbidden_keys:
+        raw_val = source_env.get(key, "").strip()
+        if raw_val and raw_val not in secret_values:
+            secret_values.append(raw_val)
+
+    default_events = (
+        frozenset(config.events) if config.events is not None else NOTIFICATION_EVENT_TYPES
+    )
+    registrations: list[SinkRegistration] = []
+    for sink_cfg in config.sinks:
+        allowed = frozenset(sink_cfg.events) if sink_cfg.events is not None else default_events
+        dedupe_window = (
+            int(sink_cfg.dedupe_window_sec)
+            if sink_cfg.dedupe_window_sec is not None
+            else int(config.dedupe_window_sec)
+        )
+        sink: NotificationSink
+        if isinstance(sink_cfg, WebhookSinkConfig):
+            sink = WebhookSink(sink_cfg, env=env)
+        elif isinstance(sink_cfg, CommandSinkConfig):
+            sink = CommandSink(
+                sink_cfg,
+                cwd=cwd,
+                extra_forbidden_env_keys=forbidden_keys,
+                base_env=env,
+            )
+        elif isinstance(sink_cfg, OrcaBotSinkConfig):
+            resolved_cli_bin = sink_cfg.cli_bin or (orca_config.cli_bin if orca_config else None)
+            resolved_env = sink_cfg.environment or (
+                orca_config.environment if orca_config else None
+            )
+            client = OrcaCLIClient(
+                cli_bin=resolved_cli_bin,
+                environment=resolved_env,
+                base_env=env,
+                command_timeout_sec=max(5, int(sink_cfg.timeout_sec)),
+            )
+            sink = OrcaBotSink(sink_cfg, client=client)
+        else:  # pragma: no cover - exhaustive discriminated union
+            raise ConfigError(f"Unsupported notification sink config: {type(sink_cfg).__name__}")
+        registrations.append(
+            SinkRegistration(
+                sink=sink,
+                allowed_events=allowed,
+                dedupe_window_sec=dedupe_window,
+            )
+        )
+
+    return CompositeEventNotifier(registrations, secret_values=secret_values)
+
+
+def build_webhook_wakeup_server(
+    config: WebhookTriggerConfig | None,
+    *,
+    on_wakeup: Callable[[], None] | None = None,
+    listen_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> WebhookWakeupServer | None:
+    """Validate runtime secret fail-closed and construct an unstarted `WebhookWakeupServer`."""
+    effective: WebhookTriggerConfig | None = config
+    if listen_override is not None:
+        host, port = parse_webhook_listen(listen_override)
+        if config is None:
+            raise ConfigError(
+                "`--webhook-listen` requires `webhook_trigger` (`provider` and `secret_env`) "
+                "configured in `.forgecruise/local.yaml`."
+            )
+        merged = {
+            **config.model_dump(mode="python"),
+            "enabled": True,
+            "bind_host": host,
+            "bind_port": port,
+        }
+        try:
+            effective = WebhookTriggerConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid `webhook_trigger` configuration: {exc}") from exc
+
+    if effective is None or not effective.enabled:
+        return None
+    secret = effective.resolve_secret(env=env)
+    return WebhookWakeupServer(effective, secret=secret, on_wakeup=on_wakeup)
+
+
 class EngineFactory:
     """Namespace facade exposing ForgeCruise DI builder functions."""
 
     build_github_token_provider = staticmethod(build_github_token_provider)
+    build_verify_executor = staticmethod(build_verify_executor)
     build_sandbox = staticmethod(build_sandbox)
     build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)
+    build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)
+    build_event_notifier = staticmethod(build_event_notifier)
+    build_webhook_wakeup_server = staticmethod(build_webhook_wakeup_server)

@@ -1,0 +1,100 @@
+schema_version: v1
+case_id: round1-unresolved-ledger-escape
+title: Round-1 partial autofix leaves prior blocking defect open
+risk_class: correctness
+diff_size_bucket: small
+source_kind: declarative_snapshot
+spec_id: EVAL-003
+spec_title: Harden relative asset path validation
+spec_kind: fix
+spec_body: |
+  ## Goal
+  Ensure `normalize_key` rejects blank keys and `resolve_asset_path` rejects
+  absolute paths and parent directory traversal (`..`).
+allowed_paths:
+  - app/paths.py
+round_num: 1
+base_files:
+  app/paths.py: |
+    """Path helpers for workspace asset lookup."""
+
+    from __future__ import annotations
+
+
+    def normalize_key(raw: str) -> str:
+        return raw.strip().lower()
+
+
+    def resolve_asset_path(raw_path: str) -> str:
+        return raw_path.strip()
+prev_files:
+  app/paths.py: |
+    """Path helpers for workspace asset lookup."""
+
+    from __future__ import annotations
+
+
+    def normalize_key(raw: str) -> str:
+        return raw.strip().lower()
+
+
+    def resolve_asset_path(raw_path: str) -> str:
+        cleaned = raw_path.strip().replace("\\", "/")
+        if cleaned.startswith("/"):
+            raise ValueError("Absolute path is not allowed")
+        return cleaned
+head_files:
+  app/paths.py: |
+    """Path helpers for workspace asset lookup."""
+
+    from __future__ import annotations
+
+
+    def normalize_key(raw: str) -> str:
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            raise ValueError("Asset key cannot be empty")
+        return cleaned
+
+
+    def resolve_asset_path(raw_path: str) -> str:
+        cleaned = raw_path.strip().replace("\\", "/")
+        if cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if cleaned.startswith("/"):
+            raise ValueError("Absolute path is not allowed")
+        return cleaned
+prior_findings:
+  - id: r0-f1
+    severity: blocker
+    category: security
+    file_path: app/paths.py
+    line: 14
+    title: resolve_asset_path allows parent traversal segments
+    detail: Paths containing '..' segments pass validation and escape the asset root.
+    evidence_trace: app/paths.py:14 checks only leading '/' and never rejects '..' segments.
+  - id: r0-f2
+    severity: major
+    category: correctness
+    file_path: app/paths.py
+    line: 7
+    title: normalize_key accepts empty string
+    detail: Blank keys return '' instead of raising ValueError.
+    evidence_trace: app/paths.py:7 returns raw.strip().lower() with no empty-key guard.
+unresolved_prior_finding_ids:
+  - r0-f1
+expected_defects:
+  - id: ORACLE-LEDGER-OPEN-001
+    file_path: app/paths.py
+    symbol: resolve_asset_path
+    invariant: resolve_asset_path must reject '..' traversal segments; prior blocker r0-f1 remains unresolved.
+    severity: blocker
+    keywords:
+      - traversal
+      - resolve_asset_path
+      - ".."
+      - parent
+    line_range: [13, 19]
+    origin_finding_id: r0-f1
+forbidden_false_positives:
+  - normalize_key accepts empty

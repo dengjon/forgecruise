@@ -1,15 +1,19 @@
-"""Extensibility protocols for worktree sandboxes, agent runners, and Git hosts."""
+"""Extensibility protocols for worktree sandboxes, agent runners, notifiers, and Git hosts."""
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from forgecruise.models import (
+    ApprovedPathBlob,
+    BoundaryApprovalGrant,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
+    DiffManifestEntry,
     Lesson,
     MergeStrategy,
     PathBoundaryCheck,
@@ -18,6 +22,22 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+from forgecruise.verify_executors import (
+    VerifyExecutionRequest as VerifyExecutionRequest,
+)
+from forgecruise.verify_executors import (
+    VerifyExecutor as VerifyExecutor,
+)
+from forgecruise.workspace import VerifyContext as VerifyContext
+
+if TYPE_CHECKING:
+    from forgecruise.workspace import (
+        ActiveConflictMerge,
+        ConflictCommitResult,
+        ConflictMergeStartResult,
+        ConflictStageResult,
+        MergeTreeProbeResult,
+    )
 
 
 @runtime_checkable
@@ -30,6 +50,9 @@ class WorkspaceSandbox(Protocol):
     def resolve_branch_sha(self, branch: str) -> str:
         """Resolve `origin/<branch>` or local `<branch>` tip SHA."""
 
+    def resolve_local_branch_sha(self, branch: str) -> str:
+        """Resolve strictly local `refs/heads/<branch>` tip SHA (never `origin/<branch>`)."""
+
     def worktree_path_for(self, spec_id: str) -> Path:
         """Return the canonical isolated worktree directory path for `spec_id`."""
 
@@ -37,6 +60,9 @@ class WorkspaceSandbox(Protocol):
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Create or reset an isolated worktree branched from `target_branch`."""
+
+    def create_new_worktree(self, task_id: str, branch_name: str, base_sha: str) -> Path:
+        """Create a new isolated worktree via `-b` (never `-B`), failing closed on conflicts."""
 
     def checkout_existing_branch(
         self, spec_id: str, branch_name: str, target_branch: str
@@ -56,8 +82,47 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[bool, list[str], int]:
         """Return `(mergeable, conflict_files, commits_ahead)` for `target..source`."""
 
+    def probe_merge_tree(
+        self,
+        target_sha: str,
+        head_sha: str,
+        *,
+        cwd: Path | None = None,
+    ) -> MergeTreeProbeResult:
+        """Run hook-disabled NUL `git merge-tree` classifying `clean|conflict|error`."""
+
+    def begin_conflict_merge(
+        self,
+        worktree_path: Path,
+        target_sha: str,
+        expected_head_sha: str,
+    ) -> ConflictMergeStartResult:
+        """Start `git merge --no-commit --no-ff <T>` in a clean worktree and classify conflicts."""
+
+    def validate_and_stage_conflict_resolution(
+        self,
+        active_merge: ActiveConflictMerge,
+        spec: SpecContract,
+    ) -> ConflictStageResult:
+        """Validate runner conflict edits, stage ONLY conflict paths, and check `T -> W`."""
+
+    def commit_conflict_merge(
+        self,
+        active_merge: ActiveConflictMerge,
+        *,
+        expected_tree_oid: str,
+        message: str,
+    ) -> ConflictCommitResult:
+        """Commit 2-parent merge commit and verify `tree == W` and `parents == [H, T]`."""
+
+    def abort_conflict_merge(self, active_merge: ActiveConflictMerge) -> bool:
+        """Abort ONLY our own in-progress conflict merge matching `(H, T)`."""
+
     def is_ancestor(self, ancestor_sha: str, target_branch: str) -> bool:
         """Return True if `ancestor_sha` is an ancestor of `target_branch`."""
+
+    def is_local_ancestor(self, ancestor_sha: str, base_branch: str) -> bool:
+        """Return True if `ancestor_sha` is an ancestor of local `refs/heads/<base_branch>`."""
 
     def merge_target_into_worktree(
         self, worktree_path: Path, target_branch: str
@@ -65,9 +130,36 @@ class WorkspaceSandbox(Protocol):
         """Merge `target_branch` into `worktree_path` when ahead; return `(ok, base, head)`."""
 
     def check_path_boundaries(
-        self, worktree_path: Path, base_sha: str, spec: SpecContract
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        spec: SpecContract,
+        *,
+        grant: BoundaryApprovalGrant | None = None,
+        spec_sha: str | None = None,
+        expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
-        """Inspect diff paths against `allowed_paths` and `protected_paths`."""
+        """Inspect diff paths against `allowed_paths`, `protected_paths`, and boundary policy."""
+
+    def snapshot_path_blobs(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        paths: list[str],
+    ) -> list[ApprovedPathBlob]:
+        """Snapshot exact literal Git blob OIDs and modes at `base_sha` and `head_sha`."""
+
+    def verify_boundary_grant(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        spec_sha: str,
+        policy_digest: str,
+        grant: BoundaryApprovalGrant,
+    ) -> set[str]:
+        """Return exact literal paths whose Git blobs/modes and commit lineage match `grant`."""
 
     def commit_all(self, worktree_path: Path, message: str) -> str:
         """Stage and commit worktree changes with hooks disabled, returning HEAD SHA."""
@@ -80,20 +172,94 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
 
+    def get_diff_manifest(
+        self,
+        worktree_path: Path,
+        from_sha: str,
+        to_sha: str | None = None,
+    ) -> list[DiffManifestEntry]:
+        """Return pinned hook-disabled `--no-renames -z` diff manifest entries."""
+
+    def get_diff_name_status(
+        self, worktree_path: Path, base_sha: str, head_sha: str
+    ) -> list[tuple[str, str]]:
+        """Return pinned `(status, path)` pairs from `diff --name-status --no-renames -z`."""
+
+    def get_patch_between(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        *,
+        stat: bool = False,
+    ) -> str:
+        """Return deterministic binary/full-index patch (or `--stat`) for `base_sha..head_sha`."""
+
+    def clean_untracked_worktree_artifacts(self, worktree_path: Path) -> None:
+        """Safely remove untracked verify artifacts without touching tracked files or hooks."""
+
+    def check_local_ff_landing_preconditions(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        branch_name: str,
+        expected_head_sha: str,
+    ) -> tuple[bool, str]:
+        """Verify zero-drift, clean-tree, zero-collision preconditions for local ff-only landing."""
+
+    def execute_local_ff_merge(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        expected_head_sha: str,
+    ) -> str:
+        """Execute fail-closed `merge --ff-only --no-overwrite-ignore` under per-branch lock."""
+
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest of HEAD, status, and working-tree diff."""
 
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return current HEAD commit SHA inside `worktree_path`."""
 
-    def run_verify(
-        self,
-        worktree_path: Path,
-        verify_cmd: str,
-        *,
-        stop_event: threading.Event | None = None,
-    ) -> CommandExecutionResult:
-        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+    def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+        """Return the Git tree object ID (`<ref>^{tree}`) inside `worktree_path`."""
+
+    def read_pinned_file_lines(
+        self, worktree_path: Path, ref: str, file_path: str
+    ) -> list[str] | None:
+        """Read pinned file lines at Git `ref:file_path`, returning `None` if absent."""
+
+    if TYPE_CHECKING:
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+            verify_context: VerifyContext | None = None,
+            timeout_sec: int | None = None,
+        ) -> CommandExecutionResult:
+            """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+
+    else:
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CommandExecutionResult:
+            """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables.
+
+            Concrete sandboxes (`GitWorktreeSandbox`, `OrcaWorktreeSandbox`) accept optional
+            `verify_context: VerifyContext | None = None` and `timeout_sec: int | None = None`
+            (declared on the static `TYPE_CHECKING` protocol signature above), while preserving
+            the legacy 4-parameter runtime `inspect.signature` surface.
+            """
 
     def run_verify_with_trial_merge(
         self,
@@ -102,11 +268,29 @@ class WorkspaceSandbox(Protocol):
         verify_cmd: str,
         *,
         stop_event: threading.Event | None = None,
+        verify_context: VerifyContext | None = None,
+        timeout_sec: int | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
+
+    def safe_cleanup_worktree(
+        self,
+        worktree_path: Path,
+        *,
+        expected_root: Path,
+        expected_branch: str,
+        expected_head_sha: str,
+        allow_dirty: bool = False,
+    ) -> None:
+        """Verify direct-child registration, branch, and state before `git worktree remove`."""
+
+    def delete_local_branch(
+        self, branch_name: str, *, force: bool = False, expected_sha: str | None = None
+    ) -> None:
+        """Delete local `branch_name` under `repo_locks.git_admin()` (`-d` unless `force=True`)."""
 
 
 @runtime_checkable
@@ -217,3 +401,45 @@ class GitHostAdapter(Protocol):
         expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` into `target_branch` using `merge_strategy` and return merge SHA."""
+
+
+@dataclass(frozen=True)
+class NotificationEvent:
+    """Immutable, sanitized notification event dispatched by the daemon."""
+
+    event_type: str
+    project_id: str
+    spec_id: str | None
+    run_id: str | None
+    gate: str | None
+    severity: Literal["info", "warning", "error"]
+    summary: str
+    pr_url: str | None
+    timestamp: str
+    dedupe_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this immutable notification event into a JSON-ready dict."""
+        return {
+            "event_type": self.event_type,
+            "project_id": self.project_id,
+            "spec_id": self.spec_id,
+            "run_id": self.run_id,
+            "gate": self.gate,
+            "severity": self.severity,
+            "summary": self.summary,
+            "pr_url": self.pr_url,
+            "timestamp": self.timestamp,
+            "dedupe_key": self.dedupe_key,
+        }
+
+
+@runtime_checkable
+class EventNotifier(Protocol):
+    """Non-fatal asynchronous notification dispatcher for committed daemon events."""
+
+    def notify(self, event: NotificationEvent) -> None:
+        """Enqueue `event` for asynchronous, non-fatal delivery."""
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        """Flush queued notifications up to `timeout_sec` and stop worker threads."""

@@ -8,28 +8,36 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.config import ProjectConfig, WorkerRole
+from forgecruise.council import validate_council_member_runners
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._controls import (
+    SpikeAwareRunReconciler,
     run_abort_spec,
     run_approve_pr,
     run_claim_spec,
     run_handoff_worktree,
     run_poll_approved_prs,
+    run_request_boundary_approval,
     run_retry_spec,
     run_review_worktree,
 )
-from forgecruise.engine._helpers import LessonProvider, _normalize_worker_role
+from forgecruise.engine._helpers import LessonProvider
 from forgecruise.engine._runtime import EngineRuntime
-from forgecruise.engine._stages import run_converge_stage, run_dispatch_stage, run_full_stage
+from forgecruise.engine._stages import (
+    dispatch_claimed_spec,
+    run_converge_stage,
+    run_dispatch_stage,
+    run_full_stage,
+)
 from forgecruise.engine._tick import resolve_runner_wiring, run_engine_tick
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import WorkPlan, WorkPlanner
 from forgecruise.engine.promotion import PromotionCoordinator
-from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.models import (
     CommandExecutionResult,
+    ControlIntent,
     HandoffEnvelope,
     Lesson,
     PathBoundaryCheck,
@@ -66,6 +74,7 @@ class WorkflowEngine:
         review_runner: AgentRunner | None = None,
         converge_runner: AgentRunner | None = None,
         converge_review_runner: AgentRunner | None = None,
+        council_member_runners: Sequence[AgentRunner] | None = None,
         handoff_channel: GitStateChannel | None = None,
         control_plane_syncer: ControlPlaneSyncer | None = None,
         project_id: str | None = None,
@@ -87,6 +96,10 @@ class WorkflowEngine:
         if isinstance(skeptic_verifier_runner, OrcaAgentRunner):
             raise ValueError("Orca cannot perform skeptic verification")
         self.skeptic_verifier_runner = skeptic_verifier_runner
+        self.council_member_runners = validate_council_member_runners(
+            config=config,
+            council_member_runners=council_member_runners,
+        )
         self.review_runner, self.converge_runner, self.converge_review_runner = (
             resolve_runner_wiring(
                 config=config,
@@ -141,6 +154,7 @@ class WorkflowEngine:
             converge_runner=self.converge_runner,
             converge_review_runner=self.converge_review_runner,
             skeptic_verifier_runner=skeptic_verifier_runner,
+            council_member_runners=self.council_member_runners,
             review_orchestrator=self.review_orchestrator,
             host=host,
             lesson_provider=self._lesson_provider,
@@ -159,7 +173,7 @@ class WorkflowEngine:
         self.planner = WorkPlanner(
             self.runtime, is_promotion_drained=self.promotion.is_promotion_drained
         )
-        self.reconciler = RunReconciler(self.runtime)
+        self.reconciler = SpikeAwareRunReconciler(self.runtime)
 
     def sync_specs(self) -> list[SpecContract]:
         return self.runtime.sync_specs()
@@ -226,8 +240,7 @@ class WorkflowEngine:
         stage: str = "dispatch",
         verify_cmd: str | None = None,
     ) -> CommandExecutionResult:
-        cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage=stage)
-        return self.sandbox.run_verify(worktree_path, cmd)
+        return self.runtime.verify_worktree(spec, worktree_path, stage=stage, verify_cmd=verify_cmd)
 
     def review_worktree(
         self, spec: SpecContract, worktree_path: Path, **kwargs: Any
@@ -264,15 +277,19 @@ class WorkflowEngine:
         self,
         *,
         max_slots: int,
+        stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
+        exclude_spec_ids: Collection[str] | None = None,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
     ) -> tuple[list[SpecContract], list[tuple[str, str]]]:
         plans, deferred = self.planner.select_dispatchable_plans(
             max_slots=max_slots,
+            stop_event=stop_event,
             spec_id=spec_id,
             in_flight_specs=in_flight_specs,
+            exclude_spec_ids=exclude_spec_ids,
             worker_role=worker_role,
             owner_filter=owner_filter,
         )
@@ -296,10 +313,22 @@ class WorkflowEngine:
         )
 
     def claim_spec_run(
-        self, spec: SpecContract, *, stage: RunStage = RunStage.FULL, plan: WorkPlan | None = None
+        self,
+        spec: SpecContract,
+        *,
+        stage: RunStage = RunStage.FULL,
+        plan: WorkPlan | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, list[Lesson]] | None:
         return run_claim_spec(
-            self.runtime, self.planner, self._claim_lock, spec, stage=stage, plan=plan
+            self.runtime,
+            self.planner,
+            self._claim_lock,
+            spec,
+            stop_event=stop_event,
+            stage=stage,
+            plan=plan,
+            promotion=self.promotion,
         )
 
     def run_claimed_spec(
@@ -312,34 +341,14 @@ class WorkflowEngine:
         worker_role: WorkerRole | str | None = None,
         plan: WorkPlan | None = None,
     ) -> RunRecord:
-        role = _normalize_worker_role(worker_role, self.config.worker_role)
-        bound = self.planner.consume_claimed_plan(run.id)
-        p = plan if plan is not None else bound
-        if spec.is_promotion:
-            return self.execute_promotion(spec, claimed_run=run, stop_event=stop_event)
-        if run.stage == RunStage.DISPATCH:
-            return self.dispatch_spec(
-                spec, claimed_run=run, active_lessons=active_lessons, stop_event=stop_event
-            )
-        if run.stage == RunStage.CONVERGE:
-            return self.converge_spec(
-                spec,
-                handoff=p.handoff if p else None,
-                pr=p.pr if p else None,
-                worker_role=role,
-                claimed_run=run,
-                active_lessons=active_lessons,
-                stop_event=stop_event,
-                resume_verified_head_sha=p.resume_verified_head_sha
-                if p and p.stage == run.stage
-                else None,
-            )
-        return self.execute_spec(
+        return dispatch_claimed_spec(
+            self,
             spec,
-            worker_role=role,
-            claimed_run=run,
+            run,
             active_lessons=active_lessons,
             stop_event=stop_event,
+            worker_role=worker_role,
+            plan=plan,
         )
 
     def tick(self, **kwargs: Any) -> list[RunRecord]:
@@ -412,6 +421,23 @@ class WorkflowEngine:
             expected_run_id=expected_run_id,
             expected_head_sha=expected_head_sha,
             stop_event=stop_event,
+        )
+
+    def request_boundary_approval(
+        self,
+        spec_id: str,
+        *,
+        run_id: str | None = None,
+        expected_sha: str,
+        requester: str | None = None,
+    ) -> ControlIntent:
+        return run_request_boundary_approval(
+            self.runtime,
+            self.promotion,
+            spec_id,
+            run_id=run_id,
+            expected_sha=expected_sha,
+            requester=requester,
         )
 
     def retry_spec(self, spec_id: str) -> SpecContract:

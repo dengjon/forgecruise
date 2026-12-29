@@ -1,34 +1,73 @@
 #!/usr/bin/env python3
-"""Lightweight local multi-seat Council PR reviewer for ForgeCruise `protected_branches`.
+"""Lightweight local multi-seat Council PR reviewer for protected branches & Promotion PRs.
 
-Directly reuses existing `forgecruise` primitives (`ProjectConfig.is_protected_branch`,
-`CodexRunner`, `AntigravityRunner`, `merge_and_dedupe_shard_findings`,
-`enforce_evidence_requirement`, `validate_pr_body`, and `redact_text`) to produce
-auditable Advisory merge-readiness evidence on a SHA-pinned detached checkout without
-executing untrusted PR code locally.
+Reuses the shared `forgecruise.council` core (`SEAT_CATALOG`, `CouncilExecutionPlan`,
+`resolve_pr_council_trigger`, `build_pr_seat_spec`, `execute_council_seats`) alongside
+`CodexRunner`, `AntigravityRunner`, `enforce_evidence_requirement`, `validate_pr_body`,
+and `redact_text` to produce auditable Advisory merge-readiness evidence on a SHA-pinned
+detached checkout without executing untrusted PR code locally.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from forgecruise.config import ConfigError, ProjectConfig, resolve_workspace  # noqa: E402
+from forgecruise.config import (  # noqa: E402
+    ConfigError,
+    CouncilMemberConfig,
+    ProjectConfig,
+    RunnerKind,
+    WorkspaceContext,
+    detect_git_origin_url,
+    find_single_repo_root,
+    find_workspace_root,
+    normalize_git_url,
+    resolve_workspace,
+)
+from forgecruise.council import (  # noqa: E402
+    DEFAULT_COUNCIL_SEATS,
+    MAX_COUNCIL_SEATS,
+    MIN_COUNCIL_SEATS,
+    SEAT_CATALOG,
+    BoundCouncilTarget,
+    CouncilExecutionPlan,
+    CouncilSeatResult,
+    CouncilTriggerReason,
+    CouncilVerdict,
+    PrCouncilTriggerResult,
+    PromotionMatchResult,
+    PromotionMatchSource,
+    ResolvedCouncilMember,
+    SeatCharter,
+    UnavailableSeatPolicy,
+    build_pr_seat_spec,
+    format_member_model_effort,
+    format_seat_note_cell,
+    format_seat_runner_cell,
+    resolve_pr_council_trigger,
+    seat_effective_model_effort,
+    seat_effective_runner_name,
+)
+from forgecruise.council import (  # noqa: E402
+    execute_council_seats as execute_shared_council_seats,
+)
+from forgecruise.detect import probe_runner_capabilities  # noqa: E402
 from forgecruise.hosts._common import (  # noqa: E402
     DEFAULT_GIT_TIMEOUT_SEC,
     build_host_subprocess_env,
@@ -36,40 +75,51 @@ from forgecruise.hosts._common import (  # noqa: E402
 )
 from forgecruise.hosts.github import DEFAULT_GH_TIMEOUT_SEC, FAILED_CHECK_CONCLUSIONS  # noqa: E402
 from forgecruise.models import (  # noqa: E402
+    DiffManifestEntry,
     FindingDisposition,
     FindingSeverity,
+    ReasoningEffort,
     ReviewFinding,
-    ReviewMode,
     ReviewRequest,
     ReviewResult,
     SpecContract,
-    SpecKind,
+    validate_git_branch_name,
 )
 from forgecruise.pr_report import PrBodyValidationResult, validate_pr_body  # noqa: E402
 from forgecruise.projections import redact_text  # noqa: E402
 from forgecruise.review import (  # noqa: E402
+    ReadOnlyReviewViolationError,
+    assert_readonly_worktree_unchanged,
     enforce_evidence_requirement,
+    includes_lesson_store,
     merge_and_dedupe_shard_findings,
 )
 from forgecruise.runners.antigravity import AntigravityRunner  # noqa: E402
 from forgecruise.runners.codex import CodexRunner  # noqa: E402
+from forgecruise.specs import FilesystemSpecStore  # noqa: E402
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE_OR_GATE = 2
 EXIT_STALE_HEAD = 3
 
-MIN_SEATS = 1
-MAX_SEATS = 5
-DEFAULT_SEATS = 3
+MIN_SEATS = MIN_COUNCIL_SEATS
+MAX_SEATS = MAX_COUNCIL_SEATS
+DEFAULT_SEATS = DEFAULT_COUNCIL_SEATS
+
+# Backward-compatible type alias for callers importing `SeatRunResult`.
+SeatRunResult = CouncilSeatResult
 
 COMMENT_MARKER_PREFIX = "<!-- forgecruise-protected-review:sha="
 COMMENT_MARKER_SUFFIX = " -->"
 
 PR_VIEW_FIELDS = (
-    "number,title,body,baseRefName,headRefName,baseRefOid,headRefOid,url,state,statusCheckRollup"
+    "number,title,body,baseRefName,headRefName,baseRefOid,headRefOid,"
+    "isCrossRepository,url,state,statusCheckRollup"
 )
-PR_FRESH_CHECK_FIELDS = "headRefOid,statusCheckRollup"
+PR_FRESH_CHECK_FIELDS = (
+    "baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,statusCheckRollup"
+)
 
 _GH_EXTRA_ENV_ALLOW: frozenset[str] = frozenset(
     {
@@ -87,8 +137,6 @@ _FAILED_STATUS_STATES: frozenset[str] = frozenset({"ERROR", "FAILURE"})
 _PENDING_STATUS_STATES: frozenset[str] = frozenset({"PENDING", "EXPECTED"})
 _PASSED_STATUS_STATES: frozenset[str] = frozenset({"SUCCESS"})
 
-_MAX_PR_BODY_IN_PROMPT_CHARS = 16_000
-
 
 class ReviewToolError(RuntimeError):
     """Operational error raised on Git, GitHub, or runner preflight failures."""
@@ -99,73 +147,10 @@ class ReviewToolError(RuntimeError):
 
 
 class StaleHeadError(ReviewToolError):
-    """Raised when the PR head SHA advances before review completion or publication."""
+    """Raised when the PR head SHA or branch identity changes before publication."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message, exit_code=EXIT_STALE_HEAD)
-
-
-class CouncilVerdict(StrEnum):
-    """Advisory merge-readiness verdict aligned with `FindingSeverity.blocks_merge`."""
-
-    DO_NOT_MERGE_RECOMMENDED = "DO_NOT_MERGE_RECOMMENDED"
-    INCOMPLETE = "INCOMPLETE"
-    READY_TO_MERGE = "READY_TO_MERGE"
-
-
-@dataclass(frozen=True)
-class SeatCharter:
-    """Orthogonal blind reviewer charter."""
-
-    seat_id: str
-    label: str
-    focus: str
-
-
-SEAT_CATALOG: tuple[SeatCharter, ...] = (
-    SeatCharter(
-        seat_id="correctness",
-        label="Correctness & Concurrency",
-        focus=(
-            "Audit functional bugs, edge cases, state/locking races, silent failures, "
-            "exception handling, resource cleanup, and contract mismatches."
-        ),
-    ),
-    SeatCharter(
-        seat_id="security_invariants",
-        label="Security & AGENTS.md Invariants",
-        focus=(
-            "Audit the 6 AGENTS.md core invariants (`-c core.hooksPath=/dev/null` on all git "
-            "subprocesses, symlink/path boundaries, sanitized subprocess env scrubbing, "
-            "read-only FastAPI/SSE endpoints, epistemic reviewer isolation with zero lessons, "
-            "and clean tool-repo hygiene) plus command/path/markdown injection and secret safety."
-        ),
-    ),
-    SeatCharter(
-        seat_id="tests_regression",
-        label="Tests, Regression & Rollback",
-        focus=(
-            "Audit missing regression and failure-path tests, test flakiness or nondeterminism, "
-            "hot-path performance budgets, and rollback safety."
-        ),
-    ),
-    SeatCharter(
-        seat_id="api_compatibility",
-        label="API, CLI & Schema Compatibility",
-        focus=(
-            "Audit CLI flags/exit codes, FastAPI routes, OpenAPI/TypeScript schema sync, "
-            "SQLite WAL schema, `fc/state` handoff envelopes, and config schema compatibility."
-        ),
-    ),
-    SeatCharter(
-        seat_id="maintainability_scope",
-        label="Maintainability & Scope Discipline",
-        focus=(
-            "Audit diff scope discipline against the PR goal, unintended side effects, "
-            "dead or duplicated code, and clarity/maintainability."
-        ),
-    ),
-)
 
 
 @dataclass(frozen=True)
@@ -182,6 +167,19 @@ class PullRequestMetadata:
     url: str
     state: str
     status_check_rollup: list[dict[str, Any]] = field(default_factory=list)
+    is_cross_repository: bool = False
+
+
+@dataclass(frozen=True)
+class FreshPrState:
+    """Fresh pre-publish PR metadata re-queried immediately before verdict/publish."""
+
+    head_ref_oid: str
+    base_ref_oid: str
+    status_check_rollup: list[dict[str, Any]] = field(default_factory=list)
+    base_ref_name: str | None = None
+    head_ref_name: str | None = None
+    is_cross_repository: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -205,19 +203,6 @@ class HygieneCheckResult:
 
 
 @dataclass(frozen=True)
-class SeatRunResult:
-    """Outcome of a single blind Council reviewer seat."""
-
-    seat_index: int
-    charter: SeatCharter
-    runner_name: str
-    status: Literal["ok", "error"]
-    duration_ms: int
-    review_result: ReviewResult | None = None
-    error: str | None = None
-
-
-@dataclass(frozen=True)
 class CouncilReportData:
     """All deterministic evidence and Council findings used to render the PR report."""
 
@@ -226,7 +211,7 @@ class CouncilReportData:
     reviewed_head_sha: str
     changed_files: list[str]
     expected_seats: int
-    seat_results: list[SeatRunResult]
+    seat_results: Sequence[CouncilSeatResult]
     findings: list[ReviewFinding]
     ci_summary: CheckRollupSummary
     pr_body_validation: PrBodyValidationResult
@@ -235,6 +220,18 @@ class CouncilReportData:
     read_only_detail: str
     verdict: CouncilVerdict
     verdict_reasons: list[str]
+    trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH
+    promotion_match: PromotionMatchResult | None = None
+    target_tip_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalMemberSlot:
+    """Bound local Council member slot keeping exact index alignment even when binary is absent."""
+
+    member_index: int
+    member: ResolvedCouncilMember
+    bin_path: str | None
 
 
 @dataclass(frozen=True)
@@ -253,7 +250,7 @@ class ReviewRunnerProtocol(Protocol):
 
 
 SubprocessRunFn = Callable[..., subprocess.CompletedProcess[str]]
-RunnerFactoryFn = Callable[[str, str, int], ReviewRunnerProtocol]
+RunnerFactoryFn = Callable[..., ReviewRunnerProtocol]
 
 
 def comment_marker_for_sha(head_sha: str) -> str:
@@ -269,11 +266,75 @@ def normalize_repo_path(path: str) -> str:
     return cleaned
 
 
-def load_trusted_project_config(repo_root: Path) -> ProjectConfig:
-    """Load trusted host/control-plane `ProjectConfig`, falling back to defaults.
+def _workspace_matches_repo(ctx: WorkspaceContext, repo_root: Path) -> bool:
+    """Verify a resolved control-plane `WorkspaceContext` belongs to `repo_root`."""
+    try:
+        if ctx.target_repo.resolve() == repo_root.resolve():
+            return True
+    except OSError:
+        pass
+    if ctx.config.repo_url:
+        origin_url = detect_git_origin_url(repo_root)
+        if origin_url and normalize_git_url(origin_url) == normalize_git_url(ctx.config.repo_url):
+            return True
+    return False
 
-    NEVER inspects or loads configuration from an untrusted PR checkout.
+
+def load_trusted_workspace(
+    repo_root: Path,
+    *,
+    workspace_path: Path | None = None,
+    project: str | None = None,
+) -> tuple[ProjectConfig, FilesystemSpecStore | None]:
+    """Load trusted host/control-plane `(ProjectConfig, FilesystemSpecStore | None)`.
+
+    NEVER inspects or loads configuration or Specs from an untrusted PR checkout.
+    Falls back to defaults ONLY when no config exists; reports corrupt explicit config honestly.
     """
+    explicit = workspace_path is not None or (project is not None and bool(project.strip()))
+    start_path = workspace_path.expanduser().resolve() if workspace_path is not None else repo_root
+    try:
+        if explicit:
+            ctx = resolve_workspace(
+                start_path,
+                project=project,
+                explicit_path=(workspace_path is not None),
+            )
+        else:
+            ctx = resolve_workspace(repo_root)
+    except ConfigError as exc:
+        if explicit:
+            raise ReviewToolError(
+                f"Failed to load explicit ForgeCruise workspace/config: {exc}",
+                exit_code=EXIT_USAGE_OR_GATE,
+            ) from exc
+        resolved_root = repo_root.resolve()
+        has_local_cfg = (
+            find_single_repo_root(resolved_root) == resolved_root
+            or find_workspace_root(resolved_root) == resolved_root
+        )
+        if has_local_cfg and "no project was selected" not in str(exc).lower():
+            raise ReviewToolError(
+                f"Corrupt ForgeCruise configuration at {resolved_root}: {exc}",
+                exit_code=EXIT_USAGE_OR_GATE,
+            ) from exc
+        return ProjectConfig(), None
+
+    verified_repo = _workspace_matches_repo(ctx, repo_root)
+    if explicit and not verified_repo:
+        raise ReviewToolError(
+            f"Resolved workspace project ({ctx.project_id or ctx.control_root}) targets "
+            f"{ctx.target_repo}, which does not match repository {repo_root}.",
+            exit_code=EXIT_USAGE_OR_GATE,
+        )
+    spec_store: FilesystemSpecStore | None = None
+    if verified_repo and ctx.specs_root.is_dir():
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    return ctx.config, spec_store
+
+
+def load_trusted_project_config(repo_root: Path) -> ProjectConfig:
+    """Backward-compatible wrapper returning trusted host/control-plane `ProjectConfig`."""
     try:
         ctx = resolve_workspace(repo_root)
         return ctx.config
@@ -409,6 +470,10 @@ def fetch_pr_metadata(
         raise ReviewToolError(f"PR #{pr_number} metadata missing baseRefName")
 
     head_ref_oid = _validate_sha_or_error(payload.get("headRefOid"), field_name="headRefOid")
+    try:
+        validate_git_branch_name(base_ref_name, field_name="baseRefName")
+    except ValueError as exc:
+        raise ReviewToolError(str(exc)) from exc
     raw_base_oid = str(payload.get("baseRefOid") or "").strip()
     base_ref_oid = (
         _validate_sha_or_error(raw_base_oid, field_name="baseRefOid") if raw_base_oid else ""
@@ -431,17 +496,18 @@ def fetch_pr_metadata(
         url=str(payload.get("url") or "").strip(),
         state=str(payload.get("state") or "").strip(),
         status_check_rollup=checks,
+        is_cross_repository=bool(payload.get("isCrossRepository", False)),
     )
 
 
-def fetch_fresh_head_and_checks(
+def fetch_fresh_pr_state(
     pr_number: int,
     *,
     repo_root: Path,
     gh_bin: str = "gh",
     run_fn: SubprocessRunFn = _default_subprocess_run,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Re-query fresh `headRefOid` and `statusCheckRollup` immediately before verdict/publish."""
+) -> FreshPrState:
+    """Re-query fresh PR refs, cross-repo status, head SHA, and checks before verdict/publish."""
     proc = run_gh(
         ["pr", "view", str(pr_number), "--json", PR_FRESH_CHECK_FIELDS],
         cwd=repo_root,
@@ -462,7 +528,41 @@ def fetch_fresh_head_and_checks(
         if isinstance(raw_checks, list)
         else []
     )
-    return head_ref_oid, checks
+    base_ref_name = (
+        str(payload["baseRefName"]).strip()
+        if "baseRefName" in payload and payload["baseRefName"] is not None
+        else None
+    )
+    head_ref_name = (
+        str(payload["headRefName"]).strip()
+        if "headRefName" in payload and payload["headRefName"] is not None
+        else None
+    )
+    is_cross_repo = (
+        bool(payload["isCrossRepository"])
+        if "isCrossRepository" in payload and payload["isCrossRepository"] is not None
+        else None
+    )
+    return FreshPrState(
+        base_ref_oid=_validate_sha_or_error(payload.get("baseRefOid"), field_name="baseRefOid"),
+        head_ref_oid=head_ref_oid,
+        status_check_rollup=checks,
+        base_ref_name=base_ref_name,
+        head_ref_name=head_ref_name,
+        is_cross_repository=is_cross_repo,
+    )
+
+
+def fetch_fresh_head_and_checks(
+    pr_number: int,
+    *,
+    repo_root: Path,
+    gh_bin: str = "gh",
+    run_fn: SubprocessRunFn = _default_subprocess_run,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Backward-compatible helper returning `(headRefOid, statusCheckRollup)`."""
+    fresh = fetch_fresh_pr_state(pr_number, repo_root=repo_root, gh_bin=gh_bin, run_fn=run_fn)
+    return fresh.head_ref_oid, fresh.status_check_rollup
 
 
 def detect_available_runners(
@@ -479,15 +579,68 @@ def detect_available_runners(
     return available
 
 
+def _binary_name_for_runner(runner_name: str) -> str:
+    if runner_name == RunnerKind.CODEX.value:
+        return "codex"
+    if runner_name == RunnerKind.ANTIGRAVITY.value:
+        return "agy"
+    raise ReviewToolError(f"Unsupported runner {runner_name!r}", exit_code=EXIT_USAGE_OR_GATE)
+
+
 def default_runner_factory(
-    runner_name: str, bin_path: str, timeout_sec: int
+    runner_name: str,
+    bin_path: str,
+    timeout_sec: int,
+    *,
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
 ) -> ReviewRunnerProtocol:
     """Instantiate an existing read-only `CodexRunner` or `AntigravityRunner`."""
     if runner_name == "codex":
-        return CodexRunner(codex_bin=bin_path, review_timeout_sec=timeout_sec)
+        return CodexRunner(
+            codex_bin=bin_path,
+            model=model,
+            effort=effort,
+            review_timeout_sec=timeout_sec,
+        )
     if runner_name == "antigravity":
-        return AntigravityRunner(agy_bin=bin_path, review_timeout_sec=timeout_sec)
+        return AntigravityRunner(
+            agy_bin=bin_path,
+            model=model,
+            effort=effort,
+            review_timeout_sec=timeout_sec,
+        )
     raise ReviewToolError(f"Unsupported runner {runner_name!r}", exit_code=EXIT_USAGE_OR_GATE)
+
+
+def _invoke_runner_factory(
+    runner_factory: RunnerFactoryFn,
+    runner_name: str,
+    bin_path: str,
+    timeout_sec: int,
+    *,
+    model: str | None,
+    effort: ReasoningEffort | None,
+) -> ReviewRunnerProtocol:
+    """Call `runner_factory` preserving legacy 3-argument `(runner_name, bin_path, timeout_sec)`."""
+    accepts_model_effort = False
+    try:
+        sig = inspect.signature(runner_factory)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepts_model_effort = has_var_kw or (
+            "model" in sig.parameters and "effort" in sig.parameters
+        )
+    except (TypeError, ValueError):
+        accepts_model_effort = False
+    if accepts_model_effort:
+        return runner_factory(
+            runner_name,
+            bin_path,
+            timeout_sec,
+            model=model,
+            effort=effort,
+        )
+    return runner_factory(runner_name, bin_path, timeout_sec)
 
 
 def _match_expected_workflow(item: dict[str, Any]) -> str | None:
@@ -617,42 +770,149 @@ def run_hygiene_checks(changed_files: Sequence[str]) -> HygieneCheckResult:
     return HygieneCheckResult(violations=violations, warnings=warnings)
 
 
-def build_seat_spec(pr: PullRequestMetadata, charter: SeatCharter) -> SpecContract:
+def build_seat_spec(
+    pr: PullRequestMetadata,
+    charter: SeatCharter,
+    *,
+    trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH,
+    matched_spec_id: str | None = None,
+    promotion_source: PromotionMatchSource | None = None,
+    member_model: str | None = None,
+    member_effort: ReasoningEffort | None = None,
+) -> SpecContract:
     """Build an in-memory `SpecContract` encoding one blind seat's charter (zero lessons)."""
-    bounded_body = pr.body.strip()
-    if len(bounded_body) > _MAX_PR_BODY_IN_PROMPT_CHARS:
-        bounded_body = bounded_body[:_MAX_PR_BODY_IN_PROMPT_CHARS].rstrip() + "\n... [truncated]"
+    return build_pr_seat_spec(
+        pr,
+        charter,
+        trigger=trigger,
+        matched_spec_id=matched_spec_id,
+        promotion_source=promotion_source,
+        member_model=member_model,
+        member_effort=member_effort,
+    )
 
-    pr_title = pr.title.strip() or f"Pull Request #{pr.number}"
-    body_markdown = "\n".join(
-        [
-            f"## Council Seat Charter: `{charter.seat_id}` — {charter.label}",
-            charter.focus,
-            "",
-            "## Review Constraints",
-            "- Inspect the read-only worktree and unified diff strictly through this seat's "
-            "charter lens.",
-            "- Do NOT modify any file in the worktree.",
-            "- Anchor every `blocker` or `major` finding with concrete `file_path`, `line`, and "
-            "`evidence_trace`.",
-            "- Return `findings: []` if there are no genuine defects within this seat's charter.",
-            "",
-            "## Target Pull Request Context",
-            f"- PR: #{pr.number} — {pr_title}",
-            f"- Base branch: `{pr.base_ref_name}` (`{pr.base_ref_oid or 'unknown'}`)",
-            f"- Head branch: `{pr.head_ref_name}` (`{pr.head_ref_oid}`)",
-            "",
-            "### PR Description",
-            bounded_body or "(empty)",
-        ]
+
+def _resolve_local_member_slots(
+    *,
+    effective_seats: int,
+    cli_members: Sequence[CouncilMemberConfig | dict[str, Any]] | None,
+    trusted_config: ProjectConfig,
+    which_fn: Callable[[str], str | None],
+) -> list[LocalMemberSlot]:
+    """Resolve ordered bound `LocalMemberSlot` records honoring CLI/config & failover policy."""
+    explicit_source: Literal["cli", "configured"] | None = None
+    explicit_configs: list[CouncilMemberConfig] = []
+
+    if cli_members:
+        explicit_source = "cli"
+        for idx, raw in enumerate(cli_members):
+            if isinstance(raw, CouncilMemberConfig):
+                explicit_configs.append(raw)
+            else:
+                try:
+                    explicit_configs.append(CouncilMemberConfig.model_validate(raw))
+                except (ValidationError, ConfigError) as exc:
+                    raise ReviewToolError(
+                        f"Invalid --member #{idx + 1}: {exc}",
+                        exit_code=EXIT_USAGE_OR_GATE,
+                    ) from exc
+    elif trusted_config.review_policy.council.members:
+        explicit_source = "configured"
+        explicit_configs = list(trusted_config.review_policy.council.members)
+
+    policy = trusted_config.review_policy.council
+    if explicit_configs:
+        assert explicit_source is not None
+        if len(explicit_configs) > effective_seats:
+            raise ReviewToolError(
+                f"Configured Council member pool has {len(explicit_configs)} entries, "
+                f"exceeding seats={effective_seats}.",
+                exit_code=EXIT_USAGE_OR_GATE,
+            )
+        slots: list[LocalMemberSlot] = []
+        missing_bins: list[tuple[str, str]] = []
+        for idx, entry in enumerate(explicit_configs):
+            bin_name = _binary_name_for_runner(entry.runner.value)
+            resolved_bin = which_fn(bin_name)
+            if not resolved_bin:
+                missing_bins.append((entry.runner.value, bin_name))
+            slots.append(
+                LocalMemberSlot(
+                    member_index=idx,
+                    member=ResolvedCouncilMember(
+                        runner_kind=entry.runner.value,
+                        model=entry.model,
+                        effort=entry.effort,
+                        source=explicit_source,
+                    ),
+                    bin_path=resolved_bin,
+                )
+            )
+
+        if missing_bins:
+            if policy.unavailable_seat_policy == "fail_closed":
+                first_runner, first_bin = missing_bins[0]
+                raise ReviewToolError(
+                    f"Required Council member CLI `{first_bin}` (runner `{first_runner}`) "
+                    "not found on PATH.",
+                    exit_code=EXIT_USAGE_OR_GATE,
+                )
+            has_present_slot = any(slot.bin_path is not None for slot in slots)
+            if not has_present_slot:
+                configured_kinds = {slot.member.runner_kind for slot in slots}
+                has_external_peer = False
+                if policy.auto_detect_peer_runner:
+                    for peer_kind in (RunnerKind.CODEX.value, RunnerKind.ANTIGRAVITY.value):
+                        if peer_kind not in configured_kinds and which_fn(
+                            _binary_name_for_runner(peer_kind)
+                        ):
+                            has_external_peer = True
+                            break
+                if not has_external_peer:
+                    first_runner, first_bin = missing_bins[0]
+                    raise ReviewToolError(
+                        f"No healthy headless reviewer CLI found on PATH to satisfy Council "
+                        f"member `{first_runner}` (`{first_bin}`).",
+                        exit_code=EXIT_USAGE_OR_GATE,
+                    )
+        return slots
+
+    available = detect_available_runners(which_fn=which_fn)
+    if not available:
+        raise ReviewToolError(
+            "No supported reviewer CLI found on PATH (install `codex` and/or `agy`).",
+            exit_code=EXIT_USAGE_OR_GATE,
+        )
+    return [
+        LocalMemberSlot(
+            member_index=idx,
+            member=ResolvedCouncilMember(
+                runner_kind=runner_name,
+                model=None,
+                effort=None,
+                source="primary" if idx == 0 else "auto_peer",
+            ),
+            bin_path=bin_path,
+        )
+        for idx, (runner_name, bin_path) in enumerate(available)
+    ]
+
+
+def _resolve_local_member_pool(
+    *,
+    effective_seats: int,
+    cli_members: Sequence[CouncilMemberConfig | dict[str, Any]] | None,
+    trusted_config: ProjectConfig,
+    which_fn: Callable[[str], str | None],
+) -> tuple[list[ResolvedCouncilMember], list[str | None]]:
+    """Backward-compatible wrapper returning `(members, optional_bin_paths)`."""
+    slots = _resolve_local_member_slots(
+        effective_seats=effective_seats,
+        cli_members=cli_members,
+        trusted_config=trusted_config,
+        which_fn=which_fn,
     )
-    return SpecContract(
-        id=f"PR-{pr.number:03d}",
-        title=f"PR #{pr.number} [{charter.seat_id}]: {pr_title}",
-        kind=SpecKind.FEAT,
-        target_branch=pr.base_ref_name,
-        body_markdown=body_markdown,
-    )
+    return [slot.member for slot in slots], [slot.bin_path for slot in slots]
 
 
 def execute_council_seats(
@@ -665,59 +925,173 @@ def execute_council_seats(
     charters: Sequence[SeatCharter],
     available_runners: Sequence[tuple[str, str]],
     review_timeout_sec: int,
+    diff_manifest: Sequence[DiffManifestEntry] = (),
     runner_factory: RunnerFactoryFn = default_runner_factory,
-) -> list[SeatRunResult]:
-    """Run all selected Council seats concurrently with zero cross-seat communication."""
+    trigger: CouncilTriggerReason = CouncilTriggerReason.PROTECTED_BRANCH,
+    promotion_match: PromotionMatchResult | None = None,
+    resolved_members: Sequence[ResolvedCouncilMember] | None = None,
+    member_slots: Sequence[LocalMemberSlot] | None = None,
+    max_parallel_seats: int | None = None,
+    unavailable_seat_policy: UnavailableSeatPolicy = "peer_runner",
+    auto_detect_peer_runner: bool = True,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    worktree_integrity_check: Callable[[], str | None] | None = None,
+    model_retry_delays: Sequence[float] | None = None,
+    transient_retry_delays: Sequence[float] | None = None,
+) -> list[CouncilSeatResult]:
+    """Run all selected Council seats concurrently via the shared `forgecruise.council` core."""
+    seats = len(charters)
+    if member_slots is not None:
+        slots = list(member_slots)
+    elif resolved_members is not None:
+        slots = [
+            LocalMemberSlot(
+                member_index=idx,
+                member=member,
+                bin_path=(available_runners[idx][1] if idx < len(available_runners) else None),
+            )
+            for idx, member in enumerate(resolved_members)
+        ]
+    else:
+        slots = [
+            LocalMemberSlot(
+                member_index=idx,
+                member=ResolvedCouncilMember(
+                    runner_kind=runner_name,
+                    model=None,
+                    effort=None,
+                    source="primary" if idx == 0 else "auto_peer",
+                ),
+                bin_path=bin_path,
+            )
+            for idx, (runner_name, bin_path) in enumerate(available_runners)
+        ]
 
-    def _run_one(idx: int, charter: SeatCharter) -> SeatRunResult:
-        runner_name, bin_path = available_runners[idx % len(available_runners)]
-        start = time.monotonic()
-        try:
-            runner = runner_factory(runner_name, bin_path, review_timeout_sec)
-            request = ReviewRequest(
-                run_id=f"pr-{pr.number}-seat-{idx + 1}-{charter.seat_id}",
-                spec=build_seat_spec(pr, charter),
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=pr.head_ref_oid,
-                round_num=0,
-                diff_text=diff_text,
-                changed_files=list(changed_files),
-                review_mode=ReviewMode.FULL,
-                timeout_sec=review_timeout_sec,
+    members = tuple(slot.member for slot in slots)
+    member_targets: list[BoundCouncilTarget] = []
+    for slot in slots:
+        runner_inst = (
+            _invoke_runner_factory(
+                runner_factory,
+                slot.member.runner_kind,
+                slot.bin_path,
+                review_timeout_sec,
+                model=slot.member.model,
+                effort=slot.member.effort,
             )
-            result = runner.run_review(request)
-            elapsed_ms = result.duration_ms or int((time.monotonic() - start) * 1000)
-            return SeatRunResult(
-                seat_index=idx + 1,
-                charter=charter,
-                runner_name=runner_name,
-                status="ok",
-                duration_ms=elapsed_ms,
-                review_result=result,
+            if slot.bin_path is not None
+            else None
+        )
+        member_targets.append(
+            BoundCouncilTarget(
+                source=slot.member.source,
+                member_index=slot.member_index,
+                member=slot.member,
+                runner=runner_inst,
+                executable=slot.bin_path,
             )
-        except Exception as exc:
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            return SeatRunResult(
-                seat_index=idx + 1,
-                charter=charter,
-                runner_name=runner_name,
-                status="error",
-                duration_ms=elapsed_ms,
-                error=redact_text(str(exc)) or type(exc).__name__,
-            )
+        )
 
-    with ThreadPoolExecutor(max_workers=len(charters)) as pool:
-        futures = [pool.submit(_run_one, idx, charter) for idx, charter in enumerate(charters)]
-        results = [future.result() for future in futures]
-    results.sort(key=lambda item: item.seat_index)
-    return results
+    def _local_auto_peer_factory(peer_kind: str) -> BoundCouncilTarget | None:
+        bin_name = _binary_name_for_runner(peer_kind)
+        peer_bin = which_fn(bin_name)
+        if not peer_bin:
+            return None
+        if runner_factory is default_runner_factory and which_fn is shutil.which:
+            caps = probe_runner_capabilities(peer_kind, binary=peer_bin)
+            if not caps.supports_readonly_review or not caps.review_flags:
+                return None
+            peer_bin = caps.binary or peer_bin
+        peer_runner = _invoke_runner_factory(
+            runner_factory,
+            peer_kind,
+            peer_bin,
+            review_timeout_sec,
+            model=None,
+            effort=None,
+        )
+        return BoundCouncilTarget(
+            source="auto_peer",
+            member_index=None,
+            member=ResolvedCouncilMember(
+                runner_kind=peer_kind,
+                model=None,
+                effort=None,
+                source="auto_peer",
+            ),
+            runner=peer_runner,
+            executable=peer_bin,
+        )
+
+    def _seat_target_factory(seat_idx: int, base_target: BoundCouncilTarget) -> BoundCouncilTarget:
+        if seat_idx < len(member_targets) or base_target.executable is None:
+            return base_target
+        fresh_runner = _invoke_runner_factory(
+            runner_factory,
+            base_target.member.runner_kind,
+            base_target.executable,
+            review_timeout_sec,
+            model=base_target.member.model,
+            effort=base_target.member.effort,
+        )
+        return BoundCouncilTarget(
+            source=base_target.source,
+            member_index=base_target.member_index,
+            member=base_target.member,
+            runner=fresh_runner,
+            executable=base_target.executable,
+        )
+
+    plan = CouncilExecutionPlan(
+        trigger=trigger,
+        effective_mode="advisory",
+        seats=seats,
+        max_parallel_seats=max(1, min(seats, max_parallel_seats or seats)),
+        members=members,
+        unavailable_seat_policy=unavailable_seat_policy,
+        auto_detect_peer_runner=auto_detect_peer_runner,
+    )
+    execution = execute_shared_council_seats(
+        plan=plan,
+        run_id=f"pr-{pr.number}",
+        round_num=0,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        head_sha=pr.head_ref_oid,
+        diff_text=diff_text,
+        changed_files=changed_files,
+        diff_manifest=diff_manifest,
+        target_branch=pr.base_ref_name,
+        include_working_tree=False,
+        timeout_sec=review_timeout_sec,
+        build_seat_spec_fn=lambda charter, member: build_pr_seat_spec(
+            pr,
+            charter,
+            trigger=trigger,
+            matched_spec_id=promotion_match.matched_spec_id if promotion_match else None,
+            promotion_source=promotion_match.source if promotion_match else None,
+            member_model=member.model,
+            member_effort=member.effort,
+        ),
+        member_targets=member_targets,
+        auto_peer_factory=_local_auto_peer_factory,
+        seat_target_factory=_seat_target_factory,
+        seat_run_id_fn=lambda seat_idx, charter: (
+            f"pr-{pr.number}-seat-{seat_idx}-{charter.seat_id}"
+        ),
+        which_fn=which_fn,
+        worktree_integrity_check=worktree_integrity_check,
+        model_retry_delays=model_retry_delays,
+        transient_retry_delays=transient_retry_delays,
+        allow_unlabeled_test_double_peer=(runner_factory is not default_runner_factory),
+    )
+    return list(execution.seat_results)
 
 
 def compute_verdict(
     *,
     findings: Sequence[ReviewFinding],
-    seat_results: Sequence[SeatRunResult],
+    seat_results: Sequence[CouncilSeatResult],
     expected_seats: int,
     ci_summary: CheckRollupSummary,
     pr_body_validation: PrBodyValidationResult,
@@ -747,7 +1121,7 @@ def compute_verdict(
         )
     if read_only_violation:
         blocking_reasons.append(
-            "Read-only integrity violation: worktree status changed during seat execution."
+            "Read-only integrity violation: worktree status or HEAD changed during seat execution."
         )
     if hygiene.violations:
         blocking_reasons.append(
@@ -758,7 +1132,9 @@ def compute_verdict(
         return CouncilVerdict.DO_NOT_MERGE_RECOMMENDED, blocking_reasons
 
     incomplete_reasons: list[str] = []
-    failed_seats = [seat for seat in seat_results if seat.status != "ok"]
+    failed_seats = [
+        seat for seat in seat_results if seat.status != "ok" or seat.review_result is None
+    ]
     if failed_seats:
         names = ", ".join(seat.charter.seat_id for seat in failed_seats)
         incomplete_reasons.append(
@@ -803,23 +1179,77 @@ def render_report(data: CouncilReportData) -> str:
         if f.disposition == FindingDisposition.ACTIVE and f.severity.blocks_merge
     ]
     non_blocking = [f for f in data.findings if f not in active_blocking]
-    succeeded_seats = sum(1 for seat in data.seat_results if seat.status == "ok")
+    succeeded_seats = sum(
+        1 for seat in data.seat_results if seat.status == "ok" and seat.review_result is not None
+    )
 
+    is_protected = data.trigger in (
+        CouncilTriggerReason.PROTECTED_BRANCH,
+        CouncilTriggerReason.PROTECTED_PROMOTION,
+    )
+    target_suffix = " (protected)" if is_protected else " (promotion target)"
     lines: list[str] = [
         marker,
-        "## Protected Branch Council Review (Advisory)",
+        "## Protected Branch & Promotion Council Review (Advisory)",
         "",
         f"**Verdict:** `{data.verdict.value}`",
         "",
         f"- **PR:** #{data.pr.number} — {data.pr.title or '(untitled)'}",
-        f"- **Target Branch:** `{data.pr.base_ref_name}` (protected)",
-        f"- **Reviewed Commit:** `{data.reviewed_head_sha}` (base `{data.reviewed_base_sha}`)",
-        f"- **Changed Files:** {len(data.changed_files)}",
-        f"- **Council Seats:** {succeeded_seats}/{data.expected_seats} succeeded",
-        "- **Mode:** Advisory (local multi-seat read-only review; zero local PR code execution)",
-        "",
-        "### Verdict Rationale",
+        f"- **Trigger:** `{data.trigger.value}`",
+        f"- **Target Branch:** `{data.pr.base_ref_name}`{target_suffix}",
+        f"- **Head Branch:** `{data.pr.head_ref_name}`",
     ]
+    if data.promotion_match is not None and data.promotion_match.is_promotion:
+        prov_str = (
+            data.promotion_match.source.value
+            if data.promotion_match.source is not None
+            else "unknown"
+        )
+        if data.promotion_match.matched_spec_id:
+            lines.append(
+                f"- **Promotion Provenance:** `{prov_str}` "
+                f"(Spec `{data.promotion_match.matched_spec_id}`)"
+            )
+        else:
+            lines.append(f"- **Promotion Provenance:** `{prov_str}`")
+    reassigned_n = sum(1 for seat in data.seat_results if seat.reassigned_from is not None)
+    assigned_kinds = {seat.runner_name for seat in data.seat_results}
+    succeeded_kinds = {
+        eff_name
+        for seat in data.seat_results
+        if seat.status == "ok"
+        and seat.review_result is not None
+        and (eff_name := seat_effective_runner_name(seat)) is not None
+    }
+    degraded_homogeneity = len(assigned_kinds) > 1 and len(succeeded_kinds) < len(assigned_kinds)
+
+    base_label = (
+        f"base `{data.reviewed_base_sha}`, target tip `{data.target_tip_sha}`"
+        if data.target_tip_sha and data.target_tip_sha != data.reviewed_base_sha
+        else f"base `{data.reviewed_base_sha}`"
+    )
+    lines.extend(
+        [
+            f"- **Reviewed Commit:** `{data.reviewed_head_sha}` ({base_label})",
+            f"- **Changed Files:** {len(data.changed_files)}",
+            f"- **Council Seats:** {succeeded_seats}/{data.expected_seats} succeeded",
+        ]
+    )
+    if reassigned_n > 0:
+        homogeneity_note = (
+            " (degraded homogeneity — single-identity fallback, not independent multi-seat quorum)"
+            if degraded_homogeneity
+            else " (homogeneity unchanged)"
+        )
+        lines.append(f"- **Peer Reassignments:** {reassigned_n} seat(s){homogeneity_note}")
+    lines.extend(
+        [
+            "- **Mode:** Advisory (local multi-seat read-only review; "
+            "zero local PR code execution)",
+            "",
+            "### Verdict Rationale",
+        ]
+    )
     for reason in data.verdict_reasons:
         lines.append(f"- {reason}")
 
@@ -846,7 +1276,7 @@ def render_report(data: CouncilReportData) -> str:
     ro_detail = (
         data.read_only_detail
         if data.read_only_violation
-        else "Worktree status unchanged before and after seat execution."
+        else "Worktree status and HEAD unchanged before and after seat execution."
     )
 
     lines.extend(
@@ -864,18 +1294,22 @@ def render_report(data: CouncilReportData) -> str:
             f"| Read-Only Worktree Integrity | `{ro_badge}` | {_escape_md_cell(ro_detail)} |",
             "",
             "### Council Seat Summary",
-            "| Seat | Charter | Runner | Status | Findings | Duration | Notes |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| Seat | Charter | Runner | Model / Effort | Status | Findings | Duration | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
 
     for seat in data.seat_results:
         findings_count = len(seat.review_result.findings) if seat.review_result else 0
         duration_str = f"{seat.duration_ms / 1000:.1f}s"
-        note = seat.error or (seat.review_result.summary if seat.review_result else "")
+        eff_model, eff_effort = seat_effective_model_effort(seat)
+        model_effort = format_member_model_effort(eff_model, eff_effort)
+        runner_cell = format_seat_runner_cell(seat)
+        note_cell = format_seat_note_cell(seat)
         lines.append(
-            f"| {seat.seat_index} | `{seat.charter.seat_id}` | `{seat.runner_name}` | "
-            f"`{seat.status}` | {findings_count} | {duration_str} | {_escape_md_cell(note)} |"
+            f"| {seat.seat_index} | `{seat.charter.seat_id}` | {runner_cell} | "
+            f"`{_escape_md_cell(model_effort)}` | `{seat.status}` | {findings_count} | "
+            f"{duration_str} | {note_cell} |"
         )
 
     lines.extend(["", "### Deduplicated Findings"])
@@ -1055,7 +1489,7 @@ def _fetch_pinned_refs(
         )
         if base_fetch.returncode != 0:
             run_git(
-                ["fetch", "--no-tags", "origin", pr.base_ref_name],
+                ["fetch", "--no-tags", "--", "origin", f"refs/heads/{pr.base_ref_name}"],
                 cwd=repo_root,
                 git_bin=git_bin,
                 run_fn=run_fn,
@@ -1078,7 +1512,7 @@ def _fetch_pinned_refs(
         return fallback.stdout.strip()
 
     run_git(
-        ["fetch", "--no-tags", "origin", pr.base_ref_name],
+        ["fetch", "--no-tags", "--", "origin", f"refs/heads/{pr.base_ref_name}"],
         cwd=repo_root,
         git_bin=git_bin,
         run_fn=run_fn,
@@ -1095,16 +1529,22 @@ def _fetch_pinned_refs(
 def run_protected_branch_review(
     *,
     pr_number: int,
-    seats: int = DEFAULT_SEATS,
+    seats: int | None = None,
+    seats_explicit: bool | None = None,
     dry_run: bool = False,
+    promotion: bool = False,
+    members: Sequence[CouncilMemberConfig | dict[str, Any]] | None = None,
+    workspace_path: Path | None = None,
+    project: str | None = None,
     cwd: Path | None = None,
     project_config: ProjectConfig | None = None,
+    spec_store: FilesystemSpecStore | None = None,
     run_fn: SubprocessRunFn = _default_subprocess_run,
     which_fn: Callable[[str], str | None] = shutil.which,
     runner_factory: RunnerFactoryFn = default_runner_factory,
 ) -> tuple[int, str]:
     """Execute the full local multi-seat Council review flow and return `(exit_code, output)`."""
-    if not (MIN_SEATS <= seats <= MAX_SEATS):
+    if seats is not None and not (MIN_SEATS <= seats <= MAX_SEATS):
         raise ReviewToolError(
             f"--seats must be between {MIN_SEATS} and {MAX_SEATS}, got {seats}",
             exit_code=EXIT_USAGE_OR_GATE,
@@ -1123,32 +1563,71 @@ def run_protected_branch_review(
 
     start_dir = (cwd or Path.cwd()).resolve()
     repo_root = resolve_repo_root(start_dir, git_bin=git_bin, run_fn=run_fn)
-    trusted_config = (
-        project_config if project_config is not None else load_trusted_project_config(repo_root)
+    if project_config is not None:
+        trusted_config = project_config
+        trusted_spec_store = spec_store
+    else:
+        trusted_config, loaded_store = load_trusted_workspace(
+            repo_root, workspace_path=workspace_path, project=project
+        )
+        trusted_spec_store = spec_store if spec_store is not None else loaded_store
+
+    use_explicit_seats = seats is not None and seats_explicit is not False
+    effective_seats = (
+        seats
+        if use_explicit_seats and seats is not None
+        else trusted_config.review_policy.council.seats
     )
+    if not (MIN_SEATS <= effective_seats <= MAX_SEATS):
+        raise ReviewToolError(
+            f"Council seats must be between {MIN_SEATS} and {MAX_SEATS}, got {effective_seats}",
+            exit_code=EXIT_USAGE_OR_GATE,
+        )
 
     pr = fetch_pr_metadata(pr_number, repo_root=repo_root, gh_bin=gh_bin, run_fn=run_fn)
-    if not trusted_config.is_protected_branch(pr.base_ref_name):
+    trigger_result: PrCouncilTriggerResult = resolve_pr_council_trigger(
+        trusted_config,
+        title=pr.title,
+        body=pr.body,
+        head_ref_name=pr.head_ref_name,
+        base_ref_name=pr.base_ref_name,
+        is_cross_repository=pr.is_cross_repository,
+        spec_store=trusted_spec_store,
+        explicit_promotion=promotion,
+    )
+    if trigger_result.trigger is None:
+        if trigger_result.error:
+            raise ReviewToolError(trigger_result.error, exit_code=EXIT_USAGE_OR_GATE)
         patterns = ", ".join(trusted_config.protected_branches)
         raise ReviewToolError(
-            f"PR #{pr.number} targets `{pr.base_ref_name}`, which is not in protected_branches "
-            f"({patterns}). Refusing to run protected-branch Council review.",
+            f"PR #{pr.number} targets `{pr.base_ref_name}`, which is neither in protected_branches "
+            f"({patterns}) nor a recognized Promotion PR. Refusing to run Council review "
+            "(pass `--promotion` to review an explicit Promotion PR).",
             exit_code=EXIT_USAGE_OR_GATE,
         )
 
-    available_runners = detect_available_runners(which_fn=which_fn)
-    if not available_runners:
-        raise ReviewToolError(
-            "No supported reviewer CLI found on PATH (install `codex` and/or `agy`).",
-            exit_code=EXIT_USAGE_OR_GATE,
-        )
+    member_slots = _resolve_local_member_slots(
+        effective_seats=effective_seats,
+        cli_members=members,
+        trusted_config=trusted_config,
+        which_fn=which_fn,
+    )
+    resolved_members = [slot.member for slot in member_slots]
+    available_runners = [(slot.member.runner_kind, slot.bin_path or "") for slot in member_slots]
+    council_cfg = trusted_config.review_policy.council
+    effective_max_parallel = max(1, min(effective_seats, council_cfg.max_parallel_seats))
 
-    selected_charters = SEAT_CATALOG[:seats]
+    selected_charters = SEAT_CATALOG[:effective_seats]
     base_sha = _fetch_pinned_refs(pr=pr, repo_root=repo_root, git_bin=git_bin, run_fn=run_fn)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"fc-pr-review-{pr.number}-"))
     worktree_path = tmp_dir / "checkout"
     worktree_created = False
+    status_before: str | None = None
+    integrity_checked_post = False
+    seat_results: list[CouncilSeatResult] = []
+    read_only_violation = False
+    read_only_detail = ""
     try:
         run_git(
             ["worktree", "add", "--detach", str(worktree_path), pr.head_ref_oid],
@@ -1170,22 +1649,93 @@ def run_protected_branch_review(
                 f"got `{checked_out_head}`."
             )
 
-        diff_range = f"{base_sha}...{pr.head_ref_oid}"
+        merge_base_proc = run_git(
+            ["merge-base", base_sha, pr.head_ref_oid],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            run_fn=run_fn,
+            check=False,
+        )
+        merge_base_cand = merge_base_proc.stdout.strip()
+        if (
+            merge_base_proc.returncode != 0
+            or len(merge_base_cand) != 40
+            or not all(ch in "0123456789abcdefABCDEF" for ch in merge_base_cand)
+        ):
+            raise ReviewToolError(
+                f"Failed to resolve merge-base between target `{base_sha}` and PR head "
+                f"`{pr.head_ref_oid}` (exit={merge_base_proc.returncode})."
+            )
+        effective_base_sha = merge_base_cand
+
+        diff_range = f"{effective_base_sha}...{pr.head_ref_oid}"
         diff_text = run_git(
             ["diff", "--no-ext-diff", diff_range],
             cwd=worktree_path,
             git_bin=git_bin,
             run_fn=run_fn,
         ).stdout
-        names_stdout = run_git(
-            ["-c", "core.quotepath=false", "diff", "--name-only", diff_range],
+        diff_manifest: list[DiffManifestEntry] = []
+        status_proc = run_git(
+            ["diff", "--no-color", "--name-status", "--no-renames", "-z", diff_range, "--"],
             cwd=worktree_path,
             git_bin=git_bin,
             run_fn=run_fn,
-        ).stdout
-        changed_files = [
-            normalize_repo_path(line) for line in names_stdout.splitlines() if line.strip()
-        ]
+            check=False,
+        )
+        numstat_proc = run_git(
+            ["diff", "--no-color", "--numstat", "--no-renames", "-z", diff_range, "--"],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            run_fn=run_fn,
+            check=False,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout:
+            tokens = status_proc.stdout.split("\x00")
+            if tokens and tokens[-1] == "":
+                tokens.pop()
+            numstat_map: dict[str, tuple[bool, int | None, int | None]] = {}
+            if numstat_proc.returncode == 0 and numstat_proc.stdout:
+                for rec in (r for r in numstat_proc.stdout.split("\x00") if r):
+                    parts = rec.split("\t", 2)
+                    if len(parts) == 3:
+                        add_s, del_s, raw_p = parts
+                        norm_p = normalize_repo_path(raw_p)
+                        is_bin = add_s == "-" and del_s == "-"
+                        if is_bin:
+                            numstat_map[norm_p] = (True, None, None)
+                        elif add_s.isdigit() and del_s.isdigit():
+                            numstat_map[norm_p] = (False, int(add_s), int(del_s))
+            if len(tokens) % 2 == 0:
+                for status_tok, raw_p in zip(tokens[::2], tokens[1::2], strict=True):
+                    norm_p = normalize_repo_path(raw_p)
+                    if not norm_p:
+                        continue
+                    is_bin, add_n, del_n = numstat_map.get(norm_p, (False, None, None))
+                    diff_manifest.append(
+                        DiffManifestEntry(
+                            path=norm_p,
+                            change_kind=(status_tok[:1].upper() or "M"),
+                            is_binary=is_bin,
+                            added_lines=add_n,
+                            deleted_lines=del_n,
+                        )
+                    )
+        if diff_manifest:
+            changed_files = [entry.path for entry in diff_manifest]
+        else:
+            names_stdout = run_git(
+                ["diff", "--name-only", "--no-renames", "-z", diff_range],
+                cwd=worktree_path,
+                git_bin=git_bin,
+                run_fn=run_fn,
+            ).stdout
+            changed_files = [
+                normalize_repo_path(line) for line in names_stdout.split("\0") if line.strip()
+            ]
+
+        if includes_lesson_store(changed_files):
+            raise ReviewToolError("Independent review cannot include specs/lessons")
 
         status_before = run_git(
             ["status", "--porcelain"],
@@ -1194,31 +1744,78 @@ def run_protected_branch_review(
             run_fn=run_fn,
         ).stdout
 
-        seat_results = execute_council_seats(
-            pr=pr,
-            worktree_path=worktree_path,
-            base_sha=base_sha,
-            diff_text=diff_text,
-            changed_files=changed_files,
-            charters=selected_charters,
-            available_runners=available_runners,
-            review_timeout_sec=trusted_config.review_timeout_sec,
-            runner_factory=runner_factory,
-        )
+        def _check_worktree_integrity(*, check_git: bool = True) -> str | None:
+            status_now = run_git(
+                ["status", "--porcelain"],
+                cwd=worktree_path,
+                git_bin=git_bin,
+                run_fn=run_fn,
+                check=check_git,
+            ).stdout
+            head_now = run_git(
+                ["rev-parse", "HEAD"],
+                cwd=worktree_path,
+                git_bin=git_bin,
+                run_fn=run_fn,
+                check=check_git,
+            ).stdout.strip()
+            ro_reasons: list[str] = []
+            if status_now != status_before:
+                ro_reasons.append(
+                    f"Worktree mutated during review: {status_now.strip() or '(status changed)'}"
+                )
+            if head_now and head_now != pr.head_ref_oid:
+                ro_reasons.append(
+                    f"Worktree HEAD switched during review: expected `{pr.head_ref_oid}`, "
+                    f"got `{head_now}`"
+                )
+            before_key = f"{pr.head_ref_oid}\n{status_before}"
+            after_key = f"{head_now or pr.head_ref_oid}\n{status_now}"
+            try:
+                assert_readonly_worktree_unchanged(
+                    before_key,
+                    after_key,
+                    label="Protected branch Council review",
+                    detail="; ".join(ro_reasons) if ro_reasons else None,
+                )
+            except ReadOnlyReviewViolationError as err:
+                return str(err)
+            return None
 
-        status_after = run_git(
-            ["status", "--porcelain"],
-            cwd=worktree_path,
-            git_bin=git_bin,
-            run_fn=run_fn,
-        ).stdout
-        read_only_violation = status_after != status_before
-        read_only_detail = (
-            f"Worktree mutated during review: {status_after.strip() or '(status changed)'}"
-            if read_only_violation
-            else ""
-        )
+        try:
+            seat_results = execute_council_seats(
+                pr=pr,
+                worktree_path=worktree_path,
+                base_sha=effective_base_sha,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                diff_manifest=diff_manifest,
+                charters=selected_charters,
+                available_runners=available_runners,
+                review_timeout_sec=trusted_config.review_timeout_sec,
+                runner_factory=runner_factory,
+                trigger=trigger_result.trigger,
+                promotion_match=trigger_result.promotion,
+                resolved_members=resolved_members,
+                member_slots=member_slots,
+                max_parallel_seats=effective_max_parallel,
+                unavailable_seat_policy=council_cfg.unavailable_seat_policy,
+                auto_detect_peer_runner=council_cfg.auto_detect_peer_runner,
+                which_fn=which_fn,
+                worktree_integrity_check=_check_worktree_integrity,
+            )
+            integrity_checked_post = True
+        except ReadOnlyReviewViolationError as exc:
+            integrity_checked_post = True
+            read_only_violation = True
+            read_only_detail = redact_text(str(exc))
     finally:
+        post_exc_violation: str | None = None
+        if worktree_created and status_before is not None and not integrity_checked_post:
+            try:
+                post_exc_violation = _check_worktree_integrity(check_git=False)
+            except Exception:
+                post_exc_violation = None
         if worktree_created or worktree_path.exists():
             run_git(
                 ["worktree", "remove", "--force", str(worktree_path)],
@@ -1228,6 +1825,8 @@ def run_protected_branch_review(
                 check=False,
             )
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        if post_exc_violation is not None:
+            raise ReadOnlyReviewViolationError(post_exc_violation)
 
     succeeded_review_results = [
         seat.review_result
@@ -1244,24 +1843,49 @@ def run_protected_branch_review(
     pr_body_validation = validate_pr_body(pr.body)
     hygiene = run_hygiene_checks(changed_files)
 
-    latest_head_sha, fresh_checks = fetch_fresh_head_and_checks(
+    fresh = fetch_fresh_pr_state(
         pr.number,
         repo_root=repo_root,
         gh_bin=gh_bin,
         run_fn=run_fn,
     )
-    if latest_head_sha != pr.head_ref_oid:
+    if fresh.head_ref_oid != pr.head_ref_oid:
         raise StaleHeadError(
             f"PR #{pr.number} received new commits during review "
-            f"(reviewed `{pr.head_ref_oid}`, latest `{latest_head_sha}`). "
+            f"(reviewed `{pr.head_ref_oid}`, latest `{fresh.head_ref_oid}`). "
             "Refusing to publish stale review evidence; re-run against the latest commit."
         )
+    if fresh.base_ref_name is not None and fresh.base_ref_name != pr.base_ref_name:
+        raise StaleHeadError(
+            f"PR #{pr.number} base branch changed during review "
+            f"(`{pr.base_ref_name}` -> `{fresh.base_ref_name}`). "
+            "Refusing to publish review evidence after base retarget."
+        )
+    if fresh.base_ref_oid != base_sha:
+        raise StaleHeadError(
+            f"PR #{pr.number} target tip changed ({base_sha} -> {fresh.base_ref_oid})."
+        )
+    if fresh.head_ref_name is not None and fresh.head_ref_name != pr.head_ref_name:
+        raise StaleHeadError(
+            f"PR #{pr.number} head branch changed during review "
+            f"(`{pr.head_ref_name}` -> `{fresh.head_ref_name}`). "
+            "Refusing to publish review evidence after branch change."
+        )
+    if (
+        fresh.is_cross_repository is not None
+        and fresh.is_cross_repository != pr.is_cross_repository
+    ):
+        raise StaleHeadError(
+            f"PR #{pr.number} cross-repository status changed during review "
+            f"({pr.is_cross_repository} -> {fresh.is_cross_repository}). "
+            "Refusing to publish stale review evidence."
+        )
 
-    ci_summary = evaluate_status_checks(fresh_checks)
+    ci_summary = evaluate_status_checks(fresh.status_check_rollup)
     verdict, verdict_reasons = compute_verdict(
         findings=final_findings,
         seat_results=seat_results,
-        expected_seats=seats,
+        expected_seats=effective_seats,
         ci_summary=ci_summary,
         pr_body_validation=pr_body_validation,
         hygiene=hygiene,
@@ -1271,10 +1895,11 @@ def run_protected_branch_review(
     report = render_report(
         CouncilReportData(
             pr=pr,
-            reviewed_base_sha=base_sha,
+            reviewed_base_sha=effective_base_sha,
+            target_tip_sha=base_sha,
             reviewed_head_sha=pr.head_ref_oid,
             changed_files=changed_files,
-            expected_seats=seats,
+            expected_seats=effective_seats,
             seat_results=seat_results,
             findings=final_findings,
             ci_summary=ci_summary,
@@ -1284,6 +1909,8 @@ def run_protected_branch_review(
             read_only_detail=read_only_detail,
             verdict=verdict,
             verdict_reasons=verdict_reasons,
+            trigger=trigger_result.trigger,
+            promotion_match=trigger_result.promotion,
         )
     )
 
@@ -1326,11 +1953,40 @@ def _parse_seats(raw: str) -> int:
     return value
 
 
+def _parse_member_json(raw: str) -> CouncilMemberConfig:
+    try:
+        parsed: Any = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid JSON for --member: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("--member must be a JSON object")
+    try:
+        return CouncilMemberConfig.model_validate(parsed)
+    except (ValidationError, ConfigError) as exc:
+        raise argparse.ArgumentTypeError(f"Invalid --member configuration: {exc}") from exc
+
+
+class _TrackExplicitSeatsAction(argparse.Action):
+    """Record explicit `--seats` flag while preserving default `args.seats == 3`."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = (parser, option_string)
+        setattr(namespace, self.dest, values)
+        namespace.seats_explicit = True
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build minimalist CLI parser (`--pr`, `--seats`, `--dry-run`)."""
+    """Build CLI parser supporting protected-branch, Promotion, and heterogeneous `--member`."""
     parser = argparse.ArgumentParser(
         description=(
-            "Run a local multi-seat read-only Council PR review for ForgeCruise protected_branches."
+            "Run a local multi-seat read-only Council PR review for ForgeCruise "
+            "protected_branches and Promotion PRs."
         )
     )
     parser.add_argument(
@@ -1343,6 +1999,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--seats",
         type=_parse_seats,
         default=DEFAULT_SEATS,
+        action=_TrackExplicitSeatsAction,
         help=(
             f"Number of blind reviewer seats ({MIN_SEATS}..{MAX_SEATS}, default: {DEFAULT_SEATS})."
         ),
@@ -1352,6 +2009,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the rendered Advisory Markdown report locally without posting a PR comment.",
     )
+    parser.add_argument(
+        "--promotion",
+        action="store_true",
+        help="Explicitly allow Council review for a Promotion PR targeting a non-protected branch.",
+    )
+    parser.add_argument(
+        "--member",
+        dest="members",
+        action="append",
+        type=_parse_member_json,
+        default=None,
+        help=(
+            "Repeatable JSON Council member override, e.g. "
+            '\'{"runner":"antigravity","model":"Gemini Neon","effort":"high"}\'.'
+        ),
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Optional ForgeCruise control-plane workspace path.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="Optional ForgeCruise project ID within a multi-project workspace.",
+    )
+    parser.set_defaults(seats_explicit=False)
     return parser
 
 
@@ -1360,11 +2046,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
-        exit_code, report = run_protected_branch_review(
-            pr_number=args.pr,
-            seats=args.seats,
-            dry_run=args.dry_run,
-        )
+        seats_explicit = bool(getattr(args, "seats_explicit", False))
+        kwargs: dict[str, Any] = {
+            "pr_number": args.pr,
+            "seats": args.seats,
+            "dry_run": args.dry_run,
+        }
+        if not seats_explicit:
+            kwargs["seats_explicit"] = False
+        if args.promotion:
+            kwargs["promotion"] = True
+        if args.members:
+            kwargs["members"] = args.members
+        if args.workspace is not None:
+            kwargs["workspace_path"] = args.workspace
+        if args.project is not None:
+            kwargs["project"] = args.project
+        exit_code, report = run_protected_branch_review(**kwargs)
     except ReviewToolError as exc:
         sys.stderr.write(f"Error: {redact_text(str(exc))}\n")
         return exc.exit_code

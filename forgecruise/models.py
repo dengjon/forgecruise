@@ -8,11 +8,12 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
+LESSON_ID_PATTERN = re.compile(r"^LES-\d{3,}$")
 
 
 def utc_now_iso() -> str:
@@ -79,6 +80,7 @@ class SpecKind(StrEnum):
     FIX = "fix"
     REFACTOR = "refactor"
     PERF = "perf"
+    SPIKE = "spike"
 
 
 class DispatchMode(StrEnum):
@@ -93,6 +95,7 @@ class MergeStrategy(StrEnum):
     """Git merge strategy used when landing a Pull Request into its target branch."""
 
     SQUASH = "squash"
+    SQUASH_FF_ONLY = "squash_ff_only"
     MERGE = "merge"
     REBASE = "rebase"
 
@@ -185,6 +188,45 @@ class ControlIntentKind(StrEnum):
     ABORT = "abort"
     RETRY = "retry"
     APPROVE_PR = "approve_pr"
+    APPROVE_BOUNDARY = "approve_boundary"
+    DRAIN = "drain"
+
+
+class AllowedPathsMode(StrEnum):
+    """Enforcement mode for Spec `allowed_paths` boundaries."""
+
+    HARD = "hard"
+    ADVISORY = "advisory"
+
+
+class TestIntegrityMode(StrEnum):
+    """Governance mode for ordinary test modifications and verification control files."""
+
+    AUDIT = "audit"
+    HARD = "hard"
+    OFF = "off"
+
+
+class FileChangeKind(StrEnum):
+    """Operation-aware Git change classification for a diffed file."""
+
+    ADDED = "added"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+
+
+class BoundaryNonWaivableReason(StrEnum):
+    """Typed security/integrity boundary failures that can never be human-waived."""
+
+    SPEC_TAMPERED = "spec_tampered"
+    SPEC_RESTORE_FAILED = "spec_restore_failed"
+    SYMLINK_ESCAPE = "symlink_escape"
+    UNSAFE_PATH = "unsafe_path"
+    UNSUPPORTED_GIT_ENTRY = "unsupported_git_entry"
+    UNCOMMITTED_OR_INCOMPLETE_TREE = "uncommitted_or_incomplete_tree"
+    UNTRUSTED_IGNORED_INPUT = "untrusted_ignored_input"
+    MISSING_BOUNDARY_EVIDENCE = "missing_boundary_evidence"
+    WORKTREE_NOT_RETAINED = "worktree_not_retained"
 
 
 class ControlIntentStatus(StrEnum):
@@ -245,10 +287,69 @@ class FindingSeverity(StrEnum):
 class ReviewMode(StrEnum):
     """Execution mode for an independent review round."""
 
+    DISCOVERY = "discovery"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    # Legacy aliases retained only for backward compatibility with
+    # external runners/tests; ForgeCruise's unified review loop dispatches `DISCOVERY`
+    # and optional `SKEPTIC_VERIFY` only.
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
+    LEDGER_AUDIT = "ledger_audit"
+    DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
-    SKEPTIC_VERIFY = "skeptic_verify"
+    FINAL_BLOCKER_AUDIT = "final_blocker_audit"
+
+
+class FinalAuditStatus(StrEnum):
+    """Durable lifecycle state of a run-scoped one-time `FINAL_BLOCKER_AUDIT`."""
+
+    NOT_REQUIRED = "not_required"
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
+
+
+class RunReviewAuditState(BaseModel):
+    """Durable run-scoped review audit state persisted in SQLite (`v4`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    final_audit_status: FinalAuditStatus = Field(default=FinalAuditStatus.NOT_REQUIRED)
+    final_audit_head_sha: str | None = None
+    final_audit_base_sha: str | None = None
+    final_audit_policy_digest: str | None = None
+    had_tier1_truncation: bool = False
+    reviewed_tree_oids: dict[str, int] = Field(default_factory=dict)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    claim_revision: int = Field(default=0, ge=0)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    def matches_certificate(
+        self,
+        *,
+        head_sha: str | None,
+        base_sha: str | None,
+        policy_digest: str | None,
+    ) -> bool:
+        """Return True iff `COMPLETED` matches the exact `(head_sha, base_sha, policy_digest)`."""
+        return (
+            self.final_audit_status == FinalAuditStatus.COMPLETED
+            and bool(head_sha)
+            and self.final_audit_head_sha == head_sha
+            and self.final_audit_base_sha == base_sha
+            and self.final_audit_policy_digest == policy_digest
+        )
+
+
+class ReviewCompletionStatus(StrEnum):
+    """Explicit tri-state completion status for an independent review execution."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
 
 
 class ReviewScopePolicy(StrEnum):
@@ -288,6 +389,30 @@ class StepStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+class StepOutcomeCode(StrEnum):
+    """Canonical machine-readable step outcome codes layered on top of `StepKind`."""
+
+    PASSED = "passed"
+    CODING_TIMEOUT = "coding_timeout"
+    CODING_INTERRUPTED = "coding_interrupted"
+    RUNNER_ERROR = "runner_error"
+    BOUNDARY_VIOLATION = "boundary_violation"
+    PR_SYNC_ERROR = "pr_sync_error"
+    PR_MERGE_CONFLICT = "pr_merge_conflict"
+    REVIEW_BLOCKED = "review_blocked"
+    REVIEW_INCOMPLETE = "review_incomplete"
+    REVIEW_TIMEOUT = "review_timeout"
+    REVIEW_RUNNER_ERROR = "review_runner_error"
+    REVIEW_INTERRUPTED = "review_interrupted"
+    VERIFY_FAILED = "verify_failed"
+    VERIFY_TRANSIENT_INFRA = "verify_transient_infra"
+    MERGE_CANCELLED = "merge_cancelled"
+    MERGE_ERROR = "merge_error"
+    INTERRUPTED_RECOVERY = "interrupted_recovery"
+    CONFLICT_RESOLVE_ABORTED = "conflict_resolve_aborted"
+    CONFLICT_RESOLVE_FAILED = "conflict_resolve_failed"
+
+
 class PullRequestState(StrEnum):
     """Normalized Pull Request state across Local and GitHub hosts."""
 
@@ -309,7 +434,31 @@ class LessonStatus(StrEnum):
 
     CANDIDATE = "candidate"
     ACTIVE = "active"
+    DEPRECATED = "deprecated"
     ARCHIVED = "archived"
+
+
+class LessonPriority(StrEnum):
+    """Injection priority tier for a Git-persisted engineering lesson."""
+
+    CORE = "core"
+    NORMAL = "normal"
+    LOW = "low"
+
+
+class LessonHealthFlag(StrEnum):
+    """Read-only diagnostic health flags computed for engineering lessons."""
+
+    GLOB_ZERO_MATCH = "glob_zero_match"
+    GLOB_PARTIAL_MISS = "glob_partial_miss"
+    HIGH_CODE_CHURN = "high_code_churn"
+    DORMANT = "dormant"
+    INEFFECTIVE = "ineffective"
+    CANDIDATE_STALE = "candidate_stale"
+    REVIEW_DUE = "review_due"
+    GRADUATION_READY = "graduation_ready"
+    DEPRECATED_REBOUND = "deprecated_rebound"
+    DEPRECATED_SAFE_TO_ARCHIVE = "deprecated_safe_to_archive"
 
 
 class SuggestionSeverity(StrEnum):
@@ -332,16 +481,22 @@ class SpecFrontmatter(BaseModel):
     target_branch: str = Field(default="main", min_length=1)
     base_branch: str | None = Field(default=None)
     promote_from: str | None = Field(default=None)
+    converted_from_spike_sha: str | None = None
+    spike_converted_at: str | None = None
     wait_for_branch_specs: bool = Field(default=True)
     merge_strategy: MergeStrategy | None = Field(default=None)
     integration_review: bool = Field(default=True)
     base_sync_strategy: BaseSyncStrategy = Field(default=BaseSyncStrategy.TRIAL_MERGE)
     depends_on: list[str] = Field(default_factory=list)
+    merge_after: list[str] = Field(default_factory=list)
+    backport_targets: list[str] = Field(default_factory=list)
+    backport_of: str | None = Field(default=None)
     spec_review: bool = Field(default=True)
     spec_approved: bool = Field(default=False)
     allowed_paths: list[str] = Field(default_factory=list)
     authorized_protected_paths: list[str] = Field(default_factory=list)
     verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
     owner: str | None = Field(default=None)
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
@@ -373,6 +528,8 @@ class SpecFrontmatter(BaseModel):
                     copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
             for list_field in (
                 "depends_on",
+                "merge_after",
+                "backport_targets",
                 "allowed_paths",
                 "authorized_protected_paths",
                 "reviewers",
@@ -443,12 +600,50 @@ class SpecFrontmatter(BaseModel):
                 normalized.append(cleaned)
         return normalized
 
+    @field_validator("merge_after")
+    @classmethod
+    def _validate_merge_after(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().upper()
+            if not SPEC_ID_PATTERN.match(cleaned):
+                raise ValueError(f"Invalid merge_after Spec ID: {item!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("backport_targets")
+    @classmethod
+    def _validate_backport_targets(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = validate_git_branch_name(item, field_name="backport_targets")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("backport_of")
+    @classmethod
+    def _validate_backport_of(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if not SPEC_ID_PATTERN.match(cleaned):
+            raise ValueError(f"Invalid backport_of Spec ID: {value!r}")
+        return cleaned
+
     @field_validator("allowed_paths", "authorized_protected_paths")
     @classmethod
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner", "coding_model", "review_model")
+    @field_validator("verify_cmd", "fast_verify_cmd", "owner", "coding_model", "review_model")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -475,7 +670,16 @@ class SpecFrontmatter(BaseModel):
     def _check_no_self_dependency(self) -> SpecFrontmatter:
         if self.id in self.depends_on:
             raise ValueError(f"Spec {self.id} cannot depend on itself")
+        if self.id in self.merge_after:
+            raise ValueError(f"Spec {self.id} cannot include itself in merge_after")
+        if self.backport_of is not None and self.backport_of == self.id:
+            raise ValueError(f"Spec {self.id} cannot set backport_of to itself")
         if self.promote_from is not None:
+            if self.kind == SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: kind 'spike' cannot be combined with "
+                    f"promote_from ({self.promote_from!r})"
+                )
             if self.promote_from == self.target_branch:
                 raise ValueError(
                     f"Spec {self.id}: promote_from ({self.promote_from!r}) "
@@ -491,6 +695,22 @@ class SpecFrontmatter(BaseModel):
                 f"cannot equal target_branch ({self.target_branch!r})"
             )
         return self
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Omit unset optional ordering/backport keys on pure `SpecFrontmatter` dumps."""
+        dumped: dict[str, Any] = super().model_dump(*args, **kwargs)
+        if type(self) is SpecFrontmatter:
+            if self.converted_from_spike_sha is None:
+                dumped.pop("converted_from_spike_sha", None)
+            if self.spike_converted_at is None:
+                dumped.pop("spike_converted_at", None)
+            if not self.merge_after:
+                dumped.pop("merge_after", None)
+            if not self.backport_targets:
+                dumped.pop("backport_targets", None)
+            if self.backport_of is None:
+                dumped.pop("backport_of", None)
+        return dumped
 
 
 class SpecContract(SpecFrontmatter):
@@ -511,16 +731,22 @@ class SpecContract(SpecFrontmatter):
             target_branch=self.target_branch,
             base_branch=self.base_branch,
             promote_from=self.promote_from,
+            converted_from_spike_sha=self.converted_from_spike_sha,
+            spike_converted_at=self.spike_converted_at,
             wait_for_branch_specs=self.wait_for_branch_specs,
             merge_strategy=self.merge_strategy,
             integration_review=self.integration_review,
             base_sync_strategy=self.base_sync_strategy,
             depends_on=list(self.depends_on),
+            merge_after=list(self.merge_after),
+            backport_targets=list(self.backport_targets),
+            backport_of=self.backport_of,
             spec_review=self.spec_review,
             spec_approved=self.spec_approved,
             allowed_paths=list(self.allowed_paths),
             authorized_protected_paths=list(self.authorized_protected_paths),
             verify_cmd=self.verify_cmd,
+            fast_verify_cmd=self.fast_verify_cmd,
             owner=self.owner,
             reviewers=list(self.reviewers),
             dispatch_mode=self.dispatch_mode,
@@ -536,14 +762,25 @@ class SpecContract(SpecFrontmatter):
 
 def compute_spec_sha(spec: SpecContract) -> str:
     """Return a deterministic SHA-256 hex digest over normalized contract frontmatter + body."""
+    exclude_keys = {
+        key
+        for key in (
+            "fast_verify_cmd",
+            "coding_model",
+            "coding_effort",
+            "review_model",
+            "review_effort",
+            "backport_of",
+        )
+        if getattr(spec, key) is None
+    }
+    for list_key in ("merge_after", "backport_targets"):
+        if not getattr(spec, list_key):
+            exclude_keys.add(list_key)
     payload = {
         "frontmatter": spec.to_frontmatter().model_dump(
             mode="json",
-            exclude={
-                key
-                for key in ("coding_model", "coding_effort", "review_model", "review_effort")
-                if getattr(spec, key) is None
-            },
+            exclude=exclude_keys,
         ),
         "body": spec.body_markdown.replace("\r\n", "\n").strip(),
     }
@@ -578,6 +815,7 @@ class HandoffEnvelope(BaseModel):
     pr_url: str | None = None
     head_sha: str | None = None
     reviewed_head_sha: str | None = None
+    conversion_approval: str | None = None
     review_profile: str | None = None
     verify_profile: str | None = None
     dispatch_rounds: int = Field(default=0, ge=0)
@@ -625,12 +863,78 @@ class HandoffEnvelope(BaseModel):
         return cleaned or None
 
 
+class ChangedFileStatus(BaseModel):
+    """Operation-aware status classification for one changed repository path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    change_kind: FileChangeKind
+
+
+class DiffBudgetStats(BaseModel):
+    """Aggregate diff size telemetry compared against configured advisory warning thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    files_changed: int = 0
+    insertions: int = 0
+    deletions: int = 0
+    binary_files: int = 0
+    exceeds_budget: bool = False
+    max_files_warning: int = 25
+    max_lines_warning: int = 1200
+
+
+class ApprovedPathBlob(BaseModel):
+    """Content-addressed literal file snapshot binding a human boundary grant to exact Git blobs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    base_blob_oid: str | None = None
+    base_mode: str | None = None
+    head_blob_oid: str | None = None
+    head_mode: str | None = None
+
+
+class BoundaryApprovalGrant(BaseModel):
+    """Human boundary waiver pinned to exact commits, spec/policy digests, and literal blob OIDs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    base_sha: str
+    head_sha: str
+    spec_sha: str
+    policy_digest: str
+    approved_at: str = Field(default_factory=utc_now_iso)
+    approved_entries: list[ApprovedPathBlob] = Field(default_factory=list)
+
+
+class BoundaryPauseSummary(BaseModel):
+    """Bounded read-only summary of an active Gate #2 boundary pause projected on `SpecView`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    head_sha: str | None = None
+    executor_host: str | None = None
+    remote_owned: bool = False
+    waivable: bool
+    nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
+    offending_paths: list[str] = Field(default_factory=list)
+    offending_count: int = 0
+    has_active_approval: bool = False
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
     project_id: str | None = None
     dependents: list[str] = Field(default_factory=list)
     unmet_dependencies: list[str] = Field(default_factory=list)
+    pending_merge_after: list[str] = Field(default_factory=list)
     active_gate: NeedsHumanGate | None = None
     gate_reason: str = ""
     suggested_cli: str | None = None
@@ -656,6 +960,20 @@ class SpecView(SpecContract):
     is_live: bool = Field(default_factory=lambda: False)
     needs_you: bool = Field(default_factory=lambda: False)
     project_default_branch: str | None = None
+    boundary_pause: BoundaryPauseSummary | None = None
+
+
+class PendingBackport(BaseModel):
+    """Read-only pending backport record computed from merged Git Spec contracts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_spec_id: str
+    source_title: str
+    source_kind: SpecKind
+    source_branch: str
+    target_branch: str
+    in_progress_spec_ids: list[str] = Field(default_factory=list)
 
 
 class PathBoundaryCheck(BaseModel):
@@ -668,6 +986,33 @@ class PathBoundaryCheck(BaseModel):
     unauthorized_protected: list[str] = Field(default_factory=list)
     outside_allowed: list[str] = Field(default_factory=list)
     reason: str = ""
+    file_statuses: list[ChangedFileStatus] = Field(default_factory=list)
+    advisory_outside_allowed: list[str] = Field(default_factory=list)
+    added_test_files: list[str] = Field(default_factory=list)
+    modified_or_deleted_test_files: list[str] = Field(default_factory=list)
+    verification_control_files: list[str] = Field(default_factory=list)
+    diff_stats: DiffBudgetStats = Field(default_factory=DiffBudgetStats)
+    nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
+    waivable: bool = False
+    audited_by_review: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_dot_typo_roots(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "dot_typo_roots" in data:
+            copied = dict(data)
+            copied.pop("dot_typo_roots", None)
+            return copied
+        return data
+
+    @model_validator(mode="after")
+    def _compute_waivable(self) -> PathBoundaryCheck:
+        self.waivable = bool(
+            (not self.passed)
+            and (not self.nonwaivable_reasons)
+            and (self.unauthorized_protected or self.outside_allowed)
+        )
+        return self
 
 
 class CommandExecutionResult(BaseModel):
@@ -693,6 +1038,58 @@ class CommandExecutionResult(BaseModel):
         return "\n".join(parts)
 
 
+class CodeAnchor(BaseModel):
+    """Pinned code reference verified deterministically by the control plane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    side: Literal["head", "prev"]
+    file_path: str = Field(min_length=1)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    quote: str = Field(min_length=1)
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_anchor_path(cls, value: str) -> str:
+        return validate_relative_repo_path(value)
+
+    @field_validator("quote")
+    @classmethod
+    def _validate_anchor_quote(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("CodeAnchor quote cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_line_order(self) -> CodeAnchor:
+        if self.end_line < self.start_line:
+            raise ValueError(
+                f"CodeAnchor end_line ({self.end_line}) must be >= start_line ({self.start_line})"
+            )
+        return self
+
+
+class LedgerResolutionVerdict(BaseModel):
+    """Structured closure verdict emitted by `LEDGER_AUDIT` for one frozen ledger finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str = Field(min_length=1)
+    status: Literal["resolved", "unresolved"]
+    rationale: str = Field(default="")
+    anchors: list[CodeAnchor] = Field(default_factory=list)
+    still_blocking_detail: str | None = None
+
+    @field_validator("finding_id")
+    @classmethod
+    def _strip_finding_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("finding_id cannot be empty")
+        return cleaned
+
+
 class ReviewFinding(BaseModel):
     """Structured finding emitted by the Independent Reviewer."""
 
@@ -711,6 +1108,8 @@ class ReviewFinding(BaseModel):
     evidence_trace: str = Field(default="")
     spec_clause: str | None = None
     origin_finding_id: str | None = None
+    changed_anchor: CodeAnchor | None = None
+    impact_anchor: CodeAnchor | None = None
     original_severity: FindingSeverity | None = None
     disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
     disposition_reason: str = Field(default="")
@@ -725,6 +1124,7 @@ class TimelineStep(BaseModel):
 
     id: str
     run_id: str
+    seq: int = Field(default_factory=lambda: 0, ge=0)
     round_num: int = Field(default=0, ge=0)
     kind: StepKind
     status: StepStatus
@@ -735,6 +1135,11 @@ class TimelineStep(BaseModel):
     lessons_injected: list[str] = Field(default_factory=list)
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+    outcome_code: str | None = None
+    continuation_index: int | None = Field(default=None, ge=0)
+    local_exit_code: int | None = None
+    remote_checks_status: CheckStatus | None = None
+    duration_measured: bool = Field(default_factory=lambda: True)
 
 
 class RunRecord(BaseModel):
@@ -772,6 +1177,9 @@ class RunRecord(BaseModel):
     autofix_ms: int = Field(default=0, ge=0)
     verify_ms: int = Field(default=0, ge=0)
     had_human_intervention: bool = Field(default_factory=lambda: False)
+    boundary_check: PathBoundaryCheck | None = None
+    boundary_approval: BoundaryApprovalGrant | None = None
+    pause_revision: int = Field(default_factory=lambda: 0)
     lease_expires_at: str | None = None
     lease_owner_pid: int | None = None
     started_at: str = Field(default_factory=utc_now_iso)
@@ -819,9 +1227,14 @@ class PullRequestInfo(BaseModel):
     merge_sha: str | None = None
     state: PullRequestState = PullRequestState.OPEN
     approved: bool = False
+    approval_time_floor: datetime | None = None
     checks_status: CheckStatus = CheckStatus.PASSED
     checks_summary: str = ""
     mergeable: bool = True
+
+
+def _default_lesson_priority() -> LessonPriority:
+    return LessonPriority.NORMAL
 
 
 class Lesson(BaseModel):
@@ -847,6 +1260,136 @@ class Lesson(BaseModel):
     counterexample: str = Field(default="")
     source_run_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
+    priority: LessonPriority = Field(default_factory=_default_lesson_priority)
+    target_categories: list[str] = Field(default_factory=list)
+    target_cluster_keys: list[str] = Field(default_factory=list)
+    proposed_replaces: list[str] = Field(default_factory=list)
+    superseded_by: str | None = None
+    promotion_target: str | None = None
+    updated_at: str | None = None
+    deprecated_at: str | None = None
+    last_validated_at: str | None = None
+    review_after_days: int | None = Field(default=None, ge=1, le=3650)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_optional_lesson_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if "priority" in copied:
+            raw_priority = copied["priority"]
+            if raw_priority is None:
+                copied["priority"] = LessonPriority.NORMAL
+            elif isinstance(raw_priority, str):
+                copied["priority"] = raw_priority.strip().lower()
+        for list_field in ("target_categories", "target_cluster_keys", "proposed_replaces"):
+            if list_field in copied and copied[list_field] is None:
+                copied[list_field] = []
+        return copied
+
+    @field_validator("target_categories")
+    @classmethod
+    def _normalize_target_categories(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().lower()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            normalized.append(cleaned)
+        return normalized
+
+    @field_validator("target_cluster_keys")
+    @classmethod
+    def _normalize_target_cluster_keys(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            normalized.append(cleaned)
+        return normalized
+
+    @field_validator("proposed_replaces")
+    @classmethod
+    def _validate_proposed_replaces(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().upper()
+            if not LESSON_ID_PATTERN.match(cleaned):
+                raise ValueError(f"Invalid Lesson ID in proposed_replaces: {item!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("superseded_by")
+    @classmethod
+    def _validate_superseded_by(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if not LESSON_ID_PATTERN.match(cleaned):
+            raise ValueError(f"Invalid Lesson ID in superseded_by: {value!r}")
+        return cleaned
+
+    @field_validator("promotion_target")
+    @classmethod
+    def _validate_promotion_target(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("promotion_target cannot be empty or whitespace-only")
+        return cleaned
+
+    @field_validator("updated_at", "deprecated_at", "last_validated_at")
+    @classmethod
+    def _strip_optional_timestamps(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_no_self_lineage(self) -> Lesson:
+        if self.id in self.proposed_replaces:
+            raise ValueError(f"Lesson {self.id} cannot include itself in proposed_replaces")
+        if self.superseded_by is not None and self.superseded_by == self.id:
+            raise ValueError(f"Lesson {self.id} cannot set superseded_by to itself")
+        return self
+
+
+class LessonHealthSummary(BaseModel):
+    """Pure read-only lifecycle and effectiveness health summary for a single Lesson."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lesson_id: str
+    project_id: str | None = None
+    status: LessonStatus
+    attribution_mode: Literal["anchored", "unanchored"]
+    evidence_scope: Literal["project", "owner_filtered", "unavailable"]
+    inject_runs_count: int = 0
+    reviewed_inject_runs_count: int = 0
+    reviewed_without_recurrence_count: int | None = None
+    recurrence_runs_count: int | None = None
+    recurrence_rate: float | None = None
+    post_deprecate_runs_count: int = 0
+    post_deprecate_recurrences: int | None = None
+    last_injected_at: str | None = None
+    prompt_bytes: int = 0
+    matched_files_count: int | None = None
+    unmatched_globs: list[str] = Field(default_factory=list)
+    churn_commits: int | None = None
+    flags: list[LessonHealthFlag] = Field(default_factory=list)
 
 
 class CodingRequest(BaseModel):
@@ -858,16 +1401,23 @@ class CodingRequest(BaseModel):
     spec: SpecContract
     worktree_path: Path
     base_sha: str
+    head_sha: str | None = Field(default=None)
     round_num: int = Field(default=0, ge=0)
     is_autofix: bool = False
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
+    verify_cmd: str | None = Field(default=None)
+    fast_verify_cmd: str | None = Field(default=None)
+    verify_log_path: Path | None = Field(default=None)
     session_ref: str | None = None
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     continuation_attempt: int = Field(default=0, ge=0)
     continuation_context: str = Field(default="")
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    allowed_paths_mode: AllowedPathsMode = Field(default=AllowedPathsMode.HARD)
+    protected_paths: list[str] = Field(default_factory=list)
+    drift_context: str = Field(default="")
 
 
 class CodingResult(BaseModel):
@@ -881,16 +1431,86 @@ class CodingResult(BaseModel):
     session_ref: str | None = None
 
 
-class DiffShard(BaseModel):
-    """Deterministic size-bounded subset of a unified diff grouped by module affinity."""
+class DiffManifestEntry(BaseModel):
+    """Pinned hook-disabled Git diff inventory entry for a single changed path."""
 
     model_config = ConfigDict(extra="forbid")
 
-    index: int = Field(ge=1)
-    total: int = Field(ge=1)
-    files: list[str] = Field(default_factory=list)
-    diff_text: str = Field(default="")
+    path: str = Field(min_length=1)
+    change_kind: str = Field(min_length=1)
+    old_mode: str = Field(default="000000")
+    new_mode: str = Field(default="000000")
     byte_size: int = Field(default=0, ge=0)
+    is_binary: bool = Field(default=False)
+    added_lines: int | None = Field(default=None, ge=0)
+    deleted_lines: int | None = Field(default=None, ge=0)
+
+
+class EffectiveRunnerIdentity(BaseModel):
+    """Canonical resolved `(runner_kind, requested_model, identity_certainty, source)`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runner_kind: str = Field(min_length=1)
+    requested_model: str | None = None
+    identity_certainty: Literal["known", "unknown"] = "unknown"
+    source: str = Field(default="default", min_length=1)
+
+
+class SkepticBatchSummary(BaseModel):
+    """Per-binding Judge/Skeptic batch execution telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verifier_identity: EffectiveRunnerIdentity
+    relation: (
+        Literal[
+            "same_model",
+            "heterogeneous_model",
+            "heterogeneous_runner",
+            "unknown_default",
+        ]
+        | None
+    ) = None
+    submitted_finding_ids: list[str] = Field(default_factory=list)
+    completed: bool = False
+    unchanged_confirmed_count: int = Field(default=0, ge=0)
+    severity_reduced_count: int = Field(default=0, ge=0)
+    refuted_count: int = Field(default=0, ge=0)
+    unadjudicated_count: int = Field(default=0, ge=0)
+    error: str | None = None
+
+
+class SkepticExecutionSummary(BaseModel):
+    """Structured telemetry capturing whether Skeptic verification ran or was skipped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "off", "blocking_only", "all"]
+    invoked: bool = False
+    completed: bool = False
+    candidate_count: int = Field(default=0, ge=0)
+    confirmed_count: int = Field(default=0, ge=0)
+    refuted_count: int = Field(default=0, ge=0)
+    unchanged_confirmed_count: int = Field(default=0, ge=0)
+    severity_reduced_count: int = Field(default=0, ge=0)
+    unadjudicated_count: int = Field(default=0, ge=0)
+    skip_reason: str | None = None
+    relation: (
+        Literal[
+            "same_model",
+            "heterogeneous_model",
+            "heterogeneous_runner",
+            "unknown_default",
+        ]
+        | None
+    ) = None
+    reviewer_identity: EffectiveRunnerIdentity | None = None
+    verifier_identity: EffectiveRunnerIdentity | None = None
+    batches: list[SkepticBatchSummary] = Field(default_factory=list)
+    unadjudicated_finding_ids: list[str] = Field(default_factory=list)
+    unadjudicated_reasons: dict[str, str] = Field(default_factory=dict)
+    verdict_rationales: dict[str, str] = Field(default_factory=dict)
 
 
 class FindingVerificationVerdict(BaseModel):
@@ -915,18 +1535,26 @@ class ReviewRequest(BaseModel):
     base_sha: str
     head_sha: str
     round_num: int = Field(default=0, ge=0)
-    diff_text: str
+    diff_text: str = Field(default="")
     changed_files: list[str] = Field(default_factory=list)
-    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    diff_manifest: list[DiffManifestEntry] = Field(default_factory=list)
+    delta_diff_manifest: list[DiffManifestEntry] = Field(default_factory=list)
+    include_working_tree: bool = Field(default=False)
+    untracked_files: list[str] = Field(default_factory=list)
+    target_branch: str | None = Field(default=None)
+    review_mode: ReviewMode = Field(default=ReviewMode.DISCOVERY)
+    scoped_followup: bool = Field(default=False)
+    stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
     delta_diff_text: str = Field(default="")
     delta_changed_files: list[str] = Field(default_factory=list)
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
-    shard_index: int | None = Field(default=None, ge=1)
-    shard_total: int | None = Field(default=None, ge=1)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    boundary_check: PathBoundaryCheck | None = Field(default=None)
+    test_integrity_mode: TestIntegrityMode = Field(default=TestIntegrityMode.AUDIT)
 
 
 class ReviewResult(BaseModel):
@@ -936,14 +1564,41 @@ class ReviewResult(BaseModel):
 
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
+    resolved_finding_ids: list[str] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
+    ledger_resolutions: list[LedgerResolutionVerdict] = Field(default_factory=list)
+    completion_status: ReviewCompletionStatus = Field(default=ReviewCompletionStatus.COMPLETE)
+    incomplete_reason: str | None = None
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    wall_duration_ms: int | None = Field(default=None, ge=0)
+    diff_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    tier1_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    truncated_bytes: int = Field(default=0, ge=0)
+    tier1_truncated_bytes: int = Field(default=0, ge=0)
+    truncated_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _propagate_parsed_resolved_finding_ids(cls, data: Any) -> Any:
+        """Preserve `resolved_finding_ids` parsed by `findings_from_structured` into the result."""
+        if isinstance(data, dict) and "resolved_finding_ids" not in data:
+            raw_findings = data.get("findings")
+            parsed_ids = getattr(raw_findings, "resolved_finding_ids", None)
+            if parsed_ids is not None:
+                copied = dict(data)
+                copied["resolved_finding_ids"] = list(parsed_ids)
+                return copied
+        return data
 
     @property
     def passed(self) -> bool:
-        """Return True when zero active Blocker and zero active Major findings exist."""
+        """Return True iff completion_status is COMPLETE and zero active blockers exist."""
+        if self.completion_status != ReviewCompletionStatus.COMPLETE:
+            return False
         return not any(
             finding.disposition == FindingDisposition.ACTIVE and finding.severity.blocks_merge
             for finding in self.findings
@@ -978,10 +1633,34 @@ class TelemetryReport(BaseModel):
     human_intervention_rate: float = 0.0
     findings_refuted_count: int = 0
     false_positive_filter_rate: float = 0.0
+    skeptic_invoked_findings: int = Field(default_factory=lambda: 0)
+    skeptic_confirmed: int = Field(default_factory=lambda: 0)
+    skeptic_refuted: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_same_model: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_unknown_model: int = Field(default_factory=lambda: 0)
     coding_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     review_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     autofix_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     verify_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
+
+
+class ClusterEvidence(BaseModel):
+    """Bounded read-only evidence item linked to a `FailureCluster`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str | None = None
+    spec_id: str
+    run_id: str
+    step_id: str | None = None
+    step_kind: StepKind | None = None
+    outcome_code: str | None = None
+    round_num: int | None = None
+    summary: str = Field(default_factory=lambda: "")
+    excerpt: str = Field(default_factory=lambda: "")
+    duration_ms: int | None = Field(default=None, ge=0)
+    duration_measured: bool = Field(default_factory=lambda: False)
+    occurred_at: str | None = None
 
 
 class FailureCluster(BaseModel):
@@ -996,6 +1675,13 @@ class FailureCluster(BaseModel):
     affected_specs: list[str] = Field(default_factory=list)
     sample_title: str = ""
     sample_reason: str
+    occurrence_count: int = Field(default_factory=lambda: 0, ge=0)
+    affected_attempts: int = Field(default_factory=lambda: 0, ge=0)
+    affected_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    merged_deliveries: int = Field(default_factory=lambda: 0, ge=0)
+    measured_ms: int = Field(default_factory=lambda: 0, ge=0)
+    measured_count: int = Field(default_factory=lambda: 0, ge=0)
+    latest_evidence: list[ClusterEvidence] = Field(default_factory=list)
 
 
 class Suggestion(BaseModel):
@@ -1022,6 +1708,7 @@ class HarnessSnapshot(BaseModel):
     clusters: list[FailureCluster] = Field(default_factory=list)
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
+    lesson_health: list[LessonHealthSummary] = Field(default_factory=list)
 
 
 class ProjectSummary(BaseModel):
@@ -1040,6 +1727,14 @@ class ProjectSummary(BaseModel):
     repo_url: str | None = None
     runtime_status: str = "ok"
     runtime_error: str | None = None
+
+
+def _default_allowed_paths_mode() -> Literal["hard", "advisory", "mixed"]:
+    return "hard"
+
+
+def _default_test_integrity_mode() -> Literal["audit", "hard", "off", "mixed"]:
+    return "audit"
 
 
 class OverviewResponse(BaseModel):
@@ -1071,3 +1766,9 @@ class OverviewResponse(BaseModel):
     runtime_warnings: list[str] = Field(default_factory=list)
     handoff_snapshot_at: str | None = None
     handoff_freshness: str | None = None
+    allowed_paths_mode: Literal["hard", "advisory", "mixed"] = Field(
+        default_factory=_default_allowed_paths_mode
+    )
+    test_integrity_mode: Literal["audit", "hard", "off", "mixed"] = Field(
+        default_factory=_default_test_integrity_mode
+    )

@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Clock,
   FolderGit2,
   Lightbulb,
   Play,
@@ -11,13 +12,31 @@ import {
   User,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { FailureCluster, HarnessSnapshot, Lesson } from "../api/client";
+import type {
+  ClusterEvidence,
+  FailureCluster,
+  HarnessSnapshot,
+  Lesson,
+  OverviewResponse,
+} from "../api/client";
+import {
+  BoundaryPolicyBadges,
+  FindingCategoryBadge,
+} from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatDurationMs, quoteShellArg } from "../utils/format";
+import {
+  formatDurationMs,
+  formatMeasuredDurationMs,
+  formatRelativeTime,
+  quoteShellArg,
+} from "../utils/format";
 
 interface HarnessViewProps {
   harness: HarnessSnapshot | null;
+  overview?: OverviewResponse | null;
+  allowedPathsMode?: OverviewResponse["allowed_paths_mode"] | null;
+  testIntegrityMode?: OverviewResponse["test_integrity_mode"] | null;
   activeProject?: string | null;
   activeOwner?: string | null;
   defaultMaxAutofixRounds?: number | null;
@@ -26,9 +45,104 @@ interface HarnessViewProps {
 }
 
 type SuggestionScope = "unresolved" | "all";
+type LessonHealthSummary = NonNullable<
+  HarnessSnapshot["lesson_health"]
+>[number];
+type LessonHealthFlag = NonNullable<LessonHealthSummary["flags"]>[number];
+
+const LESSON_HEALTH_FLAG_META: Record<
+  LessonHealthFlag,
+  { label: string; tone: "rose" | "emerald" | "amber" | "neutral"; projectOnly?: boolean }
+> = {
+  deprecated_rebound: { label: "Rebound", tone: "rose" },
+  ineffective: { label: "Ineffective", tone: "rose" },
+  graduation_ready: {
+    label: "Graduation Ready",
+    tone: "emerald",
+    projectOnly: true,
+  },
+  deprecated_safe_to_archive: {
+    label: "Safe to Archive",
+    tone: "emerald",
+    projectOnly: true,
+  },
+  dormant: { label: "Dormant", tone: "neutral", projectOnly: true },
+  review_due: { label: "Review Due", tone: "amber" },
+  candidate_stale: { label: "Stale Candidate", tone: "amber" },
+  glob_zero_match: { label: "0 Glob Matches", tone: "rose" },
+  glob_partial_miss: { label: "Partial Glob Miss", tone: "amber" },
+  high_code_churn: { label: "High Churn", tone: "amber" },
+};
+
+function buildLessonActionCommand(
+  lesson: Lesson,
+  health: LessonHealthSummary | null,
+  lessonProjectId: string | null,
+): string | null {
+  const projFlag = lessonProjectId
+    ? ` -p ${quoteShellArg(lessonProjectId)}`
+    : "";
+  const quotedId = quoteShellArg(lesson.id);
+  const flags = new Set<LessonHealthFlag>(health?.flags ?? []);
+  const isProjectScope = health?.evidence_scope === "project";
+
+  if (
+    lesson.status === "candidate" ||
+    (lesson.status === "deprecated" && flags.has("deprecated_rebound"))
+  ) {
+    return `forgecruise lesson activate ${quotedId}${projFlag}`;
+  }
+  if (
+    lesson.status === "deprecated" &&
+    flags.has("deprecated_safe_to_archive") &&
+    isProjectScope
+  ) {
+    return `forgecruise lesson archive ${quotedId}${projFlag}`;
+  }
+  if (
+    flags.has("ineffective") ||
+    (flags.has("graduation_ready") && isProjectScope)
+  ) {
+    return `forgecruise lesson audit${projFlag}`;
+  }
+  if (flags.has("review_due")) {
+    return `forgecruise lesson validate ${quotedId}${projFlag}`;
+  }
+  if (flags.has("dormant") && isProjectScope) {
+    return `forgecruise lesson deprecate ${quotedId}${projFlag}`;
+  }
+  return null;
+}
 
 function formatPct(rate: number | undefined): string {
   return `${Math.round((rate ?? 0) * 100)}%`;
+}
+
+function toNonNegativeInt(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+function computeDeliveryRecovery(
+  cluster: Pick<FailureCluster, "affected_deliveries" | "merged_deliveries">,
+): { affected: number; merged: number; pct: number } | null {
+  const affected = toNonNegativeInt(cluster.affected_deliveries);
+  if (affected <= 0) return null;
+  const merged = Math.min(toNonNegativeInt(cluster.merged_deliveries), affected);
+  return {
+    affected,
+    merged,
+    pct: Math.round((merged / affected) * 100),
+  };
+}
+
+function truncateExcerpt(raw: string | undefined, maxLen: number): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, maxLen - 3).trimEnd()}...`;
 }
 
 function summarizeClusterTitle(
@@ -65,6 +179,9 @@ function matchesLessonQuery(lesson: Lesson, rawQuery: string): boolean {
 
 export function HarnessView({
   harness,
+  overview = null,
+  allowedPathsMode = null,
+  testIntegrityMode = null,
   activeProject = null,
   activeOwner = null,
   defaultMaxAutofixRounds = null,
@@ -91,6 +208,23 @@ export function HarnessView({
   );
 
   const lessons = harness?.lessons ?? [];
+  const lessonHealthByKey = useMemo(() => {
+    const map = new Map<string, LessonHealthSummary>();
+    for (const item of harness?.lesson_health ?? []) {
+      const scopeProject = item.project_id ?? activeProject ?? "";
+      map.set(`${scopeProject}\0${item.lesson_id}`, item);
+    }
+    return map;
+  }, [harness?.lesson_health, activeProject]);
+  const nonProjectHealthScopes = useMemo(() => {
+    const scopes = new Set<string>();
+    for (const item of harness?.lesson_health ?? []) {
+      if (item.evidence_scope && item.evidence_scope !== "project") {
+        scopes.add(item.evidence_scope);
+      }
+    }
+    return scopes;
+  }, [harness?.lesson_health]);
   const filteredLessons = useMemo(() => {
     return lessons.filter((item) => {
       if (lessonFilter !== "all" && item.status !== lessonFilter) {
@@ -178,22 +312,40 @@ export function HarnessView({
     setExpandedClusters((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const effectiveAllowedPathsMode =
+    allowedPathsMode ?? overview?.allowed_paths_mode ?? null;
+  const effectiveTestIntegrityMode =
+    testIntegrityMode ?? overview?.test_integrity_mode ?? null;
+
   return (
     <div className="space-y-4">
-      {(activeProject || activeOwner) && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-text-secondary)]">
-          <span>Active Harness scope:</span>
-          {activeProject ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <FolderGit2 className="h-3 w-3 opacity-70" />
-              {activeProject}
-            </span>
-          ) : null}
-          {activeOwner ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <User className="h-3 w-3 opacity-70" />@{activeOwner}
-            </span>
-          ) : null}
+      {(activeProject ||
+        activeOwner ||
+        effectiveAllowedPathsMode ||
+        effectiveTestIntegrityMode) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fc-text-secondary)]">
+          <div className="flex flex-wrap items-center gap-2">
+            {(activeProject || activeOwner) && (
+              <>
+                <span>Active Harness scope:</span>
+                {activeProject ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <FolderGit2 className="h-3 w-3 opacity-70" />
+                    {activeProject}
+                  </span>
+                ) : null}
+                {activeOwner ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <User className="h-3 w-3 opacity-70" />@{activeOwner}
+                  </span>
+                ) : null}
+              </>
+            )}
+          </div>
+          <BoundaryPolicyBadges
+            allowedPathsMode={effectiveAllowedPathsMode}
+            testIntegrityMode={effectiveTestIntegrityMode}
+          />
         </div>
       )}
 
@@ -473,9 +625,7 @@ export function HarnessView({
                         {sug.id}
                       </span>
                       <StatusBadge value={sug.severity} variant="severity" />
-                      <span className="fc-pill fc-pill-neutral">
-                        {sug.category}
-                      </span>
+                      <FindingCategoryBadge category={sug.category} />
                       {sug.resolved ? (
                         <span className="fc-pill fc-pill-emerald">
                           Resolved
@@ -507,8 +657,8 @@ export function HarnessView({
                   Recurring Failure Clusters
                 </div>
                 <div className="text-[11px] text-[var(--fc-text-muted)]">
-                  Aggregated boundary violations, circuit breakers, and blocking
-                  categories
+                  Local structured incidents, delivery recovery (later merge is
+                  distinct from defect resolution), and measured step effort
                 </div>
               </div>
             </div>
@@ -524,22 +674,66 @@ export function HarnessView({
               </div>
             ) : (
               clusters.map((cluster) => {
-                const isExpanded = Boolean(
-                  expandedClusters[cluster.cluster_key],
-                );
+                const clusterStateKey = `${cluster.project_id ?? ""}:${cluster.cluster_key}`;
+                const isExpanded = Boolean(expandedClusters[clusterStateKey]);
                 const summaryTitle = summarizeClusterTitle(cluster);
                 const hasReasonDetail = Boolean(cluster.sample_reason?.trim());
+                const normalizedCat = cluster.category.trim().toLowerCase();
+                const isGovernanceCluster =
+                  normalizedCat === "test_integrity" ||
+                  normalizedCat === "scope_drift" ||
+                  cluster.cluster_key === "review:test_integrity" ||
+                  cluster.cluster_key === "review:scope_drift";
+                const clusterProjectId =
+                  cluster.project_id ?? activeProject ?? null;
+                const firstAffectedSpec = cluster.affected_specs?.[0] ?? null;
+                const governanceCli = firstAffectedSpec
+                  ? `forgecruise spec show ${quoteShellArg(firstAffectedSpec)}${
+                      clusterProjectId
+                        ? ` -p ${quoteShellArg(clusterProjectId)}`
+                        : ""
+                    }`
+                  : `forgecruise harness diagnose${
+                      clusterProjectId
+                        ? ` -p ${quoteShellArg(clusterProjectId)}`
+                        : ""
+                    }`;
+
+                const recovery = computeDeliveryRecovery(cluster);
+                const measuredCount = toNonNegativeInt(cluster.measured_count);
+                const measuredMs =
+                  typeof cluster.measured_ms === "number" &&
+                  Number.isFinite(cluster.measured_ms) &&
+                  cluster.measured_ms >= 0
+                    ? cluster.measured_ms
+                    : 0;
+                const effortLabel = formatMeasuredDurationMs(
+                  measuredMs,
+                  measuredCount,
+                );
+                const affectedAttempts = toNonNegativeInt(
+                  cluster.affected_attempts,
+                );
+                const occurrenceCount = toNonNegativeInt(
+                  cluster.occurrence_count,
+                );
+                const evidenceItems: ClusterEvidence[] = (
+                  cluster.latest_evidence ?? []
+                ).filter((item) => Boolean(item && item.run_id?.trim()));
+                const visibleEvidence = isExpanded
+                  ? evidenceItems
+                  : evidenceItems.slice(0, 1);
 
                 return (
                   <div
-                    key={cluster.cluster_key}
+                    key={clusterStateKey}
                     data-failure-cluster={cluster.cluster_key}
                     className="fc-card space-y-2 p-3"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => toggleCluster(cluster.cluster_key)}
+                        onClick={() => toggleCluster(clusterStateKey)}
                         aria-expanded={isExpanded}
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
                       >
@@ -551,6 +745,9 @@ export function HarnessView({
                         <code className="fc-mono shrink-0 text-xs font-semibold text-[var(--fc-text)]">
                           {cluster.cluster_key}
                         </code>
+                        {isGovernanceCluster ? (
+                          <FindingCategoryBadge category={cluster.category} />
+                        ) : null}
                         <span className="truncate text-xs text-[var(--fc-text-secondary)]">
                           {summaryTitle}
                         </span>
@@ -561,9 +758,190 @@ export function HarnessView({
                       </span>
                     </div>
 
+                    {/* Incident Recovery & Measured Step Effort Strip */}
+                    <div
+                      data-cluster-metrics={cluster.cluster_key}
+                      className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                    >
+                      {recovery ? (
+                        <span
+                          data-cluster-recovery={cluster.cluster_key}
+                          className={`fc-pill fc-mono ${
+                            recovery.merged >= recovery.affected
+                              ? "fc-pill-emerald"
+                              : recovery.merged > 0
+                                ? "fc-pill-blue"
+                                : "fc-pill-neutral"
+                          }`}
+                          title="Deliveries affected by this cluster that later merged. Delivery recovery is tracked separately from underlying defect resolution."
+                        >
+                          Later merged: {recovery.merged}/{recovery.affected}{" "}
+                          {recovery.affected === 1 ? "delivery" : "deliveries"}{" "}
+                          ({recovery.pct}%)
+                        </span>
+                      ) : null}
+
+                      <span
+                        data-cluster-effort={cluster.cluster_key}
+                        className="fc-pill fc-pill-neutral fc-mono"
+                        title={
+                          measuredCount > 0
+                            ? `Accumulated elapsed duration across ${measuredCount} measured step(s)`
+                            : "No steps in this cluster recorded a measured elapsed duration"
+                        }
+                      >
+                        <Clock className="h-3 w-3 shrink-0 opacity-70" />
+                        {measuredCount > 0
+                          ? `Effort: ${effortLabel} (${measuredCount} measured ${
+                              measuredCount === 1 ? "step" : "steps"
+                            })`
+                          : "Effort: Unmeasured"}
+                      </span>
+
+                      {affectedAttempts > 0 ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono">
+                          {affectedAttempts}{" "}
+                          {affectedAttempts === 1 ? "attempt" : "attempts"}
+                        </span>
+                      ) : null}
+
+                      {occurrenceCount > 0 &&
+                      occurrenceCount !== cluster.count ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono">
+                          {occurrenceCount} occurrences
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {recovery ? (
+                      <div
+                        data-cluster-recovery-note={cluster.cluster_key}
+                        className="text-[11px] text-[var(--fc-text-muted)]"
+                      >
+                        Later delivery merge tracks recovery only — not whether
+                        the underlying defect is resolved.
+                      </div>
+                    ) : null}
+
                     {isExpanded && hasReasonDetail && (
                       <div className="fc-panel-muted p-2.5 text-xs leading-relaxed text-[var(--fc-text-secondary)]">
                         {cluster.sample_reason}
+                      </div>
+                    )}
+
+                    {/* Bounded Redacted Failing-Attempt Evidence & Scoped Drill-Down */}
+                    {visibleEvidence.length > 0 && (
+                      <div
+                        data-cluster-evidence-list={cluster.cluster_key}
+                        className="space-y-2 pt-0.5"
+                      >
+                        {visibleEvidence.map((ev, evIdx) => {
+                          const evProjectId =
+                            ev.project_id ??
+                            cluster.project_id ??
+                            activeProject ??
+                            null;
+                          const evDurationLabel = formatMeasuredDurationMs(
+                            ev.duration_ms,
+                            Boolean(ev.duration_measured),
+                          );
+                          const evRelTime = formatRelativeTime(ev.occurred_at);
+                          const evExcerpt = truncateExcerpt(
+                            ev.excerpt,
+                            isExpanded ? 800 : 280,
+                          );
+
+                          return (
+                            <div
+                              key={`${evProjectId ?? "default"}:${ev.run_id}:${ev.step_id ?? evIdx}`}
+                              data-cluster-evidence={ev.run_id}
+                              className="fc-panel-muted space-y-1.5 p-2.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  {ev.project_id && !activeProject ? (
+                                    <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                                      <FolderGit2 className="h-2.5 w-2.5 opacity-70" />
+                                      {ev.project_id}
+                                    </span>
+                                  ) : null}
+                                  <span className="fc-mono font-medium text-[var(--fc-text)]">
+                                    {ev.spec_id}
+                                  </span>
+                                  {ev.step_kind ? (
+                                    <span className="fc-pill fc-pill-neutral fc-mono !text-[10.5px]">
+                                      {ev.step_kind}
+                                    </span>
+                                  ) : null}
+                                  {ev.outcome_code ? (
+                                    <span className="fc-pill fc-pill-rose fc-mono !text-[10.5px]">
+                                      {ev.outcome_code}
+                                    </span>
+                                  ) : null}
+                                  {typeof ev.round_num === "number" ? (
+                                    <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                      round {ev.round_num}
+                                    </span>
+                                  ) : null}
+                                  <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                    {evDurationLabel}
+                                  </span>
+                                  {evRelTime ? (
+                                    <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                      · {evRelTime}
+                                    </span>
+                                  ) : null}
+                                </div>
+
+                                {onOpenRun ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenRun(ev.run_id, evProjectId)
+                                    }
+                                    aria-label={`Inspect failing attempt ${ev.run_id}`}
+                                    className="fc-btn fc-mono shrink-0 !px-2 !py-0.5 !text-[11px]"
+                                  >
+                                    <Play className="h-2.5 w-2.5 text-[var(--fc-accent)]" />
+                                    <span>Inspect {ev.run_id}</span>
+                                  </button>
+                                ) : (
+                                  <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
+                                    {ev.run_id}
+                                  </span>
+                                )}
+                              </div>
+
+                              {ev.summary?.trim() ? (
+                                <div className="text-[11px] text-[var(--fc-text-secondary)]">
+                                  {ev.summary.trim()}
+                                </div>
+                              ) : null}
+
+                              {evExcerpt ? (
+                                <pre
+                                  data-evidence-excerpt={ev.run_id}
+                                  className="fc-mono m-0 max-h-24 overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--fc-text-secondary)]"
+                                >
+                                  {evExcerpt}
+                                </pre>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+
+                        {!isExpanded && evidenceItems.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleCluster(clusterStateKey)}
+                            className="cursor-pointer border-0 bg-transparent p-0 text-[11px] font-medium text-[var(--fc-accent)] hover:underline"
+                          >
+                            Show {evidenceItems.length - 1} more failing{" "}
+                            {evidenceItems.length - 1 === 1
+                              ? "attempt"
+                              : "attempts"}
+                          </button>
+                        ) : null}
                       </div>
                     )}
 
@@ -587,6 +965,10 @@ export function HarnessView({
                           ))}
                         </div>
                       )}
+
+                    {isGovernanceCluster ? (
+                      <CopyCommand command={governanceCli} compact />
+                    ) : null}
                   </div>
                 );
               })
@@ -632,7 +1014,7 @@ export function HarnessView({
               role="group"
               aria-label="Filter lessons"
             >
-              {["all", "active", "candidate", "archived"].map((st) => (
+              {["all", "active", "candidate", "deprecated", "archived"].map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -650,6 +1032,26 @@ export function HarnessView({
           </div>
         </header>
 
+        {nonProjectHealthScopes.size > 0 && (
+          <div
+            data-lesson-health-scope-banner
+            className="fc-hairline-b flex flex-wrap items-center gap-2 bg-[var(--fc-surface)] px-4 py-2 text-[11px] text-[var(--fc-text-secondary)]"
+          >
+            {nonProjectHealthScopes.has("owner_filtered") ? (
+              <span className="fc-pill fc-pill-amber">
+                Owner-scoped evidence — global dormancy, graduation, and archive
+                signals suppressed
+              </span>
+            ) : null}
+            {nonProjectHealthScopes.has("unavailable") ? (
+              <span className="fc-pill fc-pill-rose">
+                Runtime DB unavailable — lesson usage and recurrence metrics
+                paused
+              </span>
+            ) : null}
+          </div>
+        )}
+
         <div className="grid gap-3 bg-[var(--fc-surface-recessed)] p-4 md:grid-cols-2">
           {filteredLessons.length === 0 ? (
             <div className="col-span-2 py-6 text-center text-xs text-[var(--fc-text-muted)]">
@@ -658,13 +1060,31 @@ export function HarnessView({
           ) : (
             filteredLessons.map((lesson, idx) => {
               const lessonProjectId = lesson.project_id ?? activeProject ?? null;
-              const activateCmd = `forgecruise lesson activate ${quoteShellArg(lesson.id)}${
-                lessonProjectId ? ` -p ${quoteShellArg(lessonProjectId)}` : ""
-              }`;
+              const healthKey = `${lessonProjectId ?? ""}\0${lesson.id}`;
+              const health = lessonHealthByKey.get(healthKey) ?? null;
+              const visibleFlags = (health?.flags ?? []).filter((flag) => {
+                const meta = LESSON_HEALTH_FLAG_META[flag];
+                if (!meta) return false;
+                if (meta.projectOnly && health?.evidence_scope !== "project") {
+                  return false;
+                }
+                return true;
+              });
+              const actionCmd = buildLessonActionCommand(
+                lesson,
+                health,
+                lessonProjectId,
+              );
+              const showHealthRow =
+                health !== null ||
+                Boolean(lesson.promotion_target) ||
+                Boolean(lesson.superseded_by);
 
               return (
               <article
                 key={`${lessonProjectId ?? "default"}:${lesson.id}-${idx}`}
+                data-lesson-card={lesson.id}
+                data-lesson-project={lessonProjectId ?? ""}
                 className="fc-card space-y-2.5 p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -706,6 +1126,69 @@ export function HarnessView({
 
                 <div className="text-xs font-semibold">{lesson.title}</div>
 
+                {showHealthRow && (
+                  <div
+                    data-lesson-health={lesson.id}
+                    className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                  >
+                    {health && health.evidence_scope !== "unavailable" ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Injected {health.inject_runs_count}x
+                      </span>
+                    ) : null}
+                    {health &&
+                    health.evidence_scope !== "unavailable" &&
+                    health.recurrence_runs_count != null ? (
+                      <span
+                        className={`fc-pill fc-mono ${
+                          health.recurrence_runs_count > 0
+                            ? "fc-pill-rose"
+                            : "fc-pill-emerald"
+                        }`}
+                      >
+                        Recurred {health.recurrence_runs_count}x
+                      </span>
+                    ) : null}
+                    {health ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Prompt {health.prompt_bytes} B
+                      </span>
+                    ) : null}
+                    {visibleFlags.map((flag) => {
+                      const meta = LESSON_HEALTH_FLAG_META[flag];
+                      return (
+                        <span
+                          key={flag}
+                          className={`fc-pill fc-pill-${meta.tone}`}
+                        >
+                          {meta.label}
+                        </span>
+                      );
+                    })}
+                    {lesson.promotion_target ? (
+                      <span className="fc-pill fc-pill-blue fc-mono">
+                        Promoted -&gt; {lesson.promotion_target}
+                      </span>
+                    ) : null}
+                    {lesson.superseded_by ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        Superseded by {lesson.superseded_by}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+
+                {health && health.evidence_scope !== "project" ? (
+                  <div
+                    data-lesson-scope-note={lesson.id}
+                    className="text-[11px] text-[var(--fc-text-muted)]"
+                  >
+                    {health.evidence_scope === "owner_filtered"
+                      ? "Owner-scoped evidence — global dormancy, graduation, and archive signals suppressed."
+                      : "Runtime DB unavailable — usage and recurrence metrics paused."}
+                  </div>
+                ) : null}
+
                 <div className="flex flex-wrap gap-1.5 text-[11px]">
                   {(lesson.applies_to_kinds ?? []).map((kind) => (
                     <StatusBadge key={kind} value={kind} variant="kind" />
@@ -745,9 +1228,7 @@ export function HarnessView({
                   ) : null}
                 </div>
 
-                {lesson.status === "candidate" && (
-                  <CopyCommand command={activateCmd} compact />
-                )}
+                {actionCmd && <CopyCommand command={actionCmd} compact />}
               </article>
               );
             })

@@ -38,6 +38,9 @@ include = ["forgecruise*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+markers = [
+    "real_docker: live Docker daemon integration tests (skipped when Docker is unavailable)",
+]
 
 [tool.ruff]
 target-version = "py312"

@@ -15,8 +15,6 @@ from forgecruise.pr_report import (
     CodingPrNotes,
     PromotionMemberRow,
     PrReportContext,
-    compute_diff_summary,
-    derive_risk_assessment,
     parse_coding_pr_notes,
     parse_spec_sections,
     render_promotion_pr_body_structured,
@@ -396,54 +394,24 @@ def test_parse_coding_pr_notes_extracts_last_block_scrubs_secrets_and_strips_htm
     assert parse_coding_pr_notes("```forgecruise-pr-notes\n[1, 2, 3]\n```") is None
 
 
-def test_diff_summary_spec_sections_and_risk_assessment() -> None:
+def test_spec_sections_and_rollback_rendering() -> None:
     spec = _make_spec()
     sections = parse_spec_sections(spec.body_markdown)
     assert "evidence-first" in sections["Goal"]
     assert "PR validator" in sections["Scope & Non-Goals"]
     assert "Validator passes" in sections["Acceptance Criteria"]
 
-    diff_text = (
-        "diff --git a/forgecruise/pr_report.py b/forgecruise/pr_report.py\n"
-        "--- a/forgecruise/pr_report.py\n"
-        "+++ b/forgecruise/pr_report.py\n"
-        "@@ -1,2 +1,4 @@\n"
-        "-old_line\n"
-        "+new_line_1\n"
-        "+new_line_2\n"
-        "+new_line_3\n"
-        "diff --git a/tests/unit/test_pr_report.py b/tests/unit/test_pr_report.py\n"
-        "--- /dev/null\n"
-        "+++ b/tests/unit/test_pr_report.py\n"
-        "@@ -0,0 +1,2 @@\n"
-        "+def test_ok():\n"
-        "+    assert True\n"
-    )
-    summary = compute_diff_summary(
-        diff_text,
-        ["forgecruise/pr_report.py", "tests/unit/test_pr_report.py", "web/src/App.tsx"],
-        max_files=2,
-    )
-    assert summary.total_files == 3
-    assert len(summary.files) == 2
-    assert summary.truncated_files == 1
-    assert summary.total_added == 5
-    assert summary.total_removed == 1
-    assert summary.touches_tests is True
-    assert summary.touches_ui is True
-    assert summary.touches_protected is True
-
-    # Non-protected small diff -> Low risk, single-commit revert
+    # Non-protected small diff -> single-commit revert
     small_spec = _make_spec(
         target_branch="feat/demo",
         authorized_protected_paths=[],
         allowed_paths=["app/"],
     )
-    low_diff = compute_diff_summary("", ["app/helper.py"])
-    level, blast, rollback = derive_risk_assessment(small_spec, None, low_diff)
-    assert level == "Low"
-    assert blast
-    assert "git revert <merge_sha>" in rollback
+    small_body = render_structured_pr_body(
+        small_spec, ctx=PrReportContext(changed_files=["app/helper.py"])
+    )
+    assert "git revert <merge_sha>" in small_body
+    assert "Changed **1** file(s)." in small_body
 
     # Promotion PR to protected branch -> rollback mentions `-m 1` & `delete_source_branch=False`
     promo_spec = _make_spec(
@@ -452,10 +420,14 @@ def test_diff_summary_spec_sections_and_risk_assessment() -> None:
         target_branch="main",
         authorized_protected_paths=[],
     )
-    promo_level, _, promo_rollback = derive_risk_assessment(promo_spec, None, summary)
-    assert promo_level in {"Medium", "High"}
-    assert "git revert -m 1 <merge_sha>" in promo_rollback
-    assert "delete_source_branch=False" in promo_rollback
+    promo_body = render_promotion_pr_body_structured(
+        promo_spec,
+        [],
+        ctx=PrReportContext(changed_files=["forgecruise/pr_report.py", "web/src/App.tsx"]),
+    )
+    assert "git revert -m 1 <merge_sha>" in promo_body
+    assert "delete_source_branch=False" in promo_body
+    assert "web/src/App.tsx" in promo_body
 
 
 def test_render_structured_pr_body_authority_self_validation_and_truncation() -> None:
@@ -781,13 +753,6 @@ def test_performance_preserves_multiline_placeholder_checks() -> None:
     )
     assert "because TODO" not in body and "TODO N/A" not in body
     assert validate_pr_body(body).ok
-
-
-def test_diff_hunk_content_cannot_create_fake_files() -> None:
-    result = compute_diff_summary(
-        "diff --git a/doc b/doc\n--- a/doc\n+++ b/doc\n@@ -1 +1 @@\n--- old\n+++ b/fake\n", ["doc"]
-    )
-    assert (result.total_files, result.total_added, result.total_removed) == (1, 1, 1)
 
 
 def test_rollback_and_review_do_not_claim_unverified_facts() -> None:

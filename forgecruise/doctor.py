@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -23,13 +25,43 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyExecutorMode,
     WorkspaceContext,
     is_engine_version_compatible,
     resolve_workspace,
+    validate_orca_surface_compatibility,
+    validate_worktree_root,
+)
+from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
+from forgecruise.engine._helpers import (
+    RunnerStage,
+    classify_runner_identity_relation,
+    resolve_effective_runner_identity,
+    resolve_stage_runner_config,
 )
 from forgecruise.factory import _default_headless_review_kind
+from forgecruise.harness.diagnostics import collect_review_and_coverage_advisories
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubAppVerification
-from forgecruise.projections import redact_text
+from forgecruise.models import ReviewFinding, RunRecord, RuntimeEvent
+from forgecruise.projections import (
+    _HARNESS_EVENT_TYPES,
+    open_readonly_runtime_store,
+    redact_text,
+)
+from forgecruise.verify_executors import (
+    DockerContainerInspectInfo,
+    inspect_docker_container,
+    inspect_docker_image_id,
+    is_digest_pinned_image,
+    probe_docker_daemon_version,
+    resolve_cache_mount_host_dir,
+    resolve_docker_bin,
+    resolve_verified_docker_exec_workdir,
+    validate_extra_ro_mount_host_path,
+    validate_live_container_state,
+    verify_container_mount_mapping,
+)
+from forgecruise.workspace import WorkspaceError
 
 
 @dataclass(frozen=True)
@@ -48,70 +80,740 @@ def _runner_binary_ok(
     *,
     agy_bin: str | None,
     codex_bin: str | None,
+    codex_caps: RunnerCapabilities | None = None,
+    agy_caps: RunnerCapabilities | None = None,
+    for_review: bool = False,
 ) -> bool:
     if kind == RunnerKind.ANTIGRAVITY:
-        return agy_bin is not None
+        if agy_bin is None:
+            return False
+        if agy_caps is not None and agy_caps.binary is not None:
+            return agy_caps.supports_readonly_review if for_review else agy_caps.available
+        return True
     if kind == RunnerKind.CODEX:
-        return codex_bin is not None
+        if codex_bin is None:
+            return False
+        if codex_caps is not None and codex_caps.binary is not None:
+            return codex_caps.supports_readonly_review if for_review else codex_caps.available
+        return True
     return True
 
 
-def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
-    """Compute effective `(runner, model, effort)` across all 4 autonomous execution stages."""
-    effective_review_kind = (
-        cfg.review_runner
-        if cfg.review_runner is not None
-        else (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
-    )
-    inherit_review_defaults = effective_review_kind == cfg.runner or (
-        cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-    )
-    effective_review_model = cfg.review_model or (
-        cfg.coding_model if inherit_review_defaults else None
-    )
-    effective_review_effort = cfg.review_effort or (
-        cfg.coding_effort if inherit_review_defaults else None
+def _serialize_runner_capabilities(caps: RunnerCapabilities) -> dict[str, Any]:
+    """Serialize `RunnerCapabilities` for JSON output with secret redaction."""
+    data = caps.model_dump(mode="json")
+    if isinstance(data.get("version"), str):
+        data["version"] = redact_text(data["version"])
+    if isinstance(data.get("error"), str):
+        data["error"] = redact_text(data["error"])
+    return data
+
+
+def _format_runner_capability_status(
+    caps: dict[str, Any] | None,
+    *,
+    binary_found: bool,
+) -> str:
+    """Format a Rich-escaped single-line capability summary for `render_doctor_table`."""
+    if not isinstance(caps, dict) or not caps.get("binary"):
+        return "Available" if binary_found else "Optional (not found)"
+
+    available = bool(caps.get("available"))
+    readonly = bool(caps.get("supports_readonly_review"))
+    requires_consent = bool(caps.get("requires_explicit_consent"))
+    version = str(caps.get("version") or "").strip()
+    error = str(caps.get("error") or "").strip()
+
+    details: list[str] = []
+    if version:
+        details.append(version)
+    details.append(f"coding={'ready' if available else 'unavailable'}")
+    details.append(f"review={'ready' if readonly else 'unavailable'}")
+    if requires_consent:
+        details.append("explicit-consent")
+    if error:
+        details.append(error)
+
+    if available and readonly:
+        prefix = "Available"
+    elif available or readonly:
+        prefix = "Partial"
+    else:
+        prefix = "Unavailable"
+    return rich_escape(f"{prefix} ({'; '.join(details)})")
+
+
+def _extract_installed_orca_agents(payload: Any) -> list[str] | None:
+    """Extract installed agent IDs from `orca agent installed --json`, or None if unavailable."""
+    if not isinstance(payload, dict):
+        return None
+    raw_result = payload.get("result")
+    inner: dict[str, Any] = raw_result if isinstance(raw_result, dict) else payload
+    raw_agents = inner.get("agents")
+    if not isinstance(raw_agents, list):
+        return None
+    installed: list[str] = []
+    for entry in raw_agents:
+        if isinstance(entry, str):
+            cleaned = entry.strip()
+            if cleaned:
+                installed.append(cleaned)
+        elif isinstance(entry, dict):
+            if entry.get("installed") is False:
+                continue
+            raw_id = entry.get("id") or entry.get("agent") or entry.get("name")
+            if isinstance(raw_id, str) and raw_id.strip():
+                installed.append(raw_id.strip())
+    return installed
+
+
+def _validate_orca_stage_model_effort(cfg: ProjectConfig) -> str | None:
+    """Validate Orca `--effort requires --model` strictly for stages routed to `RunnerKind.ORCA`."""
+    invalid_stages: list[str] = []
+    if cfg.runner == RunnerKind.ORCA:
+        kind, model, effort, _source = resolve_stage_runner_config(
+            cfg, "coding", execution_stage="dispatch"
+        )
+        if kind == RunnerKind.ORCA and effort is not None and model is None:
+            invalid_stages.append(
+                f"coding (effort={effort.value}, model=None; set `coding_model` or "
+                "clear `coding_effort: null` in `.forgecruise/local.yaml`)"
+            )
+    if (cfg.converge_runner or cfg.runner) == RunnerKind.ORCA:
+        kind, model, effort, _source = resolve_stage_runner_config(
+            cfg, "converge", execution_stage="converge"
+        )
+        if (
+            kind == RunnerKind.ORCA
+            and effort is not None
+            and model is None
+            and (cfg.converge_runner == RunnerKind.ORCA or cfg.converge_effort is not None)
+        ):
+            invalid_stages.append(
+                f"converge (effort={effort.value}, model=None; set `converge_model` "
+                "(or `coding_model`) or clear `converge_effort: null` in "
+                "`.forgecruise/local.yaml`)"
+            )
+    if not invalid_stages:
+        return None
+    return (
+        "Orca CLI requires `--model` whenever `--effort` is set (`--effort requires --model`) "
+        f"for stage(s): {'; '.join(invalid_stages)}"
     )
 
-    effective_converge_kind = cfg.converge_runner or cfg.runner
-    effective_converge_model = cfg.converge_model or (
-        cfg.coding_model if effective_converge_kind == cfg.runner else None
+
+def _evaluate_council_readiness(
+    cfg: ProjectConfig | None,
+    *,
+    agy_bin: str | None,
+    codex_bin: str | None,
+    codex_caps: RunnerCapabilities,
+    agy_caps: RunnerCapabilities,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Evaluate local Council readiness using probed read-only capabilities (zero network)."""
+    if cfg is None:
+        return True, None
+    policy = cfg.review_policy.council
+    converge_kind, *_ = resolve_stage_runner_config(cfg, "review", execution_stage="converge")
+
+    ready_by_kind: dict[str, bool] = {}
+    err_by_kind: dict[str, str | None] = {}
+    for kind_val, binary, caps, label in (
+        (RunnerKind.CODEX.value, codex_bin, codex_caps, "Codex"),
+        (RunnerKind.ANTIGRAVITY.value, agy_bin, agy_caps, "Antigravity"),
+    ):
+        if binary is None:
+            ready_by_kind[kind_val] = False
+            err_by_kind[kind_val] = redact_text(caps.error or f"{label} binary not found in PATH")
+        elif caps.binary is not None:
+            ok = bool(caps.supports_readonly_review and caps.review_flags)
+            ready_by_kind[kind_val] = ok
+            err_by_kind[kind_val] = (
+                None if ok else redact_text(caps.error or f"{label} read-only review unavailable")
+            )
+        else:
+            ready_by_kind[kind_val], err_by_kind[kind_val] = True, None
+    ready_headless = [k for k, is_ok in ready_by_kind.items() if is_ok]
+
+    def _result(
+        ok: bool,
+        status: str,
+        *,
+        applicable: bool = True,
+        degraded: bool = False,
+        members: list[dict[str, Any]] | None = None,
+        warning: str | None = None,
+        error: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        return ok, {
+            "applicable": applicable,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": status,
+            "ready": ok,
+            "degraded": degraded,
+            "ready_headless_runners": ready_headless,
+            "members": members or [],
+            "warning": warning,
+            "error": error,
+        }
+
+    if (
+        policy.mode == "off"
+        or (not policy.on_protected_branches and not policy.on_promotion)
+        or (policy.mode == "auto" and not policy.members and converge_kind == RunnerKind.MOCK)
+    ):
+        return _result(True, "inapplicable", applicable=False)
+
+    if not policy.members and converge_kind == RunnerKind.MOCK:
+        return _result(
+            True,
+            "ready",
+            members=[
+                {
+                    "runner": RunnerKind.MOCK.value,
+                    "model": None,
+                    "effort": None,
+                    "ready": True,
+                    "error": None,
+                }
+            ],
+        )
+
+    specs = (
+        [(m.runner.value, m.model, m.effort.value if m.effort else None) for m in policy.members]
+        if policy.members
+        else [(converge_kind.value, None, None)]
     )
-    effective_converge_effort = cfg.converge_effort or (
-        cfg.coding_effort if effective_converge_kind == cfg.runner else None
+    members = [
+        {
+            "runner": r,
+            "model": m,
+            "effort": e,
+            "ready": ready_by_kind.get(r, False),
+            "error": None if ready_by_kind.get(r, False) else err_by_kind.get(r),
+        }
+        for r, m, e in specs
+    ]
+    missing = list(dict.fromkeys(r for r, _, _ in specs if not ready_by_kind.get(r, False)))
+    if not missing:
+        return _result(True, "ready", members=members)
+
+    configured = {r for r, _, _ in specs} | ({converge_kind.value} if policy.members else set())
+    if policy.unavailable_seat_policy == "peer_runner":
+        peers = [
+            RunnerKind.ANTIGRAVITY.value if m == RunnerKind.CODEX.value else RunnerKind.CODEX.value
+            for m in missing
+        ]
+        if all(
+            ready_by_kind.get(p, False) and (p in configured or policy.auto_detect_peer_runner)
+            for p in peers
+        ):
+            return _result(
+                True,
+                "degraded",
+                degraded=True,
+                members=members,
+                warning=(
+                    f"Council runner(s) unavailable ({', '.join(missing)}); "
+                    f"unavailable_seat_policy=peer_runner can fill seats via "
+                    f"{', '.join(dict.fromkeys(peers))}."
+                ),
+            )
+
+    return _result(
+        False,
+        "unavailable",
+        members=members,
+        error=(
+            f"Council runner(s) unavailable ({', '.join(missing)}) under "
+            f"unavailable_seat_policy={policy.unavailable_seat_policy!r}."
+        ),
     )
 
-    rp = cfg.review_policy
-    effective_verifier_kind = rp.skeptic_verifier_runner or effective_review_kind
-    effective_verifier_model = rp.skeptic_verifier_model or (
-        effective_review_model if effective_verifier_kind == effective_review_kind else None
-    )
-    effective_verifier_effort = rp.skeptic_verifier_effort or (
-        effective_review_effort if effective_verifier_kind == effective_review_kind else None
-    )
 
-    return {
-        "coding": {
-            "runner": cfg.runner.value,
-            "model": cfg.coding_model,
-            "effort": cfg.coding_effort.value if cfg.coding_effort else None,
-        },
-        "review": {
-            "runner": effective_review_kind.value,
-            "model": effective_review_model,
-            "effort": effective_review_effort.value if effective_review_effort else None,
-        },
-        "converge": {
-            "runner": effective_converge_kind.value,
-            "model": effective_converge_model,
-            "effort": effective_converge_effort.value if effective_converge_effort else None,
-        },
-        "skeptic_verifier": {
-            "runner": effective_verifier_kind.value,
-            "model": effective_verifier_model,
-            "effort": effective_verifier_effort.value if effective_verifier_effort else None,
-        },
+def _evaluate_docker_exec_readiness(
+    ctx: WorkspaceContext | None,
+    cfg: ProjectConfig,
+    *,
+    orca_worktree_root_note: str | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Run strictly read-only bounded readiness diagnostics for `docker_exec`."""
+    ve = cfg.verify_executor
+    errors: list[str] = []
+    warnings: list[str] = []
+    trust_boundary_note = (
+        "Trusted-container boundary: `docker_exec` shares the existing dev container's "
+        "trust domain (no ephemeral container isolation) and unconditionally disables "
+        "verification evidence reuse."
+    )
+    warnings.append(trust_boundary_note)
+
+    configured_docker_bin = ve.docker_bin or "docker"
+    resolved_docker_bin = resolve_docker_bin(ve.docker_bin)
+    docker_available = resolved_docker_bin is not None
+    daemon_reachable = False
+    docker_server_version: str | None = None
+    daemon_error: str | None = None
+
+    container_name = ve.container or ""
+    container_exists = False
+    container_running = False
+    container_status: str | None = None
+    container_id: str | None = None
+    container_error: str | None = None
+    container_info: DockerContainerInspectInfo | None = None
+
+    if not docker_available:
+        daemon_error = f"Docker executable not found: {configured_docker_bin}"
+        errors.append(daemon_error)
+    else:
+        assert resolved_docker_bin is not None
+        server_ver, ver_err = probe_docker_daemon_version(resolved_docker_bin)
+        if server_ver is not None:
+            daemon_reachable = True
+            docker_server_version = redact_text(server_ver)
+        else:
+            daemon_error = redact_text(ver_err or "Docker daemon unreachable")
+            errors.append(f"Docker daemon unreachable: {daemon_error}")
+
+        if daemon_reachable:
+            info, inspect_err, _cancelled = inspect_docker_container(
+                resolved_docker_bin, container_name
+            )
+            if info is not None:
+                container_info = info
+                container_exists = True
+                container_status = info.status
+                container_id = info.container_id
+                state_err = validate_live_container_state(info)
+                if state_err is None:
+                    container_running = True
+                else:
+                    container_error = redact_text(state_err)
+                    errors.append(container_error)
+            else:
+                container_error = redact_text(
+                    inspect_err or f"Docker container {container_name!r} not found"
+                )
+                errors.append(f"Docker container {container_name!r} unavailable: {container_error}")
+
+    worktree_root_ok = True
+    worktree_root_exists: bool | None = None
+    worktree_root_error: str | None = None
+    if cfg.worktree_root:
+        try:
+            normalized_wt = validate_worktree_root(
+                cfg.worktree_root, key_name="worktree_root", err_cls=ConfigError
+            )
+            wt_path = Path(normalized_wt)
+            worktree_root_exists = wt_path.exists()
+            if not worktree_root_exists:
+                worktree_root_ok = False
+                worktree_root_error = f"Configured worktree_root does not exist: {normalized_wt}"
+                errors.append(worktree_root_error)
+            elif not wt_path.is_dir():
+                worktree_root_ok = False
+                worktree_root_error = (
+                    f"Configured worktree_root is not a directory: {normalized_wt}"
+                )
+                errors.append(worktree_root_error)
+        except ConfigError as exc:
+            worktree_root_ok = False
+            worktree_root_error = redact_text(str(exc))
+            errors.append(worktree_root_error)
+
+    mount_mappings_ok = container_info is not None
+    mount_mapping_checks: list[dict[str, Any]] = []
+    if container_info is not None:
+        for mapping in ve.mount_mappings:
+            try:
+                resolved_host, canonical_container = verify_container_mount_mapping(
+                    mapping, container_info=container_info
+                )
+                mount_mapping_checks.append(
+                    {
+                        "host_prefix": mapping.host_prefix,
+                        "resolved_host_prefix": str(resolved_host),
+                        "container_prefix": canonical_container,
+                        "ok": True,
+                        "error": None,
+                    }
+                )
+            except (WorkspaceError, ConfigError, ValueError) as exc:
+                err_msg = redact_text(str(exc))
+                mount_mappings_ok = False
+                errors.append(err_msg)
+                mount_mapping_checks.append(
+                    {
+                        "host_prefix": mapping.host_prefix,
+                        "resolved_host_prefix": None,
+                        "container_prefix": mapping.container_prefix,
+                        "ok": False,
+                        "error": err_msg,
+                    }
+                )
+    else:
+        for mapping in ve.mount_mappings:
+            mount_mapping_checks.append(
+                {
+                    "host_prefix": mapping.host_prefix,
+                    "resolved_host_prefix": None,
+                    "container_prefix": mapping.container_prefix,
+                    "ok": False,
+                    "error": "Skipped (container unavailable)",
+                }
+            )
+
+    verify_scratch_root_str: str | None = (
+        str(ctx.resolved_verify_scratch_root) if ctx is not None else None
+    )
+    verify_scratch_root_mapped: bool = False
+    verify_scratch_root_container_path: str | None = None
+    verify_scratch_root_error: str | None = None
+
+    worktrees_dir_str: str | None = str(ctx.worktrees_dir) if ctx is not None else None
+    worktrees_dir_mapped: bool | None = None
+    worktrees_dir_container_path: str | None = None
+    worktrees_dir_error: str | None = None
+
+    if ctx is not None and container_info is not None:
+        try:
+            _, mapped_scratch, _ = resolve_verified_docker_exec_workdir(
+                ctx.resolved_verify_scratch_root,
+                mount_mappings=ve.mount_mappings,
+                container_info=container_info,
+                must_exist=False,
+            )
+            verify_scratch_root_mapped = True
+            verify_scratch_root_container_path = mapped_scratch
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            verify_scratch_root_mapped = False
+            base_err = redact_text(str(exc))
+            if "worktree_root" not in base_err:
+                base_err = (
+                    f"{base_err} (hint: set `worktree_root` in `.forgecruise/local.yaml` "
+                    "inside a verified writable `mount_mappings` `host_prefix`)."
+                )
+            verify_scratch_root_error = base_err
+            errors.append(f"verify_scratch_root mapping check failed: {base_err}")
+
+        if cfg.sandbox == SandboxKind.GIT:
+            try:
+                _, mapped_wt_dir, _ = resolve_verified_docker_exec_workdir(
+                    ctx.worktrees_dir,
+                    mount_mappings=ve.mount_mappings,
+                    container_info=container_info,
+                    must_exist=False,
+                )
+                worktrees_dir_mapped = True
+                worktrees_dir_container_path = mapped_wt_dir
+            except (WorkspaceError, ConfigError, ValueError) as exc:
+                worktrees_dir_mapped = False
+                base_err = redact_text(str(exc))
+                if "worktree_root" not in base_err:
+                    base_err = (
+                        f"{base_err} (hint: set `worktree_root` in `.forgecruise/local.yaml` "
+                        "inside a verified writable `mount_mappings` `host_prefix`)."
+                    )
+                worktrees_dir_error = base_err
+                errors.append(f"worktrees_dir mapping check failed: {base_err}")
+    elif ctx is None:
+        verify_scratch_root_mapped = True
+
+    ok = (
+        docker_available
+        and daemon_reachable
+        and container_exists
+        and container_running
+        and worktree_root_ok
+        and mount_mappings_ok
+        and verify_scratch_root_mapped
+        and (worktrees_dir_mapped is not False)
+        and not errors
+    )
+    return ok, {
+        "mode": VerifyExecutorMode.DOCKER_EXEC.value,
+        "ok": ok,
+        "ready": ok,
+        "docker_checked": True,
+        "docker_bin": resolved_docker_bin or configured_docker_bin,
+        "docker_available": docker_available,
+        "daemon_reachable": daemon_reachable,
+        "docker_server_version": docker_server_version,
+        "daemon_error": daemon_error,
+        "container": container_name,
+        "container_exists": container_exists,
+        "container_running": container_running,
+        "container_status": container_status,
+        "container_id": container_id,
+        "container_error": container_error,
+        "mount_mappings_ok": mount_mappings_ok,
+        "mount_mappings": mount_mapping_checks,
+        "verify_scratch_root": verify_scratch_root_str,
+        "verify_scratch_root_mapped": verify_scratch_root_mapped,
+        "verify_scratch_root_container_path": verify_scratch_root_container_path,
+        "verify_scratch_root_error": verify_scratch_root_error,
+        "worktrees_dir": worktrees_dir_str,
+        "worktrees_dir_mapped": worktrees_dir_mapped,
+        "worktrees_dir_container_path": worktrees_dir_container_path,
+        "worktrees_dir_error": worktrees_dir_error,
+        "worktree_root": cfg.worktree_root,
+        "worktree_root_exists": worktree_root_exists,
+        "worktree_root_ok": worktree_root_ok,
+        "worktree_root_error": worktree_root_error,
+        "orca_worktree_root_note": orca_worktree_root_note,
+        "trust_boundary_note": trust_boundary_note,
+        "reuse_disabled": True,
+        "warnings": warnings,
+        "errors": errors,
     }
+
+
+def _evaluate_verify_executor_readiness(
+    ctx: WorkspaceContext | None,
+    cfg: ProjectConfig | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Run read-only readiness diagnostics for `verify_executor` (zero-overhead in `host` mode)."""
+    if cfg is None:
+        return True, None
+
+    ve = cfg.verify_executor
+    orca_worktree_root_note: str | None = (
+        "Orca owns task worktrees; `worktree_root` governs verification checkouts."
+        if (cfg.sandbox == SandboxKind.ORCA and cfg.worktree_root)
+        else None
+    )
+
+    if ve.mode == VerifyExecutorMode.HOST:
+        return True, {
+            "mode": VerifyExecutorMode.HOST.value,
+            "ok": True,
+            "ready": True,
+            "docker_checked": False,
+            "worktree_root": cfg.worktree_root,
+            "worktree_root_ok": True,
+            "orca_worktree_root_note": orca_worktree_root_note,
+            "warnings": [],
+            "errors": [],
+        }
+
+    if ve.mode == VerifyExecutorMode.DOCKER_EXEC:
+        return _evaluate_docker_exec_readiness(
+            ctx,
+            cfg,
+            orca_worktree_root_note=orca_worktree_root_note,
+        )
+
+    # mode == docker_run: strictly read-only bounded checks (never pull images or mutate state)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    configured_docker_bin = ve.docker_bin or "docker"
+    resolved_docker_bin = resolve_docker_bin(ve.docker_bin)
+    docker_available = resolved_docker_bin is not None
+    daemon_reachable = False
+    docker_server_version: str | None = None
+    daemon_error: str | None = None
+
+    image = ve.image or ""
+    image_digest_pinned = is_digest_pinned_image(image)
+    image_pin_status = "digest-pinned" if image_digest_pinned else "floating"
+    image_present = False
+    image_id: str | None = None
+    image_error: str | None = None
+
+    if not docker_available:
+        daemon_error = f"Docker executable not found: {configured_docker_bin}"
+        errors.append(daemon_error)
+    else:
+        assert resolved_docker_bin is not None
+        server_ver, ver_err = probe_docker_daemon_version(resolved_docker_bin)
+        if server_ver is not None:
+            daemon_reachable = True
+            docker_server_version = redact_text(server_ver)
+        else:
+            daemon_error = redact_text(ver_err or "Docker daemon unreachable")
+            errors.append(f"Docker daemon unreachable: {daemon_error}")
+
+        if daemon_reachable:
+            resolved_id, inspect_err, _cancelled = inspect_docker_image_id(
+                resolved_docker_bin, image
+            )
+            if resolved_id is not None:
+                image_present = True
+                image_id = resolved_id
+            else:
+                image_error = redact_text(
+                    inspect_err or f"Docker image {image!r} is not present locally"
+                )
+                errors.append(
+                    f"Docker image {image!r} not found locally (doctor never pulls images): "
+                    f"{image_error}"
+                )
+
+    if not image_digest_pinned:
+        warnings.append(
+            f"Docker image {image!r} uses a floating tag (not `@sha256:` pinned); "
+            "cross-host verification evidence reuse is disabled."
+        )
+
+    worktree_root_ok = True
+    worktree_root_exists: bool | None = None
+    worktree_root_error: str | None = None
+    if cfg.worktree_root:
+        try:
+            normalized_wt = validate_worktree_root(
+                cfg.worktree_root, key_name="worktree_root", err_cls=ConfigError
+            )
+            wt_path = Path(normalized_wt)
+            worktree_root_exists = wt_path.exists()
+            if not worktree_root_exists:
+                worktree_root_ok = False
+                worktree_root_error = f"Configured worktree_root does not exist: {normalized_wt}"
+                errors.append(worktree_root_error)
+            elif not wt_path.is_dir():
+                worktree_root_ok = False
+                worktree_root_error = (
+                    f"Configured worktree_root is not a directory: {normalized_wt}"
+                )
+                errors.append(worktree_root_error)
+        except ConfigError as exc:
+            worktree_root_ok = False
+            worktree_root_error = redact_text(str(exc))
+            errors.append(worktree_root_error)
+
+    extra_ro_mounts_ok = True
+    extra_ro_mount_checks: list[dict[str, Any]] = []
+    for ro in ve.extra_ro_mounts:
+        try:
+            resolved_ro = validate_extra_ro_mount_host_path(ro, workdir=ve.workdir)
+            extra_ro_mount_checks.append(
+                {
+                    "host_path": ro.host_path,
+                    "resolved_path": str(resolved_ro),
+                    "container_path": ro.container_path,
+                    "ok": True,
+                    "error": None,
+                }
+            )
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            err_msg = redact_text(str(exc))
+            extra_ro_mounts_ok = False
+            errors.append(err_msg)
+            extra_ro_mount_checks.append(
+                {
+                    "host_path": ro.host_path,
+                    "resolved_path": None,
+                    "container_path": ro.container_path,
+                    "ok": False,
+                    "error": err_msg,
+                }
+            )
+
+    cache_mounts_ok = True
+    cache_mount_checks: list[dict[str, Any]] = []
+    for cm in ve.cache_mounts:
+        try:
+            host_cache = resolve_cache_mount_host_dir(
+                cm,
+                verify_cache_dir=cfg.verify_cache_dir,
+                state_dir=ctx.state_dir if ctx is not None else None,
+                workdir=ve.workdir,
+                create=False,
+            )
+            cache_mount_checks.append(
+                {
+                    "name": cm.name,
+                    "target": cm.target,
+                    "host_path": str(host_cache),
+                    "exists": host_cache.exists(),
+                    "ok": True,
+                    "error": None,
+                }
+            )
+        except (WorkspaceError, ConfigError, ValueError) as exc:
+            err_msg = redact_text(str(exc))
+            cache_mounts_ok = False
+            errors.append(err_msg)
+            cache_mount_checks.append(
+                {
+                    "name": cm.name,
+                    "target": cm.target,
+                    "host_path": None,
+                    "exists": False,
+                    "ok": False,
+                    "error": err_msg,
+                }
+            )
+
+    ok = (
+        docker_available
+        and daemon_reachable
+        and image_present
+        and worktree_root_ok
+        and extra_ro_mounts_ok
+        and cache_mounts_ok
+        and not errors
+    )
+    return ok, {
+        "mode": VerifyExecutorMode.DOCKER_RUN.value,
+        "ok": ok,
+        "ready": ok,
+        "docker_checked": True,
+        "docker_bin": resolved_docker_bin or configured_docker_bin,
+        "docker_available": docker_available,
+        "daemon_reachable": daemon_reachable,
+        "docker_server_version": docker_server_version,
+        "daemon_error": daemon_error,
+        "image": image,
+        "image_present": image_present,
+        "image_id": image_id,
+        "image_digest_pinned": image_digest_pinned,
+        "image_pin_status": image_pin_status,
+        "image_error": image_error,
+        "network": ve.network,
+        "read_only_rootfs": ve.read_only_rootfs,
+        "workdir": ve.workdir,
+        "worktree_root": cfg.worktree_root,
+        "worktree_root_exists": worktree_root_exists,
+        "worktree_root_ok": worktree_root_ok,
+        "worktree_root_error": worktree_root_error,
+        "orca_worktree_root_note": orca_worktree_root_note,
+        "extra_ro_mounts_ok": extra_ro_mounts_ok,
+        "extra_ro_mounts": extra_ro_mount_checks,
+        "cache_mounts_ok": cache_mounts_ok,
+        "cache_mounts": cache_mount_checks,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
+def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
+    """Compute effective `(runner, model, effort, identity_certainty, source)` across 4 stages."""
+    summary: dict[str, dict[str, str | None]] = {}
+    stages: tuple[tuple[RunnerStage, str], ...] = (
+        ("coding", "dispatch"),
+        ("review", "dispatch"),
+        ("converge", "converge"),
+        ("skeptic_verifier", "dispatch"),
+    )
+    for stage, exec_stage in stages:
+        kind, model, effort, source = resolve_stage_runner_config(
+            cfg,
+            stage,
+            execution_stage=exec_stage,
+        )
+        summary[stage] = {
+            "runner": kind.value,
+            "model": model,
+            "effort": effort.value if effort else None,
+            "identity_certainty": "known" if model is not None else "unknown",
+            "source": source,
+        }
+    return summary
 
 
 def run_doctor(
@@ -130,6 +832,23 @@ def run_doctor(
     agy_bin = shutil.which("agy")
     openssl_bin = shutil.which("openssl")
 
+    codex_caps = probe_runner_capabilities(
+        RunnerKind.CODEX,
+        binary=codex_bin,
+        bypass_cache=True,
+    )
+    agy_caps = probe_runner_capabilities(
+        RunnerKind.ANTIGRAVITY,
+        binary=agy_bin,
+        bypass_cache=True,
+    )
+    effective_codex_bin = codex_bin or codex_caps.binary
+    effective_agy_bin = agy_bin or agy_caps.binary
+    runner_capabilities = {
+        RunnerKind.CODEX.value: _serialize_runner_capabilities(codex_caps),
+        RunnerKind.ANTIGRAVITY.value: _serialize_runner_capabilities(agy_caps),
+    }
+
     provider_cls = token_provider_cls or GitHubAppTokenProvider
     orca_cls = orca_client_cls or OrcaCLIClient
 
@@ -145,6 +864,7 @@ def run_doctor(
             explicit_path=(path is not None),
         )
         cfg = ctx.config
+        validate_orca_surface_compatibility(cfg, source="effective configuration")
         config_ok = True
     except ConfigError as exc:
         config_error = redact_text(str(exc))
@@ -201,26 +921,101 @@ def run_doctor(
     openssl_ok = (openssl_bin is not None) if github_app_configured else True
 
     effective_runners = _effective_runners_summary(cfg) if cfg is not None else None
+    coding_review_relation: str | None = None
+    review_skeptic_relation: str | None = None
+    advisories: list[dict[str, Any]] = []
+    historical_tier1_coverage: float | None = None
+
+    if cfg is not None:
+        coding_id = resolve_effective_runner_identity(cfg, "coding")
+        review_id = resolve_effective_runner_identity(cfg, "review")
+        skeptic_id = resolve_effective_runner_identity(cfg, "skeptic_verifier")
+        coding_review_relation = classify_runner_identity_relation(coding_id, review_id)
+        review_skeptic_relation = classify_runner_identity_relation(review_id, skeptic_id)
+
+        ro_runs: list[RunRecord] = []
+        ro_findings: list[ReviewFinding] = []
+        ro_events: list[RuntimeEvent] = []
+        if ctx is not None:
+            store_res = open_readonly_runtime_store(ctx.runtime_db)
+            if store_res.store is not None:
+                try:
+                    ro_runs = store_res.store.list_runs()
+                    ro_findings = store_res.store.list_all_findings()
+                    ro_events = store_res.store.list_events_by_types(_HARNESS_EVENT_TYPES)
+                except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
+                    ro_runs, ro_findings, ro_events = [], [], []
+                finally:
+                    with contextlib.suppress(Exception):
+                        store_res.store.close()
+
+        raw_advisories, historical_tier1_coverage = collect_review_and_coverage_advisories(
+            runs=ro_runs,
+            findings=ro_findings,
+            events=ro_events,
+            coding_identity=coding_id,
+            review_identity=review_id,
+            cli_project_flag=ctx.cli_project_flag if ctx is not None else "",
+        )
+        advisories = [
+            {
+                "code": adv.code,
+                "category": adv.category,
+                "severity": adv.severity.value,
+                "title": redact_text(adv.title),
+                "evidence": redact_text(adv.evidence),
+                "action_hint": redact_text(adv.action_hint),
+                "cli_command": adv.cli_command,
+            }
+            for adv in raw_advisories
+        ]
+
     runner_bin_ok = _runner_binary_ok(
-        cfg.runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
+        cfg.runner if cfg else None,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=False,
     )
-    review_runner_bin_ok = _runner_binary_ok(
+    resolved_review_kind = (
         (
             cfg.review_runner
             or (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
         )
         if cfg
-        else None,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
+        else None
+    )
+    review_runner_bin_ok = _runner_binary_ok(
+        resolved_review_kind,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=True,
     )
     converge_runner_bin_ok = _runner_binary_ok(
-        cfg.converge_runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
+        cfg.converge_runner if cfg else None,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=False,
     )
     skeptic_verifier_runner_bin_ok = _runner_binary_ok(
         cfg.review_policy.skeptic_verifier_runner if cfg else None,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=True,
+    )
+    council_ok, council_readiness = _evaluate_council_readiness(
+        cfg,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
     )
 
     orca_required = bool(
@@ -237,6 +1032,7 @@ def run_doctor(
     orca_status_ok: bool | None = None
     orca_status_payload: dict[str, Any] | None = None
     orca_error: str | None = None
+    orca_config_ok = True
     orca_ok = True
     if orca_required and cfg is not None:
         orca_cfg = cfg.orca or OrcaConfig()
@@ -249,6 +1045,13 @@ def run_doctor(
             if not orca_available:
                 orca_status_ok = False
                 orca_error = f"Orca CLI binary not found: {orca_cli_bin}"
+                if sys.platform.lower().startswith("linux") and (
+                    orca_cli_bin == "orca-ide" or Path(orca_cli_bin).name == "orca-ide"
+                ):
+                    orca_error += (
+                        " (hint: ensure `~/.config/orca/linux-orca-cli-shim/orca-ide` is on PATH "
+                        "or set `orca.cli_bin` in `.forgecruise/local.yaml`)"
+                    )
             else:
                 client = orca_cls(
                     cli_bin=orca_cli_bin,
@@ -263,17 +1066,59 @@ def run_doctor(
                 )
                 raw_app_info = inner.get("app")
                 app_info = raw_app_info if isinstance(raw_app_info, dict) else None
+                raw_runtime_info = inner.get("runtime")
+                runtime_info = raw_runtime_info if isinstance(raw_runtime_info, dict) else None
                 if app_info is not None and app_info.get("running") is False:
                     orca_status_ok = False
                     orca_error = "Orca runtime reports app.running=false"
+                elif runtime_info is not None and runtime_info.get("reachable") is False:
+                    orca_status_ok = False
+                    orca_error = "Orca runtime reports runtime.reachable=false"
+                elif (
+                    runtime_info is not None
+                    and runtime_info.get("state") is not None
+                    and str(runtime_info.get("state")).strip().lower() not in {"ready", "connected"}
+                ):
+                    orca_status_ok = False
+                    orca_error = (
+                        f"Orca runtime reports runtime.state={runtime_info.get('state')!r} "
+                        "(expected 'ready' or 'connected')"
+                    )
                 else:
                     orca_status_ok = True
+
+                if orca_status_ok and (
+                    cfg.runner == RunnerKind.ORCA or cfg.converge_runner == RunnerKind.ORCA
+                ):
+                    installed_payload: Any = None
+                    if hasattr(client, "agent_installed"):
+                        with contextlib.suppress(Exception):
+                            installed_payload = client.agent_installed()
+                    installed_agents = _extract_installed_orca_agents(installed_payload)
+                    if installed_agents is not None:
+                        expected_agent = orca_cfg.coding_agent.strip().lower()
+                        if expected_agent not in {agent.lower() for agent in installed_agents}:
+                            orca_status_ok = False
+                            installed_desc = (
+                                ", ".join(installed_agents) if installed_agents else "none"
+                            )
+                            orca_error = (
+                                f"Configured orca.coding_agent={orca_cfg.coding_agent!r} is not "
+                                f"installed in Orca (installed: {installed_desc})"
+                            )
         except OrcaCLIError as exc:
             if orca_available is None:
                 orca_available = False
             orca_status_ok = False
             orca_error = redact_text(str(exc))
-        orca_ok = bool(orca_available and orca_status_ok)
+
+        orca_stage_config_error = _validate_orca_stage_model_effort(cfg)
+        if orca_stage_config_error is not None:
+            orca_config_ok = False
+            if orca_error is None:
+                orca_error = orca_stage_config_error
+
+        orca_ok = bool(orca_available and orca_status_ok and orca_config_ok)
 
     host_bin_ok = True
     if cfg and cfg.host == HostKind.GITHUB:
@@ -341,6 +1186,8 @@ def run_doctor(
                 github_app_verified = False
                 github_app_verify_error = redact_text(str(exc))
 
+    verify_executor_ok, verify_executor_report = _evaluate_verify_executor_readiness(ctx, cfg)
+
     healthy = (
         py_ok
         and git_ok
@@ -351,7 +1198,9 @@ def run_doctor(
         and review_runner_bin_ok
         and converge_runner_bin_ok
         and skeptic_verifier_runner_bin_ok
+        and council_ok
         and orca_ok
+        and verify_executor_ok
         and host_bin_ok
         and host_auth_ok
         and github_app_key_ok
@@ -375,8 +1224,9 @@ def run_doctor(
         "git_worktree_ok": git_repo_ok,
         "gh_available": gh_bin is not None,
         "openssl_available": openssl_bin is not None,
-        "codex_available": codex_bin is not None,
-        "antigravity_available": agy_bin is not None,
+        "codex_available": effective_codex_bin is not None,
+        "antigravity_available": effective_agy_bin is not None,
+        "runner_capabilities": runner_capabilities,
         "orca_required": orca_required,
         "orca_cli_bin": orca_cli_bin,
         "orca_available": orca_available,
@@ -412,7 +1262,15 @@ def run_doctor(
         "review_runner_bin_ok": review_runner_bin_ok,
         "converge_runner_bin_ok": converge_runner_bin_ok,
         "skeptic_verifier_runner_bin_ok": skeptic_verifier_runner_bin_ok,
+        "council_ok": council_ok,
+        "council_readiness": council_readiness,
+        "verify_executor_ok": verify_executor_ok,
+        "verify_executor": verify_executor_report,
         "effective_runners": effective_runners,
+        "coding_review_relation": coding_review_relation,
+        "review_skeptic_relation": review_skeptic_relation,
+        "historical_tier1_coverage": historical_tier1_coverage,
+        "advisories": advisories,
         "host": cfg.host.value if cfg else None,
     }
 
@@ -481,13 +1339,21 @@ def render_doctor_table(
         if rep["openssl_available"]
         else ("FAIL (required for GitHub App)" if rep["github_app_configured"] else "Optional"),
     )
+    runner_caps = rep.get("runner_capabilities")
+    caps_map = runner_caps if isinstance(runner_caps, dict) else {}
     table.add_row(
         "Antigravity CLI (agy)",
-        "Available" if rep["antigravity_available"] else "Optional (not found)",
+        _format_runner_capability_status(
+            caps_map.get(RunnerKind.ANTIGRAVITY.value),
+            binary_found=bool(rep["antigravity_available"]),
+        ),
     )
     table.add_row(
         "Codex CLI (codex)",
-        "Available" if rep["codex_available"] else "Optional (not found)",
+        _format_runner_capability_status(
+            caps_map.get(RunnerKind.CODEX.value),
+            binary_found=bool(rep["codex_available"]),
+        ),
     )
     effective_runners = rep.get("effective_runners")
     if isinstance(effective_runners, dict):
@@ -500,9 +1366,217 @@ def render_doctor_table(
             stage_info = effective_runners.get(stage_key, {})
             runner_name = stage_info.get("runner") or "-"
             model_name = stage_info.get("model") or "default"
+            certainty = stage_info.get("identity_certainty") or "unknown"
             effort_name = stage_info.get("effort") or "default"
-            detail = f"{runner_name} (model={model_name}, effort={effort_name})"
+            model_display = f"{model_name} ({certainty})" if certainty == "unknown" else model_name
+            detail = f"{runner_name} (model={model_display}, effort={effort_name})"
             table.add_row(stage_label, rich_escape(detail))
+
+    council_info = rep.get("council_readiness")
+    if isinstance(council_info, dict):
+        c_status = str(council_info.get("status") or "")
+        c_mode = str(council_info.get("mode") or "")
+        c_policy = str(council_info.get("unavailable_seat_policy") or "")
+        if c_status == "inapplicable":
+            c_cell = f"Inapplicable (mode={c_mode})"
+        elif c_status == "ready":
+            ready_list = council_info.get("ready_headless_runners")
+            ready_desc = (
+                ", ".join(str(item) for item in ready_list)
+                if isinstance(ready_list, list) and ready_list
+                else "ready"
+            )
+            c_cell = f"OK (mode={c_mode}, policy={c_policy}, ready={ready_desc})"
+        elif c_status == "degraded":
+            c_cell = f"WARN ({council_info.get('warning') or 'degraded'})"
+        else:
+            c_cell = f"FAIL ({council_info.get('error') or 'unavailable'})"
+        table.add_row("Council Review", rich_escape(c_cell))
+
+    ve_info = rep.get("verify_executor")
+    if isinstance(ve_info, dict):
+        ve_mode = str(ve_info.get("mode") or "host")
+        if ve_mode == VerifyExecutorMode.HOST.value:
+            table.add_row("Verify Executor", "OK (host)")
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+        elif ve_mode == VerifyExecutorMode.DOCKER_RUN.value:
+            if ve_info.get("docker_available") and ve_info.get("daemon_reachable"):
+                srv_ver = str(ve_info.get("docker_server_version") or "ready")
+                ve_cell = (
+                    f"OK (docker_run, server={srv_ver}, network={ve_info.get('network')})"
+                    if ve_info.get("ok")
+                    else f"FAIL (docker_run, server={srv_ver}; check image/mounts below)"
+                )
+            else:
+                ve_err = str(ve_info.get("daemon_error") or "Docker unavailable")
+                ve_cell = f"FAIL (docker_run: {ve_err})"
+            table.add_row("Verify Executor", rich_escape(ve_cell))
+
+            img_name = str(ve_info.get("image") or "")
+            pin_status = str(ve_info.get("image_pin_status") or "floating")
+            if ve_info.get("image_present"):
+                img_id = str(ve_info.get("image_id") or "")
+                short_id = img_id[:19] if img_id else "unknown"
+                img_cell = f"OK ({img_name}, {pin_status}, id={short_id})"
+            elif not ve_info.get("daemon_reachable"):
+                img_cell = f"SKIP ({img_name}, {pin_status}; daemon unreachable)"
+            else:
+                img_err = str(ve_info.get("image_error") or "not found locally")
+                img_cell = f"FAIL ({img_name}, {pin_status}: {img_err})"
+            table.add_row("Docker Verify Image", rich_escape(img_cell))
+
+            if ve_info.get("worktree_root"):
+                wt_root = str(ve_info["worktree_root"])
+                if ve_info.get("worktree_root_ok"):
+                    wt_cell = f"OK ({wt_root})"
+                else:
+                    wt_err = str(ve_info.get("worktree_root_error") or "invalid")
+                    wt_cell = f"FAIL ({wt_err})"
+                table.add_row("Verify Worktree Root", rich_escape(wt_cell))
+
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+
+            ro_checks = ve_info.get("extra_ro_mounts")
+            if isinstance(ro_checks, list) and ro_checks:
+                if ve_info.get("extra_ro_mounts_ok"):
+                    ro_cell = f"OK ({len(ro_checks)} validated)"
+                else:
+                    bad_ro = [
+                        str(item.get("error") or item.get("host_path"))
+                        for item in ro_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    ro_cell = f"FAIL ({'; '.join(bad_ro)})"
+                table.add_row("Extra RO Mounts", rich_escape(ro_cell))
+
+            cm_checks = ve_info.get("cache_mounts")
+            if isinstance(cm_checks, list) and cm_checks:
+                if ve_info.get("cache_mounts_ok"):
+                    cm_cell = f"OK ({len(cm_checks)} validated)"
+                else:
+                    bad_cm = [
+                        str(item.get("error") or item.get("name"))
+                        for item in cm_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    cm_cell = f"FAIL ({'; '.join(bad_cm)})"
+                table.add_row("Verify Cache Mounts", rich_escape(cm_cell))
+        elif ve_mode == VerifyExecutorMode.DOCKER_EXEC.value:
+            ctr_name = str(ve_info.get("container") or "")
+            if ve_info.get("docker_available") and ve_info.get("daemon_reachable"):
+                srv_ver = str(ve_info.get("docker_server_version") or "ready")
+                ve_cell = (
+                    f"OK (docker_exec, container={ctr_name}, server={srv_ver})"
+                    if ve_info.get("ok")
+                    else (
+                        f"FAIL (docker_exec, container={ctr_name}, server={srv_ver}; "
+                        "check container/mounts below)"
+                    )
+                )
+            else:
+                ve_err = str(ve_info.get("daemon_error") or "Docker unavailable")
+                ve_cell = f"FAIL (docker_exec: {ve_err})"
+            table.add_row("Verify Executor", rich_escape(ve_cell))
+
+            if ve_info.get("container_running"):
+                ctr_id = str(ve_info.get("container_id") or "")
+                short_cid = ctr_id[:12] if ctr_id else "unknown"
+                ctr_cell = f"OK ({ctr_name}, running, id={short_cid})"
+            elif not ve_info.get("daemon_reachable"):
+                ctr_cell = f"SKIP ({ctr_name}; daemon unreachable)"
+            else:
+                ctr_err = str(ve_info.get("container_error") or "not running")
+                ctr_cell = f"FAIL ({ctr_name}: {ctr_err})"
+            table.add_row("Docker Exec Container", rich_escape(ctr_cell))
+
+            mm_checks = ve_info.get("mount_mappings")
+            if isinstance(mm_checks, list) and mm_checks:
+                if ve_info.get("mount_mappings_ok"):
+                    mm_cell = f"OK ({len(mm_checks)} verified)"
+                elif not ve_info.get("container_exists"):
+                    mm_cell = "SKIP (container unavailable)"
+                else:
+                    bad_mm = [
+                        str(item.get("error") or item.get("host_prefix"))
+                        for item in mm_checks
+                        if isinstance(item, dict) and not item.get("ok")
+                    ]
+                    mm_cell = f"FAIL ({'; '.join(bad_mm)})"
+                table.add_row("Docker Mount Mappings", rich_escape(mm_cell))
+
+            if ve_info.get("container_exists"):
+                if ve_info.get("verify_scratch_root_mapped"):
+                    sc_host = str(ve_info.get("verify_scratch_root") or "")
+                    sc_ctr = str(ve_info.get("verify_scratch_root_container_path") or "")
+                    table.add_row(
+                        "Verify Scratch Mapping",
+                        rich_escape(f"OK ({sc_host} -> {sc_ctr})"),
+                    )
+                else:
+                    sc_err = str(
+                        ve_info.get("verify_scratch_root_error")
+                        or "verify_scratch_root not inside verified writable mount"
+                    )
+                    table.add_row("Verify Scratch Mapping", rich_escape(f"FAIL ({sc_err})"))
+
+                wt_mapped = ve_info.get("worktrees_dir_mapped")
+                if wt_mapped is True:
+                    wt_host = str(ve_info.get("worktrees_dir") or "")
+                    wt_ctr = str(ve_info.get("worktrees_dir_container_path") or "")
+                    table.add_row(
+                        "Worktree Dir Mapping",
+                        rich_escape(f"OK ({wt_host} -> {wt_ctr})"),
+                    )
+                elif wt_mapped is False:
+                    wt_err = str(
+                        ve_info.get("worktrees_dir_error")
+                        or "worktrees_dir not inside verified writable mount"
+                    )
+                    table.add_row("Worktree Dir Mapping", rich_escape(f"FAIL ({wt_err})"))
+
+            if ve_info.get("worktree_root"):
+                wt_root = str(ve_info["worktree_root"])
+                if ve_info.get("worktree_root_ok"):
+                    wt_cell = f"OK ({wt_root})"
+                else:
+                    wt_err = str(ve_info.get("worktree_root_error") or "invalid")
+                    wt_cell = f"FAIL ({wt_err})"
+                table.add_row("Verify Worktree Root", rich_escape(wt_cell))
+
+            if ve_info.get("orca_worktree_root_note"):
+                table.add_row(
+                    "Worktree Root Scope",
+                    rich_escape(f"Note ({ve_info['orca_worktree_root_note']})"),
+                )
+
+            if ve_info.get("trust_boundary_note"):
+                table.add_row(
+                    "Verify Trust Boundary",
+                    rich_escape(f"Note ({ve_info['trust_boundary_note']})"),
+                )
+        else:
+            errs = ve_info.get("errors")
+            err_msg = str(errs[0]) if isinstance(errs, list) and errs else f"{ve_mode} unavailable"
+            table.add_row("Verify Executor", rich_escape(f"FAIL ({err_msg})"))
+
+    advisories = rep.get("advisories")
+    if isinstance(advisories, list) and advisories:
+        for adv in advisories:
+            if isinstance(adv, dict):
+                title = str(adv.get("title") or adv.get("code") or "Advisory")
+                evidence = str(adv.get("evidence") or "")
+                table.add_row(
+                    "Advisory (non-fatal)",
+                    rich_escape(f"{title}: {evidence}" if evidence else title),
+                )
 
     if rep["orca_required"]:
         table.add_row(
@@ -517,6 +1591,11 @@ def render_doctor_table(
             if rep["orca_status_ok"]
             else f"FAIL ({rich_escape(str(rep['orca_error'] or 'unavailable'))})",
         )
+        if rep["orca_available"] and rep["orca_status_ok"] and rep.get("orca_error"):
+            table.add_row(
+                "Orca Configuration",
+                f"FAIL ({rich_escape(str(rep['orca_error']))})",
+            )
     if cfg and cfg.github_app is not None:
         key_src = rich_escape(str(rep["github_app_key_source"]))
         app_status = (

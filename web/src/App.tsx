@@ -78,6 +78,7 @@ const TERMINAL_RUN_EVENTS = new Set<string>([
   "run.merged",
   "run.aborted",
   "run.needs_human",
+  "run.boundary_approved",
   "run.recovered",
   "run.handed_off",
 ]);
@@ -144,7 +145,7 @@ export function scopeForEventType(eventType: string): RefreshScope {
       projects: true,
       overview: true,
       specs: true,
-      runs: false,
+      runs: normalized === "spec.converted",
       harness: false,
     };
   }
@@ -650,6 +651,7 @@ export function App() {
 
   const handleOwnerFilterChange = useCallback(
     (nextOwner: string) => {
+      setSelectedRun(null);
       const trimmed = nextOwner.trim();
       if (!trimmed) {
         setOwnerMode(OWNER_ALL);
@@ -734,7 +736,10 @@ export function App() {
                   <select
                     aria-label="Filter by owner"
                     value={ownerMode}
-                    onChange={(e) => setOwnerMode(e.target.value)}
+                    onChange={(e) => {
+                      setOwnerMode(e.target.value);
+                      setSelectedRun(null);
+                    }}
                     className="fc-mono cursor-pointer border-0 bg-transparent pr-1 text-xs text-[var(--fc-text)] outline-none"
                   >
                     <option value={OWNER_ALL}>All Owners</option>
@@ -756,7 +761,10 @@ export function App() {
                     type="text"
                     aria-label="My owner handle"
                     value={myOwnerHandle}
-                    onChange={(e) => setMyOwnerHandle(e.target.value)}
+                    onChange={(e) => {
+                      setMyOwnerHandle(e.target.value);
+                      setSelectedRun(null);
+                    }}
                     placeholder="your handle"
                     className="fc-panel fc-mono w-28 px-2 py-1 text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
                   />
@@ -957,6 +965,7 @@ export function App() {
         {tab === "harness" && (
           <HarnessView
             harness={harness}
+            overview={overview}
             activeProject={selectedProject || null}
             activeOwner={effectiveOwner || null}
             defaultMaxAutofixRounds={defaultMaxAutofixRounds}

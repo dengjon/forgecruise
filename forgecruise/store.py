@@ -7,49 +7,160 @@ import json
 import os
 import random
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from forgecruise.models import (
     BaseSyncStrategy,
+    BoundaryApprovalGrant,
+    CheckStatus,
     ControlIntent,
     ControlIntentKind,
     ControlIntentStatus,
     DispatchMode,
+    FinalAuditStatus,
     FindingDelta,
     FindingDisposition,
     FindingSeverity,
     MergeStrategy,
     NeedsHumanGate,
+    PathBoundaryCheck,
     ReasoningEffort,
     ReviewFinding,
     RunDetail,
     RunPhase,
     RunRecord,
+    RunReviewAuditState,
     RunStage,
     RuntimeEvent,
     SpecContract,
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     TimelineStep,
     utc_now_iso,
 )
-from forgecruise.projections import parse_iso_utc
+from forgecruise.projections import parse_iso_utc, redact_text
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 7
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
+BULK_QUERY_CHUNK_SIZE = 400
+
+_ALLOWED_INTROSPECT_TABLES: frozenset[str] = frozenset(
+    {"timeline_steps", "review_findings", "runs", "specs_index"}
+)
+_PROJECTED_STEP_COLUMNS: tuple[str, ...] = (
+    "id",
+    "run_id",
+    "seq",
+    "round_num",
+    "kind",
+    "status",
+    "summary",
+    "duration_ms",
+    "lessons_injected_json",
+    "started_at",
+    "finished_at",
+    "outcome_code",
+    "continuation_index",
+    "local_exit_code",
+    "remote_checks_status",
+    "duration_measured",
+)
+_PROJECTED_STEP_EXCERPT_COLUMNS: tuple[str, ...] = (
+    "output_excerpt",
+    "diff_excerpt",
+)
+_PROJECTED_FINDING_COLUMNS: tuple[str, ...] = (
+    "id",
+    "run_id",
+    "round_num",
+    "severity",
+    "category",
+    "file_path",
+    "line",
+    "title",
+    "spec_clause",
+    "origin_finding_id",
+    "original_severity",
+    "disposition",
+    "delta",
+    "previous_severity",
+)
+_PROJECTED_FINDING_DETAIL_COLUMNS: tuple[str, ...] = (
+    "detail",
+    "evidence_trace",
+    "disposition_reason",
+)
+
+
+class FinalAuditClaimOutcome(StrEnum):
+    """Atomic result of attempting to claim a run's one-time `FINAL_BLOCKER_AUDIT`."""
+
+    CLAIMED = "claimed"
+    ALREADY_COMPLETED_CURRENT = "already_completed_current"
+    ALREADY_COMPLETED_STALE = "already_completed_stale"
+    AMBIGUOUS_RUNNING = "ambiguous_running"
+    PRIOR_INCOMPLETE = "prior_incomplete"
+
+
+@dataclass(frozen=True)
+class FinalAuditClaimResult:
+    """Outcome, fencing revision, and durable audit state from `claim_final_audit()`."""
+
+    outcome: FinalAuditClaimOutcome
+    revision: int
+    state: RunReviewAuditState
+
+    @property
+    def claimed(self) -> bool:
+        """Return True iff this caller atomically acquired the `RUNNING` audit claim."""
+        return self.outcome == FinalAuditClaimOutcome.CLAIMED
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape SQL LIKE wildcards (`\\`, `%`, `_`) using `\\` as the ESCAPE character."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _format_utc_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _bound_redacted_excerpt(raw: str, max_chars: int) -> str:
+    """Redact secrets before bounding an excerpt to `max_chars` characters."""
+    if max_chars <= 0:
+        return ""
+    cleaned = redact_text(raw).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return f"{cleaned[: max_chars - 3].rstrip()}..."
+
+
+def _dedupe_non_empty(values: Sequence[str]) -> list[str]:
+    """Return non-empty stripped strings deduplicated in insertion order."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in values:
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
 
 
 def _enqueue_bounded(queue: asyncio.Queue[RuntimeEvent], event: RuntimeEvent) -> None:
@@ -82,6 +193,7 @@ _V1_DDL_STATEMENTS: tuple[str, ...] = (
         allowed_paths_json TEXT NOT NULL,
         authorized_protected_paths_json TEXT NOT NULL,
         verify_cmd TEXT,
+        fast_verify_cmd TEXT,
         owner TEXT,
         reviewers_json TEXT NOT NULL DEFAULT '[]',
         dispatch_mode TEXT NOT NULL DEFAULT 'any',
@@ -129,6 +241,9 @@ _V1_DDL_STATEMENTS: tuple[str, ...] = (
         autofix_ms INTEGER NOT NULL DEFAULT 0,
         verify_ms INTEGER NOT NULL DEFAULT 0,
         had_human_intervention INTEGER NOT NULL DEFAULT 0,
+        boundary_check_json TEXT,
+        boundary_approval_json TEXT,
+        pause_revision INTEGER NOT NULL DEFAULT 0,
         lease_expires_at TEXT,
         lease_owner_pid INTEGER,
         started_at TEXT NOT NULL,
@@ -152,7 +267,12 @@ _V1_DDL_STATEMENTS: tuple[str, ...] = (
         diff_excerpt TEXT NOT NULL DEFAULT '',
         lessons_injected_json TEXT NOT NULL DEFAULT '[]',
         started_at TEXT NOT NULL,
-        finished_at TEXT
+        finished_at TEXT,
+        outcome_code TEXT,
+        continuation_index INTEGER,
+        local_exit_code INTEGER,
+        remote_checks_status TEXT,
+        duration_measured INTEGER DEFAULT NULL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_steps_run_seq ON timeline_steps(run_id, seq)",
@@ -241,6 +361,29 @@ _V2_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+_V5_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "runs": (
+        ("boundary_check_json", "TEXT"),
+        ("boundary_approval_json", "TEXT"),
+        ("pause_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+}
+
+_V6_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (("fast_verify_cmd", "TEXT"),),
+}
+
+_V7_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (("fast_verify_cmd", "TEXT"),),
+    "timeline_steps": (
+        ("outcome_code", "TEXT"),
+        ("continuation_index", "INTEGER"),
+        ("local_exit_code", "INTEGER"),
+        ("remote_checks_status", "TEXT"),
+        ("duration_measured", "INTEGER DEFAULT NULL"),
+    ),
+}
+
 
 def enable_sqlite_wal_mode(conn: sqlite3.Connection, *, timeout_sec: float = 5.0) -> None:
     """Switch a read-write SQLite connection to WAL mode with jittered retry on `SQLITE_BUSY`.
@@ -278,6 +421,7 @@ class RuntimeStore:
         self.read_only = read_only
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._table_columns_cache: dict[str, frozenset[str]] = {}
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = (
             set()
         )
@@ -357,6 +501,18 @@ class RuntimeStore:
             else:
                 self._tx_depth -= 1
 
+    def _table_columns(self, table: str) -> frozenset[str]:
+        """Return cached column names for an allowlisted SQLite table via zero-row SELECT."""
+        if table not in _ALLOWED_INTROSPECT_TABLES:
+            raise ValueError(f"Unsupported table for column introspection: {table!r}")
+        cached = self._table_columns_cache.get(table)
+        if cached is not None:
+            return cached
+        cursor = self._conn.execute(f"SELECT * FROM {table} LIMIT 0")
+        cols = frozenset(str(desc[0]) for desc in (cursor.description or ()))
+        self._table_columns_cache[table] = cols
+        return cols
+
     def _ensure_columns(
         self,
         table: str,
@@ -372,15 +528,56 @@ class RuntimeStore:
         row = self._conn.execute("PRAGMA user_version;").fetchone()
         return int(row[0]) if row else 0
 
+    def _reject_newer_schema_version(self, version: int) -> None:
+        if version > LATEST_SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(
+                f"Unsupported runtime database schema version v{version} for {self.db_path} "
+                f"(expected <= v{LATEST_SCHEMA_VERSION}); refusing to open writer against "
+                "a newer schema."
+            )
+
+    def _verify_v7_columns(self, schema_version: int) -> None:
+        """Verify all `_V7_COLUMNS` tables and columns exist without acquiring a write lock."""
+        missing_tables: list[str] = []
+        missing_columns: list[str] = []
+        for table, columns in _V7_COLUMNS.items():
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()
+            if exists is None:
+                missing_tables.append(table)
+                continue
+            rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            existing = {str(row["name"]) for row in rows}
+            for col_name, _col_def in columns:
+                if col_name not in existing:
+                    missing_columns.append(f"{table}.{col_name}")
+        if missing_tables or missing_columns:
+            details: list[str] = []
+            if missing_tables:
+                details.append(f"missing tables: {', '.join(missing_tables)}")
+            if missing_columns:
+                details.append(f"missing columns: {', '.join(missing_columns)}")
+            raise sqlite3.DatabaseError(
+                f"Incompatible runtime database schema for {self.db_path} "
+                f"(v{schema_version}): {'; '.join(details)}."
+            )
+
     def _migrate_schema(self) -> None:
         """Apply versioned `PRAGMA user_version` migrations atomically under `BEGIN IMMEDIATE`."""
         with self._lock:
-            if self._schema_version() >= LATEST_SCHEMA_VERSION:
+            version = self._schema_version()
+            self._reject_newer_schema_version(version)
+            if version == LATEST_SCHEMA_VERSION:
+                self._verify_v7_columns(version)
                 return
 
         with self._write_tx():
             version = self._schema_version()
-            if version >= LATEST_SCHEMA_VERSION:
+            self._reject_newer_schema_version(version)
+            if version == LATEST_SCHEMA_VERSION:
+                self._verify_v7_columns(version)
                 return
 
             if version < 1:
@@ -436,12 +633,298 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_control_intents_status "
                     "ON control_intents(status, id)"
                 )
+                self._conn.execute("PRAGMA user_version = 2;")
+                version = 2
+
             if version < 3:
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS verified_runs (run_id TEXT PRIMARY KEY "
                     "REFERENCES runs(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL)"
                 )
-                self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+                self._conn.execute("PRAGMA user_version = 3;")
+                version = 3
+
+            if version < 4:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_review_audit_state (
+                        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                        final_audit_status TEXT NOT NULL DEFAULT 'not_required',
+                        final_audit_head_sha TEXT,
+                        final_audit_base_sha TEXT,
+                        final_audit_policy_digest TEXT,
+                        had_tier1_truncation INTEGER NOT NULL DEFAULT 0,
+                        reviewed_tree_oids_json TEXT NOT NULL DEFAULT '{}',
+                        omitted_tier1_files_json TEXT NOT NULL DEFAULT '[]',
+                        omitted_tier1_intervals_json TEXT NOT NULL DEFAULT '{}',
+                        claim_revision INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute("PRAGMA user_version = 4;")
+                version = 4
+
+            if version < 5:
+                for table, cols in _V5_COLUMNS.items():
+                    self._ensure_columns(table, cols)
+                self._conn.execute("PRAGMA user_version = 5;")
+                version = 5
+
+            if version < 6:
+                for table, cols in _V6_COLUMNS.items():
+                    self._ensure_columns(table, cols)
+                self._conn.execute("PRAGMA user_version = 6;")
+                version = 6
+
+            if version < 7:
+                for table, cols in _V7_COLUMNS.items():
+                    self._ensure_columns(table, cols)
+                self._verify_v7_columns(7)
+                self._conn.execute("PRAGMA user_version = 7;")
+                version = 7
+            else:
+                self._verify_v7_columns(version)
+
+            self._table_columns_cache.clear()
+
+    @staticmethod
+    def _row_to_review_audit_state(row: sqlite3.Row) -> RunReviewAuditState:
+        keys = set(row.keys())
+        raw_status = str(row["final_audit_status"] or FinalAuditStatus.NOT_REQUIRED.value)
+        if raw_status in FinalAuditStatus._value2member_map_:
+            status = FinalAuditStatus(raw_status)
+        else:
+            status = FinalAuditStatus.INCOMPLETE
+
+        reviewed_tree_oids: dict[str, int] = {}
+        try:
+            parsed_oids = json.loads(row["reviewed_tree_oids_json"] or "{}")
+            if isinstance(parsed_oids, dict):
+                for oid, rnd in parsed_oids.items():
+                    if isinstance(oid, str) and isinstance(rnd, int) and not isinstance(rnd, bool):
+                        reviewed_tree_oids[oid] = rnd
+        except (ValueError, TypeError):
+            reviewed_tree_oids = {}
+
+        omitted_files: list[str] = []
+        if "omitted_tier1_files_json" in keys:
+            try:
+                parsed_files = json.loads(row["omitted_tier1_files_json"] or "[]")
+                if isinstance(parsed_files, list):
+                    omitted_files = [str(item) for item in parsed_files if str(item).strip()]
+            except (ValueError, TypeError):
+                omitted_files = []
+
+        omitted_intervals: dict[str, list[tuple[int, int]]] = {}
+        if "omitted_tier1_intervals_json" in keys:
+            try:
+                parsed_iv = json.loads(row["omitted_tier1_intervals_json"] or "{}")
+                if isinstance(parsed_iv, dict):
+                    for fpath, pairs in parsed_iv.items():
+                        if not isinstance(fpath, str) or not isinstance(pairs, list):
+                            continue
+                        clean_pairs: list[tuple[int, int]] = []
+                        for pair in pairs:
+                            if (
+                                isinstance(pair, (list, tuple))
+                                and len(pair) == 2
+                                and isinstance(pair[0], int)
+                                and isinstance(pair[1], int)
+                                and not isinstance(pair[0], bool)
+                                and not isinstance(pair[1], bool)
+                                and pair[1] > pair[0] >= 0
+                            ):
+                                clean_pairs.append((pair[0], pair[1]))
+                        if clean_pairs:
+                            omitted_intervals[fpath] = clean_pairs
+            except (ValueError, TypeError):
+                omitted_intervals = {}
+
+        claim_rev = int(row["claim_revision"]) if "claim_revision" in keys else 0
+        return RunReviewAuditState(
+            run_id=str(row["run_id"]),
+            final_audit_status=status,
+            final_audit_head_sha=row["final_audit_head_sha"],
+            final_audit_base_sha=row["final_audit_base_sha"],
+            final_audit_policy_digest=row["final_audit_policy_digest"],
+            had_tier1_truncation=bool(row["had_tier1_truncation"]),
+            reviewed_tree_oids=reviewed_tree_oids,
+            omitted_tier1_files=omitted_files,
+            omitted_tier1_intervals=omitted_intervals,
+            claim_revision=claim_rev,
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _get_review_audit_state_in_lock(self, run_id: str) -> RunReviewAuditState:
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM run_review_audit_state WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return RunReviewAuditState(run_id=run_id)
+            raise
+        if row is None:
+            return RunReviewAuditState(run_id=run_id)
+        return self._row_to_review_audit_state(row)
+
+    def get_review_audit_state(self, run_id: str) -> RunReviewAuditState:
+        """Read durable run-scoped audit state (graceful default on pre-v4 `mode=ro` DBs)."""
+        with self._lock:
+            return self._get_review_audit_state_in_lock(run_id)
+
+    def _upsert_review_audit_state_in_tx(self, state: RunReviewAuditState) -> RunReviewAuditState:
+        now = utc_now_iso()
+        updated = state.model_copy(update={"updated_at": now})
+        intervals_payload = {
+            path: [[start, end] for start, end in pairs]
+            for path, pairs in updated.omitted_tier1_intervals.items()
+        }
+        self._conn.execute(
+            """
+            INSERT INTO run_review_audit_state (
+                run_id,
+                final_audit_status,
+                final_audit_head_sha,
+                final_audit_base_sha,
+                final_audit_policy_digest,
+                had_tier1_truncation,
+                reviewed_tree_oids_json,
+                omitted_tier1_files_json,
+                omitted_tier1_intervals_json,
+                claim_revision,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                final_audit_status=excluded.final_audit_status,
+                final_audit_head_sha=excluded.final_audit_head_sha,
+                final_audit_base_sha=excluded.final_audit_base_sha,
+                final_audit_policy_digest=excluded.final_audit_policy_digest,
+                had_tier1_truncation=excluded.had_tier1_truncation,
+                reviewed_tree_oids_json=excluded.reviewed_tree_oids_json,
+                omitted_tier1_files_json=excluded.omitted_tier1_files_json,
+                omitted_tier1_intervals_json=excluded.omitted_tier1_intervals_json,
+                claim_revision=excluded.claim_revision,
+                updated_at=excluded.updated_at
+            """,
+            (
+                updated.run_id,
+                updated.final_audit_status.value,
+                updated.final_audit_head_sha,
+                updated.final_audit_base_sha,
+                updated.final_audit_policy_digest,
+                int(updated.had_tier1_truncation),
+                json.dumps(updated.reviewed_tree_oids, sort_keys=True),
+                json.dumps(updated.omitted_tier1_files),
+                json.dumps(intervals_payload, sort_keys=True),
+                updated.claim_revision,
+                updated.updated_at,
+            ),
+        )
+        return updated
+
+    def record_reviewed_tree_oid(
+        self, run_id: str, tree_oid: str, round_num: int
+    ) -> RunReviewAuditState:
+        """Persist a committed tree OID into the run's durable reviewed tree-OID history."""
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            merged_oids = dict(state.reviewed_tree_oids)
+            merged_oids.setdefault(tree_oid, int(round_num))
+            return self._upsert_review_audit_state_in_tx(
+                state.model_copy(update={"reviewed_tree_oids": merged_oids})
+            )
+
+    def record_tier1_truncation(
+        self,
+        run_id: str,
+        *,
+        truncated_files: Sequence[str] = (),
+        omitted_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    ) -> RunReviewAuditState:
+        """Durably record that a review round for `run_id` encountered Tier-1 diff truncation."""
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            merged_files = list(state.omitted_tier1_files)
+            seen_files = set(merged_files)
+            for item in truncated_files:
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen_files:
+                    seen_files.add(cleaned)
+                    merged_files.append(cleaned)
+
+            merged_intervals: dict[str, list[tuple[int, int]]] = {
+                path: list(pairs) for path, pairs in state.omitted_tier1_intervals.items()
+            }
+            if omitted_intervals:
+                for path, pairs in omitted_intervals.items():
+                    clean_path = path.strip()
+                    if not clean_path:
+                        continue
+                    existing = merged_intervals.setdefault(clean_path, [])
+                    for start, end in pairs:
+                        pair = (int(start), int(end))
+                        if pair[1] > pair[0] >= 0 and pair not in existing:
+                            existing.append(pair)
+                    existing.sort()
+                    if clean_path not in seen_files:
+                        seen_files.add(clean_path)
+                        merged_files.append(clean_path)
+
+            return self._upsert_review_audit_state_in_tx(
+                state.model_copy(
+                    update={
+                        "had_tier1_truncation": True,
+                        "omitted_tier1_files": merged_files,
+                        "omitted_tier1_intervals": merged_intervals,
+                    }
+                )
+            )
+
+    def claim_final_audit(
+        self,
+        run_id: str,
+        *,
+        head_sha: str,
+        base_sha: str,
+        policy_digest: str,
+    ) -> FinalAuditClaimResult:
+        """Retired CAS entrypoint: reads historical status without ever writing new claims."""
+        _ = (head_sha, base_sha, policy_digest)
+        state = self.get_review_audit_state(run_id)
+        if state.final_audit_status == FinalAuditStatus.RUNNING:
+            return FinalAuditClaimResult(
+                outcome=FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
+                revision=state.claim_revision,
+                state=state,
+            )
+        if state.final_audit_status == FinalAuditStatus.INCOMPLETE:
+            return FinalAuditClaimResult(
+                outcome=FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
+                revision=state.claim_revision,
+                state=state,
+            )
+        raise RuntimeError(
+            "FINAL_BLOCKER_AUDIT CAS claims are retired; refusing to write new audit claim."
+        )
+
+    def complete_final_audit(
+        self,
+        run_id: str,
+        *,
+        status: FinalAuditStatus,
+        expected_revision: int,
+        head_sha: str | None = None,
+        base_sha: str | None = None,
+        policy_digest: str | None = None,
+    ) -> RunReviewAuditState | None:
+        """Retired CAS completion entrypoint: never writes new final-audit transitions."""
+        _ = (run_id, status, expected_revision, head_sha, base_sha, policy_digest)
+        raise RuntimeError(
+            "FINAL_BLOCKER_AUDIT CAS completion is retired; refusing to write audit transition."
+        )
 
     def record_verification(self, run_id: str, fingerprint: str) -> None:
         with self._write_tx():
@@ -497,13 +980,13 @@ class RuntimeStore:
                     merge_strategy, integration_review, base_sync_strategy,
                     spec_review, spec_approved, depends_on_json,
                     allowed_paths_json, authorized_protected_paths_json,
-                    verify_cmd, owner, reviewers_json, dispatch_mode,
+                    verify_cmd, fast_verify_cmd, owner, reviewers_json, dispatch_mode,
                     coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                     coding_model, coding_effort, review_model, review_effort,
                     file_path, archived, body_markdown, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
@@ -523,6 +1006,7 @@ class RuntimeStore:
                     allowed_paths_json=excluded.allowed_paths_json,
                     authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                     verify_cmd=excluded.verify_cmd,
+                    fast_verify_cmd=excluded.fast_verify_cmd,
                     owner=excluded.owner,
                     reviewers_json=excluded.reviewers_json,
                     dispatch_mode=excluded.dispatch_mode,
@@ -557,6 +1041,7 @@ class RuntimeStore:
                     json.dumps(spec.allowed_paths),
                     json.dumps(spec.authorized_protected_paths),
                     spec.verify_cmd,
+                    spec.fast_verify_cmd,
                     spec.owner,
                     json.dumps(spec.reviewers),
                     spec.dispatch_mode.value,
@@ -598,13 +1083,13 @@ class RuntimeStore:
                         merge_strategy, integration_review, base_sync_strategy,
                         spec_review, spec_approved, depends_on_json,
                         allowed_paths_json, authorized_protected_paths_json,
-                        verify_cmd, owner, reviewers_json, dispatch_mode,
+                        verify_cmd, fast_verify_cmd, owner, reviewers_json, dispatch_mode,
                         coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                         coding_model, coding_effort, review_model, review_effort,
                         file_path, archived, body_markdown, updated_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
@@ -624,6 +1109,7 @@ class RuntimeStore:
                         allowed_paths_json=excluded.allowed_paths_json,
                         authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                         verify_cmd=excluded.verify_cmd,
+                        fast_verify_cmd=excluded.fast_verify_cmd,
                         owner=excluded.owner,
                         reviewers_json=excluded.reviewers_json,
                         dispatch_mode=excluded.dispatch_mode,
@@ -657,6 +1143,7 @@ class RuntimeStore:
                         OR specs_index.authorized_protected_paths_json
                             IS NOT excluded.authorized_protected_paths_json
                         OR specs_index.verify_cmd IS NOT excluded.verify_cmd
+                        OR specs_index.fast_verify_cmd IS NOT excluded.fast_verify_cmd
                         OR specs_index.owner IS NOT excluded.owner
                         OR specs_index.reviewers_json IS NOT excluded.reviewers_json
                         OR specs_index.dispatch_mode IS NOT excluded.dispatch_mode
@@ -691,6 +1178,7 @@ class RuntimeStore:
                         json.dumps(spec.allowed_paths),
                         json.dumps(spec.authorized_protected_paths),
                         spec.verify_cmd,
+                        spec.fast_verify_cmd,
                         spec.owner,
                         json.dumps(spec.reviewers),
                         spec.dispatch_mode.value,
@@ -735,6 +1223,7 @@ class RuntimeStore:
             allowed_paths=json.loads(row["allowed_paths_json"]),
             authorized_protected_paths=json.loads(row["authorized_protected_paths_json"]),
             verify_cmd=row["verify_cmd"],
+            fast_verify_cmd=row["fast_verify_cmd"] if "fast_verify_cmd" in keys else None,
             owner=row["owner"],
             reviewers=json.loads(row["reviewers_json"] or "[]"),
             dispatch_mode=DispatchMode(row["dispatch_mode"] or DispatchMode.ANY.value),
@@ -812,11 +1301,13 @@ class RuntimeStore:
                 executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
                 lessons_used_json, changed_files_json,
                 coding_ms, review_ms, autofix_ms, verify_ms,
-                had_human_intervention, lease_expires_at, lease_owner_pid,
+                had_human_intervention,
+                boundary_check_json, boundary_approval_json, pause_revision,
+                lease_expires_at, lease_owner_pid,
                 started_at, updated_at, finished_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -849,6 +1340,13 @@ class RuntimeStore:
                 run.autofix_ms,
                 run.verify_ms,
                 int(run.had_human_intervention),
+                run.boundary_check.model_dump_json() if run.boundary_check is not None else None,
+                (
+                    run.boundary_approval.model_dump_json()
+                    if run.boundary_approval is not None
+                    else None
+                ),
+                int(run.pause_revision),
                 run.lease_expires_at,
                 run.lease_owner_pid,
                 run.started_at,
@@ -896,6 +1394,11 @@ class RuntimeStore:
         owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
         lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
 
+        reclaimed_event: RuntimeEvent | None = None
+        reclaimed_subscribers: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]
+        ] = []
+
         with self._write_tx():
             latest_row = self._conn.execute(
                 """
@@ -918,7 +1421,9 @@ class RuntimeStore:
                     expiry_dt = parse_iso_utc(raw_expiry)
                     if expiry_dt is None or expiry_dt >= now_dt:
                         return None
-                    # Lease expired: reclaim by aborting the stale run atomically.
+                    # Lease expired: reclaim by aborting the stale run & lingering steps atomically.
+                    reclaimed_id = str(latest_row["id"])
+                    reclaim_msg = "Run lease expired before completion; reclaimed."
                     self._conn.execute(
                         """
                         UPDATE runs
@@ -927,12 +1432,25 @@ class RuntimeStore:
                         """,
                         (
                             RunPhase.ABORTED.value,
-                            "Run lease expired before completion; reclaimed.",
+                            reclaim_msg,
                             now,
                             now,
-                            latest_row["id"],
+                            reclaimed_id,
                         ),
                     )
+                    self._fail_running_steps_in_tx(
+                        reclaimed_id,
+                        summary_suffix=" (lease expired; reclaimed)",
+                        finished_at=now,
+                    )
+                    reclaimed_event = self._insert_event(
+                        "run.aborted",
+                        reclaim_msg,
+                        normalized_spec_id,
+                        reclaimed_id,
+                        {"reason": "lease_expired"},
+                    )
+                    reclaimed_subscribers = list(self._subscribers)
                 elif latest_phase == RunPhase.NEEDS_HUMAN:
                     if not allow_resumable_needs_human and resumable_gates is None:
                         return None
@@ -959,7 +1477,203 @@ class RuntimeStore:
                 updated_at=now,
             )
             self._insert_run_row(run)
-            return run
+
+        if reclaimed_event is not None:
+            self._broadcast_event(reclaimed_subscribers, reclaimed_event)
+        return run
+
+    def _broadcast_event(
+        self,
+        subscribers_snapshot: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]],
+        event: RuntimeEvent,
+    ) -> None:
+        dead_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
+        for loop, queue in subscribers_snapshot:
+            if loop.is_closed():
+                dead_subscribers.append((loop, queue))
+                continue
+            try:
+                loop.call_soon_threadsafe(_enqueue_bounded, queue, event)
+            except RuntimeError:
+                dead_subscribers.append((loop, queue))
+
+        if dead_subscribers:
+            with self._lock:
+                for entry in dead_subscribers:
+                    self._subscribers.discard(entry)
+
+    def claim_boundary_resume(
+        self,
+        *,
+        intent_id: int,
+        spec_id: str,
+        run_id: str,
+        expected_pause_revision: int,
+        expected_head_sha: str,
+        grant: BoundaryApprovalGrant,
+        lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
+        lease_owner_pid: int | None = None,
+    ) -> tuple[RunRecord, RuntimeEvent] | None:
+        """Atomically consume an `APPROVE_BOUNDARY` intent and resume the exact paused `run_id`.
+
+        Inside ONE `BEGIN IMMEDIATE` transaction:
+        - Verifies the intent is `PENDING` for `(spec_id, approve_boundary)`.
+        - Verifies `run_id` is the latest run for `spec_id` and still paused at
+          `(NEEDS_HUMAN, PATH_BOUNDARY_VIOLATION, expected_head_sha, expected_pause_revision)`
+          with a waivable `boundary_check` and zero `nonwaivable_reasons`.
+        - Marks the intent `APPLIED`, persists `boundary_approval`, transitions `run_id` to
+          `IN_REVIEW` with a fresh lease, clears stale gate/CLI/finished fields, sets
+          `had_human_intervention = True`, and records `run.boundary_approved` exactly once.
+        """
+        normalized_spec_id = spec_id.strip().upper()
+        normalized_sha = expected_head_sha.strip()
+        now_dt = datetime.now(UTC)
+        now = _format_utc_iso(now_dt)
+        owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
+        lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
+        approved_paths = sorted(entry.path for entry in grant.approved_entries)
+        event_payload: dict[str, Any] = {
+            "intent_id": int(intent_id),
+            "run_id": run_id,
+            "pause_revision": int(expected_pause_revision),
+            "base_sha": grant.base_sha,
+            "head_sha": grant.head_sha,
+            "spec_sha": grant.spec_sha,
+            "policy_digest": grant.policy_digest,
+            "approved_paths": approved_paths,
+        }
+        event_msg = (
+            f"Boundary approval consumed for {normalized_spec_id} ({run_id}) at "
+            f"{grant.head_sha[:8]} ({len(approved_paths)} literal path(s) waived)."
+        )
+
+        with self._write_tx():
+            intent_row = self._conn.execute(
+                "SELECT id, kind, spec_id, status, payload_json FROM control_intents WHERE id = ?",
+                (int(intent_id),),
+            ).fetchone()
+            if (
+                intent_row is None
+                or str(intent_row["status"]) != ControlIntentStatus.PENDING.value
+                or str(intent_row["kind"]) != ControlIntentKind.APPROVE_BOUNDARY.value
+                or str(intent_row["spec_id"]).strip().upper() != normalized_spec_id
+            ):
+                return None
+
+            # An intent may expire while acquiring fc/state or waiting for the writer.
+            expires_at = json.loads(intent_row["payload_json"]).get("expires_at")
+            if expires_at is not None:
+                expiry = parse_iso_utc(str(expires_at))
+                if expiry is None or expiry <= datetime.now(UTC):
+                    return None
+
+            latest_row = self._conn.execute(
+                "SELECT * FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",
+                (normalized_spec_id,),
+            ).fetchone()
+            if latest_row is None:
+                return None
+            latest_run = self._row_to_run(latest_row)
+            if (
+                latest_run.id != run_id
+                or latest_run.phase != RunPhase.NEEDS_HUMAN
+                or latest_run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                or latest_run.head_sha != normalized_sha
+                or latest_run.pause_revision != int(expected_pause_revision)
+                or latest_run.boundary_check is None
+                or not latest_run.boundary_check.waivable
+                or bool(latest_run.boundary_check.nonwaivable_reasons)
+            ):
+                return None
+
+            intent_cursor = self._conn.execute(
+                """
+                UPDATE control_intents
+                SET status = ?, error = NULL, processed_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    ControlIntentStatus.APPLIED.value,
+                    now,
+                    int(intent_id),
+                    ControlIntentStatus.PENDING.value,
+                ),
+            )
+            if intent_cursor.rowcount != 1:
+                return None
+
+            run_cursor = self._conn.execute(
+                """
+                UPDATE runs
+                SET phase = ?,
+                    boundary_approval_json = ?,
+                    needs_human_gate = NULL,
+                    suggested_cli = NULL,
+                    status_reason = ?,
+                    finished_at = NULL,
+                    had_human_intervention = 1,
+                    lease_expires_at = ?,
+                    lease_owner_pid = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND phase = ?
+                  AND needs_human_gate = ?
+                  AND head_sha = ?
+                  AND pause_revision = ?
+                """,
+                (
+                    RunPhase.IN_REVIEW.value,
+                    grant.model_dump_json(),
+                    f"Boundary waiver approved at {grant.head_sha[:8]}; resuming review.",
+                    lease_expires_at,
+                    owner_pid,
+                    now,
+                    run_id,
+                    RunPhase.NEEDS_HUMAN.value,
+                    NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
+                    normalized_sha,
+                    int(expected_pause_revision),
+                ),
+            )
+            if run_cursor.rowcount != 1:
+                raise sqlite3.IntegrityError(
+                    f"Concurrent modification detected during claim_boundary_resume({run_id})"
+                )
+
+            ev_cursor = self._conn.execute(
+                """
+                INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "run.boundary_approved",
+                    normalized_spec_id,
+                    run_id,
+                    event_msg,
+                    json.dumps(event_payload),
+                    now,
+                ),
+            )
+            event_id = int(ev_cursor.lastrowid or 0)
+            updated_row = self._conn.execute(
+                "SELECT * FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            assert updated_row is not None
+            resumed_run = self._row_to_run(updated_row)
+            subscribers_snapshot = list(self._subscribers)
+
+        event = RuntimeEvent(
+            id=event_id,
+            event_type="run.boundary_approved",
+            spec_id=normalized_spec_id,
+            run_id=run_id,
+            message=event_msg,
+            payload=event_payload,
+            created_at=now,
+        )
+        self._broadcast_event(subscribers_snapshot, event)
+        return resumed_run, event
 
     def renew_run_lease(
         self,
@@ -1009,18 +1723,25 @@ class RuntimeStore:
                 raise ValueError(f"Refusing stale update of reclaimed run {updated.id}")
             effective_lease_expires = updated.lease_expires_at
             effective_lease_pid = updated.lease_owner_pid
+            effective_pause_revision = int(updated.pause_revision)
             if updated.phase == RunPhase.MERGING:
                 effective_lease_expires = _format_utc_iso(
                     datetime.now(UTC) + timedelta(seconds=DEFAULT_RUN_LEASE_TTL_SEC)
                 )
                 effective_lease_pid = os.getpid()
                 preserve_newer_lease = False
-            if preserve_newer_lease:
-                existing_row = self._conn.execute(
-                    "SELECT lease_expires_at, lease_owner_pid FROM runs WHERE id = ?",
-                    (updated.id,),
-                ).fetchone()
-                if existing_row is not None:
+            existing_row = self._conn.execute(
+                "SELECT phase, pause_revision, lease_expires_at, lease_owner_pid "
+                "FROM runs WHERE id = ?",
+                (updated.id,),
+            ).fetchone()
+            if existing_row is not None:
+                prev_phase = RunPhase(existing_row["phase"])
+                db_pause_rev = int(existing_row["pause_revision"] or 0)
+                effective_pause_revision = max(effective_pause_revision, db_pause_rev)
+                if updated.phase == RunPhase.NEEDS_HUMAN and prev_phase != RunPhase.NEEDS_HUMAN:
+                    effective_pause_revision = max(effective_pause_revision, db_pause_rev + 1)
+                if preserve_newer_lease:
                     db_exp = existing_row["lease_expires_at"]
                     db_pid = existing_row["lease_owner_pid"]
                     if db_exp is not None:
@@ -1063,6 +1784,9 @@ class RuntimeStore:
                     autofix_ms=?,
                     verify_ms=?,
                     had_human_intervention=?,
+                    boundary_check_json=?,
+                    boundary_approval_json=?,
+                    pause_revision=?,
                     lease_expires_at=?,
                     lease_owner_pid=?,
                     updated_at=?,
@@ -1097,6 +1821,17 @@ class RuntimeStore:
                     updated.autofix_ms,
                     updated.verify_ms,
                     int(updated.had_human_intervention),
+                    (
+                        updated.boundary_check.model_dump_json()
+                        if updated.boundary_check is not None
+                        else None
+                    ),
+                    (
+                        updated.boundary_approval.model_dump_json()
+                        if updated.boundary_approval is not None
+                        else None
+                    ),
+                    effective_pause_revision,
                     effective_lease_expires,
                     effective_lease_pid,
                     updated.updated_at,
@@ -1108,6 +1843,7 @@ class RuntimeStore:
             update={
                 "lease_expires_at": effective_lease_expires,
                 "lease_owner_pid": effective_lease_pid,
+                "pause_revision": effective_pause_revision,
             }
         )
 
@@ -1116,6 +1852,28 @@ class RuntimeStore:
         keys = set(row.keys())
         gate_raw = row["needs_human_gate"]
         stage_raw = row["stage"]
+
+        boundary_check: PathBoundaryCheck | None = None
+        if "boundary_check_json" in keys and row["boundary_check_json"]:
+            try:
+                boundary_check = PathBoundaryCheck.model_validate_json(row["boundary_check_json"])
+            except (ValueError, TypeError):
+                boundary_check = None
+
+        boundary_approval: BoundaryApprovalGrant | None = None
+        if "boundary_approval_json" in keys and row["boundary_approval_json"]:
+            try:
+                boundary_approval = BoundaryApprovalGrant.model_validate_json(
+                    row["boundary_approval_json"]
+                )
+            except (ValueError, TypeError):
+                boundary_approval = None
+
+        pause_revision = (
+            int(row["pause_revision"])
+            if "pause_revision" in keys and row["pause_revision"] is not None
+            else 0
+        )
         return RunRecord(
             id=row["id"],
             spec_id=row["spec_id"],
@@ -1148,6 +1906,9 @@ class RuntimeStore:
             had_human_intervention=(
                 bool(row["had_human_intervention"]) if "had_human_intervention" in keys else False
             ),
+            boundary_check=boundary_check,
+            boundary_approval=boundary_approval,
+            pause_revision=pause_revision,
             lease_expires_at=row["lease_expires_at"] if "lease_expires_at" in keys else None,
             lease_owner_pid=row["lease_owner_pid"] if "lease_owner_pid" in keys else None,
             started_at=row["started_at"],
@@ -1165,21 +1926,64 @@ class RuntimeStore:
         self,
         *,
         spec_id: str | None = None,
+        spec_ids: Sequence[str] | None = None,
         phases: list[RunPhase] | None = None,
         limit: int | None = None,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
     ) -> list[RunRecord]:
-        """List runs newest-first, optionally filtered by `spec_id`, `phases`, or `limit`."""
+        """List runs newest-first, optionally filtered by `spec_id`/`spec_ids`, `phases`/`limit`."""
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         if limit is not None and limit <= 0:
             return []
-        clauses: list[str] = []
-        params: list[Any] = []
+
+        phase_values = list(dict.fromkeys(phase.value for phase in phases)) if phases else []
+        if phases is not None and not phase_values:
+            return []
+
+        if spec_ids is not None:
+            clean_specs = _dedupe_non_empty([s.upper() for s in spec_ids])
+            if spec_id is not None:
+                target = spec_id.strip().upper()
+                clean_specs = [s for s in clean_specs if s == target]
+            if not clean_specs:
+                return []
+
+            ordered_pairs: list[tuple[int, RunRecord]] = []
+            with self._lock:
+                for idx in range(0, len(clean_specs), chunk_size):
+                    chunk = clean_specs[idx : idx + chunk_size]
+                    clauses = [f"spec_id IN ({','.join('?' for _ in chunk)})"]
+                    params: list[Any] = list(chunk)
+                    if phase_values:
+                        clauses.append(f"phase IN ({','.join('?' for _ in phase_values)})")
+                        params.extend(phase_values)
+                    sql = (
+                        f"SELECT rowid AS _fc_rowid, * FROM runs "
+                        f"WHERE {' AND '.join(clauses)} "
+                        "ORDER BY rowid DESC"
+                    )
+                    if limit is not None and len(clean_specs) <= chunk_size:
+                        sql += " LIMIT ?"
+                        params.append(int(limit))
+                    rows = self._conn.execute(sql, params).fetchall()
+                    for row in rows:
+                        ordered_pairs.append((int(row["_fc_rowid"]), self._row_to_run(row)))
+            if len(clean_specs) > chunk_size:
+                ordered_pairs.sort(key=lambda pair: pair[0], reverse=True)
+                if limit is not None:
+                    ordered_pairs = ordered_pairs[: int(limit)]
+            return [run for _, run in ordered_pairs]
+
+        clauses = []
+        params = []
         if spec_id is not None:
             clauses.append("spec_id = ?")
             params.append(spec_id.strip().upper())
-        if phases:
-            placeholders = ",".join("?" for _ in phases)
+        if phase_values:
+            placeholders = ",".join("?" for _ in phase_values)
             clauses.append(f"phase IN ({placeholders})")
-            params.extend(phase.value for phase in phases)
+            params.extend(phase_values)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_clause = ""
@@ -1209,8 +2013,10 @@ class RuntimeStore:
                 INSERT INTO timeline_steps (
                     id, run_id, seq, round_num, kind, status, summary,
                     duration_ms, output_excerpt, diff_excerpt,
-                    lessons_injected_json, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    lessons_injected_json, started_at, finished_at,
+                    outcome_code, continuation_index, local_exit_code,
+                    remote_checks_status, duration_measured
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     step.id,
@@ -1226,12 +2032,17 @@ class RuntimeStore:
                     json.dumps(step.lessons_injected),
                     step.started_at,
                     step.finished_at,
+                    step.outcome_code,
+                    step.continuation_index,
+                    step.local_exit_code,
+                    step.remote_checks_status.value if step.remote_checks_status else None,
+                    int(step.duration_measured),
                 ),
             )
-        return step
+        return step.model_copy(update={"seq": next_seq})
 
     def update_step(self, step: TimelineStep) -> TimelineStep:
-        """Update status, timing, and excerpts of an existing timeline step."""
+        """Update status, timing, structured outcomes, and excerpts of an existing step."""
         with self._write_tx():
             self._conn.execute(
                 """
@@ -1242,7 +2053,12 @@ class RuntimeStore:
                     output_excerpt=?,
                     diff_excerpt=?,
                     lessons_injected_json=?,
-                    finished_at=?
+                    finished_at=?,
+                    outcome_code=?,
+                    continuation_index=?,
+                    local_exit_code=?,
+                    remote_checks_status=?,
+                    duration_measured=?
                 WHERE id=?
                 """,
                 (
@@ -1253,26 +2069,107 @@ class RuntimeStore:
                     step.diff_excerpt,
                     json.dumps(step.lessons_injected),
                     step.finished_at,
+                    step.outcome_code,
+                    step.continuation_index,
+                    step.local_exit_code,
+                    step.remote_checks_status.value if step.remote_checks_status else None,
+                    int(step.duration_measured),
                     step.id,
                 ),
             )
         return step
 
+    def _fail_running_steps_in_tx(
+        self,
+        run_id: str,
+        *,
+        summary_suffix: str,
+        outcome_code: str = StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+        finished_at: str | None = None,
+    ) -> int:
+        ts = finished_at or utc_now_iso()
+        cursor = self._conn.execute(
+            """
+            UPDATE timeline_steps
+            SET status = ?,
+                summary = summary || ?,
+                outcome_code = ?,
+                duration_measured = 0,
+                finished_at = ?
+            WHERE run_id = ? AND status = ?
+            """,
+            (
+                StepStatus.FAILED.value,
+                summary_suffix,
+                outcome_code,
+                ts,
+                run_id,
+                StepStatus.RUNNING.value,
+            ),
+        )
+        return int(cursor.rowcount)
+
+    def fail_running_steps(
+        self,
+        run_id: str,
+        *,
+        summary_suffix: str,
+        outcome_code: str = StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+        finished_at: str | None = None,
+    ) -> int:
+        """Atomically mark lingering `RUNNING` steps for `run_id` as terminal `FAILED`."""
+        with self._write_tx():
+            return self._fail_running_steps_in_tx(
+                run_id,
+                summary_suffix=summary_suffix,
+                outcome_code=outcome_code,
+                finished_at=finished_at,
+            )
+
     @staticmethod
     def _row_to_step(row: sqlite3.Row) -> TimelineStep:
+        keys = set(row.keys())
+        raw_checks = row["remote_checks_status"] if "remote_checks_status" in keys else None
+        remote_checks = (
+            CheckStatus(raw_checks)
+            if isinstance(raw_checks, str) and raw_checks in CheckStatus._value2member_map_
+            else None
+        )
+        raw_dm = row["duration_measured"] if "duration_measured" in keys else None
+        duration_measured = bool(raw_dm) if raw_dm is not None else False
+        raw_cont = row["continuation_index"] if "continuation_index" in keys else None
+        raw_exit = row["local_exit_code"] if "local_exit_code" in keys else None
         return TimelineStep(
             id=row["id"],
             run_id=row["run_id"],
+            seq=int(row["seq"]) if "seq" in keys and row["seq"] is not None else 0,
             round_num=int(row["round_num"]),
             kind=StepKind(row["kind"]),
             status=StepStatus(row["status"]),
             summary=row["summary"],
             duration_ms=int(row["duration_ms"]),
-            output_excerpt=row["output_excerpt"],
-            diff_excerpt=row["diff_excerpt"],
-            lessons_injected=json.loads(row["lessons_injected_json"]),
+            output_excerpt=(
+                row["output_excerpt"]
+                if "output_excerpt" in keys and row["output_excerpt"] is not None
+                else ""
+            ),
+            diff_excerpt=(
+                row["diff_excerpt"]
+                if "diff_excerpt" in keys and row["diff_excerpt"] is not None
+                else ""
+            ),
+            lessons_injected=(
+                json.loads(row["lessons_injected_json"])
+                if "lessons_injected_json" in keys and row["lessons_injected_json"]
+                else []
+            ),
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            outcome_code=row["outcome_code"] if "outcome_code" in keys else None,
+            continuation_index=int(raw_cont) if raw_cont is not None else None,
+            local_exit_code=int(raw_exit) if raw_exit is not None else None,
+            remote_checks_status=remote_checks,
+            duration_measured=duration_measured,
         )
 
     def list_steps(self, run_id: str) -> list[TimelineStep]:
@@ -1292,51 +2189,178 @@ class RuntimeStore:
             ).fetchall()
         return [self._row_to_step(row) for row in rows]
 
+    def list_steps_for_runs(
+        self,
+        run_ids: Sequence[str],
+        *,
+        statuses: Sequence[StepStatus] | None = None,
+        kinds: Sequence[StepKind] | None = None,
+        include_excerpts: bool = False,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
+    ) -> list[TimelineStep]:
+        """Fetch projected timeline steps for scoped `run_ids` in bounded SQL chunks.
+
+        Omits heavy `output_excerpt` and `diff_excerpt` columns by default and preserves
+        pre-migration `mode=ro` safety without executing DDL or writes.
+        """
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        clean_runs = _dedupe_non_empty(run_ids)
+        if not clean_runs:
+            return []
+
+        status_values = list(dict.fromkeys(item.value for item in statuses)) if statuses else []
+        kind_values = list(dict.fromkeys(item.value for item in kinds)) if kinds else []
+        if statuses is not None and not status_values:
+            return []
+        if kinds is not None and not kind_values:
+            return []
+
+        requested_cols = (
+            (*_PROJECTED_STEP_COLUMNS, *_PROJECTED_STEP_EXCERPT_COLUMNS)
+            if include_excerpts
+            else _PROJECTED_STEP_COLUMNS
+        )
+        steps: list[TimelineStep] = []
+        with self._lock:
+            existing_cols = self._table_columns("timeline_steps")
+            selected_cols = [col for col in requested_cols if col in existing_cols]
+            cols_sql = ", ".join(selected_cols)
+            for idx in range(0, len(clean_runs), chunk_size):
+                chunk = clean_runs[idx : idx + chunk_size]
+                clauses = [f"run_id IN ({','.join('?' for _ in chunk)})"]
+                params: list[Any] = list(chunk)
+                if status_values:
+                    clauses.append(f"status IN ({','.join('?' for _ in status_values)})")
+                    params.extend(status_values)
+                if kind_values:
+                    clauses.append(f"kind IN ({','.join('?' for _ in kind_values)})")
+                    params.extend(kind_values)
+                sql = (
+                    f"SELECT {cols_sql} FROM timeline_steps "
+                    f"WHERE {' AND '.join(clauses)} "
+                    "ORDER BY run_id ASC, seq ASC"
+                )
+                rows = self._conn.execute(sql, params).fetchall()
+                steps.extend(self._row_to_step(row) for row in rows)
+
+        if len(clean_runs) > chunk_size:
+            steps.sort(key=lambda item: (item.run_id, item.seq))
+        return steps
+
+    def get_step_excerpts(
+        self,
+        step_ids: Sequence[str],
+        *,
+        max_chars: int = 400,
+        include_diff: bool = False,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
+    ) -> dict[str, str]:
+        """Targeted lookup fetching bounded, redacted excerpts ONLY for selected `step_ids`."""
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        clean_ids = _dedupe_non_empty(step_ids)
+        if not clean_ids or max_chars <= 0:
+            return {}
+
+        cols_sql = "id, output_excerpt, diff_excerpt" if include_diff else "id, output_excerpt"
+        excerpts: dict[str, str] = {}
+        with self._lock:
+            for idx in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT {cols_sql} FROM timeline_steps WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    raw_out = str(row["output_excerpt"] or "")
+                    if not raw_out.strip() and include_diff:
+                        raw_out = str(row["diff_excerpt"] or "")
+                    excerpts[str(row["id"])] = _bound_redacted_excerpt(raw_out, max_chars)
+        return excerpts
+
+    def _upsert_findings_in_tx(self, findings: Sequence[ReviewFinding]) -> None:
+        if not findings:
+            return
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO review_findings (
+                id, run_id, round_num, severity, category,
+                file_path, line, title, detail,
+                evidence_trace, spec_clause, origin_finding_id,
+                original_severity, disposition, disposition_reason,
+                delta, previous_severity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.id,
+                    item.run_id,
+                    item.round_num,
+                    item.severity.value,
+                    item.category,
+                    item.file_path,
+                    item.line,
+                    item.title,
+                    item.detail,
+                    item.evidence_trace,
+                    item.spec_clause,
+                    item.origin_finding_id,
+                    item.original_severity.value if item.original_severity else None,
+                    item.disposition.value,
+                    item.disposition_reason,
+                    item.delta.value if item.delta else None,
+                    item.previous_severity.value if item.previous_severity else None,
+                )
+                for item in findings
+            ],
+        )
+
     def add_findings(self, findings: list[ReviewFinding]) -> None:
         """Persist a batch of `ReviewFinding` rows."""
         if not findings:
             return
         with self._write_tx():
-            self._conn.executemany(
-                """
-                INSERT OR REPLACE INTO review_findings (
-                    id, run_id, round_num, severity, category,
-                    file_path, line, title, detail,
-                    evidence_trace, spec_clause, origin_finding_id,
-                    original_severity, disposition, disposition_reason,
-                    delta, previous_severity
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        item.id,
-                        item.run_id,
-                        item.round_num,
-                        item.severity.value,
-                        item.category,
-                        item.file_path,
-                        item.line,
-                        item.title,
-                        item.detail,
-                        item.evidence_trace,
-                        item.spec_clause,
-                        item.origin_finding_id,
-                        item.original_severity.value if item.original_severity else None,
-                        item.disposition.value,
-                        item.disposition_reason,
-                        item.delta.value if item.delta else None,
-                        item.previous_severity.value if item.previous_severity else None,
-                    )
-                    for item in findings
-                ],
+            self._upsert_findings_in_tx(findings)
+
+    def replace_round_findings(
+        self,
+        run_id: str,
+        round_num: int,
+        id_prefix: str,
+        findings: list[ReviewFinding],
+        *,
+        updated_prior_findings: list[ReviewFinding] | None = None,
+    ) -> None:
+        """Atomically replace findings for `(run_id, round_num, id_prefix)` and upsert deltas.
+
+        Deletes stale surplus rows matching `id LIKE '<escaped_id_prefix>%' ESCAPE '\\'` within
+        the single `BEGIN IMMEDIATE` transaction before upserting delta-reannotated prior rows and
+        the current round's findings.
+        """
+        like_pattern = f"{_escape_like_prefix(id_prefix)}%"
+        with self._write_tx():
+            self._conn.execute(
+                "DELETE FROM review_findings "
+                "WHERE run_id = ? AND round_num = ? AND id LIKE ? ESCAPE '\\'",
+                (run_id, round_num, like_pattern),
             )
+            to_upsert: list[ReviewFinding] = []
+            if updated_prior_findings:
+                to_upsert.extend(updated_prior_findings)
+            to_upsert.extend(findings)
+            self._upsert_findings_in_tx(to_upsert)
 
     @staticmethod
     def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
         keys = set(row.keys())
-        raw_orig_severity = row["original_severity"]
-        raw_disposition = row["disposition"]
-        if raw_disposition in FindingDisposition._value2member_map_:
+        raw_orig_severity = row["original_severity"] if "original_severity" in keys else None
+        raw_disposition = row["disposition"] if "disposition" in keys else None
+        if (
+            isinstance(raw_disposition, str)
+            and raw_disposition in FindingDisposition._value2member_map_
+        ):
             disposition = FindingDisposition(raw_disposition)
         else:
             disposition = FindingDisposition.ACTIVE
@@ -1348,16 +2372,24 @@ class RuntimeStore:
             round_num=int(row["round_num"]),
             severity=FindingSeverity(row["severity"]),
             category=row["category"],
-            file_path=row["file_path"],
-            line=row["line"],
+            file_path=row["file_path"] if "file_path" in keys else None,
+            line=row["line"] if "line" in keys else None,
             title=row["title"],
-            detail=row["detail"],
-            evidence_trace=row["evidence_trace"] or "",
-            spec_clause=row["spec_clause"],
-            origin_finding_id=row["origin_finding_id"],
+            detail=row["detail"] if "detail" in keys and row["detail"] is not None else "",
+            evidence_trace=(
+                row["evidence_trace"]
+                if "evidence_trace" in keys and row["evidence_trace"] is not None
+                else ""
+            ),
+            spec_clause=row["spec_clause"] if "spec_clause" in keys else None,
+            origin_finding_id=row["origin_finding_id"] if "origin_finding_id" in keys else None,
             original_severity=(FindingSeverity(raw_orig_severity) if raw_orig_severity else None),
             disposition=disposition,
-            disposition_reason=row["disposition_reason"] or "",
+            disposition_reason=(
+                row["disposition_reason"]
+                if "disposition_reason" in keys and row["disposition_reason"] is not None
+                else ""
+            ),
             delta=(
                 FindingDelta(raw_delta)
                 if isinstance(raw_delta, str) and raw_delta in FindingDelta._value2member_map_
@@ -1388,6 +2420,74 @@ class RuntimeStore:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM review_findings ORDER BY rowid ASC").fetchall()
         return [self._row_to_finding(row) for row in rows]
+
+    def list_findings_for_runs(
+        self,
+        run_ids: Sequence[str],
+        *,
+        dispositions: Sequence[FindingDisposition] | None = None,
+        severities: Sequence[FindingSeverity] | None = None,
+        include_details: bool = False,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
+    ) -> list[ReviewFinding]:
+        """Fetch projected review findings for scoped `run_ids` in bounded SQL chunks.
+
+        Omits heavy `detail`, `evidence_trace`, and `disposition_reason` columns by default
+        and preserves pre-migration `mode=ro` safety without executing DDL or writes.
+        """
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        clean_runs = _dedupe_non_empty(run_ids)
+        if not clean_runs:
+            return []
+
+        disp_values = (
+            list(dict.fromkeys(item.value for item in dispositions)) if dispositions else []
+        )
+        sev_values = list(dict.fromkeys(item.value for item in severities)) if severities else []
+        if dispositions is not None and not disp_values:
+            return []
+        if severities is not None and not sev_values:
+            return []
+
+        requested_cols = (
+            (*_PROJECTED_FINDING_COLUMNS, *_PROJECTED_FINDING_DETAIL_COLUMNS)
+            if include_details
+            else _PROJECTED_FINDING_COLUMNS
+        )
+        ordered_pairs: list[tuple[int, ReviewFinding]] = []
+        with self._lock:
+            existing_cols = self._table_columns("review_findings")
+            if (
+                disp_values
+                and "disposition" not in existing_cols
+                and FindingDisposition.ACTIVE.value not in disp_values
+            ):
+                return []
+            selected_cols = [col for col in requested_cols if col in existing_cols]
+            cols_sql = ", ".join(["rowid AS _fc_rowid", *selected_cols])
+            for idx in range(0, len(clean_runs), chunk_size):
+                chunk = clean_runs[idx : idx + chunk_size]
+                clauses = [f"run_id IN ({','.join('?' for _ in chunk)})"]
+                params: list[Any] = list(chunk)
+                if disp_values and "disposition" in existing_cols:
+                    clauses.append(f"disposition IN ({','.join('?' for _ in disp_values)})")
+                    params.extend(disp_values)
+                if sev_values:
+                    clauses.append(f"severity IN ({','.join('?' for _ in sev_values)})")
+                    params.extend(sev_values)
+                sql = (
+                    f"SELECT {cols_sql} FROM review_findings "
+                    f"WHERE {' AND '.join(clauses)} "
+                    "ORDER BY rowid ASC"
+                )
+                rows = self._conn.execute(sql, params).fetchall()
+                for row in rows:
+                    ordered_pairs.append((int(row["_fc_rowid"]), self._row_to_finding(row)))
+
+        if len(clean_runs) > chunk_size:
+            ordered_pairs.sort(key=lambda pair: pair[0])
+        return [finding for _, finding in ordered_pairs]
 
     def get_run_detail(self, run_id: str) -> RunDetail | None:
         """Load a `RunDetail` including all ordered steps and review findings."""
@@ -1484,34 +2584,42 @@ class RuntimeStore:
             ).fetchone()
         return self._row_to_intent(row) if row else None
 
-    def list_pending_intents(self, *, limit: int = 100) -> list[ControlIntent]:
-        """List pending control intents in FIFO insertion order."""
-        if limit <= 0:
+    def list_pending_intents(self, *, limit: int | None = 100) -> list[ControlIntent]:
+        """List pending control intents in FIFO insertion order, optionally across all pages."""
+        if limit is not None and limit <= 0:
             return []
         with self._lock:
-            rows = self._conn.execute(
+            if (
+                self.read_only
+                and not self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_intents'"
+                ).fetchone()
+            ):
+                return []  # Pre-v2 inspection must not migrate the database.
+            cursor = self._conn.execute(
                 "SELECT * FROM control_intents WHERE status = ? ORDER BY id ASC LIMIT ?",
-                (ControlIntentStatus.PENDING.value, int(limit)),
-            ).fetchall()
-        pending = []
-        for row in rows:
-            try:
-                pending.append(self._row_to_intent(row))
-            except (ValueError, TypeError) as exc:
-                if not self.read_only:
-                    # Never deserialize the malformed payload again during completion.
-                    with self._write_tx():
-                        self._conn.execute(
-                            "UPDATE control_intents SET status=?, error=?, processed_at=? "
-                            "WHERE id=? AND status=?",
-                            (
-                                ControlIntentStatus.FAILED.value,
-                                f"Malformed control intent ({type(exc).__name__})",
-                                utc_now_iso(),
-                                row["id"],
-                                ControlIntentStatus.PENDING.value,
-                            ),
-                        )
+                (ControlIntentStatus.PENDING.value, -1 if limit is None else int(limit)),
+            )
+            pending = []
+            while rows := cursor.fetchmany(100):
+                for row in rows:
+                    try:
+                        pending.append(self._row_to_intent(row))
+                    except (ValueError, TypeError) as exc:
+                        if not self.read_only:
+                            # Never deserialize the malformed payload again during completion.
+                            with self._write_tx():
+                                self._conn.execute(
+                                    "UPDATE control_intents SET status=?, error=?, processed_at=? "
+                                    "WHERE id=? AND status=?",
+                                    (
+                                        ControlIntentStatus.FAILED.value,
+                                        f"Malformed control intent ({type(exc).__name__})",
+                                        utc_now_iso(),
+                                        row["id"],
+                                        ControlIntentStatus.PENDING.value,
+                                    ),
+                                )
         return pending
 
     def complete_intent(
@@ -1605,52 +2713,68 @@ class RuntimeStore:
         payload: dict[str, Any] | None = None,
     ) -> RuntimeEvent:
         """Persist an event to SQLite and broadcast it to all live bounded SSE subscribers."""
-        created_at = utc_now_iso()
-        clean_payload = payload or {}
         with self._write_tx():
-            cursor = self._conn.execute(
-                """
-                INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_type,
-                    spec_id,
-                    run_id,
-                    message,
-                    json.dumps(clean_payload),
-                    created_at,
-                ),
-            )
-            event_id = int(cursor.lastrowid or 0)
-            subscribers_snapshot = list(self._subscribers)
+            event = self._insert_event(event_type, message, spec_id, run_id, payload or {})
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+        return event
 
-        event = RuntimeEvent(
+    def pause_run(self, run: RunRecord, payload: dict[str, Any]) -> RunRecord:
+        """Commit the pause and its evidence together, then notify SSE readers."""
+        if run.phase != RunPhase.NEEDS_HUMAN or not run.needs_human_gate:
+            raise ValueError("Expected a gated pause")
+        with self._write_tx():
+            paused = self.update_run(run)
+            event = self._insert_event(
+                "run.needs_human",
+                paused.status_reason or "",
+                paused.spec_id,
+                paused.id,
+                {
+                    **payload,
+                    "gate": run.needs_human_gate.value,
+                    "suggested_cli": paused.suggested_cli,
+                    "pause_revision": paused.pause_revision,
+                },
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+        return paused
+
+    def _insert_event(
+        self,
+        event_type: str,
+        message: str,
+        spec_id: str | None,
+        run_id: str | None,
+        payload: dict[str, Any],
+    ) -> RuntimeEvent:
+        """Insert inside the caller's transaction without exposing uncommitted events."""
+        created_at = utc_now_iso()
+        cursor = self._conn.execute(
+            """
+            INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_type,
+                spec_id,
+                run_id,
+                message,
+                json.dumps(payload),
+                created_at,
+            ),
+        )
+        event_id = int(cursor.lastrowid or 0)
+        return RuntimeEvent(
             id=event_id,
             event_type=event_type,
             spec_id=spec_id,
             run_id=run_id,
             message=message,
-            payload=clean_payload,
+            payload=payload,
             created_at=created_at,
         )
-
-        dead_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
-        for loop, queue in subscribers_snapshot:
-            if loop.is_closed():
-                dead_subscribers.append((loop, queue))
-                continue
-            try:
-                loop.call_soon_threadsafe(_enqueue_bounded, queue, event)
-            except RuntimeError:
-                dead_subscribers.append((loop, queue))
-
-        if dead_subscribers:
-            with self._lock:
-                for entry in dead_subscribers:
-                    self._subscribers.discard(entry)
-
-        return event
 
     def list_events(self, *, since_id: int = 0, limit: int = 100) -> list[RuntimeEvent]:
         """List events strictly newer than `since_id` in ascending ID order."""
@@ -1689,6 +2813,86 @@ class RuntimeStore:
                 )
         return events
 
+    def list_events_by_types(
+        self,
+        event_types: Sequence[str],
+        *,
+        run_ids: Sequence[str] | None = None,
+        limit: int | None = None,
+        chunk_size: int = BULK_QUERY_CHUNK_SIZE,
+    ) -> list[RuntimeEvent]:
+        """List events matching `event_types` (optionally scoped to `run_ids`), ascending."""
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        clean_types = _dedupe_non_empty(event_types)
+        if not clean_types:
+            return []
+        if limit is not None and limit <= 0:
+            return []
+        clean_runs: list[str] | None = None
+        if run_ids is not None:
+            clean_runs = _dedupe_non_empty(run_ids)
+            if not clean_runs:
+                return []
+
+        type_placeholders = ",".join("?" for _ in clean_types)
+        rows: list[sqlite3.Row] = []
+        with self._lock:
+            if clean_runs is None:
+                params: list[Any] = list(clean_types)
+                limit_clause = ""
+                if limit is not None:
+                    limit_clause = " LIMIT ?"
+                    params.append(int(limit))
+                sql = (
+                    f"SELECT * FROM events WHERE event_type IN ({type_placeholders}) "
+                    f"ORDER BY id ASC{limit_clause}"
+                )
+                rows = self._conn.execute(sql, params).fetchall()
+            else:
+                single_chunk = len(clean_runs) <= chunk_size
+                for idx in range(0, len(clean_runs), chunk_size):
+                    chunk = clean_runs[idx : idx + chunk_size]
+                    run_placeholders = ",".join("?" for _ in chunk)
+                    params = [*clean_types, *chunk]
+                    limit_clause = ""
+                    if limit is not None and single_chunk:
+                        limit_clause = " LIMIT ?"
+                        params.append(int(limit))
+                    sql = (
+                        f"SELECT * FROM events "
+                        f"WHERE event_type IN ({type_placeholders}) "
+                        f"AND run_id IN ({run_placeholders}) "
+                        f"ORDER BY id ASC{limit_clause}"
+                    )
+                    rows.extend(self._conn.execute(sql, params).fetchall())
+
+        events: list[RuntimeEvent] = []
+        for row in rows:
+            try:
+                parsed_payload = json.loads(row["payload_json"])
+                if not isinstance(parsed_payload, dict):
+                    parsed_payload = {}
+                events.append(
+                    RuntimeEvent(
+                        id=int(row["id"]),
+                        event_type=row["event_type"],
+                        spec_id=row["spec_id"],
+                        run_id=row["run_id"],
+                        message=row["message"],
+                        payload=parsed_payload,
+                        created_at=row["created_at"],
+                    )
+                )
+            except (ValueError, TypeError):
+                continue
+
+        if clean_runs is not None and len(clean_runs) > chunk_size:
+            events.sort(key=lambda item: item.id)
+        if limit is not None:
+            events = events[: int(limit)]
+        return events
+
     def latest_event_id(self) -> int:
         """Return the highest event ID currently persisted, or 0 if empty."""
         with self._lock:
@@ -1710,3 +2914,147 @@ class RuntimeStore:
         finally:
             with self._lock:
                 self._subscribers.discard(entry)
+
+
+def _check_backup_alias(
+    source_raw: Path,
+    source_resolved: Path,
+    dest_raw: Path,
+) -> None:
+    """Reject destinations aliasing `source_db` or its `-wal`/`-shm` sidecars."""
+    forbidden_resolved = {
+        source_resolved,
+        Path(f"{source_resolved}-wal"),
+        Path(f"{source_resolved}-shm"),
+    }
+    dest_resolved = dest_raw.parent.resolve(strict=False) / dest_raw.name
+    if dest_resolved in forbidden_resolved:
+        raise ValueError(
+            f"Backup destination {dest_raw} aliases source database or its sidecar files."
+        )
+    if os.path.lexists(dest_raw) and not dest_raw.is_symlink():
+        for candidate in (
+            source_raw,
+            Path(f"{source_raw}-wal"),
+            Path(f"{source_raw}-shm"),
+        ):
+            if candidate.exists():
+                with suppress(OSError):
+                    if os.path.samefile(dest_raw, candidate):
+                        raise ValueError(
+                            f"Backup destination {dest_raw} aliases source database "
+                            f"file {candidate}."
+                        )
+
+
+def backup_runtime_db(
+    source_db: Path,
+    dest_path: Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create a crash-consistent, integrity-verified WAL-safe backup from a `mode=ro` connection.
+
+    Guards against symlinked sources/destinations, non-regular files, `-wal`/`-shm` sidecar
+    targets, source-aliasing destinations, and occupied destinations unless `overwrite=True`.
+    """
+    src = Path(source_db).expanduser()
+    dst = Path(dest_path).expanduser()
+
+    if src.is_symlink():
+        raise ValueError(f"Refusing to back up symlinked source database: {src}")
+    try:
+        src_stat = os.lstat(src)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Source database not found: {src}") from exc
+    if not stat.S_ISREG(src_stat.st_mode):
+        raise ValueError(f"Source database is not a regular file: {src}")
+    source_resolved = src.resolve(strict=True)
+
+    dst_name_lower = dst.name.lower()
+    if not dst.name or dst.name in {".", ".."}:
+        raise ValueError(f"Invalid backup destination path: {dst}")
+    if dst_name_lower.endswith(("-wal", "-shm")):
+        raise ValueError(f"Refusing to write backup to a SQLite -wal/-shm sidecar path: {dst}")
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+    if os.path.lexists(dst):
+        dst_stat = os.lstat(dst)
+        if not stat.S_ISREG(dst_stat.st_mode):
+            raise ValueError(f"Backup destination exists and is not a regular file: {dst}")
+
+    _check_backup_alias(src, source_resolved, dst)
+
+    if os.path.lexists(dst) and not overwrite:
+        raise FileExistsError(
+            f"Backup destination already exists: {dst} (pass overwrite=True / --overwrite)."
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+    _check_backup_alias(src, source_resolved, dst)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.",
+        suffix=".backup.tmp",
+        dir=str(dst.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        src_uri = f"{source_resolved.as_uri()}?mode=ro"
+        src_conn = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+        src_conn.execute("PRAGMA busy_timeout=5000;")
+        src_conn.execute("PRAGMA query_only=ON;")
+
+        dst_conn = sqlite3.connect(str(tmp_path), timeout=5.0)
+        src_conn.backup(dst_conn)
+        src_conn.close()
+        src_conn = None
+
+        rows = dst_conn.execute("PRAGMA integrity_check;").fetchall()
+        integrity_ok = len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok"
+        if not integrity_ok:
+            details = "; ".join(str(r[0]) for r in rows) or "empty integrity_check result"
+            raise sqlite3.DatabaseError(f"Backup PRAGMA integrity_check failed: {details}")
+
+        dst_conn.close()
+        dst_conn = None
+
+        with open(tmp_path, "rb") as fh:
+            os.fsync(fh.fileno())
+
+        if dst.is_symlink():
+            raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+        if not overwrite and os.path.lexists(dst):
+            raise FileExistsError(
+                f"Backup destination already exists: {dst} (pass overwrite=True / --overwrite)."
+            )
+
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.lexists(f"{dst}{suffix}"):
+                raise ValueError(f"Refusing backup with existing SQLite sidecar: {dst}{suffix}")
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if src_conn is not None:
+            with suppress(Exception):
+                src_conn.close()
+        if dst_conn is not None:
+            with suppress(Exception):
+                dst_conn.close()
+        for leftover in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+            with suppress(OSError):
+                leftover.unlink(missing_ok=True)
+        raise
+
+    return {
+        "source_path": str(source_resolved),
+        "backup_path": str(dst.resolve()),
+        "size_bytes": dst.stat().st_size,
+        "integrity_ok": True,
+        "created_at": utc_now_iso(),
+    }

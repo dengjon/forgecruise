@@ -1608,3 +1608,1828 @@ def test_sse_nonblocking_startup_barrier_and_single_repo_project_filter(tmp_path
             app_startup.state.runtime.close()
 
     asyncio.run(_verify_nonblocking_sse_startup())
+
+
+def test_harness_api_and_cli_diagnose_parity_with_skeptic_denominators_and_openapi(
+    tmp_path: Path,
+) -> None:
+    """Verify GET /api/harness == `harness diagnose --json` and optional OpenAPI Skeptic fields."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import ProjectConfig, RunnerKind, save_config
+    from typer.testing import CliRunner
+
+    repo = tmp_path / "harness-parity-repo"
+    repo.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="parity-demo",
+            runner=RunnerKind.CODEX,
+            coding_model="gpt-5.4",
+            default_branch="main",
+        ),
+    )
+    FilesystemSpecStore(repo / "specs", repo_root=repo).ensure_dirs()
+    with RuntimeStore(runtime_db_path(repo)) as writer:
+        writer.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id="FIX-001",
+                phase=RunPhase.MERGED,
+                branch_name="fc/FIX-001",
+                target_branch="main",
+                autofix_round=0,
+                review_ms=100,
+            )
+        )
+        writer.append_event(
+            "review.skeptic_verified",
+            "Verified 2 findings",
+            spec_id="FIX-001",
+            run_id="run-001",
+            payload={"candidates": 2, "confirmed": 1, "refuted": 1, "verdicts_total": 2},
+        )
+        writer.append_event(
+            "review.skeptic_skipped",
+            "Skipped 3 findings",
+            spec_id="FIX-001",
+            run_id="run-001",
+            payload={"skip_reason": "same_model", "candidates": 3},
+        )
+
+    api_app = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    schema = api_app.openapi()
+    tel_schema = schema["components"]["schemas"]["TelemetryReport"]
+    required_tel = set(tel_schema.get("required", []))
+    for field_name in (
+        "skeptic_invoked_findings",
+        "skeptic_confirmed",
+        "skeptic_refuted",
+        "skeptic_skipped_same_model",
+        "skeptic_skipped_unknown_model",
+    ):
+        assert field_name in tel_schema["properties"]
+        assert field_name not in required_tel
+
+    with TestClient(api_app) as client:
+        api_payload = client.get("/api/harness").json()
+
+    cli_res = CliRunner().invoke(cli_app, ["harness", "diagnose", "--path", str(repo), "--json"])
+    assert cli_res.exit_code == 0, cli_res.stdout
+    cli_payload = json.loads(cli_res.stdout)
+
+    assert api_payload == cli_payload
+    assert api_payload["telemetry"]["skeptic_invoked_findings"] == 2
+    assert api_payload["telemetry"]["skeptic_confirmed"] == 1
+    assert api_payload["telemetry"]["skeptic_refuted"] == 1
+    assert api_payload["telemetry"]["skeptic_skipped_same_model"] == 3
+    assert api_payload["telemetry"]["false_positive_filter_rate"] == 0.5
+    assert any("heterogeneous review_runner" in s["title"] for s in api_payload["suggestions"])
+
+
+def test_sse_poll_once_idle_fast_path_lower_tip_recovery_and_window_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Verify idle 0-scan fast path, same-inode lower-tip resets, store swaps, and window edge."""
+    import sqlite3
+    from unittest.mock import patch
+
+    from forgecruise.api.app import _RESET_SENTINEL
+    from forgecruise.config import ProjectConfig, save_config
+
+    def _reset_events_in_place(db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            with conn:
+                conn.execute("DELETE FROM events;")
+                conn.execute("DELETE FROM sqlite_sequence WHERE name = 'events';")
+        finally:
+            conn.close()
+
+    # 1. Empty startup sets _init_done; idle 0 -> 0 and N -> N polls skip list_specs & list_events
+    repo = tmp_path / "sse-fast-path-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="fast-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_store.create_spec(kind=SpecKind.FIX, slug="idle-check", owner="alice")
+
+    db_file = runtime_db_path(repo)
+    with RuntimeStore(db_file):
+        pass  # Create schema with 0 events
+
+    app = create_app(repo, web_dist_dir=tmp_path / "no-dist", max_buffer=3)
+    rt = app.state.runtime
+    orig_list_specs = FilesystemSpecStore.list_specs
+    orig_list_events = RuntimeStore.list_events
+    scan_calls = 0
+    event_query_calls = 0
+
+    def _count_list_specs(self: FilesystemSpecStore, *args: object, **kwargs: object) -> object:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_list_specs(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _count_list_events(self: RuntimeStore, *args: object, **kwargs: object) -> object:
+        nonlocal event_query_calls
+        event_query_calls += 1
+        return orig_list_events(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    try:
+        with (
+            patch.object(FilesystemSpecStore, "list_specs", _count_list_specs),
+            patch.object(RuntimeStore, "list_events", _count_list_events),
+        ):
+            assert rt._init_done.is_set() is False
+            assert rt.poll_once() == []
+            assert rt._initialized is True
+            assert rt._init_done.is_set() is True
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+            initial_epoch = rt.epoch
+            assert rt.poll_once() == []
+            assert rt.poll_once() == []
+            assert rt.epoch == initial_epoch
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+        # 2. Same-handle / same-inode lower-tip regression: 5 -> 0 -> 1 and 5 -> 2
+        with RuntimeStore(db_file) as writer:
+            for idx in range(1, 6):
+                writer.append_event(
+                    "run.step",
+                    f"Initial {idx}",
+                    spec_id="FIX-001",
+                    payload={"owner": "alice"},
+                )
+
+        # Replay window is 3 so initial seed of 5 trims to [3, 4, 5], tip=5
+        seeded = rt.poll_once()
+        assert [ev.id for ev in seeded] == [3, 4, 5]
+        proj_key = "fast-demo"
+        inode_before = db_file.stat().st_ino
+        store_before = rt._polled_stores[proj_key]()
+        assert store_before is not None
+
+        # Idle 5 -> 5 poll skips list_specs and list_events and preserves epoch
+        epoch_after_seed = rt.epoch
+        scan_calls = 0
+        event_query_calls = 0
+        with (
+            patch.object(FilesystemSpecStore, "list_specs", _count_list_specs),
+            patch.object(RuntimeStore, "list_events", _count_list_events),
+        ):
+            assert rt.poll_once() == []
+            assert rt.epoch == epoch_after_seed
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+        async def _verify_lower_tip_and_window() -> None:
+            loop = asyncio.get_running_loop()
+            transport = httpx.ASGITransport(app=app)
+            with patch.object(rt, "start_poller"):
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as client:
+                    # Register a live client before 5 -> 0 reset
+                    tok1, sub1, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_after_seed,
+                        cursor_seq=5,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        _reset_events_in_place(db_file)
+                        assert db_file.stat().st_ino == inode_before
+
+                        nonlocal event_query_calls
+                        event_query_calls = 0
+                        with patch.object(RuntimeStore, "list_events", _count_list_events):
+                            emitted_zero = rt.poll_once()
+                        assert emitted_zero == []
+                        assert event_query_calls == 0
+                        assert rt._polled_stores[proj_key]() is store_before
+                        assert rt._last_raw_id[proj_key] == 0
+                        epoch_after_zero = rt.epoch
+                        assert epoch_after_zero != epoch_after_seed
+
+                        # Live client receives reset sentinel
+                        await asyncio.sleep(0)
+                        assert sub1.queue.get_nowait() is _RESET_SENTINEL
+
+                        # Stale-epoch reconnect gets epoch_mismatch reset
+                        async with client.stream(
+                            "GET",
+                            "/api/events",
+                            params={"since_id": 5, "max_events": 1},
+                            headers={"Last-Event-ID": f"{epoch_after_seed}:5"},
+                        ) as resp_stale:
+                            stale_body = (await resp_stale.aread()).decode("utf-8")
+                        assert "event: reset" in stale_body
+                        assert '"reason":"epoch_mismatch"' in stale_body
+                    finally:
+                        rt.unregister_client(tok1)
+
+                    # 0 -> 1: newly seeded raw ID=1 re-emits with monotonic SSE ID=6
+                    with RuntimeStore(db_file) as writer:
+                        ev1 = writer.append_event(
+                            "run.step",
+                            "Post-reset 1",
+                            spec_id="FIX-001",
+                            payload={"owner": "alice"},
+                        )
+                        assert ev1.id == 1
+                    emitted_one = rt.poll_once()
+                    assert [ev.id for ev in emitted_one] == [6]
+                    assert emitted_one[0].message == "Post-reset 1"
+                    assert rt._last_raw_id[proj_key] == 1
+
+                    # Advance raw tip from 1 -> 5 (batch of 3 then 1 to stay inside max_buffer=3)
+                    with RuntimeStore(db_file) as writer:
+                        for idx in range(2, 5):
+                            writer.append_event(
+                                "run.step",
+                                f"Fill {idx}",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                    epoch_before_exact_window = rt.epoch
+                    # Exact replay window boundary: tip - last_id == 3 == max_buffer -> NO reset!
+                    tok_win, sub_win, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_exact_window,
+                        cursor_seq=6,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        emitted_win = rt.poll_once()
+                        assert [ev.id for ev in emitted_win] == [7, 8, 9]
+                        assert rt.epoch == epoch_before_exact_window
+                        await asyncio.sleep(0)
+                        received_win = [sub_win.queue.get_nowait().event.id for _ in range(3)]
+                        assert received_win == [7, 8, 9]
+                    finally:
+                        rt.unregister_client(tok_win)
+
+                    with RuntimeStore(db_file) as writer:
+                        writer.append_event(
+                            "run.step", "Fill 5", spec_id="FIX-001", payload={"owner": "alice"}
+                        )
+                    assert [ev.id for ev in rt.poll_once()] == [10]
+                    assert rt._last_raw_id[proj_key] == 5
+
+                    # Overflow replay window boundary: tip - last_id == 4 == max_buffer + 1 -> RESET
+                    epoch_before_overflow = rt.epoch
+                    tok_ovf, sub_ovf, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_overflow,
+                        cursor_seq=10,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        with RuntimeStore(db_file) as writer:
+                            for idx in range(6, 10):
+                                writer.append_event(
+                                    "run.step",
+                                    f"Overflow {idx}",
+                                    spec_id="FIX-001",
+                                    payload={"owner": "alice"},
+                                )
+                        emitted_ovf = rt.poll_once()
+                        assert rt.epoch != epoch_before_overflow
+                        assert [ev.message for ev in emitted_ovf] == [
+                            "Overflow 7",
+                            "Overflow 8",
+                            "Overflow 9",
+                        ]
+                        assert [ev.id for ev in emitted_ovf] == [11, 12, 13]
+                        await asyncio.sleep(0)
+                        assert sub_ovf.queue.get_nowait() is _RESET_SENTINEL
+                    finally:
+                        rt.unregister_client(tok_ovf)
+
+                    # Direct lower-tip regression: 9 -> 2 on same inode/handle
+                    epoch_before_9_to_2 = rt.epoch
+                    tok2, sub2, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_9_to_2,
+                        cursor_seq=13,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        _reset_events_in_place(db_file)
+                        assert db_file.stat().st_ino == inode_before
+                        with RuntimeStore(db_file) as writer:
+                            e_a = writer.append_event(
+                                "run.step",
+                                "Reborn 1",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                            e_b = writer.append_event(
+                                "run.step",
+                                "Reborn 2",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                            assert (e_a.id, e_b.id) == (1, 2)
+                        emitted_reborn = rt.poll_once()
+                        assert rt._polled_stores[proj_key]() is store_before
+                        assert rt.epoch != epoch_before_9_to_2
+                        assert [ev.id for ev in emitted_reborn] == [14, 15]
+                        assert [ev.message for ev in emitted_reborn] == ["Reborn 1", "Reborn 2"]
+                        await asyncio.sleep(0)
+                        assert sub2.queue.get_nowait() is _RESET_SENTINEL
+
+                        async with client.stream(
+                            "GET",
+                            "/api/events",
+                            params={"since_id": 13, "max_events": 1},
+                            headers={"Last-Event-ID": f"{epoch_before_9_to_2}:13"},
+                        ) as resp_stale2:
+                            stale_body2 = (await resp_stale2.aread()).decode("utf-8")
+                        assert "event: reset" in stale_body2
+                        assert '"reason":"epoch_mismatch"' in stale_body2
+                    finally:
+                        rt.unregister_client(tok2)
+
+        asyncio.run(_verify_lower_tip_and_window())
+    finally:
+        rt.close()
+
+    # 3. Workspace mode two-project lower-tip regression preserves globally monotonic SSE IDs
+    ws = tmp_path / "ws-lower-tip"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    for pid in ("alpha", "beta"):
+        r_dir = tmp_path / f"ws-repo-{pid}"
+        r_dir.mkdir()
+        p_dir = ws / "projects" / pid
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"project_name": pid, "repo_path": str(r_dir), "default_branch": "main"}
+            ),
+            encoding="utf-8",
+        )
+    ctx_a = load_workspace_project_context(ws, "alpha")
+    ctx_b = load_workspace_project_context(ws, "beta")
+    with RuntimeStore(ctx_a.runtime_db) as st_a, RuntimeStore(ctx_b.runtime_db) as st_b:
+        for idx in range(1, 6):
+            st_a.append_event("run.step", f"A{idx}", payload={"owner": "alice"})
+        for idx in range(1, 3):
+            st_b.append_event("run.step", f"B{idx}", payload={"owner": "bob"})
+
+    ws_app = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    rt_ws = ws_app.state.runtime
+    try:
+        seeded_ws = rt_ws.poll_once()
+        assert [ev.id for ev in seeded_ws] == [1, 2, 3, 4, 5, 6, 7]
+        epoch_ws_1 = rt_ws.epoch
+        inode_a = ctx_a.runtime_db.stat().st_ino
+
+        async def _verify_ws_lower_tip() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_ws, "start_poller"):
+                tok, sub, *_ = rt_ws.register_client(
+                    loop=loop, client_epoch=epoch_ws_1, cursor_seq=7, malformed_cursor=False
+                )
+                try:
+                    _reset_events_in_place(ctx_a.runtime_db)
+                    assert ctx_a.runtime_db.stat().st_ino == inode_a
+                    with (
+                        RuntimeStore(ctx_a.runtime_db) as st_a,
+                        RuntimeStore(ctx_b.runtime_db) as st_b,
+                    ):
+                        st_a.append_event("run.step", "A-reborn-1", payload={"owner": "alice"})
+                        st_a.append_event("run.step", "A-reborn-2", payload={"owner": "alice"})
+                        st_b.append_event("run.step", "B-next-3", payload={"owner": "bob"})
+
+                    emitted_ws = rt_ws.poll_once()
+                    assert rt_ws.epoch != epoch_ws_1
+                    assert [ev.id for ev in emitted_ws] == [8, 9, 10]
+                    assert {ev.message for ev in emitted_ws} == {
+                        "A-reborn-1",
+                        "A-reborn-2",
+                        "B-next-3",
+                    }
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_ws.unregister_client(tok)
+
+        asyncio.run(_verify_ws_lower_tip())
+    finally:
+        rt_ws.close()
+
+    # 4. Store object swap at equal tip (5 -> 5) AND zero tip (0 -> 0) triggers reset
+    swap_repo = tmp_path / "swap-repo"
+    swap_repo.mkdir()
+    save_config(swap_repo, ProjectConfig(project_name="swap-demo", default_branch="main"))
+    FilesystemSpecStore(swap_repo / "specs", repo_root=swap_repo).ensure_dirs()
+
+    db_eq_1 = tmp_path / "eq1.db"
+    db_eq_2 = tmp_path / "eq2.db"
+    for db_p, prefix in ((db_eq_1, "S1"), (db_eq_2, "S2")):
+        with RuntimeStore(db_p) as w:
+            for idx in range(1, 6):
+                w.append_event("run.step", f"{prefix}-{idx}", payload={"owner": "alice"})
+
+    ro_eq_1 = RuntimeStore(db_eq_1, read_only=True)
+    ro_eq_2 = RuntimeStore(db_eq_2, read_only=True)
+    app_eq = create_app(swap_repo, store=ro_eq_1, web_dist_dir=tmp_path / "no-dist")
+    rt_eq = app_eq.state.runtime
+    try:
+        assert [ev.id for ev in rt_eq.poll_once()] == [1, 2, 3, 4, 5]
+        epoch_eq_1 = rt_eq.epoch
+
+        async def _verify_equal_tip_swap() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_eq, "start_poller"):
+                tok, sub, *_ = rt_eq.register_client(
+                    loop=loop, client_epoch=epoch_eq_1, cursor_seq=5, malformed_cursor=False
+                )
+                try:
+                    rt_eq.store_pool._injected_ro["swap-demo"] = ro_eq_2
+                    emitted_swapped = rt_eq.poll_once()
+                    assert rt_eq.epoch != epoch_eq_1
+                    assert [ev.id for ev in emitted_swapped] == [6, 7, 8, 9, 10]
+                    assert [ev.message for ev in emitted_swapped] == [
+                        "S2-1",
+                        "S2-2",
+                        "S2-3",
+                        "S2-4",
+                        "S2-5",
+                    ]
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_eq.unregister_client(tok)
+
+        asyncio.run(_verify_equal_tip_swap())
+    finally:
+        rt_eq.close()
+        ro_eq_1.close()
+        ro_eq_2.close()
+
+    db_zero_1 = tmp_path / "z1.db"
+    db_zero_2 = tmp_path / "z2.db"
+    with RuntimeStore(db_zero_1), RuntimeStore(db_zero_2):
+        pass
+    ro_z1 = RuntimeStore(db_zero_1, read_only=True)
+    ro_z2 = RuntimeStore(db_zero_2, read_only=True)
+    app_z = create_app(swap_repo, store=ro_z1, web_dist_dir=tmp_path / "no-dist")
+    rt_z = app_z.state.runtime
+    try:
+        assert rt_z.poll_once() == []
+        epoch_z1 = rt_z.epoch
+
+        async def _verify_zero_tip_swap() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_z, "start_poller"):
+                tok, sub, *_ = rt_z.register_client(
+                    loop=loop, client_epoch=epoch_z1, cursor_seq=0, malformed_cursor=False
+                )
+                try:
+                    nonlocal event_query_calls
+                    event_query_calls = 0
+                    rt_z.store_pool._injected_ro["swap-demo"] = ro_z2
+                    with patch.object(RuntimeStore, "list_events", _count_list_events):
+                        assert rt_z.poll_once() == []
+                    assert event_query_calls == 0
+                    assert rt_z.epoch != epoch_z1
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_z.unregister_client(tok)
+
+        asyncio.run(_verify_zero_tip_swap())
+    finally:
+        rt_z.close()
+        ro_z1.close()
+        ro_z2.close()
+
+
+def test_sse_lazy_spec_owner_resolution_counts_attribution_and_handoff(tmp_path: Path) -> None:
+    """Verify lazy single-tick spec_owners scanning, exact ?owner= rules, and handoff sharing."""
+    from unittest.mock import patch
+
+    from forgecruise.config import ProjectConfig, save_config
+    from forgecruise.projections import HandoffSnapshotResult
+
+    repo = tmp_path / "lazy-owner-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="owner-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_alice = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="owned-by-alice", owner="alice", allowed_paths=["app/"]
+    )
+    db_file = runtime_db_path(repo)
+    with RuntimeStore(db_file):
+        pass
+
+    orig_list_specs = FilesystemSpecStore.list_specs
+    scan_calls = 0
+
+    def _count_list_specs(self: FilesystemSpecStore, *args: object, **kwargs: object) -> object:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_list_specs(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    app = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    rt = app.state.runtime
+    try:
+        rt.poll_once()
+
+        with patch.object(FilesystemSpecStore, "list_specs", _count_list_specs):
+            # 1. Explicit string owner (including empty string "") -> 0 list_specs calls
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "Owned alice",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+                w.append_event(
+                    "run.step",
+                    "Explicit empty owner",
+                    spec_id=spec_alice.id,
+                    payload={"owner": ""},
+                )
+            scan_calls = 0
+            emitted_str = rt.poll_once()
+            assert scan_calls == 0
+            assert len(emitted_str) == 2
+
+            async def _read_sse_events(params: dict[str, object]) -> str:
+                transport = httpx.ASGITransport(app=app)
+                async with (
+                    httpx.AsyncClient(transport=transport, base_url="http://testserver") as client,
+                    client.stream("GET", "/api/events", params=params) as resp,
+                ):
+                    assert resp.status_code == 200
+                    return (await resp.aread()).decode("utf-8")
+
+            # `?owner=alice` matches "Owned alice", NOT "Explicit empty owner"
+            alice_stream = asyncio.run(
+                _read_sse_events({"since_id": 0, "owner": "alice", "max_events": 1})
+            )
+            assert "Owned alice" in alice_stream
+            assert "Explicit empty owner" not in alice_stream
+
+            # Verify buffered owner attribution directly for negative filter parity
+            buffered_by_msg = {b.event.message: b for b in rt._events}
+            assert buffered_by_msg["Owned alice"].owner == "alice"
+            assert buffered_by_msg["Explicit empty owner"].owner == ""
+
+            # 2. Missing spec_id with missing owner -> 0 list_specs calls
+            with RuntimeStore(db_file) as w:
+                w.append_event("daemon.heartbeat", "No spec id", spec_id=None, payload={})
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 0
+            assert rt._events[-1].owner is None
+
+            # 3. Multiple missing/non-string owner events in one batch -> exactly 1 list_specs call
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Missing owner 1", spec_id=spec_alice.id, payload={})
+                w.append_event(
+                    "run.step", "Non-string owner 2", spec_id=spec_alice.id, payload={"owner": 123}
+                )
+                w.append_event(
+                    "run.step", "Null owner 3", spec_id=spec_alice.id, payload={"owner": None}
+                )
+            scan_calls = 0
+            emitted_batch = rt.poll_once()
+            assert scan_calls == 1
+            assert len(emitted_batch) == 3
+            for msg in ("Missing owner 1", "Non-string owner 2", "Null owner 3"):
+                assert next(b.owner for b in rt._events if b.event.message == msg) == "alice"
+
+            # 4. Shared scan across WAL + handoff in same tick
+            env_unowned = HandoffEnvelope(
+                project_id="owner-demo",
+                spec_id=spec_alice.id,
+                spec_sha=compute_spec_sha(spec_alice),
+                owner=None,
+                executor_host="host-a",
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.READY_FOR_CONVERGE,
+                reason="Unowned handoff 1",
+            )
+            env_owned = env_unowned.model_copy(
+                update={"owner": "alice", "reason": "Owned handoff 2"}
+            )
+
+            # 4a. Unowned WAL + unowned handoff -> 1 total scan
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "WAL unowned + handoff", spec_id=spec_alice.id)
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_unowned},
+                    snapshot_at=env_unowned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                emitted_shared = rt.poll_once()
+            assert scan_calls == 1
+            assert len(emitted_shared) == 2
+            assert rt._events[-1].event.event_type == "handoff.updated"
+            assert rt._events[-1].owner == "alice"
+
+            # 4b. Owned WAL + ownerless handoff -> 1 total scan
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "WAL owned + unowned handoff",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_unowned},
+                    snapshot_at=env_unowned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                rt.poll_once()
+            assert scan_calls == 1
+
+            # 4c. Owned WAL + owned handoff -> 0 scans
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "WAL owned + owned handoff",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_owned},
+                    snapshot_at=env_owned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                emitted_both_owned = rt.poll_once()
+            assert scan_calls == 0
+            assert len(emitted_both_owned) == 2
+
+            # 5. unavailable -> empty handoff transition retains cached owner with 0 scans
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={}, snapshot_at=None, freshness="unavailable"
+                ),
+            ):
+                assert rt.poll_once() == []
+            assert scan_calls == 0
+
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={}, snapshot_at=None, freshness="empty"
+                ),
+            ):
+                vanished_evs = rt.poll_once()
+            assert scan_calls == 0
+            assert len(vanished_evs) == 1
+            assert vanished_evs[0].event_type == "handoff.updated"
+            assert vanished_evs[0].payload.get("cleared") is True
+            assert vanished_evs[0].payload.get("owner") == "alice"
+            assert rt._events[-1].owner == "alice"
+
+            # 6. Edited & deleted spec.md owners reflect accurately across consecutive ticks
+            spec_store.save_spec(spec_alice.model_copy(update={"owner": "bob"}))
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "After owner edit", spec_id=spec_alice.id)
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner == "bob"
+
+            spec_store.resolve_spec_path(spec_alice).unlink()
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "After spec delete", spec_id=spec_alice.id)
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner is None
+
+            # 7. Empty specs/ and corrupt spec.md sentinel: at most 1 attempted scan per tick
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Empty specs 1", spec_id="FIX-001")
+                w.append_event("run.step", "Empty specs 2", spec_id="FIX-002")
+                w.append_event("run.step", "Empty specs 3", spec_id="FIX-003")
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+
+            corrupt_dir = spec_store.active_dir / "FIX-999-corrupt"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "spec.md").write_text("---\nid: [broken\n---\n", encoding="utf-8")
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Corrupt specs 1", spec_id="FIX-001")
+                w.append_event("run.step", "Corrupt specs 2", spec_id="FIX-002")
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner is None
+    finally:
+        rt.close()
+
+    # 8. Duplicate spec IDs across two workspace projects resolve per-project without bleed
+    ws = tmp_path / "dup-spec-id-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    for pid, owner_name in (("alpha", "alice"), ("beta", "bob")):
+        r_dir = tmp_path / f"dup-repo-{pid}"
+        r_dir.mkdir()
+        p_dir = ws / "projects" / pid
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"project_name": pid, "repo_path": str(r_dir), "default_branch": "main"}
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        s_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        s_store.ensure_dirs()
+        created = s_store.create_spec(
+            kind=SpecKind.FIX, slug=f"{pid}-shared-id", spec_id="FIX-001", owner=owner_name
+        )
+        assert created.id == "FIX-001"
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.append_event("run.step", f"Event from {pid}", spec_id="FIX-001")
+
+    ws_app = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    rt_ws = ws_app.state.runtime
+    try:
+        scan_calls = 0
+        with patch.object(FilesystemSpecStore, "list_specs", _count_list_specs):
+            rt_ws.poll_once()
+        assert scan_calls == 2
+
+        async def _verify_workspace_owner_isolation() -> None:
+            transport = httpx.ASGITransport(app=ws_app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                async with client.stream(
+                    "GET", "/api/events", params={"since_id": 0, "owner": "alice", "max_events": 1}
+                ) as resp_a:
+                    body_a = (await resp_a.aread()).decode("utf-8")
+                async with client.stream(
+                    "GET", "/api/events", params={"since_id": 0, "owner": "bob", "max_events": 1}
+                ) as resp_b:
+                    body_b = (await resp_b.aread()).decode("utf-8")
+            assert "Event from alpha" in body_a
+            assert "Event from beta" not in body_a
+            assert "Event from beta" in body_b
+            assert "Event from alpha" not in body_b
+
+        asyncio.run(_verify_workspace_owner_isolation())
+    finally:
+        rt_ws.close()
+
+
+def test_sse_default_poll_interval_watermark_wait_cap_and_factory_overrides(
+    tmp_path: Path,
+) -> None:
+    """Verify 0.5s steady cadence, 0.15s capped watermark wait, and factory overrides/clamping."""
+    import threading
+    from unittest.mock import patch
+
+    from forgecruise.api.app import DEFAULT_SSE_INIT_WAIT_SEC, DEFAULT_SSE_POLL_INTERVAL_SEC
+    from forgecruise.config import ProjectConfig, save_config
+
+    assert DEFAULT_SSE_POLL_INTERVAL_SEC == 0.5
+    assert DEFAULT_SSE_INIT_WAIT_SEC == 0.15
+
+    repo = tmp_path / "cadence-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="cadence-demo", default_branch="main"))
+    FilesystemSpecStore(repo / "specs", repo_root=repo).ensure_dirs()
+
+    # 1. Blocked default-interval poller caps watermark() wait at DEFAULT_SSE_INIT_WAIT_SEC (0.15s)
+    entered_default = threading.Event()
+    release_default = threading.Event()
+
+    def _block_default() -> None:
+        entered_default.set()
+        release_default.wait(timeout=5.0)
+
+    app_default = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    rt_default = app_default.state.runtime
+    assert rt_default.poll_interval_sec == 0.5
+    rt_default.poll_hook = _block_default
+    try:
+        rt_default.start_poller(from_lifespan=True)
+        assert entered_default.wait(timeout=2.0)
+        captured_timeouts: list[float | None] = []
+
+        def _spy_wait(timeout: float | None = None) -> bool:
+            captured_timeouts.append(timeout)
+            return False
+
+        with patch.object(rt_default._init_done, "wait", side_effect=_spy_wait):
+            wm_id, wm_epoch = rt_default.watermark()
+        assert wm_id == 0
+        assert wm_epoch == rt_default.epoch
+        assert captured_timeouts == [DEFAULT_SSE_INIT_WAIT_SEC]
+    finally:
+        release_default.set()
+        rt_default.close()
+
+    # 2. Smaller explicit poll_interval_sec (0.05s) is honored by watermark()
+    entered_fast = threading.Event()
+    release_fast = threading.Event()
+
+    def _block_fast() -> None:
+        entered_fast.set()
+        release_fast.wait(timeout=5.0)
+
+    app_fast = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.05)
+    rt_fast = app_fast.state.runtime
+    assert rt_fast.poll_interval_sec == 0.05
+    rt_fast.poll_hook = _block_fast
+    try:
+        rt_fast.start_poller(from_lifespan=True)
+        assert entered_fast.wait(timeout=2.0)
+        fast_timeouts: list[float | None] = []
+
+        def _spy_fast_wait(timeout: float | None = None) -> bool:
+            fast_timeouts.append(timeout)
+            return False
+
+        with patch.object(rt_fast._init_done, "wait", side_effect=_spy_fast_wait):
+            rt_fast.watermark()
+        assert fast_timeouts == [0.05]
+    finally:
+        release_fast.set()
+        rt_fast.close()
+
+    # 3. create_app & create_workspace_app pass poll_interval_sec overrides & clamp tiny values
+    app_custom = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.25)
+    app_clamped = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.001)
+    try:
+        assert app_custom.state.runtime.poll_interval_sec == 0.25
+        assert app_clamped.state.runtime.poll_interval_sec == 0.01
+    finally:
+        app_custom.state.runtime.close()
+        app_clamped.state.runtime.close()
+
+    ws = tmp_path / "cadence-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    ws_default = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    ws_custom = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.25)
+    ws_clamped = create_workspace_app(
+        ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.001
+    )
+    try:
+        assert ws_default.state.runtime.poll_interval_sec == 0.5
+        assert ws_custom.state.runtime.poll_interval_sec == 0.25
+        assert ws_clamped.state.runtime.poll_interval_sec == 0.01
+    finally:
+        ws_default.state.runtime.close()
+        ws_custom.state.runtime.close()
+        ws_clamped.state.runtime.close()
+
+
+def test_harness_incident_oracle_trial_merge(tmp_path: Path) -> None:
+    """End-to-end local incident oracle for FEAT-034.
+
+    Proves:
+    - Failed attempt R1 + later merged retry R2 preserves R1 incident
+      (`affected_deliveries == 1`, `merged_deliveries == 1`, `latest_evidence[0].run_id == R1`).
+    - Dual local+remote verification failure is counted ONCE carrying both facets.
+    - Non-mixing accounting across `gate:*`, `review:*`, and `step:*` clusters.
+    - Mixed legacy (`outcome_code=None`, `duration_measured=False`) + current records.
+    - Bounded chunked SQL query count with zero full-table loads when owner-scoped,
+      fetching `output_excerpt` ONLY for selected `latest_evidence` step IDs.
+    - Read-side redaction of `latest_evidence.excerpt` and `mode=ro` zero DDL/DML.
+    - Byte-for-byte parity between `GET /api/harness` and `forgecruise harness diagnose --json`,
+      plus `harness report` JSON backward compatibility & latency sample counts in text.
+    - Zero Independent Reviewer exposure (Epistemic Reviewer Isolation).
+    """
+    import json
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import ProjectConfig, RunnerKind, save_config
+    from forgecruise.models import (
+        CheckStatus,
+        FindingDisposition,
+        FindingSeverity,
+        ReviewFinding,
+        ReviewRequest,
+        SpecStatus,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+    from typer.testing import CliRunner
+
+    repo = tmp_path / "incident-oracle-repo"
+    repo.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="oracle-demo",
+            runner=RunnerKind.MOCK,
+            default_branch="main",
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_a1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="trial-merge-retry",
+        title="Feature merged on retry R2 after R1 failure",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_a1 = spec_store.save_spec(spec_a1.model_copy(update={"status": SpecStatus.MERGED}))
+    spec_a2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-unknown-step",
+        title="Legacy unmeasured step failure",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_bob = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bob-noise",
+        title="Other owner noise runs",
+        target_branch="main",
+        owner="bob",
+        allowed_paths=["app/"],
+    )
+
+    secret_verify = "ghp_VerifySecretToken9876543210"
+    secret_prsync = "Bearer prsync_secret_bearer_token_42"
+
+    with RuntimeStore(runtime_db_path(repo)) as writer:
+        # 1. R1 (failed attempt on FEAT-001) with circuit breaker + dual verify + pr_sync + finding
+        writer.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec_a1.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{spec_a1.id}",
+                target_branch="main",
+                autofix_round=2,
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason="Verification failed after 2 autofix rounds.",
+                coding_ms=500,
+                review_ms=300,
+                autofix_ms=200,
+                verify_ms=1450,
+                started_at="2026-12-26T09:00:00Z",
+                updated_at="2026-12-26T09:05:00Z",
+                finished_at="2026-12-26T09:05:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r1-prsync",
+                run_id="run-001",
+                round_num=0,
+                kind=StepKind.PR_SYNC,
+                status=StepStatus.FAILED,
+                summary="Failed to push branch to remote",
+                duration_ms=320,
+                output_excerpt=f"remote auth error: {secret_prsync}",
+                started_at="2026-12-26T09:01:00Z",
+                finished_at="2026-12-26T09:01:01Z",
+                outcome_code=StepOutcomeCode.PR_SYNC_ERROR.value,
+                duration_measured=True,
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r1-verify",
+                run_id="run-001",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest and remote CI checks failed",
+                duration_ms=1450,
+                output_excerpt=f"FAILED test_core.py token={secret_verify}",
+                started_at="2026-12-26T09:04:00Z",
+                finished_at="2026-12-26T09:05:00Z",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                local_exit_code=2,
+                remote_checks_status=CheckStatus.FAILED,
+                duration_measured=True,
+            )
+        )
+        writer.add_findings(
+            [
+                ReviewFinding(
+                    id="f-r1-1",
+                    run_id="run-001",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="correctness",
+                    title="Missing null check",
+                    detail="Handle None input before dereferencing.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+
+        # 2. R2 (later retry of FEAT-001 that cleanly merged!)
+        writer.create_run(
+            RunRecord(
+                id="run-002",
+                spec_id=spec_a1.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{spec_a1.id}",
+                target_branch="main",
+                autofix_round=0,
+                coding_ms=420,
+                review_ms=260,
+                verify_ms=900,
+                started_at="2026-12-26T10:00:00Z",
+                updated_at="2026-12-26T10:03:00Z",
+                finished_at="2026-12-26T10:03:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r2-verify-ok",
+                run_id="run-002",
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.PASSED,
+                summary="pytest passed",
+                duration_ms=900,
+                output_excerpt="10 passed",
+                started_at="2026-12-26T10:02:00Z",
+                finished_at="2026-12-26T10:03:00Z",
+                outcome_code=StepOutcomeCode.PASSED.value,
+                local_exit_code=0,
+                remote_checks_status=CheckStatus.PASSED,
+                duration_measured=True,
+            )
+        )
+
+        # 3. Legacy row on alice's FEAT-002 (`outcome_code=None`, `duration_measured=False`)
+        writer.create_run(
+            RunRecord(
+                id="run-003",
+                spec_id=spec_a2.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{spec_a2.id}",
+                target_branch="main",
+                started_at="2026-12-26T11:00:00Z",
+                updated_at="2026-12-26T11:01:00Z",
+                finished_at="2026-12-26T11:01:00Z",
+            )
+        )
+        writer.add_step(
+            TimelineStep(
+                id="step-r3-legacy",
+                run_id="run-003",
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.FAILED,
+                summary="timeout pushing PR in legacy schema",
+                duration_ms=999,
+                output_excerpt="legacy raw stderr",
+                started_at="2026-12-26T11:00:10Z",
+                finished_at="2026-12-26T11:01:00Z",
+                outcome_code=None,
+                duration_measured=False,
+            )
+        )
+
+        # 4. Bob's 25 background runs (must NOT be loaded when filtering owner=alice!)
+        for idx in range(4, 29):
+            rid = f"run-{idx:03d}"
+            writer.create_run(
+                RunRecord(
+                    id=rid,
+                    spec_id=spec_bob.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{spec_bob.id}",
+                    target_branch="main",
+                    started_at=f"2026-12-26T12:{idx:02d}:00Z",
+                    updated_at=f"2026-12-26T12:{idx:02d}:30Z",
+                )
+            )
+            writer.add_step(
+                TimelineStep(
+                    id=f"step-bob-{idx}",
+                    run_id=rid,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.FAILED,
+                    summary="Bob coding timeout",
+                    duration_ms=5000,
+                    output_excerpt="bob huge stderr " + ("Z" * 1000),
+                    outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+                    duration_measured=True,
+                )
+            )
+            writer.add_findings(
+                [
+                    ReviewFinding(
+                        id=f"f-bob-{idx}",
+                        run_id=rid,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="bob_only",
+                        title="Bob finding",
+                        detail="Bob detail",
+                        disposition=FindingDisposition.ACTIVE,
+                    )
+                ]
+            )
+
+    # Strict mode=ro SQLite authorizer + SQL trace asserting bounded queries & zero writes
+    ro_store = RuntimeStore(runtime_db_path(repo), read_only=True)
+    disallowed_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_REINDEX,
+    }
+    write_attempts: list[tuple[int, str | None, str | None]] = []
+    traced_sql: list[str] = []
+
+    def _ro_authorizer(
+        action: int,
+        arg1: str | None,
+        arg2: str | None,
+        _db: str | None,
+        _trigger: str | None,
+    ) -> int:
+        if action in disallowed_actions:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA and arg1 and arg2 is not None:
+            write_attempts.append((action, arg1, arg2))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    ro_store._conn.set_authorizer(_ro_authorizer)  # noqa: SLF001
+    try:
+        api_app = create_app(
+            repo,
+            store=ro_store,
+            web_dist_dir=tmp_path / "no-dist",
+            poll_interval_sec=60.0,
+        )
+        with TestClient(api_app) as client:
+            api_app.state.runtime.ensure_initialized()
+            # Trace strictly the owner=alice /api/harness request
+            ro_store._conn.set_trace_callback(traced_sql.append)  # noqa: SLF001
+            resp_alice = client.get("/api/harness", params={"owner": "alice"})
+            ro_store._conn.set_trace_callback(None)  # noqa: SLF001
+            assert resp_alice.status_code == 200
+            alice_api = resp_alice.json()
+
+            resp_all = client.get("/api/harness")
+            assert resp_all.status_code == 200
+            all_api = resp_all.json()
+
+        assert write_attempts == [], f"Unexpected DDL/DML in mode=ro: {write_attempts}"
+
+        # Assert bounded SQL query count & zero full-table loads when owner-scoped
+        data_selects = [
+            sql
+            for sql in traced_sql
+            if sql.lstrip().upper().startswith("SELECT ") and "LIMIT 0" not in sql.upper()
+        ]
+        # Bounded: runs(1) + findings(1) + failed_steps(1) + events(1) + targeted_excerpts(1) = 5
+        assert len(data_selects) <= 5, f"Expected <=5 bounded queries, got: {data_selects}"
+        runs_selects = [s for s in data_selects if "FROM RUNS" in s.upper()]
+        assert len(runs_selects) == 1 and "SPEC_ID IN (" in runs_selects[0].upper()
+        step_selects = [s for s in data_selects if "FROM TIMELINE_STEPS" in s.upper()]
+        assert len(step_selects) == 2  # 1 projected steps query + 1 targeted excerpt lookup
+        projected_step_sql = [s for s in step_selects if "RUN_ID IN (" in s.upper()][0]
+        assert "output_excerpt" not in projected_step_sql.lower()
+        assert "diff_excerpt" not in projected_step_sql.lower()
+        excerpt_sql = [s for s in step_selects if "WHERE ID IN (" in s.upper()][0]
+        assert "output_excerpt" in excerpt_sql.lower()
+        assert "step-bob-" not in excerpt_sql
+
+        # Verify alice scope excludes bob completely
+        assert alice_api["telemetry"]["total_runs"] == 3
+        alice_clusters = {c["cluster_key"]: c for c in alice_api["clusters"]}
+        assert "review:bob_only" not in alice_clusters
+        assert "step:coding:coding_timeout" not in alice_clusters
+
+        # Non-mixing: gate, finding, and step clusters coexist separately with exact counts
+        assert alice_clusters["gate:circuit_breaker:verify"]["occurrence_count"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["affected_deliveries"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["merged_deliveries"] == 1
+        assert alice_clusters["gate:circuit_breaker:verify"]["latest_evidence"][0]["run_id"] == (
+            "run-001"
+        )
+        assert alice_clusters["review:correctness"]["occurrence_count"] == 1
+        assert alice_clusters["review:correctness"]["affected_deliveries"] == 1
+        assert alice_clusters["review:correctness"]["merged_deliveries"] == 1
+        assert alice_clusters["review:correctness"]["latest_evidence"][0]["run_id"] == "run-001"
+
+        # Failed-attempt retention after R2 merge + dual local+remote verify counted ONCE
+        verify_c = alice_clusters["step:verify:verify_failed"]
+        assert verify_c["count"] == 1
+        assert verify_c["occurrence_count"] == 1
+        assert verify_c["affected_attempts"] == 1
+        assert verify_c["affected_deliveries"] == 1
+        assert verify_c["merged_deliveries"] == 1
+        assert verify_c["measured_ms"] == 1450
+        assert verify_c["measured_count"] == 1
+        assert len(verify_c["latest_evidence"]) == 1
+        v_ev = verify_c["latest_evidence"][0]
+        assert v_ev["run_id"] == "run-001"  # Points directly to failing attempt R1, NOT merged R2!
+        assert v_ev["step_id"] == "step-r1-verify"
+        assert v_ev["duration_ms"] == 1450
+        assert v_ev["duration_measured"] is True
+        assert "local_exit_code=2" in v_ev["summary"]
+        assert "remote_checks=failed" in v_ev["summary"]
+        assert secret_verify not in v_ev["excerpt"]
+        assert "[REDACTED]" in v_ev["excerpt"]
+
+        # Known pr_sync_error cluster & read-side redaction
+        prsync_c = alice_clusters["step:pr_sync:pr_sync_error"]
+        assert prsync_c["affected_deliveries"] == 1
+        assert prsync_c["merged_deliveries"] == 1
+        assert prsync_c["latest_evidence"][0]["run_id"] == "run-001"
+        assert secret_prsync not in prsync_c["latest_evidence"][0]["excerpt"]
+        assert "[REDACTED]" in prsync_c["latest_evidence"][0]["excerpt"]
+
+        # Legacy unknown + unmeasured honesty (zero regex inference!)
+        legacy_c = alice_clusters["step:coding:unknown"]
+        assert legacy_c["occurrence_count"] == 1
+        assert legacy_c["affected_deliveries"] == 1
+        assert legacy_c["merged_deliveries"] == 0
+        assert legacy_c["measured_count"] == 0
+        assert legacy_c["measured_ms"] == 0
+        l_ev = legacy_c["latest_evidence"][0]
+        assert l_ev["run_id"] == "run-003"
+        assert l_ev["outcome_code"] is None
+        assert l_ev["duration_measured"] is False
+        assert l_ev["duration_ms"] is None
+
+        # Secrets never appear anywhere in API response text
+        alice_serialized = json.dumps(alice_api)
+        assert secret_verify not in alice_serialized
+        assert secret_prsync not in alice_serialized
+
+        # CLI-vs-API parity for both unfiltered and --owner alice scopes
+        cli_runner = CliRunner()
+        cli_alice_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--owner", "alice", "--json"]
+        )
+        assert cli_alice_res.exit_code == 0, cli_alice_res.stdout
+        assert json.loads(cli_alice_res.stdout) == alice_api
+
+        cli_all_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--json"]
+        )
+        assert cli_all_res.exit_code == 0, cli_all_res.stdout
+        assert json.loads(cli_all_res.stdout) == all_api
+
+        # `harness report --json` preserves TelemetryReport backward compatibility,
+        # and human-readable text displays latencies alongside exact sample counts
+        rep_json_res = cli_runner.invoke(
+            cli_app, ["harness", "report", "--path", str(repo), "--owner", "alice", "--json"]
+        )
+        assert rep_json_res.exit_code == 0, rep_json_res.stdout
+        assert json.loads(rep_json_res.stdout) == alice_api["telemetry"]
+
+        rep_text_res = cli_runner.invoke(
+            cli_app, ["harness", "report", "--path", str(repo), "--owner", "alice"]
+        )
+        assert rep_text_res.exit_code == 0, rep_text_res.stdout
+        assert "coding" in rep_text_res.stdout and "(n=2)" in rep_text_res.stdout
+        assert "autofix" in rep_text_res.stdout and "(n=1)" in rep_text_res.stdout
+        assert "verify" in rep_text_res.stdout
+
+        diag_text_res = cli_runner.invoke(
+            cli_app, ["harness", "diagnose", "--path", str(repo), "--owner", "alice"]
+        )
+        assert diag_text_res.exit_code == 0, diag_text_res.stdout
+        assert "step:verify:verify_failed" in diag_text_res.stdout
+        assert "run-001" in diag_text_res.stdout
+        assert secret_verify not in diag_text_res.stdout
+
+        # Zero Independent Reviewer exposure: ReviewRequest exposes no clusters/suggestions/lessons
+        forbidden_review_fields = {
+            "clusters",
+            "failure_clusters",
+            "latest_evidence",
+            "suggestions",
+            "lessons",
+            "harness_snapshot",
+        }
+        assert forbidden_review_fields.isdisjoint(set(ReviewRequest.model_fields.keys()))
+    finally:
+        ro_store.close()
+
+
+def test_harness_multi_project_merge_preserves_additive_cluster_fields(tmp_path: Path) -> None:
+    """Multi-project GET /api/harness merges additive FailureCluster fields & redacts excerpts."""
+    import json
+
+    import yaml
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import (
+        HostKind,
+        RunnerKind,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.models import SpecStatus, StepKind, StepOutcomeCode, StepStatus, TimelineStep
+    from typer.testing import CliRunner
+
+    ws = tmp_path / "multi-harness-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid, merged_retry, ts, dur_ms, token in (
+        ("alpha", True, "2026-12-26T09:00:00Z", 1100, "ghp_AlphaSecret000001"),
+        ("beta", False, "2026-12-26T10:00:00Z", 2300, "ghp_BetaSecret0000002"),
+    ):
+        repo_dir = tmp_path / f"{pid}-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        sp_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        sp_store.ensure_dirs()
+        sp = sp_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-fix",
+            title=f"{pid} fix",
+            target_branch="main",
+            owner="alice",
+        )
+        if merged_retry:
+            sp_store.save_spec(sp.model_copy(update={"status": SpecStatus.MERGED}))
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.create_run(
+                RunRecord(
+                    id="run-001",
+                    spec_id=sp.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{sp.id}",
+                    target_branch="main",
+                    started_at=ts,
+                    updated_at=ts,
+                    finished_at=ts,
+                )
+            )
+            st.add_step(
+                TimelineStep(
+                    id=f"step-{pid}-v1",
+                    run_id="run-001",
+                    round_num=0,
+                    kind=StepKind.VERIFY,
+                    status=StepStatus.FAILED,
+                    summary=f"{pid} verify failed",
+                    duration_ms=dur_ms,
+                    output_excerpt=f"stderr token={token}",
+                    started_at=ts,
+                    finished_at=ts,
+                    outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                    local_exit_code=1,
+                    duration_measured=True,
+                )
+            )
+            if merged_retry:
+                st.create_run(
+                    RunRecord(
+                        id="run-002",
+                        spec_id=sp.id,
+                        phase=RunPhase.MERGED,
+                        branch_name=f"fc/{sp.id}",
+                        target_branch="main",
+                        started_at="2026-12-26T11:00:00Z",
+                        updated_at="2026-12-26T11:05:00Z",
+                        finished_at="2026-12-26T11:05:00Z",
+                    )
+                )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged_resp = client.get("/api/harness")
+        assert merged_resp.status_code == 200
+        merged_data = merged_resp.json()
+        assert "ghp_AlphaSecret000001" not in merged_resp.text
+        assert "ghp_BetaSecret0000002" not in merged_resp.text
+
+        v_cluster = next(
+            c for c in merged_data["clusters"] if c["cluster_key"] == "step:verify:verify_failed"
+        )
+        assert v_cluster["project_id"] is None
+        assert v_cluster["count"] == 2
+        assert v_cluster["occurrence_count"] == 2
+        assert v_cluster["affected_attempts"] == 2
+        assert v_cluster["affected_deliveries"] == 2
+        assert v_cluster["merged_deliveries"] == 1
+        assert v_cluster["measured_ms"] == 3400
+        assert v_cluster["measured_count"] == 2
+        assert [ev["project_id"] for ev in v_cluster["latest_evidence"]] == ["beta", "alpha"]
+        assert all("[REDACTED]" in ev["excerpt"] for ev in v_cluster["latest_evidence"])
+
+        # Per-project CLI-vs-API parity
+        alpha_api = client.get("/api/harness", params={"project": "alpha", "owner": "alice"}).json()
+        cli_alpha = CliRunner().invoke(
+            cli_app,
+            [
+                "harness",
+                "diagnose",
+                "--path",
+                str(ws),
+                "--project",
+                "alpha",
+                "--owner",
+                "alice",
+                "--json",
+            ],
+        )
+        assert cli_alpha.exit_code == 0, cli_alpha.stdout
+        assert json.loads(cli_alpha.stdout) == alpha_api
+
+
+def test_harness_api_recovers_superseded_gate_reasons_single_and_multi_project(
+    tmp_path: Path,
+) -> None:
+    """FIX-031: read-only /api/harness (single & multi-project) surfaces recovered gate reasons."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.models import StepKind, StepOutcomeCode, StepStatus, TimelineStep
+    from typer.testing import CliRunner
+
+    # 1. Single-project read-only /api/harness + CLI parity
+    single_repo = create_demo_workspace(tmp_path / "single")
+    cfg = load_config(single_repo, apply_overrides=False)
+    sp_store = FilesystemSpecStore(specs_root_path(single_repo, cfg), repo_root=single_repo)
+    sp_cb = sp_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-cb-recovery",
+        title="Legacy CB recovery",
+        target_branch="main",
+        owner="alice",
+    )
+    sp_pb = sp_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="legacy-pb-recovery",
+        title="Legacy PB recovery",
+        target_branch="main",
+        owner="alice",
+    )
+    with RuntimeStore(runtime_db_path(single_repo)) as st:
+        st.create_run(
+            RunRecord(
+                id="run-leg-cb",
+                spec_id=sp_cb.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{sp_cb.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T09:00:00Z",
+                updated_at="2026-12-28T09:05:00Z",
+                finished_at="2026-12-28T09:05:00Z",
+            )
+        )
+        st.add_step(
+            TimelineStep(
+                id="st-leg-cb-v",
+                run_id="run-leg-cb",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest failed",
+                output_excerpt="",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+                local_exit_code=1,
+                duration_measured=True,
+            )
+        )
+        st.append_event(
+            "run.needs_human",
+            "pytest failed with exit code 1 in test_orders.py",
+            spec_id=sp_cb.id,
+            run_id="run-leg-cb",
+            payload={"gate": "circuit_breaker_tripped", "pause_revision": 1},
+        )
+
+        st.create_run(
+            RunRecord(
+                id="run-leg-pb",
+                spec_id=sp_pb.id,
+                phase=RunPhase.ABORTED,
+                branch_name=f"fc/{sp_pb.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                pause_revision=1,
+                status_reason="Superseded by human retry.",
+                started_at="2026-12-28T09:10:00Z",
+                updated_at="2026-12-28T09:15:00Z",
+                finished_at="2026-12-28T09:15:00Z",
+            )
+        )
+        st.append_event(
+            "run.needs_human",
+            "Touched protected_paths without authorization: .github/workflows/ci.yml",
+            spec_id=sp_pb.id,
+            run_id="run-leg-pb",
+            payload={"gate": "path_boundary_violation", "pause_revision": 1},
+        )
+
+    with TestClient(create_app(single_repo, web_dist_dir=tmp_path / "no-dist")) as client:
+        resp = client.get("/api/harness", params={"owner": "alice"})
+        assert resp.status_code == 200
+        single_data = resp.json()
+        clusters_by_key = {c["cluster_key"]: c for c in single_data["clusters"]}
+        cb_c = clusters_by_key["gate:circuit_breaker:verify"]
+        pb_c = clusters_by_key["gate:path_boundary_violation"]
+        assert cb_c["sample_title"] == "pytest failed with exit code 1 in test_orders.py"
+        assert cb_c["latest_evidence"][0]["summary"] == (
+            "pytest failed with exit code 1 in test_orders.py"
+        )
+        assert cb_c["latest_evidence"][0]["excerpt"] == (
+            "pytest failed with exit code 1 in test_orders.py"
+        )
+        assert (
+            pb_c["sample_title"]
+            == "Touched protected_paths without authorization: .github/workflows/ci.yml"
+        )
+        assert "Superseded by human retry." not in json.dumps(single_data)
+        assert any(
+            "pytest failed with exit code 1 in test_orders.py" in s["evidence"]
+            for s in single_data["suggestions"]
+        )
+        assert any(".github/workflows/ci.yml" in s["evidence"] for s in single_data["suggestions"])
+
+        cli_res = CliRunner().invoke(
+            cli_app,
+            ["harness", "diagnose", "--path", str(single_repo), "--owner", "alice", "--json"],
+        )
+        assert cli_res.exit_code == 0, cli_res.stdout
+        assert json.loads(cli_res.stdout) == single_data
+
+    # 2. Multi-project /api/harness parity with identical run_id (`run-001`) across projects
+    ws = tmp_path / "multi-superseded-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid, msg in (
+        ("alpha", "Alpha verify failure in test_alpha.py"),
+        ("beta", "Beta boundary failure on .github/workflows/beta.yml"),
+    ):
+        repo_dir = tmp_path / f"{pid}-superseded-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        p_spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        p_spec_store.ensure_dirs()
+        p_spec = p_spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-legacy",
+            title=f"{pid} legacy",
+            target_branch="main",
+            owner="alice",
+        )
+        gate = (
+            NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            if pid == "alpha"
+            else NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        )
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.create_run(
+                RunRecord(
+                    id="run-001",
+                    spec_id=p_spec.id,
+                    phase=RunPhase.ABORTED,
+                    branch_name=f"fc/{p_spec.id}",
+                    target_branch="main",
+                    needs_human_gate=gate,
+                    pause_revision=1,
+                    status_reason="Superseded by human retry.",
+                )
+            )
+            st.append_event(
+                "run.needs_human",
+                msg,
+                spec_id=p_spec.id,
+                run_id="run-001",
+                payload={"gate": gate.value, "pause_revision": 1},
+            )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged = client.get("/api/harness").json()
+        assert "Superseded by human retry." not in json.dumps(merged)
+        m_clusters = {c["cluster_key"]: c for c in merged["clusters"]}
+        assert m_clusters["gate:circuit_breaker:unknown"]["sample_title"] == (
+            "Alpha verify failure in test_alpha.py"
+        )
+        assert m_clusters["gate:path_boundary_violation"]["sample_title"] == (
+            "Beta boundary failure on .github/workflows/beta.yml"
+        )
+        assert any(
+            "Alpha verify failure in test_alpha.py" in s["evidence"] for s in merged["suggestions"]
+        )
+        assert any(
+            "Beta boundary failure on .github/workflows/beta.yml" in s["evidence"]
+            for s in merged["suggestions"]
+        )
+
+        alpha_only = client.get("/api/harness", params={"project": "alpha"}).json()
+        beta_only = client.get("/api/harness", params={"project": "beta"}).json()
+        assert alpha_only["clusters"][0]["sample_title"] == (
+            "Alpha verify failure in test_alpha.py"
+        )
+        assert beta_only["clusters"][0]["sample_title"] == (
+            "Beta boundary failure on .github/workflows/beta.yml"
+        )
+
+
+def test_harness_multi_project_lesson_health_aggregation_and_redaction_parity(
+    tmp_path: Path,
+) -> None:
+    """FEAT-069: Multi-project GET /api/harness aggregates lesson_health with redaction & scope."""
+    import json
+
+    import yaml
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import (
+        HostKind,
+        RunnerKind,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import (
+        FindingSeverity,
+        Lesson,
+        LessonStatus,
+        ReviewFinding,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+    from typer.testing import CliRunner
+
+    ws = tmp_path / "multi-lesson-health-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    secret_token = "ghp_" + "LessonPromoSecret123456"
+    for pid, create_db in (("alpha", True), ("beta", False)):
+        repo_dir = tmp_path / f"{pid}-repo"
+        repo_dir.mkdir()
+        proj_dir = ws / "projects" / pid
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(repo_dir)}),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        sp_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        sp_store.ensure_dirs()
+        sp = sp_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{pid}-fix",
+            title=f"{pid} fix",
+            target_branch="main",
+            owner="alice",
+            allowed_paths=["app/"],
+        )
+        les_store = FilesystemLessonStore(ctx.lessons_dir)
+        les_store.save_lesson(
+            Lesson(
+                id="LES-001",
+                title=f"{pid} lesson",
+                status=LessonStatus.ACTIVE,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["app/**"],
+                cue="Editing app",
+                guidance="Keep clean.",
+                target_categories=["security"],
+                promotion_target=f"tests/test_{pid}.py?token={secret_token}",
+            )
+        )
+        if create_db:
+            with RuntimeStore(ctx.runtime_db) as st:
+                st.create_run(
+                    RunRecord(
+                        id="run-001",
+                        spec_id=sp.id,
+                        phase=RunPhase.MERGED,
+                        branch_name=f"fc/{sp.id}",
+                        target_branch="main",
+                        lessons_used=["LES-001"],
+                    )
+                )
+                st.add_step(
+                    TimelineStep(
+                        id="step-a-code",
+                        run_id="run-001",
+                        round_num=0,
+                        kind=StepKind.CODING,
+                        status=StepStatus.PASSED,
+                        summary="coded",
+                        lessons_injected=["LES-001"],
+                    )
+                )
+                st.add_step(
+                    TimelineStep(
+                        id="step-a-rev",
+                        run_id="run-001",
+                        round_num=0,
+                        kind=StepKind.REVIEW,
+                        status=StepStatus.FAILED,
+                        outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                        summary="blocked",
+                    )
+                )
+                st.add_findings(
+                    [
+                        ReviewFinding(
+                            id="f-a-1",
+                            run_id="run-001",
+                            round_num=0,
+                            severity=FindingSeverity.MAJOR,
+                            category="security",
+                            title="Security issue",
+                        )
+                    ]
+                )
+
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        merged_resp = client.get("/api/harness")
+        assert merged_resp.status_code == 200
+        assert secret_token not in merged_resp.text
+        merged = merged_resp.json()
+        by_proj = {item["project_id"]: item for item in merged["lesson_health"]}
+        assert set(by_proj) == {"alpha", "beta"}
+        assert by_proj["alpha"]["evidence_scope"] == "project"
+        assert by_proj["alpha"]["inject_runs_count"] == 1
+        assert by_proj["alpha"]["reviewed_inject_runs_count"] == 1
+        assert by_proj["alpha"]["recurrence_runs_count"] == 1
+        assert by_proj["alpha"]["recurrence_rate"] == 1.0
+        assert by_proj["beta"]["evidence_scope"] == "unavailable"
+        assert by_proj["beta"]["recurrence_rate"] is None
+
+        # Owner-filtered scope sets evidence_scope="owner_filtered" for alpha.
+        owner_alpha = client.get(
+            "/api/harness", params={"project": "alpha", "owner": "alice"}
+        ).json()
+        assert owner_alpha["lesson_health"][0]["evidence_scope"] == "owner_filtered"
+
+        # Single-project CLI vs API parity including lesson_health.
+        cli_alpha = CliRunner().invoke(
+            cli_app,
+            ["harness", "diagnose", "--path", str(ws), "--project", "alpha", "--json"],
+        )
+        assert cli_alpha.exit_code == 0, cli_alpha.stdout
+        api_alpha = client.get("/api/harness", params={"project": "alpha"}).json()
+        assert json.loads(cli_alpha.stdout) == api_alpha

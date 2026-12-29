@@ -162,11 +162,190 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * ApprovedPathBlob
+         * @description Content-addressed literal file snapshot binding a human boundary grant to exact Git blobs.
+         */
+        ApprovedPathBlob: {
+            /** Base Blob Oid */
+            base_blob_oid?: string | null;
+            /** Base Mode */
+            base_mode?: string | null;
+            /** Head Blob Oid */
+            head_blob_oid?: string | null;
+            /** Head Mode */
+            head_mode?: string | null;
+            /** Path */
+            path: string;
+        };
+        /**
          * BaseSyncStrategy
          * @description Strategy for keeping a Promotion branch validated against target branch drift.
          * @enum {string}
          */
         BaseSyncStrategy: "trial_merge" | "merge_base" | "none";
+        /**
+         * BoundaryApprovalGrant
+         * @description Human boundary waiver pinned to exact commits, spec/policy digests, and literal blob OIDs.
+         */
+        BoundaryApprovalGrant: {
+            /** Approved At */
+            approved_at?: string;
+            /** Approved Entries */
+            approved_entries?: components["schemas"]["ApprovedPathBlob"][];
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+            /** Policy Digest */
+            policy_digest: string;
+            /** Run Id */
+            run_id: string;
+            /** Spec Sha */
+            spec_sha: string;
+        };
+        /**
+         * BoundaryNonWaivableReason
+         * @description Typed security/integrity boundary failures that can never be human-waived.
+         * @enum {string}
+         */
+        BoundaryNonWaivableReason: "spec_tampered" | "spec_restore_failed" | "symlink_escape" | "unsafe_path" | "unsupported_git_entry" | "uncommitted_or_incomplete_tree" | "untrusted_ignored_input" | "missing_boundary_evidence" | "worktree_not_retained";
+        /**
+         * BoundaryPauseSummary
+         * @description Bounded read-only summary of an active Gate #2 boundary pause projected on `SpecView`.
+         */
+        BoundaryPauseSummary: {
+            /** Executor Host */
+            executor_host?: string | null;
+            /**
+             * Has Active Approval
+             * @default false
+             */
+            has_active_approval: boolean;
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Nonwaivable Reasons */
+            nonwaivable_reasons?: components["schemas"]["BoundaryNonWaivableReason"][];
+            /**
+             * Offending Count
+             * @default 0
+             */
+            offending_count: number;
+            /** Offending Paths */
+            offending_paths?: string[];
+            /**
+             * Remote Owned
+             * @default false
+             */
+            remote_owned: boolean;
+            /** Run Id */
+            run_id: string;
+            /** Waivable */
+            waivable: boolean;
+        };
+        /**
+         * ChangedFileStatus
+         * @description Operation-aware status classification for one changed repository path.
+         */
+        ChangedFileStatus: {
+            change_kind: components["schemas"]["FileChangeKind"];
+            /** Path */
+            path: string;
+        };
+        /**
+         * CheckStatus
+         * @description Normalized CI check rollup status on a Pull Request.
+         * @enum {string}
+         */
+        CheckStatus: "pending" | "passed" | "failed";
+        /**
+         * ClusterEvidence
+         * @description Bounded read-only evidence item linked to a `FailureCluster`.
+         */
+        ClusterEvidence: {
+            /** Duration Measured */
+            duration_measured?: boolean;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Excerpt */
+            excerpt?: string;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /** Outcome Code */
+            outcome_code?: string | null;
+            /** Project Id */
+            project_id?: string | null;
+            /** Round Num */
+            round_num?: number | null;
+            /** Run Id */
+            run_id: string;
+            /** Spec Id */
+            spec_id: string;
+            /** Step Id */
+            step_id?: string | null;
+            step_kind?: components["schemas"]["StepKind"] | null;
+            /** Summary */
+            summary?: string;
+        };
+        /**
+         * CodeAnchor
+         * @description Pinned code reference verified deterministically by the control plane.
+         */
+        CodeAnchor: {
+            /** End Line */
+            end_line: number;
+            /** File Path */
+            file_path: string;
+            /** Quote */
+            quote: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "head" | "prev";
+            /** Start Line */
+            start_line: number;
+        };
+        /**
+         * DiffBudgetStats
+         * @description Aggregate diff size telemetry compared against configured advisory warning thresholds.
+         */
+        DiffBudgetStats: {
+            /**
+             * Binary Files
+             * @default 0
+             */
+            binary_files: number;
+            /**
+             * Deletions
+             * @default 0
+             */
+            deletions: number;
+            /**
+             * Exceeds Budget
+             * @default false
+             */
+            exceeds_budget: boolean;
+            /**
+             * Files Changed
+             * @default 0
+             */
+            files_changed: number;
+            /**
+             * Insertions
+             * @default 0
+             */
+            insertions: number;
+            /**
+             * Max Files Warning
+             * @default 25
+             */
+            max_files_warning: number;
+            /**
+             * Max Lines Warning
+             * @default 1200
+             */
+            max_lines_warning: number;
+        };
         /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
@@ -178,6 +357,10 @@ export interface components {
          * @description Cluster of recurring failures or bottlenecks identified by Harness diagnostics.
          */
         FailureCluster: {
+            /** Affected Attempts */
+            affected_attempts?: number;
+            /** Affected Deliveries */
+            affected_deliveries?: number;
             /** Affected Specs */
             affected_specs?: string[];
             /** Category */
@@ -186,6 +369,16 @@ export interface components {
             cluster_key: string;
             /** Count */
             count: number;
+            /** Latest Evidence */
+            latest_evidence?: components["schemas"]["ClusterEvidence"][];
+            /** Measured Count */
+            measured_count?: number;
+            /** Measured Ms */
+            measured_ms?: number;
+            /** Merged Deliveries */
+            merged_deliveries?: number;
+            /** Occurrence Count */
+            occurrence_count?: number;
             /** Project Id */
             project_id?: string | null;
             /** Sample Reason */
@@ -196,6 +389,12 @@ export interface components {
              */
             sample_title: string;
         };
+        /**
+         * FileChangeKind
+         * @description Operation-aware Git change classification for a diffed file.
+         * @enum {string}
+         */
+        FileChangeKind: "added" | "modified" | "deleted";
         /**
          * FindingDelta
          * @description Backend lifecycle delta classification for a review finding across rounds.
@@ -237,6 +436,8 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Conversion Approval */
+            conversion_approval?: string | null;
             /**
              * Dispatch Rounds
              * @default 0
@@ -311,6 +512,8 @@ export interface components {
         HarnessSnapshot: {
             /** Clusters */
             clusters?: components["schemas"]["FailureCluster"][];
+            /** Lesson Health */
+            lesson_health?: components["schemas"]["LessonHealthSummary"][];
             /** Lessons */
             lessons?: components["schemas"]["Lesson"][];
             /** Suggestions */
@@ -347,33 +550,123 @@ export interface components {
             created_at?: string;
             /** Cue */
             cue: string;
+            /** Deprecated At */
+            deprecated_at?: string | null;
             /** Guidance */
             guidance: string;
             /** Id */
             id: string;
+            /** Last Validated At */
+            last_validated_at?: string | null;
             /** Path Globs */
             path_globs?: string[];
+            priority?: components["schemas"]["LessonPriority"];
             /** Project Id */
             project_id?: string | null;
+            /** Promotion Target */
+            promotion_target?: string | null;
+            /** Proposed Replaces */
+            proposed_replaces?: string[];
+            /** Review After Days */
+            review_after_days?: number | null;
             /** Source Run Id */
             source_run_id?: string | null;
             /** @default candidate */
             status: components["schemas"]["LessonStatus"];
+            /** Superseded By */
+            superseded_by?: string | null;
+            /** Target Categories */
+            target_categories?: string[];
+            /** Target Cluster Keys */
+            target_cluster_keys?: string[];
             /** Title */
             title: string;
+            /** Updated At */
+            updated_at?: string | null;
         };
+        /**
+         * LessonHealthFlag
+         * @description Read-only diagnostic health flags computed for engineering lessons.
+         * @enum {string}
+         */
+        LessonHealthFlag: "glob_zero_match" | "glob_partial_miss" | "high_code_churn" | "dormant" | "ineffective" | "candidate_stale" | "review_due" | "graduation_ready" | "deprecated_rebound" | "deprecated_safe_to_archive";
+        /**
+         * LessonHealthSummary
+         * @description Pure read-only lifecycle and effectiveness health summary for a single Lesson.
+         */
+        LessonHealthSummary: {
+            /**
+             * Attribution Mode
+             * @enum {string}
+             */
+            attribution_mode: "anchored" | "unanchored";
+            /** Churn Commits */
+            churn_commits?: number | null;
+            /**
+             * Evidence Scope
+             * @enum {string}
+             */
+            evidence_scope: "project" | "owner_filtered" | "unavailable";
+            /** Flags */
+            flags?: components["schemas"]["LessonHealthFlag"][];
+            /**
+             * Inject Runs Count
+             * @default 0
+             */
+            inject_runs_count: number;
+            /** Last Injected At */
+            last_injected_at?: string | null;
+            /** Lesson Id */
+            lesson_id: string;
+            /** Matched Files Count */
+            matched_files_count?: number | null;
+            /** Post Deprecate Recurrences */
+            post_deprecate_recurrences?: number | null;
+            /**
+             * Post Deprecate Runs Count
+             * @default 0
+             */
+            post_deprecate_runs_count: number;
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Prompt Bytes
+             * @default 0
+             */
+            prompt_bytes: number;
+            /** Recurrence Rate */
+            recurrence_rate?: number | null;
+            /** Recurrence Runs Count */
+            recurrence_runs_count?: number | null;
+            /**
+             * Reviewed Inject Runs Count
+             * @default 0
+             */
+            reviewed_inject_runs_count: number;
+            /** Reviewed Without Recurrence Count */
+            reviewed_without_recurrence_count?: number | null;
+            status: components["schemas"]["LessonStatus"];
+            /** Unmatched Globs */
+            unmatched_globs?: string[];
+        };
+        /**
+         * LessonPriority
+         * @description Injection priority tier for a Git-persisted engineering lesson.
+         * @enum {string}
+         */
+        LessonPriority: "core" | "normal" | "low";
         /**
          * LessonStatus
          * @description Lifecycle stage of a Git-persisted engineering lesson.
          * @enum {string}
          */
-        LessonStatus: "candidate" | "active" | "archived";
+        LessonStatus: "candidate" | "active" | "deprecated" | "archived";
         /**
          * MergeStrategy
          * @description Git merge strategy used when landing a Pull Request into its target branch.
          * @enum {string}
          */
-        MergeStrategy: "squash" | "merge" | "rebase";
+        MergeStrategy: "squash" | "squash_ff_only" | "merge" | "rebase";
         /**
          * NeedsHumanGate
          * @description The four high-leverage human intervention gates.
@@ -389,6 +682,11 @@ export interface components {
             active_lessons_count: number;
             /** Active Runs Count */
             active_runs_count: number;
+            /**
+             * Allowed Paths Mode
+             * @enum {string}
+             */
+            allowed_paths_mode?: "hard" | "advisory" | "mixed";
             /** Counts By Status */
             counts_by_status: {
                 [key: string]: number;
@@ -444,6 +742,11 @@ export interface components {
             /** Runtime Warnings */
             runtime_warnings?: string[];
             /**
+             * Test Integrity Mode
+             * @enum {string}
+             */
+            test_integrity_mode?: "audit" | "hard" | "off" | "mixed";
+            /**
              * Worker Role
              * @default all
              */
@@ -453,6 +756,48 @@ export interface components {
              * @default single_repo
              */
             workspace_mode: string;
+        };
+        /**
+         * PathBoundaryCheck
+         * @description Control-plane path boundary evaluation against `allowed_paths` and `protected_paths`.
+         */
+        PathBoundaryCheck: {
+            /** Added Test Files */
+            added_test_files?: string[];
+            /** Advisory Outside Allowed */
+            advisory_outside_allowed?: string[];
+            /**
+             * Audited By Review
+             * @default false
+             */
+            audited_by_review: boolean;
+            /** Changed Files */
+            changed_files?: string[];
+            diff_stats?: components["schemas"]["DiffBudgetStats"];
+            /** File Statuses */
+            file_statuses?: components["schemas"]["ChangedFileStatus"][];
+            /** Modified Or Deleted Test Files */
+            modified_or_deleted_test_files?: string[];
+            /** Nonwaivable Reasons */
+            nonwaivable_reasons?: components["schemas"]["BoundaryNonWaivableReason"][];
+            /** Outside Allowed */
+            outside_allowed?: string[];
+            /** Passed */
+            passed: boolean;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Unauthorized Protected */
+            unauthorized_protected?: string[];
+            /** Verification Control Files */
+            verification_control_files?: string[];
+            /**
+             * Waivable
+             * @default false
+             */
+            waivable: boolean;
         };
         /**
          * ProjectSummary
@@ -510,6 +855,7 @@ export interface components {
              * @default correctness
              */
             category: string;
+            changed_anchor?: components["schemas"]["CodeAnchor"] | null;
             delta?: components["schemas"]["FindingDelta"] | null;
             /**
              * Detail
@@ -532,6 +878,7 @@ export interface components {
             file_path?: string | null;
             /** Id */
             id: string;
+            impact_anchor?: components["schemas"]["CodeAnchor"] | null;
             /** Line */
             line?: number | null;
             /** Origin Finding Id */
@@ -571,6 +918,8 @@ export interface components {
             autofix_round: number;
             /** Base Sha */
             base_sha?: string | null;
+            boundary_approval?: components["schemas"]["BoundaryApprovalGrant"] | null;
+            boundary_check?: components["schemas"]["PathBoundaryCheck"] | null;
             /** Branch Name */
             branch_name: string;
             /** Changed Files */
@@ -608,6 +957,8 @@ export interface components {
             /** Merge Sha */
             merge_sha?: string | null;
             needs_human_gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Pause Revision */
+            pause_revision?: number;
             phase: components["schemas"]["RunPhase"];
             /**
              * Pr Approved
@@ -679,6 +1030,8 @@ export interface components {
             autofix_round: number;
             /** Base Sha */
             base_sha?: string | null;
+            boundary_approval?: components["schemas"]["BoundaryApprovalGrant"] | null;
+            boundary_check?: components["schemas"]["PathBoundaryCheck"] | null;
             /** Branch Name */
             branch_name: string;
             /** Changed Files */
@@ -714,6 +1067,8 @@ export interface components {
             /** Merge Sha */
             merge_sha?: string | null;
             needs_human_gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Pause Revision */
+            pause_revision?: number;
             phase: components["schemas"]["RunPhase"];
             /**
              * Pr Approved
@@ -767,7 +1122,7 @@ export interface components {
          * @description Semantic classification of a unified Spec contract.
          * @enum {string}
          */
-        SpecKind: "feat" | "fix" | "refactor" | "perf";
+        SpecKind: "feat" | "fix" | "refactor" | "perf" | "spike";
         /**
          * SpecStatus
          * @description Lifecycle status persisted in `spec.md` frontmatter.
@@ -794,6 +1149,10 @@ export interface components {
              * @default 0
              */
             autofix_round: number;
+            /** Backport Of */
+            backport_of?: string | null;
+            /** Backport Targets */
+            backport_targets?: string[];
             /** Base Branch */
             base_branch?: string | null;
             /** @default trial_merge */
@@ -803,6 +1162,7 @@ export interface components {
              * @default
              */
             body_markdown: string;
+            boundary_pause?: components["schemas"]["BoundaryPauseSummary"] | null;
             /** Branch Member Ids */
             branch_member_ids?: string[];
             /**
@@ -820,6 +1180,8 @@ export interface components {
             coding_model?: string | null;
             /** Coding Timeout Sec */
             coding_timeout_sec?: number | null;
+            /** Converted From Spike Sha */
+            converted_from_spike_sha?: string | null;
             /** Dependents */
             dependents?: string[];
             /** Depends On */
@@ -830,6 +1192,8 @@ export interface components {
             dispatch_mode: components["schemas"]["DispatchMode"];
             /** Executor Host */
             executor_host?: string | null;
+            /** Fast Verify Cmd */
+            fast_verify_cmd?: string | null;
             /**
              * File Path
              * @default
@@ -866,6 +1230,8 @@ export interface components {
             latest_run_started_at?: string | null;
             /** Max Coding Continuations */
             max_coding_continuations?: number | null;
+            /** Merge After */
+            merge_after?: string[];
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
             /** Needs You */
             needs_you?: boolean;
@@ -873,6 +1239,8 @@ export interface components {
             owner?: string | null;
             /** Pending Branch Specs */
             pending_branch_specs?: string[];
+            /** Pending Merge After */
+            pending_merge_after?: string[];
             /** Pr Number */
             pr_number?: number | null;
             /** Pr Url */
@@ -912,6 +1280,8 @@ export interface components {
              * @default true
              */
             spec_review: boolean;
+            /** Spike Converted At */
+            spike_converted_at?: string | null;
             /** @default draft */
             status: components["schemas"]["SpecStatus"];
             /** Suggested Cli */
@@ -1066,6 +1436,16 @@ export interface components {
              * @default 0
              */
             scope_downgraded_findings_count: number;
+            /** Skeptic Confirmed */
+            skeptic_confirmed?: number;
+            /** Skeptic Invoked Findings */
+            skeptic_invoked_findings?: number;
+            /** Skeptic Refuted */
+            skeptic_refuted?: number;
+            /** Skeptic Skipped Same Model */
+            skeptic_skipped_same_model?: number;
+            /** Skeptic Skipped Unknown Model */
+            skeptic_skipped_unknown_model?: number;
             /**
              * Total Runs
              * @default 0
@@ -1078,11 +1458,15 @@ export interface components {
          * @description Ordered execution step within a Run's multi-round timeline.
          */
         TimelineStep: {
+            /** Continuation Index */
+            continuation_index?: number | null;
             /**
              * Diff Excerpt
              * @default
              */
             diff_excerpt: string;
+            /** Duration Measured */
+            duration_measured?: boolean;
             /**
              * Duration Ms
              * @default 0
@@ -1095,11 +1479,16 @@ export interface components {
             kind: components["schemas"]["StepKind"];
             /** Lessons Injected */
             lessons_injected?: string[];
+            /** Local Exit Code */
+            local_exit_code?: number | null;
+            /** Outcome Code */
+            outcome_code?: string | null;
             /**
              * Output Excerpt
              * @default
              */
             output_excerpt: string;
+            remote_checks_status?: components["schemas"]["CheckStatus"] | null;
             /**
              * Round Num
              * @default 0
@@ -1107,6 +1496,8 @@ export interface components {
             round_num: number;
             /** Run Id */
             run_id: string;
+            /** Seq */
+            seq?: number;
             /** Started At */
             started_at?: string;
             status: components["schemas"]["StepStatus"];

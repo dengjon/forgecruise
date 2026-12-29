@@ -62,8 +62,9 @@ path_overlap_policy: defer          # defer | allow
 merge_freshness_policy: trial_merge_verify  # trial_merge_verify | merge_if_clean
 shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTERM (0..3600)
 max_autofix_rounds: 2
-coding_timeout_sec: 1800
-review_timeout_sec: 900
+coding_timeout_sec: 3600
+review_timeout_sec: 1800
+verify_timeout_sec: 300             # per-attempt verify_cmd timeout in seconds (30..3600; optional e.g. 600 override)
 max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
 host: github                        # local | github | gitlab | bitbucket
@@ -189,19 +190,22 @@ host: local           # local | github
 | `repo_path` | `null` | Optional local repository checkout path overriding managed clone. |
 | `default_branch` | `"main"` | Default `target_branch` assigned by `forgecruise spec new`. |
 | `protected_branches` | `["main", "master", "release/*"]` | Glob patterns requiring human PR approval (`awaiting_pr_approval`) before squash-merge. |
-| `protected_paths` | `["tests/", ".github/", ".forgecruise/"]` | Repository prefixes blocked unless explicitly listed in a Spec's `authorized_protected_paths`. |
+| `protected_paths` | `["tests/", ".github/", ".forgecruise/"]` (legacy/existing default); `[".github/", ".forgecruise/"]` (fresh scaffold) | Repository prefixes blocked unless explicitly listed in a Spec's `authorized_protected_paths`. Existing projects keep hard `tests/` protection until opting into decoupled `boundary_policy`. |
 | `setup_cmd` | `null` | Optional language-agnostic shell command run by `project sync` or initial managed clone. |
 | `default_verify_cmd` | `"pytest -q"` | Shell command run by the control plane during `verifying` when `spec.verify_cmd` is `null`. |
 | `prepend_worktree_pythonpath` | `false` | Prepend active worktree path to `PYTHONPATH` during `verify_cmd` (essential for Python self-hosting). |
 | `max_concurrent_runs` | `2` | Maximum simultaneous active Specs executed concurrently in the persistent event-driven worker pool (`1`–`32`; also caps global concurrency in `WorkspaceDaemon`). |
 | `max_concurrent_verify` | `null` | Optional semaphore capping simultaneous `verify_cmd` executions across parallel workers (`1`–`32`; unlimited when `null`). |
 | `max_concurrent_agent_calls` | `null` | Optional semaphore capping simultaneous coding/review agent invocations across parallel workers (`1`–`64`; unlimited when `null`). |
-| `path_overlap_policy` | `"defer"` | Conflict-avoidance policy for concurrent Specs targeting the same branch: `defer` (hold overlapping `allowed_paths` and backfill free slots with disjoint Specs) or `allow`. |
+| `path_overlap_policy` | `"defer"` | Conflict-avoidance policy for concurrent Specs targeting the same branch: `defer` (best-effort coarse-scope overlap avoidance over `allowed_paths` and `authorized_protected_paths`, backed by `MergeQueue.land()` `trial_merge_verify` under `advisory` mode) or `allow`. |
 | `merge_freshness_policy` | `"trial_merge_verify"` | Per-branch Merge Queue freshness policy when `target_branch` advances before merge: `trial_merge_verify` (re-verify against updated target tip) or `merge_if_clean`. |
 | `shutdown_grace_sec` | `60` | Graceful shutdown wait budget in seconds on first `SIGINT`/`SIGTERM` for in-flight runs to finish (`0`–`3600`; a second signal forces immediate exit). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
-| `coding_timeout_sec` | `1800` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
-| `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
+| `coding_timeout_sec` | `3600` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
+| `review_timeout_sec` | `1800` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
+| `verify_timeout_sec` | `300` | Per-attempt `verify_cmd` timeout in seconds (`30`–`3600`; optionally raise e.g. to `600` for slower test suites; still capped by remaining `verify_total_budget_sec` when configured). Precedence: `workspace defaults -> project -> global local -> project local -> FORGECRUISE_VERIFY_TIMEOUT_SEC`. |
+| `worktree_root` | `null` | **Machine-local only (`.forgecruise/local.yaml`)**: canonical absolute host directory for isolated Git worktrees (`<root>/worktrees`) and ephemeral verification checkouts (`<root>/trial-merge-scratch`, namespaced per project under multi-project workspaces). Under `sandbox: orca`, Orca owns task worktrees while `worktree_root` governs verification checkouts. |
+| `verify_executor` | `{mode: "host"}` | Pluggable verification backend (`host`, `docker_run`, or machine-local `docker_exec`). See **Container Verification Executors (`verify_executor`) & `worktree_root`** below for the tracked vs. machine-local security split and trust model. |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |
@@ -227,6 +231,51 @@ host: local           # local | github
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `pr_report` | `PrReportConfig()` | Structured autonomous PR report rendering, diff summary limits, post-convergence body refresh, and optional coding-notes enrichment (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `boundary_policy` | `BoundaryPolicyConfig()` | Decoupled 4-layer semantic boundary governance (`allowed_paths_mode`, `test_integrity_mode`, `test_paths`, `verification_control_paths`, `max_files_warning`, `max_lines_warning`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `lesson_policy` | `LessonPolicyConfig()` | Declarative Lesson injection budget (`max_injected_lessons`, `max_injected_bytes`) and read-only health thresholds (`dormant_min_runs`, `candidate_stale_days`, `high_churn_commits`, `churn_window_days`, `ineffective_min_injections`, `ineffective_recurrence_rate`, `graduation_min_injections`, `deprecation_observation_runs`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+
+### Semantic Boundary Governance (`boundary_policy`) & Opt-In Migration
+
+Configure `boundary_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+# Modern scaffold default (opt-in migration target for existing repositories)
+protected_paths:
+  - .github/
+  - .forgecruise/
+boundary_policy:
+  allowed_paths_mode: advisory            # hard | advisory (legacy default: hard; fresh scaffold: advisory)
+  test_integrity_mode: audit              # audit | hard | off (default: audit)
+  test_paths:
+    - tests/
+    - "web/src/**/*.test.*"
+    - "**/*.spec.*"
+  verification_control_paths:
+    - "**/conftest.py"
+    - conftest.py
+    - pytest.ini
+    - pyproject.toml
+    - setup.cfg
+    - tox.ini
+    - "vite.config.*"
+    - "vitest.config.*"
+    - "web/vite.config.*"
+    - "web/vitest.config.*"
+    - "**/testSetup.*"
+    - "**/setupTests.*"
+  max_files_warning: 25                   # 1..500 advisory diff file budget
+  max_lines_warning: 1200                 # 50..50000 advisory diff line budget
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `allowed_paths_mode` | `"hard"` (existing) / `"advisory"` (fresh scaffold) | `hard` pauses out-of-scope edits at Gate #2; `advisory` treats `allowed_paths` as a scope hint and routes `advisory_outside_allowed` paths to 0-Lesson Review (`scope_drift` audit). |
+| `test_integrity_mode` | `"audit"` | Operation-aware test governance over `test_paths`: newly added tests are permitted; modified or deleted tests are audited by 0-Lesson Review (`audit`, emitting `test_integrity` findings if weakened), hard-blocked at Gate #2 unless authorized (`hard`), or skipped (`off`). |
+| `test_paths` | `["tests/", "web/src/**/*.test.*", "**/*.spec.*"]` | Path prefixes/globs classified as test files for operation-aware `added` vs `modified`/`deleted` checks. |
+| `verification_control_paths` | `conftest.py`, `pytest.ini`, `pyproject.toml`, `vitest.config.*`, `setupTests.*`, etc. | Verification/harness control files always flagged (`verification_control_files`) for deterministic inspection and 0-Lesson Review auditing. |
+| `max_files_warning` / `max_lines_warning` | `25` / `1200` | Advisory diff-size thresholds powering `diff_stats.exceeds_budget` warnings in CLI, PR reports, and the `Runs` console strip. |
+
+> **Fail-Closed Rollout & Migration**: Existing projects that do not configure `boundary_policy` keep hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`) so upgrades never weaken enforcement silently. To adopt semantic boundaries on an existing repo, update `protected_paths` to `[".github/", ".forgecruise/"]` and set `boundary_policy.allowed_paths_mode: advisory` + `boundary_policy.test_integrity_mode: audit`. Under `advisory` mode, `path_overlap_policy: defer` remains best-effort coarse-scope concurrency backed by branch-serialized `MergeQueue.land()` `trial_merge_verify`.
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -286,11 +335,143 @@ pr_report:
 | `refresh_after_convergence` | `true` | Refresh the open PR description right after Review + Verify pass using `force_push=False` (never pauses a passed run on transient refresh failure). |
 | `enable_coding_notes` | `true` | Allow optional stdout `forgecruise-pr-notes` JSON blocks to enrich narrative prose (strictly scrubbed and never passed to Independent Review). |
 
+### Lesson Injection Budget & Health Policy (`lesson_policy`)
+
+Configure `lesson_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+lesson_policy:
+  max_injected_lessons: 8             # 1..50 active lessons packed into Coding/Auto-Fix prompts
+  max_injected_bytes: 6144            # 512..32768 exact UTF-8 byte ceiling for rendered section
+  dormant_min_runs: 15                # 1..500 runs without injection before flagging dormant
+  candidate_stale_days: 30            # 1..365 days before flagging unreviewed candidate stale
+  high_churn_commits: 20              # 1..1000 commits in churn_window_days for high_code_churn
+  churn_window_days: 90               # 1..3650 day lookback window for opt-in Git churn audit
+  ineffective_min_injections: 3       # 1..100 reviewed injections before evaluating recurrence
+  ineffective_recurrence_rate: 0.5    # (0.0..1.0] recurrence threshold for ineffective flag
+  graduation_min_injections: 6        # 1..200 clean reviewed injections for graduation_ready
+  deprecation_observation_runs: 5     # 1..100 clean shadow-retirement runs before safe_to_archive
+```
+
+### Container Verification Executors (`verify_executor`) & `worktree_root`
+
+ForgeCruise keeps coding agents (`codex`, `agy`, `orca`) on the host while allowing `verify_cmd` to execute transparently inside containers via `forgecruise verify <ID> --worktree <dir>` and autonomous `run` loops—so you never need to install coding agent CLIs inside Docker images.
+
+#### Tracked vs. Machine-Local Security Split
+
+To prevent shared repository commits from hijacking local containers, mounting arbitrary host directories, or changing container UIDs, ForgeCruise enforces a strict split across tracked configs vs. gitignored `.forgecruise/local.yaml`:
+
+- **Allowed in tracked configs** (`.forgecruise/config.yaml`, `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`):
+  - `verify_executor.mode`: `host` (default) or `docker_run`
+  - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
+- **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
+  - `worktree_root`
+  - `verify_executor.mode: docker_exec`
+  - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
+
+#### Trust Boundary Comparison
+
+- **`host` (default)**: Same-UID sanitized host subprocess. Zero Docker overhead; best when the host already has the toolchain installed.
+- **`docker_run` (ephemeral isolated container)**: Runs each verification attempt against a clean detached Git-free checkout (`.git` masked read-only) inside a fresh hardened container (`--rm --init --pull=never --cap-drop=ALL --security-opt=no-new-privileges:true`, default `--network none`, `--read-only` rootfs, `0600` `--env-file`, confirmed `docker rm -f` + `docker inspect` cleanup). Cross-host verification reuse is enabled only when `image` is `@sha256:` digest-pinned and no `extra_ro_mounts` are configured.
+- **`docker_exec` (trusted machine-local dev container)**: Convenience mode for engineers working against a pre-existing long-running dev container. **Does not claim ephemeral container isolation** (shares the existing dev container's trust domain) and **unconditionally disables verification evidence reuse**. Before every run, ForgeCruise runs bounded `docker inspect` to confirm `State.Running == true` and verify that the clean detached checkout resolves inside a declared `mount_mappings` prefix backed by a live writable (`Type == "bind"`, `RW == true`) container mount with zero symlink escapes. On timeout or cancellation, ForgeCruise executes supervised in-container process-group cleanup (`SIGTERM` -> `SIGKILL` with nonce + start-marker PID-reuse protection and explicit confirmation), then runs host-side `_verify_checkout` tamper verification on passing runs.
+
+#### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
+
+```yaml
+# projects/cpp-core/config.yaml (tracked in Git)
+project_name: cpp-core
+default_branch: main
+default_verify_cmd: "cmake -S . -B /tmp/build -G Ninja && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure"
+verify_executor:
+  mode: docker_run
+  image: ghcr.io/example/cpp-cmake-toolchain@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  workdir: /work
+  network: none                       # none | bridge
+  read_only_rootfs: true
+  tmpfs_size_mb: 1024
+  cache_mounts:
+    - name: ccache
+      target: /cache/ccache
+  shell: /bin/bash
+```
+
+```yaml
+# .forgecruise/local.yaml (gitignored, optional machine-local overlay)
+worktree_root: /srv/workspace/fc-worktrees
+verify_executor:
+  user: "1000:1000"                   # defaults to host uid:gid when omitted
+  extra_ro_mounts:
+    - host_path: /opt/local-certs
+      container_path: /ro/certs
+```
+
+#### Example 2: Machine-Local Trusted Dev Container `docker_exec` (Python / C++ Toolchain)
+
+```yaml
+# .forgecruise/local.yaml (gitignored; never committed to Git)
+worktree_root: /srv/workspace/fc-worktrees
+verify_executor:
+  mode: docker_exec
+  container: dev-toolchain-box
+  mount_mappings:
+    - host_prefix: /srv/workspace
+      container_prefix: /workspace
+  shell: /bin/bash
+  entrypoint_prefix:
+    - /usr/bin/env
+    - "--"
+  user: "1000:1000"                   # explicit -u <uid>:<gid>; defaults to host uid:gid
+```
+
+Run `forgecruise doctor` (read-only; never pulls images or mutates directories) to validate Docker daemon reachability, local image presence (`docker_run`), running container liveness (`docker_exec`), live `Mounts` alignment with `mount_mappings` and `verify_scratch_root` (plus `worktrees_dir` when `sandbox: git`), and the trust-boundary summary.
+
 ---
 
 ## CLI Command Reference
 
-### Workspace Setup, Multi-Repo Onboarding & Health
+Top-level `forgecruise --help` organizes commands progressively across three panels: **Core Solo (Zero-Config)** (`L0`), **Spec & Quality Workflow (`L1–L2`)**, and **Multi-Project & Team (`L3–L4`)**.
+
+### Core Solo — Zero-Config Local Execution (L0)
+
+Run directly inside any existing Git repository with zero `.forgecruise/` config files. State is stored outside the repo under `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/` (override via `FORGECRUISE_SOLO_STATE_DIR`):
+
+```bash
+# Run an isolated, verified solo task (GOAL and --file are mutually exclusive; --file never auto-executes embedded commands)
+forgecruise do "<goal>" \
+  [--file <path>] \
+  [--allow <rel-path>]... \
+  [--authorize-protected <rel-path>]... \
+  [--protect <rel-path>]... \
+  [--verify "<cmd>" | --no-verify] \
+  [--agent codex|antigravity|agy|mock] \
+  [--reviewer codex|antigravity|agy|mock] \
+  [--model <id>] [--effort low|medium|high] \
+  [--rounds 2] [--timeout 3600] [--branch <local-branch>] \
+  [--trust-repo] [--path <repo-dir>] [--json]
+
+# Reconcile interrupted tasks via Git truth and list active (or --all) solo tasks
+forgecruise tasks [--all] [--path <repo-dir>] [--json]
+
+# Inspect deterministic pinned base_sha..head_sha patch (--binary --full-index) or --stat summary
+forgecruise diff <SOLO-ID> [--stat] [--path <repo-dir>]
+
+# Fail-closed zero-drift ff-only landing onto local base_branch (explicit task ID required; rejects SIMULATED)
+forgecruise merge <SOLO-ID> [--accept-unverified] [--path <repo-dir>] [--json]
+
+# Safely discard a non-active solo worktree, temp branch, and isolated cache (--force required for manual edits)
+forgecruise drop <SOLO-ID> [--force] [--path <repo-dir>] [--json]
+```
+
+Key L0 CLI & Trust Guarantees:
+- **Strict `--json` stdout discipline**: Startup summaries, Trust Gate prompts, and independent `stderr` progress heartbeats (`[solo] SOLO-001 | stage=... | elapsed=... | changed=...`) write exclusively to `stderr`; `--json` emits strictly one redacted JSON object on `stdout` across both success and error paths.
+- **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
+- **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.
+- **Real-Runner Smoke Benchmark Checklist (`codex` 0.178+ / `agy`)**: Never equate `--agent mock` or fake-CLI test timings with live model convergence. To qualify a real runner environment:
+  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising `--sandbox workspace-write --approve-for-me` + `--sandbox read-only`, or `agy --help`).
+  2. Run a scoped real-runner `forgecruise do "..." --agent codex --trust-repo --json` (and separately with `--agent agy --trust-repo --json`) against a local repo with real unit tests; record observed `duration_ms`, `review_rounds`, `autofix_rounds`, `added_test_files`, and final `status`.
+  3. Inspect `forgecruise diff <ID> --stat`, land with `forgecruise merge <ID> --json`, and confirm zero working-tree or worktree residuals.
+
+### Workspace Setup, Multi-Repo Onboarding & Health (L1–L4)
 
 ```bash
 forgecruise init [--path .] [--name my-service] [--default-branch main] [--pr-template] [--json]
@@ -386,9 +567,12 @@ forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <han
 forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 forgecruise run status [--path .] [--json]
+forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] [--path .] [--project <id>] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
 ```
+
+> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` over `/api/events` SSE, and never transfers across Promotion Specs.
 
 ### Pull Request Approval Gate
 
@@ -396,17 +580,37 @@ forgecruise run abort <ID> [--path .] [--json]
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
 ```
 
-### Harness Telemetry & Lessons
+### Harness Telemetry, Offline Review Eval & Lessons
 
 ```bash
 forgecruise harness report [--path .] [--json]
 forgecruise harness diagnose [--path .] [--json]
+forgecruise harness eval --suite <path> [--runner mock|codex|antigravity] [--model <id>] \
+  [--effort <level>] [--policy-profile <label>] [--case <case-id>]... \
+  [--out <report.json>] [--baseline <report.json>] [--path .] [--project <id>] [--json]
 
-forgecruise lesson list [--status active|candidate|archived] [--path .] [--json]
-forgecruise lesson distill [--run run-001] [--path .] [--json]
-forgecruise lesson activate <LES-ID> [--path .] [--json]
-forgecruise lesson archive <LES-ID> [--path .] [--json]
+forgecruise lesson list [--status active|candidate|deprecated|archived] [--path .] [--json]
+forgecruise lesson stats [--owner <handle|me>] [--path .] [--project <id>] [--json]
+forgecruise lesson audit [--owner <handle|me>] [--path .] [--project <id>] [--json]
+forgecruise lesson distill [--run run-001] [--path .] [--project <id>] [--json]
+forgecruise lesson activate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson deprecate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson validate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson promote <LES-ID> --to "<guardrail-ref>" [--path .] [--project <id>] [--json]
+forgecruise lesson supersede <OLD-ID...> --by <NEW-ID> [--activate-new/--no-activate-new] [--path .] [--project <id>] [--json]
+forgecruise lesson archive <LES-ID> [--path .] [--project <id>] [--json]
+
+# Opt-in decoupled read-only LessonCurator gardening pass inside the ops self-evolve loop
+python scripts/self_evolve_loop.py --workspace-path . --engine-repo /path/to/forgecruise \
+  --garden-lessons [--garden-interval 86400] [--min-merges-for-garden 5] [--force-garden] \
+  [--no-auto-propose] [--dry-run] [--json]
 ```
+
+`forgecruise lesson distill` filters out `refuted_by_verifier` and `downgraded_out_of_scope` findings before selecting the primary blocker. It skips partial clones and redacts complete local-commit `--numstat -z` records before formatting a bounded, unverified summary. Hooks, external diffs and text conversion are disabled. `scripts/self_evolve_loop.py --garden-lessons` runs the read-only `LessonCurator` with an independent bounded checkpoint (`.forgecruise/state/self_evolve/garden_state.json`, <= 32 KiB). Per-project `garden_errors` leave completed evaluations on cooldown. Lesson bodies stay isolated from `SubprocessHarnessEvaluator` and `AgentRunner.run_review`.
+
+`forgecruise harness eval` runs blinded, 0-Lessons reviews in temporary repositories pinned to the suite’s Git refs. Standalone runs default to `mock`. In a workspace, same-backend verifiers inherit `--model` and `--effort` unless explicitly configured. Invalid configuration, ambiguous project selection, and `orca` exit with code `2`. Empty suites, blank `--case` values, and metric regressions against `--baseline` exit with code `1`. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
+
+> **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, `lessons`, and `lesson_health` (`LessonHealthSummary` badges in the Web Console's `Harness` view). Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
 
 ### Read-Only Web Engineering Console Server
 

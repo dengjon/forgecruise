@@ -782,3 +782,149 @@ def test_repo_manager_gitlab_host_auth_not_overridden_by_github_token_provider(
     )
     res = mgr.ensure_ready(ctx, fetch=True, run_setup=False)
     assert res.action == "cloned"
+
+
+def test_gitlab_mr_author_self_approval_rejected(tmp_path: Path) -> None:
+    """GitLab MR author self-approvals are rejected by id and username while peers pass."""
+    from forgecruise.hosts.gitlab import _is_gitlab_mr_approved
+
+    # 1. Self-approval rejected by matching user id (even if username differs)
+    assert (
+        _is_gitlab_mr_approved(
+            {
+                "approved": True,
+                "approvals_left": 0,
+                "approved_by": [{"user": {"id": 42, "username": "alice-new", "bot": False}}],
+            },
+            {"author": {"id": 42, "username": "alice"}},
+        )
+        is False
+    )
+
+    # 2. Self-approval rejected by matching lowercased username (even without ids)
+    assert (
+        _is_gitlab_mr_approved(
+            {
+                "approved": True,
+                "approvals_left": 0,
+                "approved_by": [{"user": {"username": "Alice", "bot": False}}],
+            },
+            {"author": {"username": "alice"}},
+        )
+        is False
+    )
+
+    # 3. Author + independent peer reviewer -> peer approval passes
+    assert (
+        _is_gitlab_mr_approved(
+            {
+                "approved": True,
+                "approvals_left": 0,
+                "approved_by": [
+                    {"user": {"id": 42, "username": "alice", "bot": False}},
+                    {"user": {"id": 99, "username": "bob", "bot": False}},
+                ],
+            },
+            {"author": {"id": 42, "username": "alice"}},
+        )
+        is True
+    )
+
+    # 4. End-to-end GitLabAdapter.get_pull_request rejects author self-approval
+    host_auth = HostAuthConfig(
+        provider="gitlab",
+        namespace="org",
+        repo_slug="app",
+        token_env="GL_TOKEN",
+    )
+    approver_user: dict[str, Any] = {"id": 42, "username": "alice", "bot": False}
+
+    def fake_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        if url.endswith("/merge_requests/11") and method == "GET":
+            return _json_resp(
+                {
+                    "iid": 11,
+                    "state": "opened",
+                    "source_branch": "fc/FIX-035",
+                    "target_branch": "main",
+                    "sha": "abcd1234",
+                    "author": {"id": 42, "username": "alice"},
+                    "has_conflicts": False,
+                    "head_pipeline": {"id": 1, "status": "success"},
+                }
+            )
+        if url.endswith("/merge_requests/11/approvals") and method == "GET":
+            return _json_resp(
+                {
+                    "approved": True,
+                    "approvals_left": 0,
+                    "approved_by": [{"user": approver_user}],
+                }
+            )
+        if "/repository/commits/abcd1234/statuses" in url:
+            return _json_resp([])
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    adapter = GitLabAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        http_fn=fake_http,
+        env={"GL_TOKEN": "glpat-123"},
+    )
+    pr_self = adapter.get_pull_request(branch_name="fc/FIX-035", pr_number=11)
+    assert pr_self is not None and pr_self.approved is False
+
+    approver_user = {"id": 99, "username": "bob", "bot": False}
+    pr_peer = adapter.get_pull_request(branch_name="fc/FIX-035", pr_number=11)
+    assert pr_peer is not None and pr_peer.approved is True
+
+
+@pytest.mark.parametrize("dated", [True, False])
+def test_gitlab_approval_freshness_uses_only_qualifying_reviews(
+    tmp_path: Path, dated: bool
+) -> None:
+    from forgecruise.config import ApprovalPolicyConfig
+
+    old = "2026-12-19T00:00:00+00:00"
+    fresh = "2026-12-20T00:00:00+00:00"
+    later = "2026-12-21T00:00:00+00:00"
+    votes = [
+        {"user": {"id": 1, "username": "alice"}, "approved_at": old},
+        {"user": {"id": 2, "username": "bob"}, "approved_at": fresh if dated else None},
+        {"user": {"id": 3, "username": "eve"}, "approved_at": later},
+        {"user": {"id": 4, "username": "author"}, "approved_at": later},
+    ]
+
+    def fake_http(method: str, url: str, *args: Any) -> HttpResponse:
+        if url.endswith("/approvals"):
+            return _json_resp({"approved_by": votes})
+        if "/notes?" in url:
+            note = {"body": "approved this merge request", "system": True, "author": {"id": 2}}
+            return _json_resp(
+                [
+                    {**note, "created_at": fresh},
+                    {**note, "created_at": later, "system": False},
+                    {**note, "created_at": later, "author": {"id": 3}},
+                ]
+            )
+        return _json_resp([])
+
+    adapter = GitLabAdapter(
+        tmp_path,
+        host_auth=HostAuthConfig(
+            provider="gitlab", namespace="org", repo_slug="app", token_env="GL"
+        ),
+        env={"GL": "test"},
+        approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice", "bob", "author"]),
+        http_fn=fake_http,
+    )
+    mr = {"iid": 7, "state": "opened", "sha": "abcd1234", "author": {"id": 4}, "created_at": old}
+    pr = adapter._hydrate_mr(mr)
+    assert pr.approved and pr.approval_time_floor is not None
+    assert pr.approval_time_floor.isoformat() == fresh
+    votes.pop(1)
+    stale = adapter._hydrate_mr(mr)
+    assert stale.approved and stale.approval_time_floor is not None
+    assert stale.approval_time_floor.isoformat() == old

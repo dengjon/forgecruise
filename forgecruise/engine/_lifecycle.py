@@ -9,8 +9,9 @@ from forgecruise.config import PrCreationMode
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._helpers import render_pr_body
 from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._spec_drift import format_drift_context_for_coding, probe_spec_drift
 from forgecruise.handoff import ClaimConflictError
-from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -183,8 +184,16 @@ def prepare_coding_execution(
             raise
 
     guard = SpecImmutabilityGuard(runtime.spec_store, spec)
-    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
-    lesson_ids = [item.id for item in lessons]
+    raw_lessons = (
+        list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    )
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        raw_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
+    planned_lesson_ids = [item.id for item in lessons]
 
     if claimed_run is not None:
         run = claimed_run
@@ -203,7 +212,7 @@ def prepare_coding_execution(
                 else runtime.config.max_autofix_rounds
             ),
             executor_host=executor_host,
-            lessons_used=lesson_ids,
+            lessons_used=[],
         )
         runtime.store.create_run(run)
         runtime.store.append_event(
@@ -214,7 +223,7 @@ def prepare_coding_execution(
             payload={
                 "stage": run_stage.value,
                 "branch": branch_name,
-                "lessons": lesson_ids,
+                "planned_lessons": planned_lesson_ids,
                 "executor_host": executor_host,
             },
         )
@@ -248,6 +257,27 @@ def prepare_coding_execution(
         wt_path, status="in_progress", comment=f"Coding started for {spec.id}."
     )
 
+    drift_context = ""
+    try:
+        specs_by_id = (
+            {item.id: item for item in runtime.spec_store.list_specs(include_archived=True)}
+            if spec.depends_on
+            else None
+        )
+        drift_report = probe_spec_drift(
+            wt_path,
+            spec,
+            base_sha=base_sha,
+            store=runtime.store,
+            specs_by_id=specs_by_id,
+        )
+        drift_context = format_drift_context_for_coding(
+            drift_report,
+            allowed_paths_mode=runtime.config.boundary_policy.allowed_paths_mode,
+        )
+    except Exception:
+        drift_context = ""
+
     run, ok = coding_executor.run_coding(
         spec=spec,
         run=run,
@@ -263,6 +293,7 @@ def prepare_coding_execution(
         stage="dispatch",
         session_ref=run.coding_session_ref,
         handoff_stage=handoff_stage,
+        drift_context=drift_context,
         stop_event=stop_event,
     )
     if not ok:
@@ -288,25 +319,34 @@ def open_pr_and_build_handoff(
     review_profile: str | None,
     verify_profile: str | None,
     publish_state: bool,
+    force_push: bool = True,
+    expected_remote_sha: str | None = None,
     pr_report_ctx: PrReportContext | None = None,
 ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
     pr_info: PullRequestInfo | None = None
     pr_number: int | None = None
     pr_url: str | None = None
-    if runtime.config.pr_creation_mode == PrCreationMode.LOCAL_BOT:
-        pr_info = runtime.host.ensure_pull_request(
+    create_pr = runtime.config.pr_creation_mode == PrCreationMode.LOCAL_BOT
+    publication_host = runtime.git_ops.publish_candidate(
+        worktree_path,
+        branch_name,
+        head_sha,
+        force=force_push,
+        expected_remote_sha=expected_remote_sha,
+        handoff=runtime.handoff_enabled(),
+        push_only=not create_pr,
+    )
+    if create_pr:
+        pr_info = publication_host.ensure_pull_request(
             spec=spec,
             branch_name=branch_name,
             target_branch=spec.target_branch,
             head_sha=head_sha,
             body=render_pr_body(spec, ctx=pr_report_ctx, config=runtime.config.pr_report),
+            force_push=force_push,
         )
         pr_number, pr_url = pr_info.number, pr_info.url
         runtime.safe_attach_worktree_reference(worktree_path, url=pr_info.url)
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
-    else:
-        runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
 
     meta = runtime.safe_get_worktree_metadata(worktree_path)
     envelope = HandoffEnvelope(
@@ -354,9 +394,13 @@ def init_converge_run(
     imported_ms = handoff.coding_ms if handoff is not None else 0
     imported_lessons = list(
         dict.fromkeys(
-            [*(handoff.lessons_used if handoff else []), *(item.id for item in resolved_lessons)]
+            [
+                *(claimed_run.lessons_used if claimed_run else []),
+                *(handoff.lessons_used if handoff else []),
+            ]
         )
     )
+    planned_lesson_ids = [item.id for item in resolved_lessons]
     pr_number = pr.number if pr is not None else (handoff.pr_number if handoff else None)
     pr_url = pr.url if pr is not None else (handoff.pr_url if handoff else None)
     head_sha = pr.head_sha if pr is not None else (handoff.head_sha if handoff else None)
@@ -413,6 +457,7 @@ def init_converge_run(
             "executor_host": executor_host,
             "imported_coding_ms": imported_ms,
             "lessons": imported_lessons,
+            "planned_lessons": planned_lesson_ids,
         },
     )
     return run

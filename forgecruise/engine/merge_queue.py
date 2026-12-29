@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from forgecruise.config import MergeFreshnessPolicy
+from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
+from forgecruise.engine._helpers import (
+    check_merge_after_prerequisites,
+    format_merge_after_hold_reason,
+    format_spike_pause,
+)
 from forgecruise.engine._merge_trial import (
-    check_freshness_mergeability,
-    is_target_unchanged,
-    run_trial_merge_verify,
+    MergeConflictInfo,
+    evaluate_branch_freshness_in_lock,
+    execute_merge_step_in_lock,
+    format_trial_merge_pause_reason,
+    is_pr_checks_and_approval_ready,
 )
 from forgecruise.engine._pr_guard import (
     pre_merge_error,
@@ -30,12 +35,14 @@ from forgecruise.models import (
     RunPhase,
     RunRecord,
     SpecContract,
+    SpecKind,
     SpecStatus,
-    StepKind,
-    StepStatus,
-    utc_now_iso,
 )
-from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
+from forgecruise.workspace import (
+    TransientVerifyFailure,
+    WorkspaceError,
+    resolve_subprocess_stop_event,
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,7 @@ class MergeOutcome:
     run: RunRecord
     merged: bool = False
     drift_verify_failure: str | None = None
+    drift_conflict: MergeConflictInfo | None = None
     needs_converge_recheck: bool = False
 
 
@@ -77,40 +85,75 @@ class MergeQueue:
             paused_run = self.runtime.pause_cb(spec, run, message, handoff_stage=handoff_stage)
             return MergeOutcome(run=paused_run)
 
-        step_round = run.autofix_round if round_num is None else round_num
-        if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
-            return pause(reason)
-
-        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
-            self.runtime.fetch_target_origin()
-
-        by_id = {
-            item.id: item for item in self.runtime.spec_store.list_specs(include_archived=True)
-        }
-        unmet = [
-            dep
-            for dep in spec.depends_on
-            if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
-        ]
-        if unmet:
-            reason = f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)})."
+        def pause_awaiting(
+            message: str,
+            *,
+            suggested_cli: str,
+            extra_payload: dict[str, object] | None = None,
+        ) -> MergeOutcome:
             if (
                 run.phase == RunPhase.NEEDS_HUMAN
                 and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
             ):
+                if run.status_reason == message and run.suggested_cli == suggested_cli:
+                    return MergeOutcome(run=run)
                 updated = self.runtime.store.update_run(
-                    run.model_copy(update={"status_reason": reason})
+                    run.model_copy(
+                        update={"status_reason": message, "suggested_cli": suggested_cli}
+                    )
                 )
                 return MergeOutcome(run=updated)
             paused = self.runtime.pause_needs_human(
                 spec=spec,
                 run=run,
                 gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                reason=reason,
-                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+                reason=message,
+                suggested_cli=suggested_cli,
                 handoff_stage=handoff_stage,
+                extra_event_payload=extra_payload,
             )
             return MergeOutcome(run=paused)
+
+        step_round = run.autofix_round if round_num is None else round_num
+        by_id = {item.id: item for item in self.runtime.sync_specs()}
+        spec = by_id.get(spec.id, spec)
+
+        if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+            return pause(reason)
+
+        if spec.kind == SpecKind.SPIKE:
+            spike_reason, spike_cli = format_spike_pause(spec.id, self.runtime.cli_flag)
+            return pause_awaiting(
+                spike_reason,
+                suggested_cli=spike_cli,
+                extra_payload={"reason_code": "spike_non_mergeable"},
+            )
+
+        if policy_err := self.runtime.branch_policy_error(spec):
+            return pause(policy_err)
+
+        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
+            self.runtime.fetch_target_origin()
+
+        unmet = [
+            dep
+            for dep in spec.depends_on
+            if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
+        ]
+        if unmet:
+            return pause_awaiting(
+                f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)}).",
+                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+            )
+
+        closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
+        if closed_ma or pending_ma:
+            ma_reason, ma_payload = format_merge_after_hold_reason(spec.id, closed_ma, pending_ma)
+            return pause_awaiting(
+                ma_reason,
+                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
+                extra_payload=ma_payload,
+            )
 
         live_pr = self.runtime.safe_get_pull_request(
             branch_name=run.branch_name,
@@ -162,20 +205,37 @@ class MergeQueue:
         head_sha_lagging = bool(
             live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
         )
-        if head_sha_lagging or not self.runtime.is_pr_ready_to_merge(spec.target_branch, live_pr):
+        stale_spike_approval = self.runtime.has_stale_spike_approval(spec, run, live_pr)
+        if (
+            head_sha_lagging
+            or stale_spike_approval
+            or not is_pr_checks_and_approval_ready(self.runtime, spec.target_branch, live_pr)
+        ):
             if run.phase.is_transient:
-                reason = (
-                    f"Waiting for host PR #{live_pr.number} head_sha to catch up "
-                    f"and CI checks to settle on {spec.target_branch!r}."
-                    if head_sha_lagging
-                    else (
+                needs_approval = self.runtime.requires_human_approval(spec.target_branch)
+                if head_sha_lagging:
+                    reason = (
+                        f"Waiting for host PR #{live_pr.number} head_sha to catch up "
+                        f"and CI checks to settle on {spec.target_branch!r}."
+                    )
+                elif stale_spike_approval:
+                    reason = (
+                        f"Prior SPIKE PR #{live_pr.number} approval was invalidated on "
+                        f"conversion; fresh human PR approval required on {spec.target_branch!r}."
+                    )
+                elif needs_approval and not live_pr.approved:
+                    reason = (
+                        f"All checks and review passed; awaiting human PR approval on "
+                        f"{spec.target_branch!r} (PR #{live_pr.number})."
+                    )
+                else:
+                    reason = (
                         f"Waiting for PR #{live_pr.number} readiness on "
                         f"{spec.target_branch!r} (checks={live_pr.checks_status.value})."
                     )
-                )
                 cli = (
                     f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-                    if self.runtime.config.is_protected_branch(spec.target_branch)
+                    if needs_approval and not head_sha_lagging
                     else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
                 )
                 return MergeOutcome(
@@ -199,68 +259,51 @@ class MergeQueue:
         )
         resolved_cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage="converge")
         active_wt = worktree_path or (Path(run.worktree_path) if run.worktree_path else None)
-        drift_conflict: str | None = None
+        drift_conflict_err: str | None = None
+        drift_conflict_info: MergeConflictInfo | None = None
         drift_failure: str | None = None
+        drift_transient: TransientVerifyFailure | None = None
         merge_err: str | None = None
         merged_run: RunRecord | None = None
         merged_summary = ""
 
         with self.runtime.repo_locks.merge_branch(spec.target_branch):
-            if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.handoff_enabled():
-                self.runtime.fetch_target_origin()
-            if isinstance(self.runtime.host, LocalGitAdapter) and self.runtime.handoff_enabled():
-                self.runtime.sync_local_target_branch_from_origin(spec.target_branch)
-            cur_target_sha = self.runtime.resolve_target_branch_sha(spec.target_branch)
-            unchanged = is_target_unchanged(
+            fresh = evaluate_branch_freshness_in_lock(
                 self.runtime,
-                base_sha or run.base_sha,
-                cur_target_sha,
-                run.branch_name,
-                live_sha or run.head_sha,
+                spec=spec,
+                run=run,
+                pr_number=live_pr.number,
+                base_sha=base_sha,
+                pinned_head_sha=live_sha or run.head_sha,
+                active_wt=active_wt,
+                verify_cmd=resolved_cmd,
+                step_round=step_round,
+                stop_event=stop_event,
             )
-            if not unchanged:
-                mergeable, conflicts, check_err = check_freshness_mergeability(
-                    self.runtime,
-                    run.branch_name,
-                    spec.target_branch,
-                    cur_target_sha,
-                    live_sha or run.head_sha,
-                )
-                if check_err is not None:
-                    drift_conflict = (
-                        f"Failed to check mergeability for {spec.id} against updated "
-                        f"{spec.target_branch!r}: {check_err}"
-                    )
-                elif not mergeable:
-                    files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
-                    drift_conflict = (
-                        f"Target branch {spec.target_branch!r} advanced with Git merge "
-                        f"conflicts for {spec.id} in: {files}"
-                    )
-                elif (
-                    self.runtime.config.merge_freshness_policy
-                    == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
-                ):
-                    run, passed, trial_fail = run_trial_merge_verify(
-                        self.runtime,
-                        spec,
-                        run,
-                        active_wt,
-                        cur_target_sha,
-                        live_sha or run.head_sha,
-                        resolved_cmd,
-                        step_round,
-                        stop_event=stop_event,
-                    )
-                    if not passed:
-                        drift_failure = trial_fail
+            run = fresh.run
+            if fresh.already_merged_pr is not None:
+                updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
+                return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            if fresh.in_lock_pr_error is not None:
+                return pause(fresh.in_lock_pr_error)
+            if fresh.regated_run is not None:
+                return MergeOutcome(run=fresh.regated_run)
+            cur_target_sha = fresh.cur_target_sha
+            drift_conflict_err = fresh.conflict_err
+            drift_conflict_info = fresh.conflict_info
+            drift_failure = fresh.verify_failure
+            drift_transient = fresh.verify_transient
 
-            if drift_conflict is None and drift_failure is None:
-                final_pr = self.runtime.safe_get_pull_request(
-                    branch_name=run.branch_name,
-                    pr_number=live_pr.number,
-                    spec_id=spec.id,
-                    run_id=run.id,
+            if drift_conflict_err is None and drift_conflict_info is None and drift_failure is None:
+                final_pr = (
+                    self.runtime.safe_get_pull_request(
+                        branch_name=run.branch_name,
+                        pr_number=live_pr.number,
+                        spec_id=spec.id,
+                        run_id=run.id,
+                    )
+                    if fresh.trial_verify_ran
+                    else fresh.in_lock_pr
                 )
                 if (
                     final_pr is not None
@@ -287,116 +330,34 @@ class MergeQueue:
                     return pause("Target changed during merge verification, retry required")
                 if stop_event is not None and stop_event.is_set():
                     return pause("Landing cancelled")
-                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
+                if spec.is_promotion and (
+                    fresh.trial is None
+                    or not self.runtime.promotion_envelope_matches(run, fresh.trial)
+                ):
+                    return pause(
+                        "Promotion member envelope changed during verification. Retry to re-audit."
+                    )
                 strategy = self.runtime.resolve_merge_strategy(spec)
-                merge_step = self.runtime.record_step(
-                    run.id,
-                    step_round,
-                    StepKind.MERGE,
-                    StepStatus.RUNNING,
-                    f"Merging ({strategy.value}) PR #{live_pr.number} into {spec.target_branch}",
-                    finished=False,
+                if error := self.runtime.merge_strategy_error(strategy):
+                    return pause(error)
+                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
+                merged_run, merged_summary, merge_err, cancelled_in_merge = (
+                    execute_merge_step_in_lock(
+                        self.runtime,
+                        spec=spec,
+                        run=run,
+                        pr_number=live_pr.number,
+                        step_round=step_round,
+                        cur_target_sha=cur_target_sha,
+                        strategy=strategy,
+                        cleanup_worktrees=lambda: self._cleanup_active_worktrees(
+                            spec.id, active_wt
+                        ),
+                        stop_event=stop_event,
+                    )
                 )
-                self._cleanup_active_worktrees(spec.id, active_wt)
-                merge_sha: str | None = None
-                try:
-                    merge = self.runtime.host.merge_pull_request
-                    options: dict[str, Any] = {}
-                    params = inspect.signature(merge).parameters
-                    if "expected_head_sha" in params or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                    ):
-                        options["expected_head_sha"] = run.head_sha
-                    if spec.is_promotion:
-                        options["delete_source_branch"] = False
-                    if "expected_target_sha" in params:
-                        options["expected_target_sha"] = cur_target_sha
-                    if stop_event is not None and stop_event.is_set():
-                        self.runtime.finish_step(merge_step, StepStatus.FAILED, "Landing cancelled")
-                        return pause("Landing cancelled")
-                    merge_sha = merge(
-                        pr_number=live_pr.number,
-                        target_branch=spec.target_branch,
-                        commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
-                        merge_strategy=strategy,
-                        **options,
-                    )
-                except Exception as exc:
-                    rechecked_pr = self.runtime.safe_get_pull_request(
-                        branch_name=run.branch_name,
-                        pr_number=live_pr.number,
-                        spec_id=spec.id,
-                        run_id=run.id,
-                    )
-                    if (
-                        rechecked_pr is not None
-                        and rechecked_pr.state == PullRequestState.MERGED
-                        and not validate_pr_branch_identity(spec, run.branch_name, rechecked_pr)
-                        and (not rechecked_pr.head_sha or rechecked_pr.head_sha == run.head_sha)
-                        and (
-                            rechecked_pr.merge_sha
-                            or not isinstance(self.runtime.host, LocalGitAdapter)
-                        )
-                    ):
-                        merge_sha = (rechecked_pr.merge_sha or "").strip() or "merged"
-                        if (
-                            not isinstance(self.runtime.host, LocalGitAdapter)
-                            or self.runtime.has_target_origin()
-                        ):
-                            with contextlib.suppress(Exception):
-                                self.runtime.fetch_target_origin()
-                    else:
-                        self.runtime.finish_step(
-                            merge_step, StepStatus.FAILED, f"Merge failed: {exc}"
-                        )
-                        merge_err = f"Failed to {strategy.value}-merge PR #{live_pr.number}: {exc}"
-
-                if merge_err is None:
-                    assert merge_sha is not None
-                    if (
-                        isinstance(self.runtime.host, LocalGitAdapter)
-                        and self.runtime.handoff_enabled()
-                    ):
-                        try:
-                            self.runtime.push_target_branch_to_origin(
-                                self.runtime.repo_root, spec.target_branch, force=False
-                            )
-                        except WorkspaceError as exc:
-                            merge_err = (
-                                f"Merged PR #{live_pr.number} locally into {spec.target_branch!r}, "
-                                f"but failed to push {spec.target_branch!r} to origin: {exc}"
-                            )
-                            self.runtime.finish_step(merge_step, StepStatus.FAILED, merge_err)
-
-                    if merge_err is None:
-                        merged_summary = (
-                            f"Merged PR #{live_pr.number} into {spec.target_branch} "
-                            f"({merge_sha[:8]})"
-                        )
-                        now_ts = utc_now_iso()
-                        self.runtime.finish_step(merge_step, StepStatus.PASSED, merged_summary)
-                        merged_run = self.runtime.store.update_run(
-                            run.model_copy(
-                                update={
-                                    "phase": RunPhase.MERGED,
-                                    "pr_approved": True,
-                                    "merge_sha": merge_sha,
-                                    "needs_human_gate": None,
-                                    "status_reason": (
-                                        f"Merged into {spec.target_branch} ({merge_sha[:8]})."
-                                    ),
-                                    "suggested_cli": None,
-                                    "finished_at": now_ts,
-                                }
-                            )
-                        )
-                        self.runtime.store.append_event(
-                            "run.merged",
-                            f"Merged {spec.id} into {spec.target_branch} ({merge_sha[:8]}).",
-                            spec_id=spec.id,
-                            run_id=run.id,
-                            payload={"merge_sha": merge_sha, "pr_number": live_pr.number},
-                        )
+                if cancelled_in_merge:
+                    return pause("Landing cancelled")
 
         if merged_run is not None:
             if active_wt is not None:
@@ -410,15 +371,16 @@ class MergeQueue:
 
         if merge_err is not None:
             return pause(merge_err)
-        if drift_conflict is not None:
-            return pause(drift_conflict)
+        if drift_conflict_err is not None:
+            return pause(drift_conflict_err)
+        if drift_conflict_info is not None:
+            if allow_drift_autofix and is_conflict_auto_resolve_eligible(self.runtime.config, spec):
+                return MergeOutcome(run=run, drift_conflict=drift_conflict_info)
+            return pause(drift_conflict_info.reason)
         assert drift_failure is not None
-        if allow_drift_autofix:
+        if drift_transient is None and allow_drift_autofix:
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)
-        reason = (
-            f"Trial-merge verification failed against updated {spec.target_branch!r} "
-            f"({resolved_cmd})."
-        )
+        reason = format_trial_merge_pause_reason(spec.target_branch, resolved_cmd, drift_transient)
         return MergeOutcome(
             run=self.runtime.pause_cb(
                 spec, run, reason, handoff_stage=handoff_stage, error_excerpt=drift_failure
@@ -431,8 +393,13 @@ class MergeQueue:
         return record_external_merge(self.runtime, spec, run, pr)
 
     def _cleanup_active_worktrees(self, spec_id: str, active_wt: Path | None) -> None:
-        if active_wt is not None:
+        checker = getattr(self.runtime.sandbox, "is_registered_worktree", None)
+        if active_wt is not None and (not callable(checker) or checker(active_wt)):
             self.runtime.sandbox.cleanup_worktree(active_wt)
         canonical = self.runtime.sandbox.worktree_path_for(spec_id)
-        if canonical != active_wt and canonical.exists():
+        if (
+            canonical != active_wt
+            and canonical.exists()
+            and (not callable(checker) or checker(canonical))
+        ):
             self.runtime.sandbox.cleanup_worktree(canonical)

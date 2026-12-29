@@ -7,8 +7,13 @@ import errno
 import fcntl
 import inspect
 import json
+import logging
 import os
+import secrets
 import selectors
+import shutil
+import stat
+import subprocess
 import threading
 import time
 import weakref
@@ -19,8 +24,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from forgecruise import __version__
+from forgecruise._safe_files import (
+    MAX_NOFOLLOW_JSON_BYTES as MAX_NOFOLLOW_JSON_BYTES,
+)
+from forgecruise._safe_files import (
+    atomic_write_json_checked as atomic_write_json_checked,
+)
+from forgecruise._safe_files import (
+    read_json_nofollow,
+    validate_state_file_target,
+)
 from forgecruise.config import WorkerRole
+from forgecruise.engine._controls import restore_interrupted_boundary_claim
 from forgecruise.engine._helpers import _normalize_worker_role
+from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
     ControlIntent,
@@ -34,14 +52,21 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
-    StepStatus,
     utc_now_iso,
 )
+from forgecruise.notifications import (
+    build_queue_stalled_event,
+    map_runtime_event_to_notification,
+)
+from forgecruise.ports import EventNotifier
 from forgecruise.projections import parse_iso_utc
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, RuntimeStore
 
 if TYPE_CHECKING:
     from forgecruise.engine.workflow import WorkflowEngine
+    from forgecruise.webhook import WebhookWakeupServer
+
+logger = logging.getLogger(__name__)
 
 
 class OrchestratorLockError(RuntimeError):
@@ -87,6 +112,187 @@ def _is_flock_contention(exc: OSError) -> bool:
     return isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
 
 
+DAEMON_CONTROL_SPEC_ID = "__DAEMON__"
+DAEMON_LOCK_MODES: frozenset[str] = frozenset({"daemon", "workspace_daemon"})
+
+
+def resolve_engine_commit() -> str | None:
+    """Resolve installed `forgecruise` package Git HEAD commit once (`None` for wheel installs)."""
+    pkg_root = Path(__file__).resolve().parent.parent
+    if not (pkg_root / ".git").exists():
+        return None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(pkg_root),
+                "rev-parse",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+_validate_state_file_target = validate_state_file_target
+_read_json_nofollow = read_json_nofollow
+
+
+def daemon_artifact_paths(state_dir: Path, *, workspace_scope: bool) -> tuple[Path, Path, Path]:
+    """Return `(lock_path, state_path, receipt_path)` for the selected launch scope."""
+    lock_name = "scheduler.lock" if workspace_scope else "orchestrator.lock"
+    return state_dir / lock_name, state_dir / "daemon_state.json", state_dir / "daemon_receipt.json"
+
+
+class _ApprovePrPrecheckError(RuntimeError):
+    """Raised on the worker thread when a live PR check rejects an APPROVE_PR intent."""
+
+
+def inspect_daemon_status(
+    lock_path: Path,
+    state_path: Path,
+    receipt_path: Path | None = None,
+) -> dict[str, Any]:
+    """Non-destructive read-only liveness probe using an independent no-create/no-follow FD."""
+    resolved_receipt_path = (
+        receipt_path if receipt_path is not None else state_path.parent / "daemon_receipt.json"
+    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    lock_held = False
+    lock_error: str | None = None
+    raw_lock_text: str | None = None
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        lock_error = (
+            f"Refusing to follow symlink lock file: {lock_path}"
+            if exc.errno == errno.ELOOP
+            else f"Failed to inspect lock file {lock_path}: {exc}"
+        )
+    else:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                lock_error = f"Lock path is not a regular file: {lock_path}"
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if not _is_flock_contention(exc):
+                        lock_error = f"Failed probing lock {lock_path}: {exc}"
+                    else:
+                        lock_held = True
+                        for attempt in range(3):
+                            try:
+                                os.lseek(fd, 0, os.SEEK_SET)
+                                raw_lock_text = (
+                                    os.read(fd, 8192).decode("utf-8", errors="replace").strip()
+                                )
+                            except OSError:
+                                raw_lock_text = ""
+                            if raw_lock_text or attempt == 2:
+                                break
+                            time.sleep(0.01)
+                else:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    alive = False
+    holder_mode: str | None = None
+    lock_holder: dict[str, Any] | None = None
+    if lock_error is not None:
+        holder_mode = "ambiguous"
+    elif lock_held:
+        parsed_lock: dict[str, Any] | None = None
+        if raw_lock_text:
+            with contextlib.suppress(json.JSONDecodeError):
+                loaded = json.loads(raw_lock_text)
+                if isinstance(loaded, dict):
+                    parsed_lock = loaded
+        if parsed_lock is None:
+            holder_mode = "ambiguous"
+        else:
+            lock_holder = dict(parsed_lock)
+            raw_mode = parsed_lock.get("mode")
+            holder_mode = (
+                raw_mode.strip().lower()
+                if isinstance(raw_mode, str) and raw_mode.strip()
+                else "ambiguous"
+            )
+            raw_pid, raw_nonce = parsed_lock.get("pid"), parsed_lock.get("daemon_nonce")
+            pid_ok = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            nonce_ok = isinstance(raw_nonce, str) and bool(raw_nonce.strip())
+            if holder_mode in DAEMON_LOCK_MODES:
+                alive = pid_ok and nonce_ok
+                if not alive:
+                    holder_mode = "ambiguous"
+
+    state_data, state_exists, _state_err = _read_json_nofollow(state_path)
+    valid_heartbeat: dict[str, Any] | None = None
+    stale_state_file = not alive and state_exists
+    daemon_state: Literal["running", "draining", "stopped"] = "running" if alive else "stopped"
+    if alive and lock_holder is not None and state_exists:
+        if (
+            state_data is not None
+            and state_data.get("pid") == lock_holder.get("pid")
+            and state_data.get("daemon_nonce") == lock_holder.get("daemon_nonce")
+            and str(state_data.get("mode") or "").strip().lower() == holder_mode
+        ):
+            valid_heartbeat = state_data
+            if str(state_data.get("state") or "").strip().lower() == "draining":
+                daemon_state = "draining"
+        else:
+            stale_state_file = True
+
+    last_receipt, _receipt_exists, _receipt_err = _read_json_nofollow(resolved_receipt_path)
+    hb = valid_heartbeat or {}
+    lh = lock_holder if (alive and lock_holder) else {}
+    return {
+        "alive": alive,
+        "lock_held": lock_held,
+        "state": daemon_state,
+        "holder_mode": holder_mode,
+        "stale_state_file": stale_state_file,
+        "lock_path": str(lock_path),
+        "state_path": str(state_path),
+        "receipt_path": str(resolved_receipt_path),
+        "lock_holder": lock_holder,
+        "pid": lh.get("pid"),
+        "daemon_nonce": lh.get("daemon_nonce"),
+        "mode": holder_mode if alive else None,
+        "engine_version": hb.get("engine_version"),
+        "engine_commit": hb.get("engine_commit"),
+        "started_at": hb.get("started_at") or lh.get("started_at"),
+        "updated_at": hb.get("updated_at"),
+        "in_flight_count": int(hb.get("in_flight_count", 0)) if valid_heartbeat else 0,
+        "in_flight_specs": list(hb.get("in_flight_specs", [])) if valid_heartbeat else [],
+        "projects": list(hb.get("projects", [])) if valid_heartbeat else [],
+        "heartbeat": valid_heartbeat,
+        "last_receipt": last_receipt,
+        "error": lock_error,
+    }
+
+
 class ProcessFileLock:
     """Thread-safe, fork-safe single-writer OS file lock backed by `fcntl.flock(LOCK_EX|LOCK_NB)`.
 
@@ -102,11 +308,18 @@ class ProcessFileLock:
         *,
         skip_if_locked: bool = False,
         scope: str | None = None,
+        daemon_nonce: str | None = None,
     ) -> None:
         self.lock_path = lock_path
         self.mode = mode
         self.skip_if_locked = skip_if_locked
         self.scope = scope or str(lock_path)
+        if daemon_nonce is not None:
+            self.daemon_nonce: str | None = daemon_nonce
+        elif mode in DAEMON_LOCK_MODES:
+            self.daemon_nonce = secrets.token_hex(16)
+        else:
+            self.daemon_nonce = None
         self._fd: int | None = None
         self._thread_lock = threading.Lock()
         self.skipped = False
@@ -144,6 +357,82 @@ class ProcessFileLock:
             parts.append(f"started_at={parsed['started_at']}")
         return ", ".join(parts) if parts else raw
 
+    def _open_lock_fd_nofollow(self) -> int:
+        raw_path = self.lock_path
+        leaf = raw_path.name
+        if not leaf or leaf in {".", ".."}:
+            raise OrchestratorLockError(f"Invalid lock file path: {self.lock_path}")
+
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if raw_path.is_absolute():
+            anchor = raw_path.anchor or "/"
+            parent_parts = raw_path.parts[1:-1]
+            dir_fd = os.open(anchor, dir_flags)
+        else:
+            parent_parts = raw_path.parts[:-1]
+            dir_fd = os.open(".", dir_flags)
+
+        try:
+            for part in parent_parts:
+                if not part or part == ".":
+                    continue
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o755, dir_fd=dir_fd)
+                    try:
+                        next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise OrchestratorLockError(
+                                f"Refusing to traverse unsafe parent directory component {part!r} "
+                                f"for lock {self.lock_path}: {exc.strerror or exc}"
+                            ) from exc
+                        raise
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise OrchestratorLockError(
+                            f"Refusing to traverse unsafe parent directory component {part!r} "
+                            f"for lock {self.lock_path}: {exc.strerror or exc}"
+                        ) from exc
+                    raise
+                os.close(dir_fd)
+                dir_fd = next_fd
+
+            leaf_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                fd = os.open(leaf, leaf_flags, 0o644, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+                    raise OrchestratorLockError(
+                        f"Refusing to open unsafe lock file {self.lock_path}: {exc.strerror or exc}"
+                    ) from exc
+                raise
+
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OrchestratorLockError(
+                        f"Lock path is not a regular file: {self.lock_path}"
+                    )
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+        finally:
+            os.close(dir_fd)
+
     def acquire(self) -> ProcessFileLock:
         """Acquire an exclusive non-blocking lock, writing JSON holder metadata."""
         with self._thread_lock:
@@ -153,9 +442,7 @@ class ProcessFileLock:
 
             self.skipped = False
             self.holder_details = ""
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(self.lock_path, flags, 0o644)
+            fd = self._open_lock_fd_nofollow()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
@@ -174,12 +461,14 @@ class ProcessFileLock:
                 os.close(fd)
                 raise
 
-            metadata = {
+            metadata: dict[str, Any] = {
                 "pid": os.getpid(),
                 "mode": self.mode,
                 "scope": self.scope,
                 "started_at": utc_now_iso(),
             }
+            if self.daemon_nonce:
+                metadata["daemon_nonce"] = self.daemon_nonce
             payload = (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8")
             try:
                 os.ftruncate(fd, 0)
@@ -230,9 +519,16 @@ class ProcessFileLockSet:
         project_lock_paths: Sequence[tuple[str, Path]] = (),
         mode: str = "workspace_daemon",
         skip_if_locked: bool = False,
+        daemon_nonce: str | None = None,
     ) -> None:
         self.mode = mode
         self.skip_if_locked = skip_if_locked
+        if daemon_nonce is not None:
+            self.daemon_nonce: str | None = daemon_nonce
+        elif mode in DAEMON_LOCK_MODES:
+            self.daemon_nonce = secrets.token_hex(16)
+        else:
+            self.daemon_nonce = None
         ordered: list[ProcessFileLock] = []
         if workspace_lock_path is not None:
             ordered.append(
@@ -241,6 +537,7 @@ class ProcessFileLockSet:
                     mode=mode,
                     skip_if_locked=skip_if_locked,
                     scope="workspace",
+                    daemon_nonce=self.daemon_nonce,
                 )
             )
         for proj_id, path in sorted(project_lock_paths, key=lambda item: item[0]):
@@ -250,6 +547,7 @@ class ProcessFileLockSet:
                     mode=mode,
                     skip_if_locked=skip_if_locked,
                     scope=f"project:{proj_id}",
+                    daemon_nonce=self.daemon_nonce,
                 )
             )
         self._locks = ordered
@@ -331,6 +629,8 @@ class SchedulerSummary:
     intents_applied: int = 0
     intents_failed: int = 0
     project_errors: dict[str, str] = field(default_factory=dict)
+    drained: bool = False
+    daemon_nonce: str = ""
 
 
 class _CooperativeStopEvent(threading.Event):
@@ -470,6 +770,17 @@ class ConcurrentScheduler:
         force_stop_event: threading.Event | None = None,
         managed_stores: Sequence[RuntimeStore] = (),
         managed_lock: ProcessFileLock | ProcessFileLockSet | None = None,
+        daemon_nonce: str | None = None,
+        daemon_mode: str | None = None,
+        state_path: Path | None = None,
+        receipt_path: Path | None = None,
+        state_dir: Path | None = None,
+        notifier: EventNotifier | None = None,
+        stall_threshold_sec: float | None = None,
+        webhook_server: WebhookWakeupServer | None = None,
+        webhook_server_factory: Callable[[Callable[[], None]], WebhookWakeupServer | None]
+        | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if projects is not None:
             self._projects = list(projects)
@@ -516,6 +827,50 @@ class ConcurrentScheduler:
         self._managed_stores = list(managed_stores)
         self._managed_lock = managed_lock
 
+        lock_nonce = getattr(managed_lock, "daemon_nonce", None)
+        self.daemon_nonce: str = (
+            daemon_nonce
+            if isinstance(daemon_nonce, str) and daemon_nonce.strip()
+            else (
+                lock_nonce
+                if isinstance(lock_nonce, str) and lock_nonce.strip()
+                else secrets.token_hex(16)
+            )
+        )
+        lock_mode = getattr(managed_lock, "mode", None)
+        self.daemon_mode: str = (
+            daemon_mode.strip().lower()
+            if isinstance(daemon_mode, str) and daemon_mode.strip()
+            else (
+                lock_mode.strip().lower()
+                if isinstance(lock_mode, str) and lock_mode.strip()
+                else ("workspace_daemon" if self._multi_project else "daemon")
+            )
+        )
+        self._state_path: Path | None = state_path
+        self._receipt_path: Path | None = (
+            receipt_path
+            if receipt_path is not None
+            else (state_path.parent / "daemon_receipt.json" if state_path is not None else None)
+        )
+        self._state_dir: Path | None = (
+            state_dir
+            if state_dir is not None
+            else (
+                state_path.parent
+                if state_path is not None
+                else (self._receipt_path.parent if self._receipt_path is not None else None)
+            )
+        )
+        self._started_at: str = utc_now_iso()
+        self._engine_commit: str | None = (
+            resolve_engine_commit() if self._state_path is not None else None
+        )
+        self._heartbeat_written = False
+        self._last_heartbeat_state: str | None = None
+        self._clean_drained = False
+
+        self._drain_requested = False
         self._stop_requested = False
         self._force_stop_requested = False
         self._external_stop_provided = stop_event is not None or force_stop_event is not None
@@ -529,20 +884,39 @@ class ConcurrentScheduler:
         )
         self._wakeup_pipe: _WakeupPipe | None = None
         self._in_flight: dict[tuple[str, str], _InFlightEntry] = {}
+        self._admitted_boundary_intents: set[tuple[str, int]] = set()
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
         self._last_fetch_monotonic: float | None = None
+        self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
         self._completed_runs: list[RunRecord] = []
         self._executed_runs = 0
         self._intents_applied = 0
         self._intents_failed = 0
         self._project_errors: dict[str, str] = {}
+        self._notifier: EventNotifier | None = notifier
+        self._stall_threshold_sec: float | None = (
+            float(stall_threshold_sec) if stall_threshold_sec is not None else None
+        )
+        self._webhook_server: WebhookWakeupServer | None = webhook_server
+        self._webhook_server_factory = webhook_server_factory
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._event_cursors: dict[str, int] = {}
+        self._stall_since: dict[str, float] = {}
 
     @property
     def completed_runs(self) -> list[RunRecord]:
         """Return copies of all `RunRecord` results produced during the latest run."""
         return list(self._completed_runs)
+
+    @property
+    def draining(self) -> bool:
+        """Return True once non-cancelling graceful drain has been requested."""
+        return self._drain_requested
+
+    def _is_drain_requested(self) -> bool:
+        return self._drain_requested
 
     def _is_stop_requested(self) -> bool:
         return self._stop_requested or self._stop_event.is_set()
@@ -557,6 +931,13 @@ class ConcurrentScheduler:
         if self._force_stop_requested and not self._force_stop_event.is_set():
             self._force_stop_event.set()
 
+    def request_drain(self) -> None:
+        """Signal non-cancelling graceful drain using async-signal-safe primitives only."""
+        self._drain_requested = True
+        pipe = self._wakeup_pipe
+        if pipe is not None:
+            pipe.notify_from_signal()
+
     def request_stop(self, force: bool = False) -> None:
         """Signal graceful (or forced) shutdown using async-signal-safe primitives only."""
         self._stop_requested = True
@@ -565,6 +946,207 @@ class ConcurrentScheduler:
         pipe = self._wakeup_pipe
         if pipe is not None:
             pipe.notify_from_signal()
+
+    def notify_wakeup(self) -> None:
+        """Wake the scheduling loop safely from a background thread (e.g. webhook listener)."""
+        pipe = self._wakeup_pipe
+        if pipe is not None:
+            self._fetch_requested.set()
+            pipe.notify_from_thread()
+
+    def _init_event_cursor(self, project: ScheduledProject) -> None:
+        if self._notifier is None:
+            return
+        try:
+            self._event_cursors[project.project_id] = project.engine.store.latest_event_id()
+        except Exception as exc:
+            logger.warning(
+                "Failed initializing event cursor for %s: %s",
+                project.project_id,
+                exc,
+            )
+
+    def _poll_committed_events(self) -> None:
+        """Consume committed SQLite events per project strictly outside DB transactions."""
+        if self._notifier is None:
+            return
+        for proj in list(self._projects):
+            proj_id = proj.project_id
+            if proj_id not in self._event_cursors:
+                self._init_event_cursor(proj)
+            cursor = self._event_cursors.get(proj_id)
+            if cursor is None:
+                # Retry the watermark on the next poll without replaying history.
+                continue
+            while True:
+                try:
+                    events = proj.engine.store.list_events(since_id=cursor, limit=100)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed polling committed events for %s: %s",
+                        proj_id,
+                        exc,
+                    )
+                    break
+                if not events:
+                    break
+                for ev in events:
+                    if ev.id > cursor:
+                        cursor = ev.id
+                    if ev.event_type not in {"run.needs_human", "run.merged", "run.aborted"}:
+                        continue
+                    run_rec: RunRecord | None = None
+                    if ev.run_id:
+                        with contextlib.suppress(Exception):
+                            run_rec = proj.engine.store.get_run(ev.run_id)
+                    notif = map_runtime_event_to_notification(proj_id, ev, run=run_rec)
+                    if notif is not None:
+                        with contextlib.suppress(Exception):
+                            self._notifier.notify(notif)
+                self._event_cursors[proj_id] = cursor
+                if len(events) < 100:
+                    break
+
+    def _project_stall_threshold(self, project: ScheduledProject) -> float:
+        if self._stall_threshold_sec is not None:
+            return max(1.0, self._stall_threshold_sec)
+        notif_cfg = getattr(project.engine.config, "notifications", None)
+        if notif_cfg is not None:
+            return float(notif_cfg.stall_threshold_sec)
+        return 600.0
+
+    def _evaluate_queue_stall(self, dispatchable: dict[str, list[str]]) -> None:
+        """Advance monotonic per-project stall timers ONLY when idle with dispatchable work."""
+        if self._notifier is None:
+            return
+        if self._is_drain_requested() or self._is_stop_requested():
+            self._stall_since.clear()
+            return
+        now = self._clock()
+        live_by_project, total_live = self._count_live_slots_by_project()
+        if total_live >= self.global_max_concurrent_runs:
+            self._stall_since.clear()
+            return
+        for proj in self._projects:
+            proj_id = proj.project_id
+            if live_by_project.get(proj_id, 0) > 0:
+                self._stall_since.pop(proj_id, None)
+                continue
+            spec_ids = dispatchable.get(proj_id)
+            if not spec_ids:
+                self._stall_since.pop(proj_id, None)
+                continue
+            since = self._stall_since.get(proj_id)
+            if since is None:
+                self._stall_since[proj_id] = now
+                continue
+            stalled_sec = now - since
+            if stalled_sec >= self._project_stall_threshold(proj):
+                event = build_queue_stalled_event(
+                    proj_id,
+                    dispatchable_spec_ids=spec_ids,
+                    stalled_sec=stalled_sec,
+                )
+                with contextlib.suppress(Exception):
+                    self._notifier.notify(event)
+
+    def _close_notifier(self, timeout_sec: float = 5.0) -> None:
+        if self._notifier is None:
+            return
+        try:
+            self._notifier.close(timeout_sec=timeout_sec)
+        except Exception as exc:
+            logger.warning("EventNotifier close error: %s", exc)
+        dropped = getattr(self._notifier, "dropped_count", 0)
+        if isinstance(dropped, int) and dropped > 0:
+            logger.warning("Daemon exiting with %d dropped notification(s).", dropped)
+
+    def _format_in_flight_specs(self) -> list[str]:
+        specs: set[str] = set()
+        for entry in self._in_flight.values():
+            if self._multi_project:
+                specs.add(f"{entry.project.project_id}:{entry.spec.id}")
+            else:
+                specs.add(entry.spec.id)
+        return sorted(specs)
+
+    def _build_heartbeat_payload(
+        self, state: Literal["starting", "running", "draining"]
+    ) -> dict[str, Any]:
+        in_flight_specs = self._format_in_flight_specs()
+        projects = sorted({proj.project_id for proj in self._projects})
+        return {
+            "pid": os.getpid(),
+            "daemon_nonce": self.daemon_nonce,
+            "mode": self.daemon_mode,
+            "state": state,
+            "engine_version": __version__,
+            "engine_commit": self._engine_commit,
+            "started_at": self._started_at,
+            "updated_at": utc_now_iso(),
+            "in_flight_count": len(self._in_flight),
+            "in_flight_specs": in_flight_specs,
+            "projects": projects,
+            "scheduling_scope": {
+                proj.project_id: {
+                    "role": _normalize_worker_role(
+                        proj.worker_role or self._worker_role, proj.engine.config.worker_role
+                    ).value,
+                    "owner": proj.owner_filter
+                    if proj.owner_filter is not None
+                    else self._owner_filter,
+                }
+                for proj in self._projects
+            },
+        }
+
+    def _write_heartbeat(
+        self,
+        state: Literal["starting", "running", "draining"] | None = None,
+        *,
+        strict: bool = False,
+    ) -> None:
+        if self._state_path is None:
+            return
+        resolved_state: Literal["starting", "running", "draining"] = (
+            state
+            if state is not None
+            else ("draining" if self._is_drain_requested() else "running")
+        )
+        payload = self._build_heartbeat_payload(resolved_state)
+        try:
+            atomic_write_json_checked(self._state_path, payload, state_dir=self._state_dir)
+            self._heartbeat_written = True
+            self._last_heartbeat_state = resolved_state
+        except Exception as exc:
+            if strict:
+                raise
+            self._report_error(f"Failed updating daemon heartbeat {self._state_path}: {exc}")
+
+    def _remove_heartbeat(self) -> None:
+        if self._state_path is None or not self._heartbeat_written:
+            return
+        try:
+            safe_target = _validate_state_file_target(self._state_path, state_dir=self._state_dir)
+            safe_target.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._heartbeat_written = False
+            self._last_heartbeat_state = None
+
+    def _write_drain_receipt(self) -> None:
+        if self._receipt_path is None:
+            return
+        receipt = {
+            "daemon_nonce": self.daemon_nonce,
+            "pid": os.getpid(),
+            "mode": self.daemon_mode,
+            "exit_reason": "drained",
+            "interrupted_in_flight": 0,
+            "finished_at": utc_now_iso(),
+        }
+        atomic_write_json_checked(self._receipt_path, receipt, state_dir=self._state_dir)
 
     def _shutdown_grace_sec(self) -> float:
         if not self._projects:
@@ -622,16 +1204,20 @@ class ConcurrentScheduler:
             raise ValueError(f"Duplicate project {project.project_id}")
         self._projects.append(project)
         self._managed_stores.append(project.engine.store)
+        self._init_event_cursor(project)
+        self._write_heartbeat()
 
     def _maybe_fetch(self) -> None:
         if self._fetch_fn is None:
             return
         now = time.monotonic()
         if (
-            self._last_fetch_monotonic is not None
+            not self._fetch_requested.is_set()
+            and self._last_fetch_monotonic is not None
             and (now - self._last_fetch_monotonic) < self.interval
         ):
             return
+        self._fetch_requested.clear()
         self._last_fetch_monotonic = now
         try:
             self._fetch_fn()
@@ -693,6 +1279,7 @@ class ConcurrentScheduler:
     def _renew_in_flight_leases(self) -> None:
         now = time.monotonic()
         owner_pid = os.getpid()
+        renewed_any = False
         for entry in list(self._in_flight.values()):
             if entry.future.done():
                 continue
@@ -707,6 +1294,9 @@ class ConcurrentScheduler:
                 if renewed is not None:
                     entry.run = renewed
             entry.last_lease_renew_monotonic = now
+            renewed_any = True
+        if renewed_any:
+            self._write_heartbeat()
 
     def _run_worker(
         self,
@@ -734,22 +1324,70 @@ class ConcurrentScheduler:
     def _run_approve_pr_worker(
         self,
         project: ScheduledProject,
-        spec_id: str,
+        spec: SpecContract,
+        latest: RunRecord,
         approver: str,
         worker_stop: _WorkerCancellationEvent,
         expected_run_id: str,
         expected_head_sha: str,
     ) -> RunRecord | None:
+        live_pr = project.engine.runtime.safe_get_pull_request(
+            branch_name=latest.branch_name,
+            pr_number=latest.pr_number,
+            spec_id=spec.id,
+            run_id=latest.id,
+        )
+        if (
+            live_pr is None
+            or live_pr.target_branch != spec.target_branch
+            or live_pr.branch_name != latest.branch_name
+        ):
+            raise _ApprovePrPrecheckError(
+                "Cannot approve PR: live PR unavailable or branches changed"
+            )
+
+        live_sha = project.engine.runtime.resolve_live_pr_head_sha(latest.branch_name, live_pr)
+        if live_sha != expected_head_sha:
+            raise _ApprovePrPrecheckError(
+                f"Stale head_sha {expected_head_sha!r}; live PR head is {live_sha!r}."
+            )
+
         approve = project.engine.approve_pr
         pins = {"expected_run_id": expected_run_id, "expected_head_sha": expected_head_sha}
         # Older test doubles wrap approve_pr with only approver and stop_event.
         params = inspect.signature(approve).parameters
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
             pins = {key: value for key, value in pins.items() if key in params}
-        return approve(spec_id, approver=approver, stop_event=worker_stop, **pins)
+        return approve(spec.id, approver=approver, stop_event=worker_stop, **pins)
+
+    def _pause_transient_run(
+        self,
+        entry: _InFlightEntry,
+        *,
+        summary_suffix: str,
+        message: str,
+        error_excerpt: str | None = None,
+    ) -> RunRecord:
+        engine = entry.project.engine
+        with contextlib.suppress(Exception):
+            engine.runtime.reconcile_running_steps(entry.run.id, summary_suffix=summary_suffix)
+        latest = engine.store.get_run(entry.run.id) or entry.run
+        if not latest.phase.is_transient:
+            return latest
+        h_stage = (
+            HandoffStage.DISPATCH if latest.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+        )
+        kwargs: dict[str, Any] = {"handoff_stage": h_stage}
+        if error_excerpt is not None:
+            kwargs["error_excerpt"] = error_excerpt
+        return engine.runtime.pause_cb(
+            entry.spec,
+            latest.model_copy(update={"finished_at": utc_now_iso()}),
+            message,
+            **kwargs,
+        )
 
     def _handle_worker_crash(self, entry: _InFlightEntry, exc: Exception) -> RunRecord | None:
-        engine = entry.project.engine
         err_msg = f"Worker crashed on {entry.spec.id} ({entry.run.id}): {exc}"
         self._report_error(
             err_msg,
@@ -759,27 +1397,10 @@ class ConcurrentScheduler:
             payload={"error": str(exc), "exception_type": type(exc).__name__},
         )
         try:
-            with contextlib.suppress(Exception):
-                for step in engine.store.list_steps(entry.run.id):
-                    if step.status == StepStatus.RUNNING:
-                        engine.runtime.finish_step(
-                            step, StepStatus.FAILED, f"{step.summary} (crashed: {exc})"
-                        )
-            latest = engine.store.get_run(entry.run.id) or entry.run
-            # Inspect latest terminal SQLite state BEFORE publishing NEEDS_HUMAN to fc/state
-            # so a crash after MERGED or HANDED_OFF never overwrites terminal state.
-            if not latest.phase.is_transient:
-                return latest
-            h_stage = (
-                HandoffStage.DISPATCH
-                if latest.stage == RunStage.DISPATCH
-                else HandoffStage.CONVERGE
-            )
-            return engine.runtime.pause_cb(
-                entry.spec,
-                latest.model_copy(update={"finished_at": utc_now_iso()}),
-                err_msg,
-                handoff_stage=h_stage,
+            return self._pause_transient_run(
+                entry,
+                summary_suffix=f" (crashed: {exc})",
+                message=err_msg,
                 error_excerpt=str(exc),
             )
         except Exception as store_exc:
@@ -809,24 +1430,13 @@ class ConcurrentScheduler:
                 or f"Abort for {entry.spec.id} paused: agent cancellation could not be confirmed; "
                 "preserving worktree."
             )
-            latest = engine.store.get_run(entry.run.id) or entry.run
-            if latest.phase.is_transient:
-                h_stage = (
-                    HandoffStage.DISPATCH
-                    if latest.stage == RunStage.DISPATCH
-                    else HandoffStage.CONVERGE
-                )
-                engine.runtime.pause_cb(
-                    entry.spec,
-                    latest.model_copy(update={"finished_at": utc_now_iso()}),
-                    msg,
-                    handoff_stage=h_stage,
-                )
+            self._pause_transient_run(
+                entry,
+                summary_suffix=" (abort paused: cancellation unconfirmed)",
+                message=msg,
+            )
             for intent in intents:
-                if engine.store.complete_intent(
-                    intent.id, status=ControlIntentStatus.FAILED, error=msg
-                ):
-                    self._intents_failed += 1
+                self._fail_intent(entry.project, intent, msg)
             return
 
         abort_err: str | None = None
@@ -837,72 +1447,41 @@ class ConcurrentScheduler:
 
         for intent in intents:
             if abort_err is None:
-                if engine.store.complete_intent(intent.id, status=ControlIntentStatus.APPLIED):
-                    self._intents_applied += 1
-                    self._remember_dedupe(entry.project.project_id, intent)
+                self._apply_intent_done(entry.project, intent)
             else:
-                if engine.store.complete_intent(
-                    intent.id, status=ControlIntentStatus.FAILED, error=abort_err
-                ):
-                    self._intents_failed += 1
+                self._fail_intent(entry.project, intent, abort_err)
 
     def _reap_completed(self) -> int:
         completed_keys = [key for key, entry in self._in_flight.items() if entry.future.done()]
         for key in completed_keys:
             entry = self._in_flight.pop(key)
             engine = entry.project.engine
-            if entry.kind == "approve_pr":
-                preserve_worktree = False
-                preserve_reason = ""
-                finished: RunRecord | None = None
-                try:
-                    finished = entry.future.result()
-                except Exception as exc:
-                    if getattr(exc, "preserve_worktree", False):
-                        preserve_worktree = True
-                        preserve_reason = str(exc)
-                    if entry.intent_id is not None and engine.store.complete_intent(
-                        entry.intent_id,
-                        status=ControlIntentStatus.FAILED,
-                        error=str(exc),
-                    ):
-                        self._intents_failed += 1
-                    finished = self._handle_worker_crash(entry, exc)
-                else:
-                    if (
-                        finished is not None
-                        and finished.phase == RunPhase.NEEDS_HUMAN
-                        and "cancellation could not be confirmed" in finished.status_reason.lower()
-                    ):
-                        preserve_worktree = True
-                        preserve_reason = finished.status_reason
-                    if entry.intent_id is not None:
-                        intent_row = engine.store.get_intent(entry.intent_id)
-                        if engine.store.complete_intent(
-                            entry.intent_id,
-                            status=ControlIntentStatus.APPLIED,
-                        ):
-                            self._intents_applied += 1
-                            if intent_row is not None:
-                                self._remember_dedupe(entry.project.project_id, intent_row)
-                if (entry.project.project_id, entry.spec.id) in self._pending_aborts:
-                    self._finalize_pending_aborts(
-                        entry,
-                        preserve_worktree=preserve_worktree,
-                        preserve_reason=preserve_reason,
-                    )
-                if finished is not None:
-                    self._record_completed_run(entry.project, finished)
-                continue
-
             preserve_worktree = False
             preserve_reason = ""
+            finished: RunRecord | None = None
             try:
                 finished = entry.future.result()
+            except _ApprovePrPrecheckError as exc:
+                if (
+                    entry.kind == "approve_pr"
+                    and entry.intent_id is not None
+                    and engine.store.complete_intent(
+                        entry.intent_id, status=ControlIntentStatus.FAILED, error=str(exc)
+                    )
+                ):
+                    self._intents_failed += 1
             except Exception as exc:
                 if getattr(exc, "preserve_worktree", False):
                     preserve_worktree = True
                     preserve_reason = str(exc)
+                if (
+                    entry.kind == "approve_pr"
+                    and entry.intent_id is not None
+                    and engine.store.complete_intent(
+                        entry.intent_id, status=ControlIntentStatus.FAILED, error=str(exc)
+                    )
+                ):
+                    self._intents_failed += 1
                 finished = self._handle_worker_crash(entry, exc)
             else:
                 if (
@@ -912,6 +1491,14 @@ class ConcurrentScheduler:
                 ):
                     preserve_worktree = True
                     preserve_reason = finished.status_reason
+                if entry.kind == "approve_pr" and entry.intent_id is not None:
+                    intent_row = engine.store.get_intent(entry.intent_id)
+                    if engine.store.complete_intent(
+                        entry.intent_id, status=ControlIntentStatus.APPLIED
+                    ):
+                        self._intents_applied += 1
+                        if intent_row is not None:
+                            self._remember_dedupe(entry.project.project_id, intent_row)
 
             if (entry.project.project_id, entry.spec.id) in self._pending_aborts:
                 self._finalize_pending_aborts(
@@ -921,6 +1508,8 @@ class ConcurrentScheduler:
                 )
             if finished is not None:
                 self._record_completed_run(entry.project, finished)
+        if completed_keys:
+            self._write_heartbeat()
         return len(completed_keys)
 
     def _dedupe_tuple(
@@ -947,6 +1536,327 @@ class ConcurrentScheduler:
             self._intents_applied += 1
             self._remember_dedupe(project.project_id, intent)
 
+    def _handle_drain_intent(self, proj: ScheduledProject, intent: ControlIntent) -> None:
+        """Validate strict daemon identity and apply or fail a `ControlIntentKind.DRAIN`."""
+        payload = intent.payload
+        if intent.spec_id != DAEMON_CONTROL_SPEC_ID:
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale/invalid drain intent: spec_id {intent.spec_id!r} "
+                f"(expected {DAEMON_CONTROL_SPEC_ID!r}).",
+            )
+            return
+
+        target_pid = payload.get("target_pid")
+        current_pid = os.getpid()
+        if (
+            not isinstance(target_pid, int)
+            or isinstance(target_pid, bool)
+            or target_pid != current_pid
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale drain intent: target_pid {target_pid!r} does not match "
+                f"active daemon pid {current_pid}.",
+            )
+            return
+
+        target_nonce = payload.get("daemon_nonce")
+        if (
+            not isinstance(target_nonce, str)
+            or not target_nonce.strip()
+            or not secrets.compare_digest(target_nonce.strip(), self.daemon_nonce)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale drain intent: daemon_nonce {target_nonce!r} does not match "
+                "active daemon instance.",
+            )
+            return
+
+        target_mode = payload.get("target_mode")
+        normalized_target_mode = target_mode.strip().lower() if isinstance(target_mode, str) else ""
+        if not normalized_target_mode or normalized_target_mode != self.daemon_mode.lower():
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale/mismatched drain intent: target_mode {target_mode!r} does not match "
+                f"active daemon mode {self.daemon_mode!r}.",
+            )
+            return
+
+        self._apply_intent_done(proj, intent)
+        was_draining = self._drain_requested
+        self.request_drain()
+        self._write_heartbeat(state="draining")
+        if not was_draining:
+            with contextlib.suppress(Exception):
+                proj.engine.store.append_event(
+                    "daemon.draining",
+                    f"Graceful drain requested for {self.daemon_mode} (pid={current_pid}).",
+                    payload={
+                        "pid": current_pid,
+                        "daemon_nonce": self.daemon_nonce,
+                        "mode": self.daemon_mode,
+                        "intent_id": intent.id,
+                    },
+                )
+
+    def _validate_intent_envelope(
+        self, proj: ScheduledProject, intent: ControlIntent, now_dt: datetime
+    ) -> bool:
+        """Validate `project_id` match and `expires_at` deadline, failing intent on mismatch."""
+        payload = intent.payload
+        payload_proj = payload.get("project_id")
+        if (
+            isinstance(payload_proj, str)
+            and payload_proj.strip()
+            and payload_proj.strip() != proj.project_id
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Intent project_id {payload_proj!r} does not match {proj.project_id!r}.",
+            )
+            return False
+        raw_expires = payload.get("expires_at")
+        if raw_expires is not None:
+            exp_dt = parse_iso_utc(str(raw_expires))
+            if exp_dt is None or exp_dt <= now_dt:
+                self._fail_intent(proj, intent, f"Intent {intent.id} expired at {raw_expires!r}.")
+                return False
+        return True
+
+    def _try_converge_duplicate_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> bool:
+        """Return True and mark APPLIED if a previously-applied dedupe key has converged."""
+        kind = intent.kind
+        converged = (
+            (
+                kind == ControlIntentKind.ABORT
+                and (
+                    spec.status == SpecStatus.CLOSED
+                    or (proj.project_id, spec.id) in self._pending_aborts
+                )
+            )
+            or (kind == ControlIntentKind.RETRY and spec.status == SpecStatus.READY)
+            or (
+                kind == ControlIntentKind.APPROVE_PR
+                and (
+                    spec.archived
+                    or spec.status == SpecStatus.MERGED
+                    or (latest is not None and latest.phase == RunPhase.MERGED)
+                    or (in_flight_entry is not None and in_flight_entry.kind == "approve_pr")
+                )
+            )
+            or (
+                kind == ControlIntentKind.APPROVE_BOUNDARY
+                and latest is not None
+                and latest.id == intent.payload.get("run_id")
+                and (latest.boundary_approval is not None or latest.phase != RunPhase.NEEDS_HUMAN)
+            )
+        )
+        if converged:
+            self._apply_intent_done(proj, intent)
+        return converged
+
+    def _handle_abort_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> None:
+        if (
+            spec.archived
+            or spec.status == SpecStatus.MERGED
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(proj, intent, f"Cannot abort {spec.id}: Spec is already merged.")
+            return
+        if spec.status == SpecStatus.CLOSED and in_flight_entry is None:
+            self._apply_intent_done(proj, intent)
+            return
+        if in_flight_entry is not None:
+            in_flight_entry.abort_event.set()
+            self._pending_aborts.setdefault((proj.project_id, spec.id), []).append(intent)
+            return
+        try:
+            proj.engine.abort_spec(spec.id)
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+        else:
+            self._apply_intent_done(proj, intent)
+
+    def _handle_retry_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> None:
+        if in_flight_entry is not None:
+            self._fail_intent(
+                proj, intent, f"Cannot retry {spec.id}: an active run is already in flight."
+            )
+            return
+        if (
+            spec.archived
+            or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot retry {spec.id} in terminal/draft state "
+                f"(status={spec.status.value}, archived={spec.archived}).",
+            )
+            return
+        try:
+            proj.engine.retry_spec(spec.id)
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+        else:
+            self._apply_intent_done(proj, intent)
+
+    def _handle_approve_boundary_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> None:
+        if (
+            spec.archived
+            or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj, intent, f"Cannot approve boundary for {spec.id}: Spec is terminal/draft."
+            )
+            return
+        payload = intent.payload
+        raw_target_run = payload.get("run_id")
+        raw_target_rev = payload.get("pause_revision")
+        raw_target_sha = payload.get("head_sha")
+        if (
+            latest is None
+            or not isinstance(raw_target_run, str)
+            or latest.id != raw_target_run
+            or latest.phase != RunPhase.NEEDS_HUMAN
+            or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            or not isinstance(raw_target_sha, str)
+            or latest.head_sha != raw_target_sha
+            or isinstance(raw_target_rev, bool)
+            or not isinstance(raw_target_rev, int)
+            or latest.pause_revision != raw_target_rev
+            or latest.boundary_check is None
+            or not latest.boundary_check.waivable
+            or bool(latest.boundary_check.nonwaivable_reasons)
+        ):
+            self._fail_intent(
+                proj, intent, f"Stale or non-waivable approve_boundary intent for {spec.id}."
+            )
+            return
+        if in_flight_entry is not None:
+            return
+        if policy_err := proj.engine.runtime.branch_policy_error(spec):
+            self._fail_intent(proj, intent, policy_err)
+            return
+        self._admitted_boundary_intents.add((proj.project_id, intent.id))
+
+    def _handle_approve_pr_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+        in_flight_entry: _InFlightEntry | None,
+        executor: ThreadPoolExecutor,
+        notify_done: Callable[[Future[RunRecord | None]], None],
+    ) -> int:
+        if (
+            spec.archived
+            or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj, intent, f"Cannot approve PR for {spec.id}: Spec is already terminal."
+            )
+            return 0
+        if (
+            latest is None
+            or latest.pr_number is None
+            or latest.phase != RunPhase.NEEDS_HUMAN
+            or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot approve PR for {spec.id}: run is not at awaiting_pr_approval.",
+            )
+            return 0
+        if in_flight_entry is not None:
+            if in_flight_entry.kind == "approve_pr":
+                return 0
+            self._fail_intent(
+                proj, intent, f"Cannot approve PR for {spec.id}: run is already in flight."
+            )
+            return 0
+
+        payload = intent.payload
+        expected_run_id = payload.get("expected_run_id")
+        expected_head = payload.get("head_sha")
+        if any(
+            value is not None and not isinstance(value, str)
+            for value in (expected_run_id, expected_head)
+        ):
+            self._fail_intent(proj, intent, "Cannot approve PR: invalid approval pins")
+            return 0
+        pinned_run = (expected_run_id or "").strip() or latest.id
+        pinned_head = (expected_head or "").strip() or (latest.head_sha or "").strip()
+        if not pinned_head:
+            self._fail_intent(proj, intent, "Cannot approve PR: missing reviewed head_sha")
+            return 0
+
+        approver = str(payload.get("approver") or payload.get("requester") or "engineer")
+        spec_abort = threading.Event()
+        worker_stop = self._make_worker_stop_event(spec_abort)
+        fut = executor.submit(
+            self._run_approve_pr_worker,
+            proj,
+            spec,
+            latest,
+            approver,
+            worker_stop,
+            pinned_run,
+            pinned_head,
+        )
+        self._in_flight[(proj.project_id, f"approve-{intent.id}")] = _InFlightEntry(
+            project=proj,
+            spec=spec,
+            run=latest,
+            future=fut,
+            abort_event=spec_abort,
+            kind="approve_pr",
+            intent_id=intent.id,
+        )
+        fut.add_done_callback(notify_done)
+        self._write_heartbeat()
+        return 1
+
     def _drain_control_intents(
         self,
         executor: ThreadPoolExecutor,
@@ -955,60 +1865,68 @@ class ConcurrentScheduler:
         """Drain FIFO `control_intents` per project with expiry/CAS/dedupe/gate validation."""
         dispatched = 0
         now_dt = datetime.now(UTC)
+        self._admitted_boundary_intents.clear()
+
+        pending_by_project: list[tuple[ScheduledProject, list[ControlIntent]]] = []
         for proj in self._projects:
             try:
-                pending = proj.engine.store.list_pending_intents()
+                pending_by_project.append(
+                    (proj, proj.engine.store.list_pending_intents(limit=None))
+                )
             except Exception as exc:
                 self._report_error(
-                    f"Failed reading control_intents for {proj.project_id}: {exc}",
-                    project=proj,
+                    f"Failed reading control_intents for {proj.project_id}: {exc}", project=proj
                 )
-                continue
 
+        # Pass 1: DRAIN intents first so a pending drain halts new submissions in the same cycle.
+        for proj, pending in pending_by_project:
             for intent in pending:
+                if intent.kind != ControlIntentKind.DRAIN:
+                    continue
                 try:
-                    # Skip intents already being processed asynchronously
+                    if self._validate_intent_envelope(proj, intent, now_dt):
+                        self._handle_drain_intent(proj, intent)
+                except Exception as exc:
+                    self._report_error(
+                        f"Failed processing intent {intent.id}: {exc}",
+                        project=proj,
+                        spec_id=intent.spec_id,
+                    )
+                    with contextlib.suppress(Exception):
+                        self._fail_intent(proj, intent, str(exc))
+
+        # Pass 2: Non-DRAIN intents in FIFO order per project.
+        for proj, pending in pending_by_project:
+            for intent in pending:
+                if intent.kind == ControlIntentKind.DRAIN:
+                    continue
+                try:
+                    if self._is_drain_requested() and intent.kind in {
+                        ControlIntentKind.RETRY,
+                        ControlIntentKind.APPROVE_PR,
+                        ControlIntentKind.APPROVE_BOUNDARY,
+                    }:
+                        continue
+
                     intent_key = (proj.project_id, intent.id)
                     if any(
-                        (entry.project.project_id, entry.intent_id) == intent_key
-                        for entry in self._in_flight.values()
-                    ):
-                        continue
-                    if any(
-                        (bucket_proj_id, pending_intent.id) == intent_key
-                        for (bucket_proj_id, _spec_id), bucket in self._pending_aborts.items()
-                        for pending_intent in bucket
+                        (e.project.project_id, e.intent_id) == intent_key
+                        for e in self._in_flight.values()
+                    ) or any(
+                        (b_proj, p_int.id) == intent_key
+                        for (b_proj, _), bucket in self._pending_aborts.items()
+                        for p_int in bucket
                     ):
                         continue
 
-                    payload = intent.payload
-                    payload_proj = payload.get("project_id")
                     if (
-                        isinstance(payload_proj, str)
-                        and payload_proj.strip()
-                        and payload_proj.strip() != proj.project_id
+                        intent.kind == ControlIntentKind.APPROVE_BOUNDARY
+                        and not restore_interrupted_boundary_claim(proj.engine.runtime, intent)
                     ):
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Intent project_id {payload_proj!r} "
-                            f"does not match {proj.project_id!r}.",
-                        )
                         continue
 
-                    raw_expires = payload.get("expires_at")
-                    if raw_expires is not None:
-                        exp_dt = parse_iso_utc(str(raw_expires))
-                        if exp_dt is None or exp_dt <= now_dt:
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Intent {intent.id} expired at {raw_expires!r}.",
-                            )
-                            continue
-
-                    dedupe_key = self._dedupe_tuple(proj.project_id, intent)
-                    is_seen_dup = dedupe_key is not None and dedupe_key in self._applied_dedupe_keys
+                    if not self._validate_intent_envelope(proj, intent, now_dt):
+                        continue
 
                     try:
                         spec = proj.engine.spec_store.get_spec(intent.spec_id)
@@ -1021,31 +1939,24 @@ class ConcurrentScheduler:
                     latest = proj.engine.store.get_latest_run_for_spec(spec.id)
                     in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
 
-                    # Factual convergence for already-applied duplicate dedupe keys
-                    if is_seen_dup:
-                        if intent.kind == ControlIntentKind.ABORT and (
-                            spec.status == SpecStatus.CLOSED
-                            or (proj.project_id, spec.id) in self._pending_aborts
-                        ):
-                            self._apply_intent_done(proj, intent)
-                            continue
-                        if (
-                            intent.kind == ControlIntentKind.RETRY
-                            and spec.status == SpecStatus.READY
-                        ):
-                            self._apply_intent_done(proj, intent)
-                            continue
-                        if intent.kind == ControlIntentKind.APPROVE_PR and (
-                            spec.archived
-                            or spec.status == SpecStatus.MERGED
-                            or (latest is not None and latest.phase == RunPhase.MERGED)
-                            or (
-                                in_flight_entry is not None and in_flight_entry.kind == "approve_pr"
-                            )
-                        ):
-                            self._apply_intent_done(proj, intent)
-                            continue
+                    if (
+                        self._is_drain_requested()
+                        and intent.kind == ControlIntentKind.ABORT
+                        and in_flight_entry is None
+                    ):
+                        continue
 
+                    dedupe_key = self._dedupe_tuple(proj.project_id, intent)
+                    if (
+                        dedupe_key is not None
+                        and dedupe_key in self._applied_dedupe_keys
+                        and self._try_converge_duplicate_intent(
+                            proj, intent, spec, latest, in_flight_entry
+                        )
+                    ):
+                        continue
+
+                    payload = intent.payload
                     expected_run_id = payload.get("expected_run_id")
                     if (
                         isinstance(expected_run_id, str)
@@ -1075,168 +1986,17 @@ class ConcurrentScheduler:
                         continue
 
                     if intent.kind == ControlIntentKind.ABORT:
-                        if (
-                            spec.archived
-                            or spec.status == SpecStatus.MERGED
-                            or (latest is not None and latest.phase == RunPhase.MERGED)
-                        ):
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot abort {spec.id}: Spec is already merged.",
-                            )
-                            continue
-                        if spec.status == SpecStatus.CLOSED and in_flight_entry is None:
-                            # Converge duplicate abort factually
-                            self._apply_intent_done(proj, intent)
-                            continue
-                        if in_flight_entry is not None:
-                            in_flight_entry.abort_event.set()
-                            self._pending_aborts.setdefault((proj.project_id, spec.id), []).append(
-                                intent
-                            )
-                            continue
-                        try:
-                            proj.engine.abort_spec(spec.id)
-                        except Exception as exc:
-                            self._fail_intent(proj, intent, str(exc))
-                        else:
-                            self._apply_intent_done(proj, intent)
-                        continue
-
-                    if intent.kind == ControlIntentKind.RETRY:
-                        if in_flight_entry is not None:
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot retry {spec.id}: an active run is already in flight.",
-                            )
-                            continue
-                        if (
-                            spec.archived
-                            or spec.status
-                            in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
-                            or (latest is not None and latest.phase == RunPhase.MERGED)
-                        ):
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot retry {spec.id} in terminal/draft state "
-                                f"(status={spec.status.value}, archived={spec.archived}).",
-                            )
-                            continue
-                        try:
-                            proj.engine.retry_spec(spec.id)
-                        except Exception as exc:
-                            self._fail_intent(proj, intent, str(exc))
-                        else:
-                            self._apply_intent_done(proj, intent)
-                        continue
-
-                    if intent.kind == ControlIntentKind.APPROVE_PR:
-                        if (
-                            spec.archived
-                            or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-                            or (latest is not None and latest.phase == RunPhase.MERGED)
-                        ):
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot approve PR for {spec.id}: Spec is already terminal.",
-                            )
-                            continue
-                        if (
-                            latest is None
-                            or latest.pr_number is None
-                            or latest.phase != RunPhase.NEEDS_HUMAN
-                            or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
-                        ):
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot approve PR for {spec.id}: "
-                                "run is not at awaiting_pr_approval.",
-                            )
-                            continue
-                        if in_flight_entry is not None:
-                            if in_flight_entry.kind == "approve_pr":
-                                continue
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot approve PR for {spec.id}: run is already in flight.",
-                            )
-                            continue
-                        if any(
-                            value is not None and not isinstance(value, str)
-                            for value in (expected_run_id, expected_head)
-                        ):
-                            self._fail_intent(
-                                proj, intent, "Cannot approve PR: invalid approval pins"
-                            )
-                            continue
-                        pinned_run = (expected_run_id or "").strip() or latest.id
-                        pinned_head = (expected_head or "").strip() or (
-                            latest.head_sha or ""
-                        ).strip()
-                        if not pinned_head:
-                            self._fail_intent(
-                                proj, intent, "Cannot approve PR: missing reviewed head_sha"
-                            )
-                            continue
-                        live_pr = proj.engine.runtime.safe_get_pull_request(
-                            branch_name=latest.branch_name,
-                            pr_number=latest.pr_number,
-                            spec_id=spec.id,
-                            run_id=latest.id,
+                        self._handle_abort_intent(proj, intent, spec, latest, in_flight_entry)
+                    elif intent.kind == ControlIntentKind.RETRY:
+                        self._handle_retry_intent(proj, intent, spec, latest, in_flight_entry)
+                    elif intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                        self._handle_approve_boundary_intent(
+                            proj, intent, spec, latest, in_flight_entry
                         )
-                        if (
-                            live_pr is None
-                            or live_pr.target_branch != spec.target_branch
-                            or live_pr.branch_name != latest.branch_name
-                        ):
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                "Cannot approve PR: live PR unavailable or branches changed",
-                            )
-                            continue
-                        live_sha = proj.engine.runtime.resolve_live_pr_head_sha(
-                            latest.branch_name, live_pr
+                    elif intent.kind == ControlIntentKind.APPROVE_PR:
+                        dispatched += self._handle_approve_pr_intent(
+                            proj, intent, spec, latest, in_flight_entry, executor, notify_done
                         )
-                        if live_sha != pinned_head:
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Stale head_sha {pinned_head!r}; live PR head is {live_sha!r}.",
-                            )
-                            continue
-
-                        approver = str(
-                            payload.get("approver") or payload.get("requester") or "engineer"
-                        )
-                        spec_abort = threading.Event()
-                        worker_stop = self._make_worker_stop_event(spec_abort)
-                        fut = executor.submit(
-                            self._run_approve_pr_worker,
-                            proj,
-                            spec.id,
-                            approver,
-                            worker_stop,
-                            pinned_run,
-                            pinned_head,
-                        )
-                        self._in_flight[(proj.project_id, f"approve-{intent.id}")] = _InFlightEntry(
-                            project=proj,
-                            spec=spec,
-                            run=latest,
-                            future=fut,
-                            abort_event=spec_abort,
-                            kind="approve_pr",
-                            intent_id=intent.id,
-                        )
-                        fut.add_done_callback(notify_done)
-                        dispatched += 1
                 except Exception as exc:
                     self._report_error(
                         f"Failed processing intent {intent.id}: {exc}",
@@ -1257,7 +2017,7 @@ class ConcurrentScheduler:
         """Sleep up to `max_timeout`, waking promptly for external stop_event or lease renewal."""
         deadline = time.monotonic() + max(0.0, max_timeout)
         slice_cap = 0.05 if (self._external_stop_provided or self._in_flight) else 0.25
-        while not self._is_stop_requested():
+        while not self._is_stop_requested() and not self._is_drain_requested():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -1273,19 +2033,30 @@ class ConcurrentScheduler:
         wakeup_pipe: _WakeupPipe,
         *,
         natural_max_cycles: bool,
-    ) -> int:
-        """Strict teardown: stop/wait -> killpg on force/grace expiry -> join -> reap."""
+    ) -> tuple[int, bool]:
+        """Strict teardown: drain/wait -> killpg on force/grace expiry -> join -> reap."""
         interrupted = 0
+        clean_drained = False
         pending_exc: BaseException | None = None
         try:
             self._reap_completed()
+            self._poll_committed_events()
+            if self._is_drain_requested():
+                self._write_heartbeat(state="draining")
 
-            if natural_max_cycles and self._in_flight and not self._is_stop_requested():
-                # Clean 1-cycle / max_cycles exit: let workers finish naturally while renewing
-                # leases and draining any abort intents, unless a stop signal arrives.
+            if (
+                (natural_max_cycles or self._is_drain_requested())
+                and self._in_flight
+                and not self._is_stop_requested()
+            ):
+                # Clean drain or max_cycles exit: let already-in-flight workers finish naturally
+                # while renewing leases and draining ABORT intents, unless SIGTERM/SIGINT arrives.
                 while self._in_flight and not self._is_stop_requested():
                     wakeup_pipe.drain()
                     self._reap_completed()
+                    self._poll_committed_events()
+                    if self._is_drain_requested() and self._last_heartbeat_state != "draining":
+                        self._write_heartbeat(state="draining")
                     if not self._in_flight or self._is_stop_requested():
                         break
                     self._renew_in_flight_leases()
@@ -1295,10 +2066,20 @@ class ConcurrentScheduler:
                     )
                     wakeup_pipe.wait(timeout=0.05)
 
+            self._reap_completed()
+            self._poll_committed_events()
+            clean_drained = (
+                self._is_drain_requested()
+                and not self._is_stop_requested()
+                and not self._is_force_stop_requested()
+                and len(self._in_flight) == 0
+            )
+
             # Signal graceful stop so no new rounds/continuations start
             self._stop_requested = True
             self._sync_stop_events()
             self._reap_completed()
+            self._poll_committed_events()
 
             if self._in_flight:
                 grace_sec = self._shutdown_grace_sec()
@@ -1309,6 +2090,7 @@ class ConcurrentScheduler:
                 while self._in_flight and not self._is_force_stop_requested():
                     wakeup_pipe.drain()
                     self._reap_completed()
+                    self._poll_committed_events()
                     if not self._in_flight or self._is_force_stop_requested():
                         break
                     self._renew_in_flight_leases()
@@ -1318,6 +2100,7 @@ class ConcurrentScheduler:
                     wakeup_pipe.wait(timeout=min(0.05, remaining))
 
             self._reap_completed()
+            self._poll_committed_events()
         except BaseException as exc:
             pending_exc = exc
         finally:
@@ -1326,6 +2109,7 @@ class ConcurrentScheduler:
             if interrupted > 0 or pending_exc is not None:
                 # Force-terminate active child process groups via worker_stop.immediate -> killpg
                 self._force_stop_requested = True
+                clean_drained = False
             self._sync_stop_events()
 
             # ALWAYS join ALL worker threads before closing pipe, SQLite stores, or releasing locks!
@@ -1338,6 +2122,7 @@ class ConcurrentScheduler:
                         pending_exc = kb_exc
                     self._stop_requested = True
                     self._force_stop_requested = True
+                    clean_drained = False
                     self._sync_stop_events()
 
             while self._in_flight:
@@ -1347,10 +2132,14 @@ class ConcurrentScheduler:
                 except BaseException as reap_exc:
                     if pending_exc is None:
                         pending_exc = reap_exc
+                    clean_drained = False
+
+            with contextlib.suppress(Exception):
+                self._poll_committed_events()
 
         if pending_exc is not None:
             raise pending_exc
-        return interrupted
+        return interrupted, (clean_drained and interrupted == 0)
 
     def _dispatch_round_robin(
         self,
@@ -1359,21 +2148,28 @@ class ConcurrentScheduler:
         executor: ThreadPoolExecutor,
         notify_done: Callable[[Future[RunRecord | None]], None],
         remaining_budget: int | None = None,
-    ) -> int:
+    ) -> tuple[int, dict[str, list[str]]]:
         """Dispatch ready Specs in fair round-robin honoring global and project caps."""
+        if self._is_stop_requested() or self._is_drain_requested():
+            return 0, {}
         dispatched = 0
+        dispatchable: dict[str, list[str]] = {}
         live_by_project, total_live = self._count_live_slots_by_project()
         free_global = max(0, self.global_max_concurrent_runs - total_live)
         if remaining_budget is not None:
             free_global = min(free_global, max(0, remaining_budget))
         if free_global <= 0 or not ordered_projects:
-            return 0
+            return 0, {}
 
         exhausted_projects: set[str] = set()
+        unclaimable_by_project: dict[str, set[str]] = {}
         while free_global > 0 and len(exhausted_projects) < len(ordered_projects):
+            if self._is_stop_requested() or self._is_drain_requested():
+                break
             dispatched_this_pass = 0
+            excluded_this_pass = False
             for proj in ordered_projects:
-                if free_global <= 0 or self._is_stop_requested():
+                if free_global <= 0 or self._is_stop_requested() or self._is_drain_requested():
                     break
                 if proj.project_id in exhausted_projects:
                     continue
@@ -1401,10 +2197,19 @@ class ConcurrentScheduler:
                     slot_request = 1
 
                 try:
+                    planning_stop = _CooperativeStopEvent(
+                        lambda: (
+                            self._is_stop_requested()
+                            or self._is_force_stop_requested()
+                            or self._is_drain_requested()
+                        )
+                    )
                     selected, deferred = proj.engine.select_dispatchable_specs(
+                        stop_event=planning_stop,
                         max_slots=slot_request,
                         spec_id=proj.spec_id,
                         in_flight_specs=in_flight_specs,
+                        exclude_spec_ids=unclaimable_by_project.get(proj.project_id, ()),
                         worker_role=effective_role,
                         owner_filter=effective_owner,
                     )
@@ -1424,20 +2229,67 @@ class ConcurrentScheduler:
                 try:
                     envelopes = proj.engine._read_handoff_envelopes(pull_first=False)
                     claimed_any = False
+                    newly_excluded = False
                     for candidate in selected:
-                        if free_global <= 0 or self._is_stop_requested():
+                        if (
+                            free_global <= 0
+                            or self._is_stop_requested()
+                            or self._is_drain_requested()
+                        ):
                             break
                         if candidate.id in in_flight_spec_ids:
                             continue
+                        cached_plan = proj.engine.planner.get_cached_plan(candidate.id)
+                        resumed_boundary_intent = (
+                            cached_plan.boundary_intent
+                            if (
+                                cached_plan is not None
+                                and cached_plan.action == RESUME_AFTER_BOUNDARY_APPROVAL
+                            )
+                            else None
+                        )
+                        if (
+                            resumed_boundary_intent is not None
+                            and (proj.project_id, resumed_boundary_intent.id)
+                            not in self._admitted_boundary_intents
+                        ):
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
+                            continue
+                        # Use actual dispatch decisions, including peer claims and promotion
+                        # deferrals, without running a second planning or remote fetch pass.
+                        dispatchable.setdefault(proj.project_id, []).append(candidate.id)
                         claim_stage = proj.engine._resolve_claim_stage(
                             candidate,
                             effective_role=effective_role,
                             envelopes_by_id=envelopes,
                         )
-                        claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
+                        claim_result = proj.engine.claim_spec_run(
+                            candidate, stage=claim_stage, stop_event=planning_stop
+                        )
                         if claim_result is None:
+                            if resumed_boundary_intent is not None:
+                                updated_intent = proj.engine.store.get_intent(
+                                    resumed_boundary_intent.id
+                                )
+                                if (
+                                    updated_intent is not None
+                                    and updated_intent.status == ControlIntentStatus.FAILED
+                                ):
+                                    self._intents_failed += 1
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
                             continue
                         run_record, active_lessons = claim_result
+                        if resumed_boundary_intent is not None:
+                            self._intents_applied += 1
+                            self._remember_dedupe(proj.project_id, resumed_boundary_intent)
                         spec_abort = threading.Event()
                         worker_stop = self._make_worker_stop_event(spec_abort)
                         fut = executor.submit(
@@ -1456,7 +2308,9 @@ class ConcurrentScheduler:
                             abort_event=spec_abort,
                             kind="spec",
                         )
+                        self._stall_since.pop(proj.project_id, None)
                         fut.add_done_callback(notify_done)
+                        self._write_heartbeat()
                         in_flight_spec_ids.add(candidate.id)
                         live_by_project[proj.project_id] = (
                             live_by_project.get(proj.project_id, 0) + 1
@@ -1475,11 +2329,11 @@ class ConcurrentScheduler:
                     )
                     exhausted_projects.add(proj.project_id)
                     continue
-                if not claimed_any:
+                if not claimed_any and not newly_excluded:
                     exhausted_projects.add(proj.project_id)
-            if dispatched_this_pass == 0:
+            if dispatched_this_pass == 0 and not excluded_this_pass:
                 break
-        return dispatched
+        return dispatched, dispatchable
 
     def run_forever(
         self,
@@ -1498,6 +2352,30 @@ class ConcurrentScheduler:
         self._last_deferred = {}
         self._last_fetch_monotonic = None
         self._pending_aborts = {}
+        self._clean_drained = False
+        self._event_cursors = {}
+        self._stall_since = {}
+
+        # Validate state/receipt targets upfront (reject symlinks / parent traversal) and emit
+        # initial heartbeat before entering the scheduling loop. Release managed resources on error.
+        try:
+            if self._receipt_path is not None:
+                _validate_state_file_target(self._receipt_path, state_dir=self._state_dir)
+            self._write_heartbeat(state="starting", strict=True)
+        except BaseException:
+            self._remove_heartbeat()
+            self._close_notifier(timeout_sec=5.0)
+            for store in self._managed_stores:
+                with contextlib.suppress(Exception):
+                    store.close()
+            if self._managed_lock is not None:
+                with contextlib.suppress(Exception):
+                    self._managed_lock.release()
+            raise
+
+        # Watermark per-project committed event cursors on daemon startup (never replay history).
+        for proj in self._projects:
+            self._init_event_cursor(proj)
 
         # Reserve +1 worker thread for async approve_pr control intents so MergeQueue.land()
         # never starves behind full spec slots or stalls sibling lease renewals.
@@ -1508,22 +2386,43 @@ class ConcurrentScheduler:
         )
         wakeup_pipe = _WakeupPipe()
         self._wakeup_pipe = wakeup_pipe
+        active_webhook_server: WebhookWakeupServer | None = None
         cycles = 0
         total_spec_dispatches = 0
         interrupted = 0
+        clean_drained = False
         natural_max_cycles = False
+        had_exception = False
 
         def _notify_worker_done(_fut: Future[RunRecord | None]) -> None:
             wakeup_pipe.notify_from_thread()
 
         try:
-            while not self._is_stop_requested():
+            # Start WebhookWakeupServer ONLY after _WakeupPipe is created.
+            if self._webhook_server is not None:
+                active_webhook_server = self._webhook_server
+                active_webhook_server.bind_wakeup(self.notify_wakeup)
+                active_webhook_server.start()
+            elif self._webhook_server_factory is not None:
+                built_server = self._webhook_server_factory(self.notify_wakeup)
+                if built_server is not None:
+                    active_webhook_server = built_server
+                    active_webhook_server.bind_wakeup(self.notify_wakeup)
+                    active_webhook_server.start()
+
+            self._write_heartbeat(
+                state="draining" if self._is_drain_requested() else "running",
+                strict=True,
+            )
+            while not self._is_stop_requested() and not self._is_drain_requested():
                 wakeup_pipe.drain()
-                if self._is_stop_requested():
+                if self._is_stop_requested() or self._is_drain_requested():
                     break
 
                 self._reap_completed()
+                self._poll_committed_events()
                 self._renew_in_flight_leases()
+                self._write_heartbeat()
                 if (
                     drain
                     and not self._in_flight
@@ -1535,55 +2434,60 @@ class ConcurrentScheduler:
 
                 approved_runs: list[RunRecord] = []
                 dispatched_count = 0
+                dispatchable: dict[str, list[str]] = {}
                 ordered_projects = self._ordered_projects_for_cycle(cycles)
 
                 try:
-                    self._maybe_fetch()
+                    if not self._is_drain_requested():
+                        self._maybe_fetch()
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
 
-                    for proj in ordered_projects:
-                        if self._is_stop_requested():
-                            break
-                        effective_role = _normalize_worker_role(
-                            proj.worker_role if proj.worker_role is not None else self._worker_role,
-                            proj.engine.config.worker_role,
-                        )
-                        effective_owner = (
-                            proj.owner_filter
-                            if proj.owner_filter is not None
-                            else self._owner_filter
-                        )
-                        exclude_ids = {
-                            entry.spec.id
-                            for entry in self._in_flight.values()
-                            if entry.project.project_id == proj.project_id
-                        }
-                        try:
-                            proj_approved = proj.engine.poll_approved_prs(
-                                spec_id=proj.spec_id,
-                                exclude_spec_ids=exclude_ids,
-                                worker_role=effective_role,
-                                owner_filter=effective_owner,
+                    if not self._is_stop_requested() and not self._is_drain_requested():
+                        for proj in ordered_projects:
+                            if self._is_stop_requested() or self._is_drain_requested():
+                                break
+                            effective_role = _normalize_worker_role(
+                                proj.worker_role
+                                if proj.worker_role is not None
+                                else self._worker_role,
+                                proj.engine.config.worker_role,
                             )
-                        except Exception as exc:
-                            if drain and not self._multi_project:
-                                raise
-                            self._report_error(
-                                f"Daemon poll_approved_prs error ({proj.project_id}): {exc}",
-                                project=proj,
+                            effective_owner = (
+                                proj.owner_filter
+                                if proj.owner_filter is not None
+                                else self._owner_filter
                             )
-                            continue
-                        for run in proj_approved:
-                            approved_runs.append(run)
-                            self._record_completed_run(proj, run)
+                            exclude_ids = {
+                                entry.spec.id
+                                for entry in self._in_flight.values()
+                                if entry.project.project_id == proj.project_id
+                            }
+                            try:
+                                proj_approved = proj.engine.poll_approved_prs(
+                                    spec_id=proj.spec_id,
+                                    exclude_spec_ids=exclude_ids,
+                                    worker_role=effective_role,
+                                    owner_filter=effective_owner,
+                                )
+                            except Exception as exc:
+                                if drain and not self._multi_project:
+                                    raise
+                                self._report_error(
+                                    f"Daemon poll_approved_prs error ({proj.project_id}): {exc}",
+                                    project=proj,
+                                )
+                                continue
+                            for run in proj_approved:
+                                approved_runs.append(run)
+                                self._record_completed_run(proj, run)
 
-                    if not self._is_stop_requested():
+                    if not self._is_stop_requested() and not self._is_drain_requested():
                         remaining_budget = (
                             max(0, max_dispatches - total_spec_dispatches)
                             if max_dispatches is not None
                             else None
                         )
-                        spec_dispatched = self._dispatch_round_robin(
+                        spec_dispatched, dispatchable = self._dispatch_round_robin(
                             ordered_projects=ordered_projects,
                             executor=executor,
                             notify_done=_notify_worker_done,
@@ -1596,34 +2500,59 @@ class ConcurrentScheduler:
                         raise
                     self._report_error(f"Daemon tick error: {exc}")
 
+                self._poll_committed_events()
+                self._evaluate_queue_stall(dispatchable)
+
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     natural_max_cycles = wait_in_flight_on_max_cycles
                     break
-                if self._is_stop_requested():
+                if self._is_stop_requested() or self._is_drain_requested():
                     break
                 if drain and not self._in_flight and dispatched_count == 0:
                     break
 
+                self._write_heartbeat()
                 self._wait_step(wakeup_pipe, self.interval)
+        except BaseException:
+            had_exception = True
+            raise
         finally:
             try:
-                interrupted = self._drain_teardown(
-                    executor,
-                    wakeup_pipe,
-                    natural_max_cycles=natural_max_cycles,
-                )
+                # Stop handlers before closing the pipe, but always drain workers on interruption.
+                try:
+                    if active_webhook_server is not None:
+                        with contextlib.suppress(Exception):
+                            active_webhook_server.stop(timeout_sec=5.0)
+                finally:
+                    interrupted, clean_drained = self._drain_teardown(
+                        executor,
+                        wakeup_pipe,
+                        natural_max_cycles=natural_max_cycles,
+                    )
+            except BaseException:
+                had_exception = True
+                raise
             finally:
-                self._wakeup_pipe = None
-                wakeup_pipe.close()
-                self._sync_stop_events()
-                # Strict teardown: workers joined -> pipe closed -> stores closed -> lock released
-                for store in self._managed_stores:
-                    with contextlib.suppress(Exception):
-                        store.close()
-                if self._managed_lock is not None:
-                    with contextlib.suppress(Exception):
-                        self._managed_lock.release()
+                try:
+                    self._wakeup_pipe = None
+                    wakeup_pipe.close()
+                    # Flush notifications before closing stores and releasing locks.
+                    self._close_notifier(timeout_sec=5.0)
+                    self._sync_stop_events()
+                    # Strict teardown: webhook stopped -> workers joined & events polled ->
+                    # pipe closed -> notifier closed -> stores closed -> heartbeat/receipt -> lock
+                    for store in self._managed_stores:
+                        with contextlib.suppress(Exception):
+                            store.close()
+                    self._remove_heartbeat()
+                    if clean_drained and not had_exception and interrupted == 0:
+                        self._clean_drained = True
+                        self._write_drain_receipt()
+                finally:
+                    if self._managed_lock is not None:
+                        with contextlib.suppress(Exception):
+                            self._managed_lock.release()
 
         return SchedulerSummary(
             cycles=cycles,
@@ -1632,4 +2561,6 @@ class ConcurrentScheduler:
             intents_applied=self._intents_applied,
             intents_failed=self._intents_failed,
             project_errors=dict(self._project_errors),
+            drained=self._clean_drained,
+            daemon_nonce=self.daemon_nonce,
         )
