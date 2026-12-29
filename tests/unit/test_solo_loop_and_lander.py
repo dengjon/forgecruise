@@ -1892,6 +1892,7 @@ def test_solo_timeout_defaults_clamp_and_idle_watchdog_propagation(
     assert solo_mod.DEFAULT_SOLO_TOTAL_TIMEOUT_SEC is None
     assert solo_mod._clamp_request_timeout(None) is None
     assert solo_mod._clamp_request_timeout(10) == 30
+    assert solo_mod._clamp_request_timeout(59.4) == 60
     assert solo_mod._clamp_request_timeout(14400) == 14400
     assert solo_mod._clamp_request_timeout(86400) == 86400
     assert solo_mod._clamp_request_timeout(100000) == 86400

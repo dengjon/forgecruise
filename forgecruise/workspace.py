@@ -766,10 +766,10 @@ def _terminate_process_group(
         except subprocess.TimeoutExpired:
             return False
 
-    # A killed subreaper cannot vouch for descendants that left the group.
-    # _supervise exits with the child's status (negative signals wrap to
-    # eight bits). Fail closed on ambiguous exits such as Python errors.
-    if proc.returncode not in (0, 256 - signal.SIGTERM, 256 - signal.SIGKILL):
+    # _supervise forwards the child's status (including 143) after reaping.
+    # A negative status means the supervisor itself was signalled. Status 1
+    # is ambiguous because an uncaught Python exception also exits with 1.
+    if proc.returncode is None or proc.returncode < 0 or proc.returncode == 1:
         return False
     try:
         return not _group_alive(pgid)

@@ -994,6 +994,21 @@ def test_run_subprocess_bounded_idle_watchdog_activity_reset_and_priority(
     assert idle_res.cancellation_confirmed is (sys.platform == "linux")
 
     if sys.platform == "linux":
+        # The supervisor forwards the child's TERM handler status after reaping.
+        trapped = run_subprocess_bounded(
+            [
+                sys.executable,
+                "-c",
+                "import os, signal; signal.signal(signal.SIGTERM, lambda *_: os._exit(143)); "
+                "print('ready', flush=True); signal.pause()",
+            ],
+            timeout_sec=5,
+            idle_timeout_sec=0.25,
+        )
+        assert trapped.stdout.strip() == "ready"
+        assert trapped.timeout_reason == "idle"
+        assert trapped.cancellation_confirmed is True
+
         # A stopped supervisor requires SIGKILL and cannot attest to cleanup.
         killed = run_subprocess_bounded(
             [

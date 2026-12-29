@@ -699,7 +699,8 @@ def _dedupe_validated_paths(paths: Sequence[str]) -> list[str]:
 def _clamp_request_timeout(timeout_sec: float | None) -> int | None:
     if timeout_sec is None:
         return None
-    return max(30, min(86400, int(round(timeout_sec))))
+    # Let the precise stage guard expire before the runner's whole-second ceiling.
+    return max(30, min(86400, math.ceil(timeout_sec)))
 
 
 def _resolve_runner_timeout_reason(
