@@ -4879,3 +4879,91 @@ def test_run_git_stdout_bounded_waits_after_stdout_eof_and_enforces_limits() -> 
     assert (
         _run_git_stdout_bounded(hang_after_eof, env=env, timeout_sec=0.15, max_bytes=1024) is None
     )
+
+
+def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_store(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`spec retarget` must contend cleanly on `orchestrator.lock` before `_spec_lock`/DB."""
+    import importlib
+
+    cli_main = importlib.import_module("forgecruise.cli.main")
+    from forgecruise.config import state_dir_path
+    from forgecruise.scheduler import ProcessFileLock
+
+    cli_runner = CliRunner()
+    p_args = ["--path", str(temp_repo)]
+    create_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "retarget-lock-check",
+            "--title",
+            "Retarget lock check",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert create_res.exit_code == 0, create_res.stdout
+    spec_id = json.loads(create_res.stdout)["id"]
+
+    # Track lock acquisition order and verify RuntimeStore is not opened while contended
+    acquired_order: list[str] = []
+    orig_resource_lock = cli_main._resource_lock
+    orig_runtime_store = cli_main.RuntimeStore
+    store_opened = False
+
+    def spy_resource_lock(lock_path: Path, **kwargs: Any) -> Any:
+        acquired_order.append(lock_path.name)
+        return orig_resource_lock(lock_path, **kwargs)
+
+    def spy_runtime_store(*args: Any, **kwargs: Any) -> Any:
+        nonlocal store_opened
+        store_opened = True
+        return orig_runtime_store(*args, **kwargs)
+
+    monkeypatch.setattr(cli_main, "_resource_lock", spy_resource_lock)
+    monkeypatch.setattr(cli_main, "RuntimeStore", spy_runtime_store)
+
+    orch_lock_path = state_dir_path(temp_repo) / "orchestrator.lock"
+    with ProcessFileLock(orch_lock_path, mode="daemon"):
+        res = cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "retarget",
+                spec_id,
+                "--target-branch",
+                "feat/locked",
+                "--base-branch",
+                "main",
+                *p_args,
+                "--json",
+            ],
+        )
+    assert res.exit_code == 1
+    assert "already running" in json.loads(res.stdout)["error"]
+    assert acquired_order == ["orchestrator.lock"]
+    assert store_opened is False
+
+    # After release, retarget acquires orchestrator.lock BEFORE specs.lock and succeeds
+    acquired_order.clear()
+    ok_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "retarget",
+            spec_id,
+            "--target-branch",
+            "feat/locked",
+            "--base-branch",
+            "main",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_res.exit_code == 0, ok_res.stdout
+    assert acquired_order == ["orchestrator.lock", "specs.lock"]
+    assert store_opened is True

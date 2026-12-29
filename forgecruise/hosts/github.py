@@ -97,6 +97,9 @@ _PR_GRAPHQL_NODE_FIELDS = """
           }
           nodes {
             state
+            commit {
+              oid
+            }
             author {
               __typename
               login
@@ -629,8 +632,20 @@ def _review_author_lacks_type(review: Mapping[str, Any]) -> bool:
     return not (typename or author_type or has_bool_bot)
 
 
+def _extract_review_commit_oid(review: Mapping[str, Any]) -> str | None:
+    commit_obj = review.get("commit")
+    if isinstance(commit_obj, Mapping):
+        raw_oid = commit_obj.get("oid")
+        if isinstance(raw_oid, str) and raw_oid.strip():
+            return raw_oid.strip()
+    raw_commit_id = review.get("commit_id")
+    if isinstance(raw_commit_id, str) and raw_commit_id.strip():
+        return raw_commit_id.strip()
+    return None
+
+
 def _needs_typed_review_hydration(data: Mapping[str, Any]) -> bool:
-    """Return True when `gh pr view`/`gh pr list` JSON lacks typed review or pagination info."""
+    """Return True when `gh pr view`/`gh pr list` JSON lacks typed/commit-bound review info."""
     review_decision = str(data.get("reviewDecision") or "").strip().upper()
     if review_decision not in {"", "APPROVED"}:
         return False
@@ -639,8 +654,11 @@ def _needs_typed_review_hydration(data: Mapping[str, Any]) -> bool:
     if not isinstance(raw_reviews, list) or not raw_reviews:
         return False
 
+    raw_head = data.get("headRefOid")
+    head_missing_or_malformed = not isinstance(raw_head, str) or not raw_head.strip()
+
     has_approved = False
-    needs_author_type = False
+    needs_hydration = False
     for review in raw_reviews:
         if not isinstance(review, Mapping):
             continue
@@ -652,25 +670,37 @@ def _needs_typed_review_hydration(data: Mapping[str, Any]) -> bool:
             return True
         if state == "APPROVED":
             has_approved = True
-            if _review_author_lacks_type(review):
-                needs_author_type = True
+            if _review_author_lacks_type(review) or _extract_review_commit_oid(review) is None:
+                needs_hydration = True
 
     if not has_approved:
         return False
 
+    if head_missing_or_malformed:
+        return True
     if "latestReviewsTruncated" not in data and len(raw_reviews) >= 100:
         return True
-    return needs_author_type
+    return needs_hydration
 
 
 def _extract_github_review_verdict(
     review: Mapping[str, Any],
     *,
     require_author_type: bool = False,
+    head_sha: str | None = None,
 ) -> NormalizedReviewerVerdict:
     review_state = str(review.get("state") or "").strip().upper()
     blocking_veto = review_state == "CHANGES_REQUESTED"
-    is_approved = review_state == "APPROVED"
+    normalized_head = (
+        head_sha.strip().lower() if isinstance(head_sha, str) and head_sha.strip() else None
+    )
+    review_commit_oid = _extract_review_commit_oid(review)
+    is_approved = (
+        review_state == "APPROVED"
+        and normalized_head is not None
+        and review_commit_oid is not None
+        and review_commit_oid.lower() == normalized_head
+    )
 
     author = review.get("author") if "author" in review else review.get("user")
     actors_list: list[str] = []
@@ -736,6 +766,11 @@ def _is_pr_approved(
     if review_decision not in {"", "APPROVED"}:
         return False
 
+    raw_head = data.get("headRefOid")
+    if not isinstance(raw_head, str) or not raw_head.strip():
+        return False
+    head_sha = raw_head.strip()
+
     effective_policy = approval_policy if approval_policy is not None else ApprovalPolicyConfig()
     evidence_complete = not bool(data.get("latestReviewsTruncated"))
     has_explicit_truncation_flag = "latestReviewsTruncated" in data
@@ -771,6 +806,7 @@ def _is_pr_approved(
             _extract_github_review_verdict(
                 review,
                 require_author_type=effective_policy.ignore_bot_approvers,
+                head_sha=head_sha,
             )
         )
 

@@ -443,3 +443,43 @@ def test_concurrent_scheduler_deduplicates_deferred_events(
         if ev.event_type == "scheduler.deferred" and ev.spec_id == s2.id
     ]
     assert len(deferred_events) == 1
+
+
+def test_process_file_lock_rejects_symlinks_and_non_regular_files_without_truncation(
+    tmp_path: Path,
+) -> None:
+    """`ProcessFileLock` refuses symlink parents, symlink files, FIFOs, and dirs safely."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO-NOT-TRUNCATE\n", encoding="utf-8")
+
+    # 1. Symlinked leaf lock file -> rejected without truncating or altering target
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    symlink_lock = state_dir / "orchestrator.lock"
+    symlink_lock.symlink_to(victim)
+    with pytest.raises(OrchestratorLockError, match="unsafe lock file"):
+        ProcessFileLock(symlink_lock, mode="daemon").acquire()
+    assert victim.read_text(encoding="utf-8") == "DO-NOT-TRUNCATE\n"
+
+    # 2. Symlinked parent directory -> rejected without creating or altering target files
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_victim = outside_dir / "orchestrator.lock"
+    outside_victim.write_text("OUTSIDE-UNTOUCHED\n", encoding="utf-8")
+    symlink_parent = tmp_path / "linked_state"
+    symlink_parent.symlink_to(outside_dir)
+    with pytest.raises(OrchestratorLockError, match="unsafe parent directory"):
+        ProcessFileLock(symlink_parent / "orchestrator.lock", mode="daemon").acquire()
+    assert outside_victim.read_text(encoding="utf-8") == "OUTSIDE-UNTOUCHED\n"
+
+    # 3. Non-regular FIFO lock path -> rejected without blocking or mutating
+    fifo_lock = state_dir / "fifo.lock"
+    os.mkfifo(fifo_lock)
+    with pytest.raises(OrchestratorLockError, match="not a regular file"):
+        ProcessFileLock(fifo_lock, mode="daemon").acquire()
+
+    # 4. Existing directory at lock path -> rejected cleanly
+    dir_lock = state_dir / "dir.lock"
+    dir_lock.mkdir()
+    with pytest.raises(OrchestratorLockError, match="unsafe lock file"):
+        ProcessFileLock(dir_lock, mode="daemon").acquire()

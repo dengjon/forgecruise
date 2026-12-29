@@ -3397,3 +3397,195 @@ def test_e2e_spike_convert_and_merge_after_lifecycle(
     polled = engine.poll_approved_prs(spec_id=spike.id)
     assert len(polled) == 1
     assert polled[0].phase == RunPhase.MERGED
+
+
+def test_planner_phase1_enforces_gate1_spec_review_while_preserving_external_merge(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Gate #1 blocks executable Phase 1 plans while preserving `record_external_merge`."""
+    from forgecruise.config import WorkerRole
+    from forgecruise.models import HandoffEnvelope, HandoffStage, HandoffState, PullRequestState
+
+    _create_branch(temp_repo, "feat/gate1-phase1")
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+    head_sha = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="gate1-check",
+        title="Require Gate #1 on Phase 1 paths",
+        target_branch="feat/gate1-phase1",
+        spec_review=True,
+    )
+    unapproved = spec.model_copy(
+        update={"status": SpecStatus.READY, "spec_review": True, "spec_approved": False}
+    )
+    approved = unapproved.model_copy(update={"spec_approved": True})
+    branch_name = f"fc/{spec.id}-{spec.slug}"
+
+    # Create a real commit on branch_name so resolve_live_pr_head_sha sees a newer commit
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", branch_name, head_sha],
+        cwd=temp_repo,
+        check=True,
+    )
+    engine.host.ensure_pull_request(
+        spec=unapproved,
+        branch_name=branch_name,
+        target_branch="feat/gate1-phase1",
+        head_sha=head_sha,
+        body="test pr",
+    )
+    pr_open = engine.host.get_pull_request(branch_name=branch_name)
+    assert pr_open is not None
+    engine.host.approve_pull_request(pr_number=pr_open.number, approver="reviewer")
+    pr_approved_open = engine.host.get_pull_request(
+        branch_name=branch_name, pr_number=pr_open.number
+    )
+    assert pr_approved_open is not None and pr_approved_open.approved is True
+
+    # 1. AWAITING_PR_APPROVAL with approved green PR -> complete_merge suppressed until Gate #1
+    run_awaiting = RunRecord(
+        id="run-awaiting",
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        branch_name=branch_name,
+        target_branch="feat/gate1-phase1",
+        head_sha=head_sha,
+        pr_number=pr_open.number,
+    )
+    assert (
+        engine.planner._plan_converge_phase1(
+            unapproved,
+            latest=run_awaiting,
+            envelope=None,
+            deps_merged=True,
+            effective_role=WorkerRole.ALL,
+            pr_cache={},
+        )
+        is None
+    )
+    plan_complete = engine.planner._plan_converge_phase1(
+        approved,
+        latest=run_awaiting,
+        envelope=None,
+        deps_merged=True,
+        effective_role=WorkerRole.ALL,
+        pr_cache={},
+    )
+    assert plan_complete is not None and plan_complete.action == "complete_merge"
+
+    # 2. Manual-push converge on NEEDS_HUMAN PR suppressed until Gate #1
+    run_manual_push = RunRecord(
+        id="run-paused-push",
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        branch_name=branch_name,
+        target_branch="feat/gate1-phase1",
+        head_sha="0" * 40,
+        pr_number=pr_open.number,
+    )
+    assert (
+        engine.planner._plan_converge_phase1(
+            unapproved,
+            latest=run_manual_push,
+            envelope=None,
+            deps_merged=True,
+            effective_role=WorkerRole.ALL,
+            pr_cache={},
+        )
+        is None
+    )
+    plan_push = engine.planner._plan_converge_phase1(
+        approved,
+        latest=run_manual_push,
+        envelope=None,
+        deps_merged=True,
+        effective_role=WorkerRole.ALL,
+        pr_cache={},
+    )
+    assert plan_push is not None and plan_push.action == "converge"
+
+    # 3. Phase 1c (READY_FOR_CONVERGE handoff envelope) suppressed until Gate #1
+    envelope = HandoffEnvelope(
+        spec_id=spec.id,
+        project_id=engine.config.project_name,
+        spec_sha=head_sha,
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.READY_FOR_CONVERGE,
+        executor_host="host-a",
+        branch_name=branch_name,
+        head_sha=head_sha,
+    )
+    assert (
+        engine.planner._plan_converge_phase1(
+            unapproved,
+            latest=None,
+            envelope=envelope,
+            deps_merged=True,
+            effective_role=WorkerRole.ALL,
+            pr_cache={},
+        )
+        is None
+    )
+    plan_1c = engine.planner._plan_converge_phase1(
+        approved,
+        latest=None,
+        envelope=envelope,
+        deps_merged=True,
+        effective_role=WorkerRole.ALL,
+        pr_cache={},
+    )
+    assert plan_1c is not None and plan_1c.action == "converge"
+
+    # 4. Phase 1d (HANDED_OFF same-host converge) suppressed until Gate #1
+    run_handed_off = RunRecord(
+        id="run-handed-off",
+        spec_id=spec.id,
+        phase=RunPhase.HANDED_OFF,
+        branch_name=branch_name,
+        target_branch="feat/gate1-phase1",
+        head_sha=head_sha,
+    )
+    assert (
+        engine.planner._plan_converge_phase1(
+            unapproved,
+            latest=run_handed_off,
+            envelope=None,
+            deps_merged=True,
+            effective_role=WorkerRole.ALL,
+            pr_cache={},
+        )
+        is None
+    )
+    plan_1d = engine.planner._plan_converge_phase1(
+        approved,
+        latest=run_handed_off,
+        envelope=None,
+        deps_merged=True,
+        effective_role=WorkerRole.ALL,
+        pr_cache={},
+    )
+    assert plan_1d is not None and plan_1d.action == "converge"
+
+    # 5. Externally merged PR still returns record_external_merge even when unapproved
+    merged_pr = pr_approved_open.model_copy(
+        update={"state": PullRequestState.MERGED, "merge_sha": head_sha}
+    )
+    plan_ext_merge = engine.planner._plan_converge_phase1(
+        unapproved,
+        latest=run_awaiting,
+        envelope=None,
+        deps_merged=True,
+        effective_role=WorkerRole.ALL,
+        pr_cache={(branch_name, pr_open.number): merged_pr},
+    )
+    assert plan_ext_merge is not None and plan_ext_merge.action == "record_external_merge"

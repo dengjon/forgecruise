@@ -1408,3 +1408,69 @@ def test_workspace_api_lightweight_specs_run_phase_limit_and_resolved_harness(
             assert alpha_single_conv["resolved"] is True
 
     asyncio.run(_exercise_workspace_extensions())
+
+
+def test_workspace_daemon_reconcile_interrupted_runs_respects_orchestrator_lock(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    """`WorkspaceDaemon.reconcile_interrupted_runs()` skips locked projects without mutating DB."""
+    from forgecruise.models import RunRecord
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    ws_root = tmp_path / "ws-reconcile-lock"
+    ws_root.mkdir()
+    save_workspace_config(ws_root, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    for proj_id, repo_dir in (("alpha", repo_a), ("beta", repo_b)):
+        proj_dir = ws_root / "projects" / proj_id
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(repo_dir),
+                    "default_branch": "main",
+                    "host": "local",
+                    "runner": "mock",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    ctx_a = load_workspace_project_context(ws_root, "alpha")
+    ctx_b = load_workspace_project_context(ws_root, "beta")
+
+    for ctx, run_id in ((ctx_a, "run-alpha-int"), (ctx_b, "run-beta-int")):
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        with RuntimeStore(ctx.runtime_db) as store:
+            store.create_run(
+                RunRecord(
+                    id=run_id,
+                    spec_id="FIX-001",
+                    phase=RunPhase.CODING,
+                    branch_name="fc/FIX-001-int",
+                    target_branch="main",
+                )
+            )
+
+    daemon = WorkspaceDaemon(ws_root, ensure_repos=False)
+    with ProcessFileLock(ctx_a.state_dir / "orchestrator.lock", mode="daemon"):
+        recovered, errors = daemon.reconcile_interrupted_runs()
+
+    # Alpha is reported as contended and its DB row remains untouched (still CODING)
+    assert "alpha" in errors
+    assert "already running" in errors["alpha"]
+    assert "beta" not in errors
+    assert [r.id for r in recovered] == ["run-beta-int"]
+    assert recovered[0].project_id == "beta"
+
+    with RuntimeStore(ctx_a.runtime_db, read_only=True) as store_a:
+        run_a = store_a.get_run("run-alpha-int")
+        assert run_a is not None and run_a.phase == RunPhase.CODING
+    with RuntimeStore(ctx_b.runtime_db, read_only=True) as store_b:
+        run_b = store_b.get_run("run-beta-int")
+        assert run_b is not None and run_b.phase == RunPhase.ABORTED
