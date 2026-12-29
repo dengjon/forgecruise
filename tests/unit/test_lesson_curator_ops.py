@@ -247,6 +247,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     sentinel_guidance = "SENTINEL_GUIDANCE_UNIQUE_456123"
     sentinel_counter = "SENTINEL_COUNTEREXAMPLE_UNIQUE_778899"
     cand_guidance = "SENTINEL_CANDIDATE_GUIDANCE_334455"
+    short_cue = "测试后提交"
 
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
     lesson_store.save_lesson(
@@ -270,7 +271,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
             status=LessonStatus.CANDIDATE,
             applies_to_kinds=[SpecKind.FIX],
             path_globs=["forgecruise/**"],
-            cue="Candidate cue text",
+            cue=short_cue,
             guidance=cand_guidance,
             counterexample="Candidate counterexample text",
         )
@@ -342,6 +343,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
         {"target_branch": f"feat/{sentinel_cue}"},
         {"base_branch": f"release/{sentinel_counter.lower()}"},
         {"target_branch": "feat/sentinel-candidate-guidance-334455"},
+        {"path": f"tests/{sentinel_guidance}.py"},
     ]
     unsafe_proposals = [
         SpecProposal(
@@ -349,7 +351,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
             target_branch=metadata.get("target_branch"),
             base_branch=metadata.get("base_branch"),
             title=f"Unsafe guard {index}",
-            allowed_paths=["forgecruise/core.py"],
+            allowed_paths=[metadata.get("path", "forgecruise/core.py")],
             goal="Add a guardrail",
             in_scope=["Lint check"],
             acceptance_criteria=["Lint fails on violation"],
@@ -366,7 +368,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
                     slug="add-ruff-guardrail",
                     title=f"Enforce core check ({sentinel_cue})",
                     allowed_paths=["forgecruise/core.py"],
-                    goal=f"Add deterministic lint rule without leaking {sentinel_guidance}",
+                    goal=f"Add a lint rule without leaking {sentinel_guidance} {short_cue}",
                     in_scope=[f"Add lint check avoiding {sentinel_counter}"],
                     out_of_scope=[f"Do not touch {cand_guidance}"],
                     acceptance_criteria=["Lint fails on violation"],
@@ -389,11 +391,41 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     grad_spec = spec_store.get_spec(garden_res.created_spec_ids[0])
     assert grad_spec.slug == "add-ruff-guardrail"
     grad_raw = spec_store._canonical_spec_file_for(grad_spec).read_text(encoding="utf-8")
-    all_sentinels = (sentinel_cue, sentinel_guidance, sentinel_counter, cand_guidance)
+    all_sentinels = (sentinel_cue, sentinel_guidance, sentinel_counter, cand_guidance, short_cue)
     for sentinel in all_sentinels:
         assert sentinel not in grad_spec.title
         assert sentinel not in grad_spec.body_markdown
         assert sentinel not in grad_raw
+
+    replacements = LessonMaintenanceDecision(
+        summary="Refine overlapping checks",
+        edit_proposals=[
+            LessonEditProposal(
+                target_lesson_id="LES-001",
+                title=sentinel_guidance,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/**"],
+                cue="Changing core",
+                guidance="Check the core module.",
+            )
+        ],
+        merge_proposals=[
+            LessonMergeProposal(
+                source_lesson_ids=["LES-001", "LES-002"],
+                title="Consolidate checks",
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=[f"tests/{cand_guidance}/*"],
+                cue="Changing tests",
+                guidance="Check the tests.",
+            )
+        ],
+    )
+    rejected = garden_lessons_and_materialize(
+        ctx, garden_brief, _StaticCurator(replacements), watch_branch="main", force_garden=True
+    )
+    assert not rejected.created_lesson_ids
+    assert len(rejected.rejected) == 2
+    assert all("lesson text" in item.reason for item in rejected.rejected)
 
     # 2. Build 0-Lessons HarnessEvaluationBrief & evaluator prompt AFTER gardening
     eval_brief = build_harness_evaluation_brief(
@@ -1142,6 +1174,56 @@ def test_garden_state_size_bound_and_self_evolve_state_rollback_compat(tmp_path:
 # ======================================================================
 # 7. Live Self-Evolve Loop Gardening: Cooldown, Merge, --no-auto-propose
 # ======================================================================
+
+
+def test_curator_failure_preserves_evaluator_cooldown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _, _ = _init_git_repo_with_remote(tmp_path)
+    ctx = _make_context(tmp_path, target_repo=repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="run-1", spec_id="FIX-001", phase=RunPhase.MERGED)
+
+    class FailingCurator:
+        def curate(self, brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            raise RunnerExecutionError("invalid response ghp_0123456789ABCDEF")
+
+    loop = _load_loop_script_module()
+    evaluator = _StaticEvaluator(EvaluationDecision(summary="Eval ok"))
+    args = [
+        "--workspace-path",
+        str(ctx.workspace_root),
+        "--engine-repo",
+        str(repo),
+        "--watch-branch",
+        "main",
+        "--mode",
+        "once",
+        "--garden-lessons",
+        "--force-garden",
+        "--min-merges-for-eval",
+        "1",
+        "--eval-interval",
+        "3600",
+        "--no-auto-restart",
+        "--no-fetch",
+        "--json",
+    ]
+    assert loop.main(args, evaluator=evaluator, curator=FailingCurator()) == 0
+    output = capsys.readouterr()
+    assert "ghp_0123456789ABCDEF" not in output.out + output.err
+    assert json.loads(output.out)["cycles"][0]["garden_errors"]
+    state_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    assert not (state_dir / "garden_state.json").exists()
+    assert load_self_evolve_state(state_dir / "state.json").last_merged_count == 1
+    assert evaluator.calls == 1
+
+    curator = _StaticCurator(LessonMaintenanceDecision(summary="Garden ok"))
+    assert loop.main(args, evaluator=evaluator, curator=curator) == 0
+    cycle = json.loads(capsys.readouterr().out)["cycles"][0]
+    assert "eval_interval_cooldown" in cycle["evaluations"][0]["skip_reason"]
+    assert evaluator.calls == 1
+    assert cycle["gardens"][0]["gardened"]
 
 
 def test_garden_self_evolve_loop_live_cooldown_and_no_auto_propose(

@@ -432,6 +432,7 @@ def test_runner_boundary_lesson_attribution_matrix(
     temp_repo: Path,
     runtime_store: RuntimeStore,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
     subprocess.run([*git_cmd, "branch", "feat/matrix"], cwd=temp_repo, check=True)
@@ -550,6 +551,33 @@ def test_runner_boundary_lesson_attribution_matrix(
         lessons_used=[],
     )
     runtime_store.create_run(run_fail_call)
+    original_update = runtime_store.update_run
+
+    def reject_attribution(record: RunRecord, **kwargs: Any) -> RunRecord:
+        if record.lessons_used:
+            raise ValueError("Refusing stale update of reclaimed run")
+        return original_update(record, **kwargs)
+
+    run_stale = run_fail_call.model_copy(update={"id": runtime_store.next_run_id()})
+    runtime_store.create_run(run_stale)
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_store, "update_run", reject_attribution)
+        paused_stale, ok_stale = engine.coding_executor.run_coding(
+            spec=spec_code,
+            run=run_stale,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            round_num=0,
+            is_autofix=False,
+            active_lessons=[les1, les2],
+            prior_findings=[],
+            verify_failure_output="",
+            runner=exploding,
+        )
+    assert not ok_stale and not exploding.coding_calls
+    assert paused_stale.lessons_used == []
+    assert runtime_store.list_steps(run_stale.id)[-1].lessons_injected == []
+
     paused_fail, ok_fail = engine.coding_executor.run_coding(
         spec=spec_code,
         run=run_fail_call,
@@ -961,6 +989,9 @@ def test_lesson_state_machine_containment_and_distill_anchors(tmp_path: Path) ->
     # Supersede guards: self-ref, missing ID, retired successor, activate_new=False, cycles.
     store.save_lesson(_make_lesson("LES-003", status=LessonStatus.ACTIVE))
     les_cand = store.save_lesson(_make_lesson("LES-004", status=LessonStatus.CANDIDATE))
+    with pytest.raises(LessonValidationError, match="supersede_lessons"):
+        store.transition_lesson("LES-003", superseded_by="LES-999")
+    assert store.get_lesson("LES-003").status == LessonStatus.ACTIVE
     with pytest.raises(LessonValidationError):
         store.supersede_lessons(["LES-003"], "LES-003")
     with pytest.raises(LessonNotFoundError):
@@ -1047,6 +1078,18 @@ def test_lesson_state_machine_containment_and_distill_anchors(tmp_path: Path) ->
     assert distilled.target_categories == ["security"]
     assert distilled.target_cluster_keys == ["review:security"]
     assert "Missing token redaction" in distilled.title
+
+
+def test_supersede_rejects_oversized_journal_before_writing(tmp_path: Path) -> None:
+    tx_dir = tmp_path / "state"
+    store = FilesystemLessonStore(tmp_path / "lessons", tx_dir=tx_dir)
+    old = store.save_lesson(_make_lesson("LES-001", guidance="测" * 180_000))
+    new = store.save_lesson(_make_lesson("LES-002", status=LessonStatus.CANDIDATE))
+    with pytest.raises(LessonValidationError, match="journal exceeds recovery limit"):
+        store.supersede_lessons([old.id], new.id, activate_new=True)
+    assert not (tx_dir / SUPERSEDE_JOURNAL_FILENAME).exists()
+    assert store.get_lesson(old.id) == old
+    assert store.get_lesson(new.id) == new
 
 
 def test_supersede_interrupted_write_recovery(

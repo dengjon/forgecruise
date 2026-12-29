@@ -4727,6 +4727,8 @@ def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> No
     ).stdout.strip()
 
     (repo / "src" / "app.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    sensitive_suffix = "Z" * 110
+    (repo / "src" / f"ghp_{sensitive_suffix}.txt").write_text("test\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "fix"], cwd=repo, check=True, capture_output=True)
     head_sha = subprocess.run(
@@ -4819,6 +4821,8 @@ def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> No
     les_stat = json.loads(res_stat.stdout)
     assert "Aggregate committed change context (unverified):" in les_stat["guidance"]
     assert "src/app.py" in les_stat["guidance"]
+    assert "[REDACTED]" in les_stat["guidance"]
+    assert sensitive_suffix[-30:] not in les_stat["guidance"]
     assert "dirty_uncommitted.py" not in les_stat["guidance"]
     assert "Verified fix" not in les_stat["guidance"]
 
@@ -4830,6 +4834,17 @@ def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> No
     les_fallback = json.loads(res_fallback.stdout)
     assert "Validate input range" in les_fallback["title"]
     assert "Aggregate committed change context" not in les_fallback["guidance"]
+
+    # A valid local commit pair must still be skipped before any promisor object reads.
+    from forgecruise.cli.main import _extract_local_commit_change_context
+    from forgecruise.models import RunDetail
+
+    subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=repo, check=True)
+    with RuntimeStore(runtime_db) as store:
+        run = store.get_run("run-commit-stat")
+        assert run is not None
+        detail = RunDetail.model_validate(run.model_dump())
+    assert _extract_local_commit_change_context(repo, detail) == (None, False)
 
 
 def test_run_git_stdout_bounded_waits_after_stdout_eof_and_enforces_limits() -> None:

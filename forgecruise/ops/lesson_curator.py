@@ -972,7 +972,7 @@ def _collect_forbidden_lesson_snippets(lessons: Sequence[Lesson]) -> list[str]:
         for raw_val in (lesson.cue, lesson.guidance, lesson.counterexample):
             for variant in (raw_val, redact_text(raw_val)):
                 stripped = variant.strip()
-                if len(stripped) >= _MIN_LESSON_SNIPPET_CHARS:
+                if stripped:
                     snippets.add(stripped)
                 for line in stripped.splitlines():
                     line_clean = line.strip()
@@ -1190,6 +1190,19 @@ def garden_lessons_and_materialize(
         )
 
     if auto_propose:
+        forbidden_identifiers = {
+            variant for snippet in forbidden_snippets for variant in _identifier_variants(snippet)
+        }
+
+        def contains_lesson_text(*fields: str | None) -> bool:
+            return any(
+                snippet in variant
+                for field in fields
+                if field
+                for variant in _identifier_variants(field, spec_field=True)
+                for snippet in forbidden_identifiers
+            )
+
         drafts: list[CandidateLessonDraft] = []
 
         for edit_prop in decision.edit_proposals:
@@ -1244,10 +1257,18 @@ def garden_lessons_and_materialize(
                 )
             )
 
-        if drafts:
+        # Titles and globs are exposed to the evaluator, unlike the lesson bodies.
+        safe_drafts = []
+        for draft in drafts:
+            if contains_lesson_text(draft.title, *draft.path_globs):
+                _reject("lesson", draft.title, "Replacement title or path contains lesson text")
+                continue
+            safe_drafts.append(draft)
+
+        if safe_drafts:
             lesson_res = materialize_candidate_lessons(
                 ctx,
-                drafts,
+                safe_drafts,
                 max_new_lessons=max_new_lessons_per_garden,
                 dry_run=dry_run,
                 lock_mode="self_evolve_lessons",
@@ -1258,20 +1279,16 @@ def garden_lessons_and_materialize(
 
         # Scrub any raw Lesson cue/guidance/counterexample strings out of graduation Specs.
         sanitized_grad_specs: list[SpecProposal] = []
-        forbidden_identifiers = {
-            variant for snippet in forbidden_snippets for variant in _identifier_variants(snippet)
-        }
         for grad_prop in decision.graduation_spec_proposals:
             clean_title = scrub_lesson_guidance_text(grad_prop.title, forbidden_snippets).strip()
-            # Reject rather than silently changing the proposed Spec identity or Git refs.
-            if any(
-                snippet in variant
-                for field in (grad_prop.slug, grad_prop.target_branch, grad_prop.base_branch)
-                if field
-                for variant in _identifier_variants(field, spec_field=True)
-                for snippet in forbidden_identifiers
+            if contains_lesson_text(
+                grad_prop.slug,
+                grad_prop.target_branch,
+                grad_prop.base_branch,
+                *grad_prop.allowed_paths,
+                *grad_prop.depends_on,
             ):
-                _reject("spec", clean_title, "Graduation Spec slug or branch contains lesson text")
+                _reject("spec", clean_title, "Graduation Spec metadata contains lesson text")
                 continue
             clean_goal = scrub_lesson_guidance_text(grad_prop.goal, forbidden_snippets).strip()
             clean_in_scope = [

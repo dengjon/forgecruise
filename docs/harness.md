@@ -59,7 +59,7 @@ target_cluster_keys:
 
 ### 4-State Lesson Lifecycle & Safe Dual-Signal Distillation
 
-1. **Distill (`candidate`)**: Run `forgecruise lesson distill --run <RUN_ID>` to extract a draft YAML lesson from a multi-round Auto-Fix or paused run. Distillation filters out `refuted_by_verifier` and `downgraded_out_of_scope` findings before selecting the primary blocker, redacts whole payloads before clipping, and optionally attaches a bounded, hook/ext-diff/textconv-disabled local-commit `--stat` summary strictly from resolved commit SHAs (never reading the working tree and never claiming aggregate diffs as proven fixes). Candidate lessons are **never** injected automatically.
+1. **Distill (`candidate`)**: Run `forgecruise lesson distill --run <RUN_ID>` to extract a draft YAML lesson from a multi-round Auto-Fix or paused run. Distillation filters out `refuted_by_verifier` and `downgraded_out_of_scope` findings before selecting the primary blocker. For local commits it redacts complete `git diff --numstat -z` records before formatting a bounded summary. It disables hooks, external diffs and text conversion, skips partial clones, and omits context when the records exceed the byte limit. Aggregate changes remain unverified. Candidate lessons are **never** injected automatically.
 2. **Curate & Activate (`active`)**: Review and refine the YAML file in Git, then run `forgecruise lesson activate <LES-ID>`. `LessonInjector` ranks `active` lessons by `priority`, glob specificity, recency, and ID, and packs them greedily within `lesson_policy.max_injected_lessons` and `lesson_policy.max_injected_bytes` during Coding and Auto-Fix rounds. Use `forgecruise lesson validate <LES-ID>` to refresh `last_validated_at` on periodic review.
 3. **Shadow-Retire (`deprecated`)**: Run `forgecruise lesson deprecate <LES-ID>` to stop injecting a lesson while observing subsequent matching runs for rebounds (`deprecated_rebound` vs. `deprecated_safe_to_archive`).
 4. **Retire (`archived` / `promote` / `supersede`)**:
@@ -86,6 +86,7 @@ ForgeCruise enforces strict separation across three distinct roles:
   - Refinements (`edit_proposals`) and consolidations (`merge_proposals`) materialize strictly as **new `candidate` lessons** with `proposed_replaces`—never mutating or overwriting any existing `active` Lesson YAML.
   - Deprecation recommendations and conflict notes are **advisory-only** in redacted Markdown reports with shell-quoted `forgecruise lesson deprecate` commands.
   - Deterministic guardrail `graduation_spec_proposals` materialize strictly as human-gated `review_required` (`spec_approved: false`) Specs, with raw Lesson `cue`/`guidance`/`counterexample` strings scrubbed out so downstream Independent Review stays free of lesson-body leakage.
+  - The evaluator saves each project's progress before gardening. A Curator failure appears in `garden_errors` and leaves that project's gardening checkpoint unchanged.
   - `--dry-run` performs strictly zero mutations (zero locks, zero state/report/YAML/Spec writes, zero fetches).
 
 ## Blinded Offline Review Evaluation (`forgecruise/harness/review_eval.py`)

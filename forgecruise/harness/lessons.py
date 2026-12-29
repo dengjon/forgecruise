@@ -19,6 +19,7 @@ import yaml
 from pydantic import ValidationError
 
 from forgecruise._safe_files import (
+    MAX_NOFOLLOW_JSON_BYTES,
     atomic_write_bytes_nofollow,
     fsync_dir,
     read_bytes_nofollow,
@@ -658,6 +659,8 @@ class FilesystemLessonStore:
         now: str | None = None,
     ) -> Lesson:
         """Execute a validated single-lesson lifecycle transition atomically under lock."""
+        if superseded_by is not None:
+            raise LessonValidationError("Use supersede_lessons to validate the successor.")
         norm_id = validate_lesson_id(lesson_id)
         with self._locked_writer():
             lesson = self.get_lesson(norm_id)
@@ -665,7 +668,6 @@ class FilesystemLessonStore:
                 lesson,
                 target_status=target_status,
                 promotion_target=promotion_target,
-                superseded_by=superseded_by,
                 validate=validate,
                 now=now,
             )
@@ -829,6 +831,10 @@ class FilesystemLessonStore:
             journal_bytes = (
                 json.dumps(journal_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
             ).encode("utf-8")
+            if len(journal_bytes) > MAX_NOFOLLOW_JSON_BYTES:
+                raise LessonValidationError(
+                    f"Supersede journal exceeds recovery limit of {MAX_NOFOLLOW_JSON_BYTES} bytes."
+                )
             try:
                 atomic_write_bytes_nofollow(
                     journal_path,

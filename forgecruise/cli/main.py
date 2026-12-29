@@ -85,7 +85,12 @@ from forgecruise.engine._helpers import (
     resolve_stage_runner_config,
     run_worktree_verify,
 )
-from forgecruise.engine._spec_drift import SpecDriftReport, probe_spec_drift
+from forgecruise.engine._spec_drift import (
+    SpecDriftReport,
+    _GitProbeRunner,
+    _is_promisor_repo,
+    probe_spec_drift,
+)
 from forgecruise.factory import (
     build_engine,
     build_event_notifier,
@@ -5283,12 +5288,24 @@ def _extract_local_commit_change_context(
     if not git_bin:
         return None, False
 
+    is_promisor, config_failed = _is_promisor_repo(
+        _GitProbeRunner(target_repo, git_bin=git_bin, max_wall_sec=timeout_sec)
+    )
+    if is_promisor or config_failed:
+        return None, False
+
     clean_env = {
         key: value
         for key, value in os.environ.items()
         if key not in _DISTILL_GIT_STRIP_ENV_KEYS and not key.startswith("GIT_CONFIG_")
     }
-    clean_env["GIT_TERMINAL_PROMPT"] = "0"
+    clean_env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+    )
 
     base_cmd = [
         git_bin,
@@ -5330,8 +5347,9 @@ def _extract_local_commit_change_context(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--stat=120,80",
-            "--stat-count=20",
+            "--numstat",
+            "-z",
+            "--no-renames",
             resolved_shas[0],
             resolved_shas[1],
         ],
@@ -5342,11 +5360,20 @@ def _extract_local_commit_change_context(
     if stat_bytes is None:
         return None, False
 
-    redacted = redact_text(stat_bytes.decode("utf-8", errors="replace")).strip()
-    if not redacted:
-        return None, False
+    # Width-limited --stat can discard token prefixes. Redact the complete NUL-delimited
+    # payload first. With rename detection disabled each record has exactly one full path.
+    redacted = redact_text(stat_bytes.decode("utf-8", errors="replace"))
+    lines = []
+    for record in redacted.rstrip("\0").split("\0")[:20]:
+        fields = record.split("\t", 2)
+        if len(fields) != 3:
+            return None, False
+        added, deleted, path = fields
+        display_path = json.dumps(path, ensure_ascii=False)
+        counts = "binary" if added == "-" else f"+{added} -{deleted}"
+        lines.append(f"{display_path} | {counts}")
     # Aggregate base_sha..head_sha commits are never labeled as a proven adjacent fix pair.
-    return redacted, False
+    return "\n".join(lines), False
 
 
 @lesson_app.command("distill")

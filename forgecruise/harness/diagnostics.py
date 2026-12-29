@@ -1476,24 +1476,45 @@ def _compute_snapshot_lesson_health(
     if not lessons:
         return []
 
-    lesson_projects = {
-        (les.project_id or "").strip()
-        for les in lessons
-        if les.project_id and les.project_id.strip()
-    }
-    if project_id is None and len(lesson_projects) > 1:
+    def project_key(value: str | None) -> str:
+        return (value or project_id or "").strip()
+
+    projects = {project_key(les.project_id) for les in lessons}
+    projects.update(project_key(run.project_id) for run in runs)
+    projects.update(project_key(f.project_id) for f in findings if f.project_id)
+    projects.update(project_key(k[0]) for k in steps_by_run or () if isinstance(k, tuple))
+    if len(projects) > 1:
         summaries: list[LessonHealthSummary] = []
         lessons_by_proj: dict[str, list[Lesson]] = defaultdict(list)
         for les in lessons:
-            lessons_by_proj[(les.project_id or "").strip()].append(les)
+            lessons_by_proj[project_key(les.project_id)].append(les)
+        run_projects: dict[str, set[str]] = defaultdict(set)
+        for run in runs:
+            run_projects[run.id].add(project_key(run.project_id))
         for proj_key in sorted(lessons_by_proj):
-            proj_runs = [run for run in runs if (run.project_id or "").strip() == proj_key]
-            proj_findings = [f for f in findings if (f.project_id or "").strip() == proj_key]
+            proj_runs = [run for run in runs if project_key(run.project_id) == proj_key]
+            # Unqualified evidence is safe only when the run ID identifies one project.
+            unique_ids = {run.id for run in proj_runs if len(run_projects[run.id]) == 1}
+            proj_findings = [
+                f
+                for f in findings
+                if (
+                    project_key(f.project_id) == proj_key
+                    if f.project_id
+                    else f.run_id in unique_ids
+                )
+            ]
             proj_steps: list[TimelineStep] = []
             if steps_by_run is not None:
                 for raw_key, seq in steps_by_run.items():
-                    if isinstance(raw_key, tuple) and (raw_key[0] or "").strip() == proj_key:
+                    if isinstance(raw_key, tuple):
+                        if project_key(raw_key[0]) == proj_key:
+                            proj_steps.extend(seq)
+                    elif raw_key in unique_ids:
                         proj_steps.extend(seq)
+            else:
+                flat_steps = all_steps if all_steps is not None else steps or ()
+                proj_steps.extend(step for step in flat_steps if step.run_id in unique_ids)
             summaries.extend(
                 compute_lesson_health(
                     lessons=lessons_by_proj[proj_key],

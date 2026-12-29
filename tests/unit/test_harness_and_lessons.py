@@ -2143,6 +2143,22 @@ def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
     assert by_proj[("beta", "LES-001")].inject_runs_count == 1
     assert by_proj[("beta", "LES-001")].recurrence_runs_count == 1
 
+    # Only alpha has a lesson. Beta's step and legacy run union must not count for alpha.
+    beta = runs[1].model_copy(update={"lessons_used": ["LES-001"]})
+    isolated = build_harness_snapshot(
+        runs=[beta],
+        findings=findings,
+        lessons=lessons[:1],
+        steps_by_run={("beta", beta.id): steps_by_run[("beta", beta.id)]},
+    )
+    assert isolated.lesson_health[0].inject_runs_count == 0
+    assert isolated.lesson_health[0].recurrence_runs_count is None
+
+    mixed = build_harness_snapshot(
+        runs=[runs[0], beta], findings=findings, lessons=lessons[:1], steps_by_run=steps_by_run
+    )
+    assert mixed.lesson_health[0] == by_proj[("alpha", "LES-001")]
+
 
 def test_distill_from_run_filters_refuted_and_labels_change_context_honestly(
     tmp_path: Path,

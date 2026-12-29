@@ -66,7 +66,7 @@ target_cluster_keys:
 ### 四态演进生命周期与安全双信号提炼
 
 1. **提炼候选（`candidate`）**：
-   执行 `forgecruise lesson distill --run run-001`，系统自动过滤已被证伪（`refuted_by_verifier`）及越界降级（`downgraded_out_of_scope`）的发现，在整体脱敏后再做截断（防止多行密钥跨边界泄露），并仅基于本地已解析的完整提交 SHA 安全提取禁用 hooks/fsmonitor/ext-diff/textconv 的 `--stat` 汇总上下文（绝不读取工作树、绝不将聚合 diff 误标为已验证修复）。**候选态经验绝不会被自动注入任何后续运行。**
+   执行 `forgecruise lesson distill --run run-001`，系统自动过滤已被证伪（`refuted_by_verifier`）及越界降级（`downgraded_out_of_scope`）的发现。系统仅基于本地已解析的完整提交 SHA 提取 `git diff --numstat -z` 记录，禁用 hooks/fsmonitor/ext-diff/textconv，对含完整路径的记录整体脱敏后再生成有长度限制的摘要。遇到部分克隆或记录超出字节上限时跳过摘要。系统不读取工作树，也不将聚合 diff 误标为已验证修复。**候选态经验绝不会被自动注入任何后续运行。**
 2. **人工审校、预算注入与激活（`active`）**：
    工程师审校 YAML 并执行 `forgecruise lesson activate LES-001`。`LessonInjector` 按 `priority`、路径 glob 精确度与最近验证时间排序，并严格受 `lesson_policy`（`max_injected_lessons` / `max_injected_bytes`）预算约束，仅注入编码与自动修复阶段。定期复核可通过 `forgecruise lesson validate LES-001` 刷新 `last_validated_at`。
 3. **影子观察退役（`deprecated`）**：
@@ -106,7 +106,7 @@ flowchart LR
 - **单向编码注入**：`AgentRunner.run_coding(request, lessons)` 仅接收匹配且符合预算的激活经验；
 - **零经验独立审查与零经验缺陷评估**：`AgentRunner.run_review(request)`、`ReviewRequest`、`HarnessEvaluationBrief` 与 [`forgecruise/ops/evaluator.py`](../../forgecruise/ops/evaluator.py) 均**不包含任何经验正文**（`cue`/`guidance`/`counterexample`），每个 `review` 时间线步骤显式记录 `lessons_injected: []`；
 - **解耦的只读 `LessonCurator` 园丁通道**（[`forgecruise/ops/lesson_curator.py`](../../forgecruise/ops/lesson_curator.py) + 共享落盘器 [`forgecruise/ops/proposal_writer.py`](../../forgecruise/ops/proposal_writer.py)）：
-  - 在 `scripts/self_evolve_loop.py` 中通过 `--garden-lessons` 显式启用（默认关闭），使用独立有界检查点 `.forgecruise/state/self_evolve/garden_state.json`（<= 32 KiB），不触碰 `state.json` 的严格契约以保证引擎回滚兼容；
+  - 在 `scripts/self_evolve_loop.py` 中通过 `--garden-lessons` 显式启用（默认关闭），使用独立有界检查点 `.forgecruise/state/self_evolve/garden_state.json`（<= 32 KiB）。评估器在每个项目进入园丁通道前保存进度。园丁失败时按项目记录 `garden_errors`，保留评估冷却期，且不推进该项目的园丁检查点。
   - 在 `0o555` 隔离只读沙箱中运行，绝不直接改写、激活、弃用或归档任何现有 `active` 经验 YAML：精炼（`edit_proposals`）与合并（`merge_proposals`）一律以带有 `proposed_replaces` 的全新 `candidate` 经验落盘；
   - 弃用建议与冲突分析仅作为只读建议写入脱敏 Markdown 报告并附带安全引用的 `forgecruise lesson deprecate` 命令；
   - 经验固化毕业提案（`graduation_spec_proposals`）一律以人工审批门控的 `review_required`（`spec_approved: false`）Spec 落盘，且强制剥离所有原始经验 `cue`/`guidance`/`counterexample` 文本，防止经验正文通过 Spec 泄漏到下游独立审查中；

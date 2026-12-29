@@ -34,6 +34,7 @@ from forgecruise.models import (
     StepKind,
     StepOutcomeCode,
     StepStatus,
+    TimelineStep,
     compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
@@ -132,6 +133,18 @@ class SpecImmutabilityGuard:
         """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
         detail = self.check_and_restore_detail()
         return detail[0] if detail is not None else None
+
+
+def record_lesson_exposure(
+    runtime: EngineRuntime, run: RunRecord, step: TimelineStep, lesson_ids: list[str]
+) -> tuple[RunRecord, TimelineStep]:
+    """Commit both records at the call boundary or leave both untouched on failure."""
+    merged = list(dict.fromkeys([*run.lessons_used, *lesson_ids]))
+    with runtime.store._write_tx():
+        step = runtime.store.update_step(step.model_copy(update={"lessons_injected": lesson_ids}))
+        if merged != run.lessons_used:
+            run = runtime.store.update_run(run.model_copy(update={"lessons_used": merged}))
+    return run, step
 
 
 class CodingExecutor:
@@ -342,16 +355,9 @@ class CodingExecutor:
                                 sem_acquired = True
                         if sem_cancelled_state is None:
                             if lesson_ids:
-                                attempt_step = self.runtime.store.update_step(
-                                    attempt_step.model_copy(update={"lessons_injected": lesson_ids})
+                                run, attempt_step = record_lesson_exposure(
+                                    self.runtime, run, attempt_step, lesson_ids
                                 )
-                                merged_lessons = list(
-                                    dict.fromkeys([*run.lessons_used, *lesson_ids])
-                                )
-                                if merged_lessons != run.lessons_used:
-                                    run = self.runtime.store.update_run(
-                                        run.model_copy(update={"lessons_used": merged_lessons})
-                                    )
                             call_started_mono = time.monotonic()
                             coding_res = call_with_optional_stop_event(
                                 effective_runner.run_coding,

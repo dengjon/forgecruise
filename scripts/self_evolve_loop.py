@@ -436,7 +436,7 @@ def run_single_cycle(
     briefs: list[HarnessEvaluationBrief] = []
     eval_results: list[EvaluationRunResult] = []
     garden_results: list[LessonGardenRunResult] = []
-    state_mutated = False
+    garden_errors: dict[str, str] = {}
     garden_state_mutated = False
     allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
     legacy_last_evaluated_at = state.last_evaluated_at
@@ -494,31 +494,36 @@ def run_single_cycle(
             state.last_merged_count = sum(
                 entry.last_merged_count for entry in state.project_evaluations.values()
             )
-            state_mutated = True
+            # Preserve completed evaluations even if the independent gardening pass fails.
+            save_self_evolve_state(state_path, state, state_dir=se_state_dir)
 
         if garden_enabled and garden_state is not None:
-            garden_brief = build_lesson_garden_brief(ctx, git_runner=garden_git_runner)
-            proj_garden = garden_state.projects.get(proj_key)
-            garden_res = garden_lessons_and_materialize(
-                ctx,
-                garden_brief,
-                active_curator,
-                watch_branch=args.watch_branch,
-                last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
-                last_gardened_merged_count=(
-                    proj_garden.last_gardened_merged_count if proj_garden else 0
-                ),
-                garden_interval_sec=float(
-                    getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
-                ),
-                min_merges_for_garden=int(
-                    getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
-                ),
-                max_pending_proposals=int(args.max_pending_proposals),
-                force_garden=bool(getattr(args, "force_garden", False)),
-                auto_propose=not bool(args.no_auto_propose),
-                dry_run=bool(args.dry_run),
-            )
+            try:
+                garden_brief = build_lesson_garden_brief(ctx, git_runner=garden_git_runner)
+                proj_garden = garden_state.projects.get(proj_key)
+                garden_res = garden_lessons_and_materialize(
+                    ctx,
+                    garden_brief,
+                    active_curator,
+                    watch_branch=args.watch_branch,
+                    last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
+                    last_gardened_merged_count=(
+                        proj_garden.last_gardened_merged_count if proj_garden else 0
+                    ),
+                    garden_interval_sec=float(
+                        getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
+                    ),
+                    min_merges_for_garden=int(
+                        getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
+                    ),
+                    max_pending_proposals=int(args.max_pending_proposals),
+                    force_garden=bool(getattr(args, "force_garden", False)),
+                    auto_propose=not bool(args.no_auto_propose),
+                    dry_run=bool(args.dry_run),
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                garden_errors[proj_key] = redact_text(str(exc)) or type(exc).__name__
+                continue
             garden_results.append(garden_res)
             if garden_res.gardened and not args.dry_run:
                 garden_state.projects[proj_key] = ProjectGardenState(
@@ -527,9 +532,6 @@ def run_single_cycle(
                     last_report_path=garden_res.report_path,
                 )
                 garden_state_mutated = True
-
-    if state_mutated and not args.dry_run:
-        save_self_evolve_state(state_path, state, state_dir=se_state_dir)
 
     if garden_state_mutated and garden_state is not None and not args.dry_run:
         save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
@@ -552,6 +554,8 @@ def run_single_cycle(
         "gardens": [r.model_dump(mode="json") for r in garden_results],
         "upgrade": upgrade_result.model_dump(mode="json") if upgrade_result is not None else None,
     }
+    if garden_errors:
+        payload["garden_errors"] = garden_errors
     sanitized: dict[str, Any] = redact_payload(payload)
     return sanitized
 
@@ -736,6 +740,10 @@ def main(
                         git_runner=git_runner,
                     )
                     cycles_output.append(cycle_res)
+                    for project, error in cycle_res.get("garden_errors", {}).items():
+                        sys.stderr.write(
+                            f"[cycle {cycle_num}] gardening failed for {project}: {error}\n"
+                        )
                 except BriefInputError as exc:
                     err_msg = redact_text(str(exc))
                     if mode == "once":

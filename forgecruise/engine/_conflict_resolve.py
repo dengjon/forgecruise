@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import ProjectConfig
-from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._coding import SpecImmutabilityGuard, record_lesson_exposure
 from forgecruise.engine._helpers import (
     _excerpt,
     call_with_optional_stop_event,
@@ -649,14 +649,7 @@ def resolve_merge_conflict(
                 return _fail_outcome(msg)
             sem_acquired = runtime.agent_call_semaphore is not None
             if lesson_ids:
-                step = runtime.store.update_step(
-                    step.model_copy(update={"lessons_injected": lesson_ids})
-                )
-                merged_lessons = list(dict.fromkeys([*run.lessons_used, *lesson_ids]))
-                if merged_lessons != run.lessons_used:
-                    run = runtime.store.update_run(
-                        run.model_copy(update={"lessons_used": merged_lessons})
-                    )
+                run, step = record_lesson_exposure(runtime, run, step, lesson_ids)
             cr_started_mono = time.monotonic()
             coding_res = call_with_optional_stop_event(
                 coding_runner.run_coding,
