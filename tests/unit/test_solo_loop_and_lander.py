@@ -2011,8 +2011,9 @@ def test_solo_timeout_reasons_coding_autofix_review_and_total_budget_clamping(
     from forgecruise.runners._protocol import RunnerTimeoutError
 
     repo = tmp_path / "repo-reasons"
-    _init_repo(repo)
+    base_sha = _init_repo(repo)
     store = _make_store(tmp_path, repo)
+    fast_env = DetectedSoloEnvironment(repo_root=repo, base_branch="main", base_sha=base_sha)
 
     # 1. Coding idle timeout (even when total_timeout_sec is set -> still `idle`, not total_budget)
     def _coding_idle(
@@ -2078,19 +2079,20 @@ def test_solo_timeout_reasons_coding_autofix_review_and_total_budget_clamping(
     ) -> CodingResult:
         seen_req_timeouts.append(req.timeout_sec)
         assert stage_stop is not None
-        stage_stop.wait(timeout=2.0)
+        assert stage_stop.wait(timeout=5.0), "Expected stage_guard to enforce total_timeout_sec"
         raise RunnerExecutionError("codex exec cancelled by stop_event")
 
     rec_c_total = SoloTaskRunner(
         store,
         coding_runner=_FakeRunner(coding_fn=_coding_total_cap),
         review_runner=_FakeRunner(),
+        detect_env_fn=lambda *_args, **_kwargs: fast_env,
     ).run(
         SoloRunOptions(
             goal="Coding total budget cap",
             skip_verify=True,
             coding_timeout_sec=14400.0,
-            total_timeout_sec=0.05,
+            total_timeout_sec=1.5,
             heartbeat_interval_sec=None,
         )
     )
@@ -2203,8 +2205,9 @@ def test_solo_verify_timeout_typed_detection_no_autofix_and_raw_exit_124_not_con
     from forgecruise.workspace import _VerifyExecutionResult
 
     repo = tmp_path / "repo-verify-timeout"
-    _init_repo(repo)
+    base_sha = _init_repo(repo)
     store = _make_store(tmp_path, repo)
+    fast_env = DetectedSoloEnvironment(repo_root=repo, base_branch="main", base_sha=base_sha)
 
     # 1. Raw exit code 124 WITHOUT timed_out=True is NOT a ForgeCruise verify timeout:
     #    it triggers Auto-Fix round 1 and converges cleanly to READY.
@@ -2319,14 +2322,19 @@ def test_solo_verify_timeout_typed_detection_no_autofix_and_raw_exit_124_not_con
 
     # 4. Real verify total_budget timeout -> NEEDS_ATTENTION with `total_budget`, 0 Auto-Fix
     tb_runner = _FakeRunner()
-    rec_v_total = SoloTaskRunner(store, coding_runner=tb_runner, review_runner=tb_runner).run(
+    rec_v_total = SoloTaskRunner(
+        store,
+        coding_runner=tb_runner,
+        review_runner=tb_runner,
+        detect_env_fn=lambda *_args, **_kwargs: fast_env,
+    ).run(
         SoloRunOptions(
             goal="Verify total budget timeout skips autofix",
             verify_cmd="sleep 30",
             verify_cmd_source="cli",
             max_autofix_rounds=2,
             verify_timeout_sec=7200.0,
-            total_timeout_sec=0.35,
+            total_timeout_sec=1.5,
             heartbeat_interval_sec=None,
         )
     )
