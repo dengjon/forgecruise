@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from forgecruise._safe_files import fsync_dir, read_bytes_nofollow
 from forgecruise.config import (
     SENSITIVE_ENV_KEYS,
     ContainerMountMapping,
@@ -267,6 +269,7 @@ _fc_live_pids_with_nonce() {
         [ -d "$_d" ] || continue
         _p="${_d#/proc/}"
         [ "$_p" = "$self_pid" ] && continue
+        [ "$_p" -le 1 ] 2>/dev/null && continue
         _st=$(_fc_stat_fields "$_p") || continue
         _state="${_st%%:*}"
         [ "$_state" = "Z" ] && continue
@@ -275,6 +278,41 @@ _fc_live_pids_with_nonce() {
         _found="${_found:+$_found }$_p"
     done
     printf '%s\n' "$_found"
+}
+
+_fc_sweep_nonce_pids() {
+    _stray=$(_fc_live_pids_with_nonce)
+    if [ -n "$_stray" ]; then
+        for _p in $_stray; do
+            kill -TERM "$_p" 2>/dev/null || true
+        done
+        _i=0
+        while [ "$_i" -lt "$grace_steps" ]; do
+            _stray=$(_fc_live_pids_with_nonce)
+            [ -z "$_stray" ] && break
+            _fc_sleep_step
+            _i=$((_i + 1))
+        done
+        _stray=$(_fc_live_pids_with_nonce)
+        if [ -n "$_stray" ]; then
+            for _p in $_stray; do
+                kill -KILL "$_p" 2>/dev/null || true
+            done
+            _j=0
+            while [ "$_j" -lt "$grace_steps" ]; do
+                _stray=$(_fc_live_pids_with_nonce)
+                [ -z "$_stray" ] && break
+                _fc_sleep_step
+                _j=$((_j + 1))
+            done
+        fi
+        _stray=$(_fc_live_pids_with_nonce)
+        if [ -n "$_stray" ]; then
+            echo "FC_CLEANUP_UNCONFIRMED: processes with matching nonce still alive: $_stray"
+            return 1
+        fi
+    fi
+    return 0
 }
 
 if [ ! -d /proc ] || [ ! -r "/proc/$self_pid/stat" ]; then
@@ -289,160 +327,167 @@ fi
 self_rest="${self_fields#*:}"
 self_pgid="${self_rest%%:*}"
 
-if [ -f "$marker_dir/pgid" ]; then
-    if ! marker=$(cat "$marker_dir/pgid" 2>/dev/null); then
-        echo "FC_CLEANUP_UNCONFIRMED: unable to read $marker_dir/pgid"
-        exit 5
-    fi
-    pgid="${marker%%:*}"
-    mrest="${marker#*:}"
-    start_marker="${mrest%%:*}"
-    file_nonce="${mrest#*:}"
-    case "$pgid" in
-        ''|*[!0-9]*) echo "FC_CLEANUP_MISMATCH: invalid pgid in marker"; exit 3 ;;
-    esac
-    case "$start_marker" in
-        ''|*[!0-9]*) echo "FC_CLEANUP_MISMATCH: invalid start_marker in marker"; exit 3 ;;
-    esac
-    if [ "$file_nonce" != "$nonce" ] || [ "$pgid" -le 1 ] || [ "$pgid" = "$self_pgid" ]; then
-        echo "FC_CLEANUP_MISMATCH: marker nonce or pgid rejected (pgid=$pgid)"
-        exit 3
-    fi
+marker_status=0
+marker_msg=""
 
-    if [ -r "/proc/$pgid/stat" ]; then
-        if ! lfields=$(_fc_stat_fields "$pgid"); then
-            echo "FC_CLEANUP_UNCONFIRMED: unable to parse leader stat"
-            exit 5
-        fi
-        lrest="${lfields#*:}"
-        lpgid="${lrest%%:*}"
-        lstart="${lrest#*:}"
-        if [ "$lpgid" != "$pgid" ] || [ "$lstart" != "$start_marker" ]; then
-            echo "FC_CLEANUP_MISMATCH: leader pid=$pgid changed (start=$lstart vs $start_marker)"
-            exit 3
-        fi
-        lnonce=$(_fc_environ_nonce_status "$pgid")
-        if [ "$lnonce" = "conflict" ]; then
-            echo "FC_CLEANUP_MISMATCH: leader pid=$pgid carries conflicting nonce"
-            exit 3
-        fi
-        live=$(_fc_live_pids_in_pgid "$pgid")
+if [ -f "$marker_dir/pgid" ]; then
+    marker_valid=0
+    if ! marker=$(cat "$marker_dir/pgid" 2>/dev/null); then
+        marker_status=5
+        marker_msg="FC_CLEANUP_UNCONFIRMED: unable to read $marker_dir/pgid"
     else
-        live=$(_fc_live_pids_in_pgid "$pgid")
-        if [ -n "$live" ]; then
-            matched_nonce=0
-            for _p in $live; do
-                _pfields=$(_fc_stat_fields "$_p") || continue
-                _prest="${_pfields#*:}"
-                _pstart="${_prest#*:}"
-                case "$_pstart" in ''|*[!0-9]*) continue ;; esac
-                if [ "$_pstart" -lt "$start_marker" ]; then
-                    echo "FC_CLEANUP_MISMATCH: member $_p predates start_marker=$start_marker"
-                    exit 3
-                fi
-                _pnonce=$(_fc_environ_nonce_status "$_p")
-                if [ "$_pnonce" = "conflict" ]; then
-                    echo "FC_CLEANUP_MISMATCH: member pid=$_p carries conflicting nonce"
-                    exit 3
-                fi
-                if [ "$_pnonce" = "match" ]; then
-                    matched_nonce=1
-                fi
-            done
-            if [ "$matched_nonce" -ne 1 ]; then
-                echo "FC_CLEANUP_MISMATCH: remaining pgid=$pgid members lack matching nonce"
-                exit 3
+        pgid="${marker%%:*}"
+        mrest="${marker#*:}"
+        start_marker="${mrest%%:*}"
+        file_nonce="${mrest#*:}"
+        case "$pgid" in
+            ''|*[!0-9]*)
+                marker_status=3
+                marker_msg="FC_CLEANUP_MISMATCH: invalid pgid in marker"
+                ;;
+        esac
+        if [ "$marker_status" -eq 0 ]; then
+            case "$start_marker" in
+                ''|*[!0-9]*)
+                    marker_status=3
+                    marker_msg="FC_CLEANUP_MISMATCH: invalid start_marker in marker"
+                    ;;
+            esac
+        fi
+        if [ "$marker_status" -eq 0 ]; then
+            if [ "$file_nonce" != "$nonce" ] \
+                || [ "$pgid" -le 1 ] \
+                || [ "$pgid" = "$self_pgid" ]; then
+                marker_status=3
+                marker_msg="FC_CLEANUP_MISMATCH: marker nonce or pgid rejected (pgid=$pgid)"
             fi
         fi
-    fi
 
-    if [ -n "$live" ]; then
-        kill -TERM -"$pgid" 2>/dev/null || true
-        i=0
-        while [ "$i" -lt "$grace_steps" ]; do
-            live=$(_fc_live_pids_in_pgid "$pgid")
-            [ -z "$live" ] && break
-            _fc_sleep_step
-            i=$((i + 1))
-        done
-        live=$(_fc_live_pids_in_pgid "$pgid")
-        if [ -n "$live" ]; then
-            kill -KILL -"$pgid" 2>/dev/null || true
-            j=0
-            while [ "$j" -lt "$grace_steps" ]; do
+        if [ "$marker_status" -eq 0 ]; then
+            if [ -r "/proc/$pgid/stat" ]; then
+                if ! lfields=$(_fc_stat_fields "$pgid"); then
+                    marker_status=5
+                    marker_msg="FC_CLEANUP_UNCONFIRMED: unable to parse leader stat"
+                else
+                    lrest="${lfields#*:}"
+                    lpgid="${lrest%%:*}"
+                    lstart="${lrest#*:}"
+                    if [ "$lpgid" != "$pgid" ] || [ "$lstart" != "$start_marker" ]; then
+                        marker_status=3
+                        marker_msg="FC_CLEANUP_MISMATCH: leader pid=$pgid changed"
+                        marker_msg="$marker_msg (start=$lstart vs $start_marker)"
+                    else
+                        lnonce=$(_fc_environ_nonce_status "$pgid")
+                        if [ "$lnonce" = "conflict" ]; then
+                            marker_status=3
+                            marker_msg="FC_CLEANUP_MISMATCH: leader pid=$pgid"
+                            marker_msg="$marker_msg carries conflicting nonce"
+                        else
+                            marker_valid=1
+                            live=$(_fc_live_pids_in_pgid "$pgid")
+                        fi
+                    fi
+                fi
+            else
+                live=$(_fc_live_pids_in_pgid "$pgid")
+                if [ -n "$live" ]; then
+                    matched_nonce=0
+                    for _p in $live; do
+                        _pfields=$(_fc_stat_fields "$_p") || continue
+                        _prest="${_pfields#*:}"
+                        _pstart="${_prest#*:}"
+                        case "$_pstart" in ''|*[!0-9]*) continue ;; esac
+                        if [ "$_pstart" -lt "$start_marker" ]; then
+                            marker_status=3
+                            marker_msg="FC_CLEANUP_MISMATCH: member $_p"
+                            marker_msg="$marker_msg predates start_marker=$start_marker"
+                            break
+                        fi
+                        _pnonce=$(_fc_environ_nonce_status "$_p")
+                        if [ "$_pnonce" = "conflict" ]; then
+                            marker_status=3
+                            marker_msg="FC_CLEANUP_MISMATCH: member pid=$_p"
+                            marker_msg="$marker_msg carries conflicting nonce"
+                            break
+                        fi
+                        if [ "$_pnonce" = "match" ]; then
+                            matched_nonce=1
+                        fi
+                    done
+                    if [ "$marker_status" -eq 0 ] && [ "$matched_nonce" -ne 1 ]; then
+                        marker_status=3
+                        marker_msg="FC_CLEANUP_MISMATCH: remaining pgid=$pgid"
+                        marker_msg="$marker_msg members lack matching nonce"
+                    fi
+                fi
+                if [ "$marker_status" -eq 0 ]; then
+                    marker_valid=1
+                fi
+            fi
+        fi
+
+        if [ "$marker_valid" -eq 1 ] && [ -n "${live:-}" ]; then
+            kill -TERM -"$pgid" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt "$grace_steps" ]; do
                 live=$(_fc_live_pids_in_pgid "$pgid")
                 [ -z "$live" ] && break
                 _fc_sleep_step
-                j=$((j + 1))
+                i=$((i + 1))
             done
-        fi
-        live=$(_fc_live_pids_in_pgid "$pgid")
-        if [ -n "$live" ]; then
-            echo "FC_CLEANUP_UNCONFIRMED: processes still alive in pgid=$pgid: $live"
-            exit 4
+            live=$(_fc_live_pids_in_pgid "$pgid")
+            if [ -n "$live" ]; then
+                kill -KILL -"$pgid" 2>/dev/null || true
+                j=0
+                while [ "$j" -lt "$grace_steps" ]; do
+                    live=$(_fc_live_pids_in_pgid "$pgid")
+                    [ -z "$live" ] && break
+                    _fc_sleep_step
+                    j=$((j + 1))
+                done
+            fi
+            live=$(_fc_live_pids_in_pgid "$pgid")
+            if [ -n "$live" ]; then
+                marker_status=4
+                marker_msg="FC_CLEANUP_UNCONFIRMED: processes still alive in pgid=$pgid: $live"
+            fi
         fi
     fi
-
-    rm -rf "$marker_dir" 2>/dev/null || true
-    if [ -e "$marker_dir" ]; then
-        echo "FC_CLEANUP_UNCONFIRMED: failed to remove marker dir $marker_dir"
-        exit 4
-    fi
-    echo "FC_CLEANUP_OK: confirmed_absent"
-    exit 0
 fi
 
-# Marker absent (already cleaned on normal exit or timeout before marker write):
-# verify zero live processes carry FORGECRUISE_EXEC_NONCE=<nonce>.
-stray=$(_fc_live_pids_with_nonce)
-if [ -n "$stray" ]; then
-    target_pgids=""
-    for _p in $stray; do
-        _pf=$(_fc_stat_fields "$_p") || continue
-        _pr="${_pf#*:}"
-        _pg="${_pr%%:*}"
-        case "$_pg" in ''|*[!0-9]*) continue ;; esac
-        if [ "$_pg" -gt 1 ] && [ "$_pg" != "$self_pgid" ]; then
-            case " $target_pgids " in
-                *" $_pg "*) ;;
-                *) target_pgids="${target_pgids:+$target_pgids }$_pg" ;;
-            esac
-        fi
-    done
-    for _pg in $target_pgids; do
-        kill -TERM -"$_pg" 2>/dev/null || true
-    done
-    i=0
-    while [ "$i" -lt "$grace_steps" ]; do
-        stray=$(_fc_live_pids_with_nonce)
-        [ -z "$stray" ] && break
-        _fc_sleep_step
-        i=$((i + 1))
-    done
-    stray=$(_fc_live_pids_with_nonce)
-    if [ -n "$stray" ]; then
-        for _pg in $target_pgids; do
-            kill -KILL -"$_pg" 2>/dev/null || true
-        done
-        j=0
-        while [ "$j" -lt "$grace_steps" ]; do
-            stray=$(_fc_live_pids_with_nonce)
-            [ -z "$stray" ] && break
-            _fc_sleep_step
-            j=$((j + 1))
-        done
-    fi
-    stray=$(_fc_live_pids_with_nonce)
-    if [ -n "$stray" ]; then
-        echo "FC_CLEANUP_UNCONFIRMED: processes with matching nonce still alive: $stray"
-        exit 4
-    fi
+# Unconditionally sweep individual PIDs carrying FORGECRUISE_EXEC_NONCE=<nonce> across
+# valid, absent, and mismatched/unreadable marker branches (never signaling unverified PGIDs).
+if _fc_sweep_nonce_pids; then
+    sweep_rc=0
+else
+    sweep_rc=1
 fi
 
 rm -rf "$marker_dir" 2>/dev/null || true
+marker_rm_failed=0
 if [ -e "$marker_dir" ]; then
-    echo "FC_CLEANUP_UNCONFIRMED: failed to remove marker dir $marker_dir"
+    marker_rm_failed=1
+fi
+
+if [ "$sweep_rc" -ne 0 ]; then
+    [ -n "$marker_msg" ] && echo "$marker_msg"
+    exit 5
+fi
+if [ "$marker_status" -eq 5 ]; then
+    echo "$marker_msg"
+    exit 5
+fi
+if [ "$marker_status" -eq 4 ]; then
+    echo "$marker_msg"
     exit 4
+fi
+if [ "$marker_status" -eq 3 ]; then
+    echo "$marker_msg"
+    exit 3
+fi
+if [ "$marker_rm_failed" -ne 0 ]; then
+    echo "FC_CLEANUP_UNCONFIRMED: failed to remove marker dir $marker_dir"
+    exit 5
 fi
 echo "FC_CLEANUP_OK: confirmed_absent"
 exit 0
@@ -1793,6 +1838,362 @@ class DockerRunVerifyExecutor:
             shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True iff `a` equals, contains, or is contained inside `b`."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _assert_host_path_excluded_from_container_mounts(
+    host_path: Path,
+    *,
+    container_info: DockerContainerInspectInfo,
+    mount_mappings: Sequence[ContainerMountMapping],
+    label: str,
+) -> None:
+    """Fail closed if `host_path` overlaps any live container bind mount or `mount_mappings`."""
+    from forgecruise.workspace import WorkspaceError
+
+    if not host_path.is_absolute():
+        raise WorkspaceError(f"{label} must be an absolute host path: {host_path}")
+    _assert_no_symlink_components(host_path, label=label)
+    host_real = host_path.resolve(strict=False)
+
+    for mount in container_info.mounts:
+        if mount.mount_type != "bind" and not mount.source.startswith("/"):
+            continue
+        norm_source = _normalize_mount_posix_abs_path(mount.source)
+        if norm_source is None:
+            continue
+        src_raw = Path(norm_source)
+        src_real = src_raw.resolve(strict=False)
+        for src_candidate in (src_raw, src_real):
+            if _paths_overlap(host_real, src_candidate) or _paths_overlap(host_path, src_candidate):
+                raise WorkspaceError(
+                    f"{label} ({host_real}) overlaps container bind mount "
+                    f"{mount.source!r} -> {mount.destination!r}; refusing to expose Git "
+                    "metadata to container."
+                )
+
+    for mapping in mount_mappings:
+        norm_hp = _normalize_mount_posix_abs_path(mapping.host_prefix)
+        if norm_hp is None:
+            continue
+        hp_raw = Path(norm_hp)
+        hp_real = hp_raw.resolve(strict=False)
+        for hp_candidate in (hp_raw, hp_real):
+            if _paths_overlap(host_real, hp_candidate) or _paths_overlap(host_path, hp_candidate):
+                raise WorkspaceError(
+                    f"{label} ({host_real}) overlaps configured mount_mappings host_prefix "
+                    f"{mapping.host_prefix!r}; refusing to expose Git metadata to container."
+                )
+
+
+def _assert_dir_tree_no_symlinks_or_special(root: Path, *, label: str) -> None:
+    """Fail closed if `root` or any descendant is a symlink or non-regular/non-dir entry."""
+    from forgecruise.workspace import WorkspaceError
+
+    root_st = os.lstat(root)
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise WorkspaceError(f"{label} must be a non-symlink directory: {root}")
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                st = os.lstat(entry_path)
+                if stat.S_ISLNK(st.st_mode):
+                    raise WorkspaceError(f"Refusing symlink inside {label}: {entry_path}")
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(entry_path)
+                elif not stat.S_ISREG(st.st_mode):
+                    raise WorkspaceError(
+                        f"Refusing unsupported entry type inside {label}: {entry_path}"
+                    )
+
+
+def _preflight_docker_exec_git_isolation(
+    checkout_real: Path,
+    *,
+    git_entry: Path,
+    git_is_dir: bool,
+    stash_dir: Path,
+    container_info: DockerContainerInspectInfo,
+    mount_mappings: Sequence[ContainerMountMapping],
+) -> None:
+    """Preflight `.git` stash and worktree gitdir/common-dir exclusion before any mutation."""
+    from forgecruise.workspace import WorkspaceError
+
+    _assert_host_path_excluded_from_container_mounts(
+        stash_dir,
+        container_info=container_info,
+        mount_mappings=mount_mappings,
+        label="docker_exec .git stash directory",
+    )
+
+    if git_is_dir:
+        _assert_dir_tree_no_symlinks_or_special(git_entry, label="standalone .git directory")
+        return
+
+    raw_bytes, exists, read_err = read_bytes_nofollow(git_entry, max_bytes=64 * 1024)
+    if read_err is not None or not exists or raw_bytes is None:
+        raise WorkspaceError(
+            f"Unable to read worktree .git pointer file {git_entry}: {read_err or 'missing'}"
+        )
+    try:
+        raw_text = raw_bytes.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise WorkspaceError(f"Non-UTF-8 worktree .git pointer file {git_entry}: {exc}") from exc
+    if not raw_text.startswith("gitdir:"):
+        raise WorkspaceError(f"Malformed worktree .git pointer file (missing gitdir:): {git_entry}")
+    raw_gitdir = raw_text[len("gitdir:") :].strip()
+    if not raw_gitdir or "\n" in raw_gitdir or "\r" in raw_gitdir or "\x00" in raw_gitdir:
+        raise WorkspaceError(f"Malformed gitdir target in {git_entry}")
+
+    gitdir_candidate = Path(raw_gitdir)
+    if not gitdir_candidate.is_absolute():
+        gitdir_candidate = checkout_real / gitdir_candidate
+    _assert_no_symlink_components(gitdir_candidate, label="worktree gitdir")
+    gitdir_resolved = gitdir_candidate.resolve(strict=False)
+    _assert_host_path_excluded_from_container_mounts(
+        gitdir_resolved,
+        container_info=container_info,
+        mount_mappings=mount_mappings,
+        label="worktree gitdir",
+    )
+
+    common_resolved: Path | None = None
+    if gitdir_resolved.is_dir():
+        commondir_file = gitdir_resolved / "commondir"
+        if commondir_file.is_symlink():
+            raise WorkspaceError(
+                f"Refusing symlinked commondir file in worktree gitdir: {commondir_file}"
+            )
+        if commondir_file.exists():
+            cd_bytes, cd_exists, cd_err = read_bytes_nofollow(commondir_file, max_bytes=16 * 1024)
+            if cd_err is not None or not cd_exists or cd_bytes is None:
+                raise WorkspaceError(
+                    f"Unable to read worktree commondir {commondir_file}: {cd_err or 'missing'}"
+                )
+            try:
+                cd_text = cd_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise WorkspaceError(
+                    f"Non-UTF-8 worktree commondir {commondir_file}: {exc}"
+                ) from exc
+            if not cd_text or "\n" in cd_text or "\r" in cd_text or "\x00" in cd_text:
+                raise WorkspaceError(f"Malformed commondir target in {commondir_file}")
+            cd_path = Path(cd_text)
+            if not cd_path.is_absolute():
+                cd_path = gitdir_resolved / cd_path
+            common_resolved = cd_path.resolve(strict=False)
+            _assert_no_symlink_components(common_resolved, label="worktree git-common-dir")
+    if common_resolved is None and gitdir_resolved.parent.name == "worktrees":
+        common_resolved = gitdir_resolved.parent.parent.resolve(strict=False)
+
+    if common_resolved is not None:
+        _assert_host_path_excluded_from_container_mounts(
+            common_resolved,
+            container_info=container_info,
+            mount_mappings=mount_mappings,
+            label="worktree git-common-dir",
+        )
+
+
+def _describe_lstat_mode(mode: int) -> str:
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "special"
+
+
+def _remove_entry_nofollow(path: Path) -> None:
+    """Safely unlink a file/symlink or recursively remove a directory without following links."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    if (stat.S_IMODE(st.st_mode) & 0o700) != 0o700:
+        os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            _remove_entry_nofollow(Path(entry.path))
+    os.rmdir(path)
+
+
+def _copy_file_nofollow_verified(src: Path, dst: Path) -> bytes:
+    """Copy a regular file with `O_NOFOLLOW`, `fsync`, and read-back verification."""
+    from forgecruise.workspace import WorkspaceError
+
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    src_fd = os.open(src, read_flags)
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise WorkspaceError(f"Expected regular file while copying {src}")
+        src_mode = stat.S_IMODE(src_st.st_mode)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        payload = b"".join(chunks)
+    finally:
+        os.close(src_fd)
+
+    write_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dst_fd = os.open(dst, write_flags, 0o600)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(dst_fd, view[written:])
+        os.fsync(dst_fd)
+    finally:
+        os.close(dst_fd)
+
+    os.chmod(dst, src_mode)
+    fsync_dir(dst.parent)
+
+    verified, exists, err = read_bytes_nofollow(dst)
+    if err is not None or not exists or verified != payload:
+        raise WorkspaceError(
+            f"Verified nofollow copy mismatch for {src} -> {dst}: {err or 'content mismatch'}"
+        )
+    return payload
+
+
+def _copy_dir_nofollow_verified(src: Path, dst: Path) -> None:
+    """Copy a directory tree without following symlinks, verifying every file and directory."""
+    from forgecruise.workspace import WorkspaceError
+
+    src_st = os.lstat(src)
+    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
+        raise WorkspaceError(f"Expected non-symlink directory for verified copy: {src}")
+
+    os.mkdir(dst, 0o700)
+    dir_modes: list[tuple[Path, int]] = [(dst, stat.S_IMODE(src_st.st_mode))]
+    expected_files: dict[str, str] = {}
+    stack: list[tuple[Path, Path]] = [(src, dst)]
+    while stack:
+        cur_src, cur_dst = stack.pop()
+        with os.scandir(cur_src) as entries:
+            for entry in entries:
+                s_child = Path(entry.path)
+                d_child = cur_dst / entry.name
+                st = os.lstat(s_child)
+                if stat.S_ISLNK(st.st_mode):
+                    raise WorkspaceError(f"Refusing symlink during .git copy: {s_child}")
+                if stat.S_ISDIR(st.st_mode):
+                    os.mkdir(d_child, 0o700)
+                    dir_modes.append((d_child, stat.S_IMODE(st.st_mode)))
+                    stack.append((s_child, d_child))
+                elif stat.S_ISREG(st.st_mode):
+                    data = _copy_file_nofollow_verified(s_child, d_child)
+                    rel_key = s_child.relative_to(src).as_posix()
+                    expected_files[rel_key] = hashlib.sha256(data).hexdigest()
+                else:
+                    raise WorkspaceError(f"Refusing unsupported entry during .git copy: {s_child}")
+        fsync_dir(cur_dst)
+
+    # Verify copied file count and digests match source snapshot.
+    actual_files: dict[str, str] = {}
+    verify_stack: list[Path] = [dst]
+    while verify_stack:
+        cur = verify_stack.pop()
+        with os.scandir(cur) as entries:
+            for entry in entries:
+                p = Path(entry.path)
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    raise WorkspaceError(f"Unexpected symlink in staged .git copy: {p}")
+                if stat.S_ISDIR(st.st_mode):
+                    verify_stack.append(p)
+                elif stat.S_ISREG(st.st_mode):
+                    read_data, ok, err = read_bytes_nofollow(p)
+                    if err is not None or not ok or read_data is None:
+                        raise WorkspaceError(f"Failed verifying staged .git copy {p}: {err}")
+                    actual_files[p.relative_to(dst).as_posix()] = hashlib.sha256(
+                        read_data
+                    ).hexdigest()
+    if actual_files != expected_files:
+        raise WorkspaceError(f"Verified .git directory copy mismatch for {src} -> {dst}")
+
+    for d_path, mode in reversed(dir_modes):
+        os.chmod(d_path, mode)
+    fsync_dir(dst.parent)
+
+
+def _stash_git_entry(src: Path, dst: Path, *, is_dir: bool) -> None:
+    """Move `src` -> `dst` atomically, with `EXDEV`-safe verified nofollow copy+fsync fallback."""
+    from forgecruise.workspace import WorkspaceError
+
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise WorkspaceError(
+                f"Failed to stash {src} into unmounted host dir {dst}: {exc}"
+            ) from exc
+
+    try:
+        if is_dir:
+            _copy_dir_nofollow_verified(src, dst)
+        else:
+            _copy_file_nofollow_verified(src, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.lexists(dst):
+                _remove_entry_nofollow(dst)
+        raise
+
+    _remove_entry_nofollow(src)
+
+
+def _restore_git_entry(stash_src: Path, checkout_dst: Path, *, is_dir: bool) -> None:
+    """Restore stashed `.git` into `checkout_dst`, preserving `stash_src` if restore fails."""
+    try:
+        os.rename(stash_src, checkout_dst)
+        fsync_dir(checkout_dst.parent)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    tmp_dst = checkout_dst.parent / f".git.fc-restore-{secrets.token_hex(8)}"
+    try:
+        if is_dir:
+            _copy_dir_nofollow_verified(stash_src, tmp_dst)
+        else:
+            _copy_file_nofollow_verified(stash_src, tmp_dst)
+        os.rename(tmp_dst, checkout_dst)
+        fsync_dir(checkout_dst.parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.lexists(tmp_dst):
+                _remove_entry_nofollow(tmp_dst)
+        raise
+
+    with contextlib.suppress(OSError):
+        _remove_entry_nofollow(stash_src)
+
+
 class DockerExecVerifyExecutor:
     """Strictly machine-local, trusted dev-container `docker exec` verification executor."""
 
@@ -2006,7 +2407,11 @@ class DockerExecVerifyExecutor:
             git_stat = os.lstat(git_entry)
         except OSError as exc:
             raise WorkspaceError(f"Unable to inspect {git_entry}: {exc}") from exc
-        if not (stat.S_ISDIR(git_stat.st_mode) or stat.S_ISREG(git_stat.st_mode)):
+        if stat.S_ISDIR(git_stat.st_mode):
+            git_is_dir = True
+        elif stat.S_ISREG(git_stat.st_mode):
+            git_is_dir = False
+        else:
             raise WorkspaceError(
                 f"Unsupported .git entry type in verification checkout: {git_entry}"
             )
@@ -2060,9 +2465,45 @@ class DockerExecVerifyExecutor:
         effective_user = self._config.user or f"{os.getuid()}:{os.getgid()}"
 
         ephemeral_dir = Path(tempfile.mkdtemp(prefix="fc-docker-exec-"))
+        env_file = ephemeral_dir / "verify.env"
+        stash_dir = ephemeral_dir / "git-stash"
+        stash_path = stash_dir / ".git"
+        git_stashed = False
+        exec_launched = False
+        preserve_stash = False
+        cleanup_err: str | None = None
+        tamper_err: str | None = None
+        restore_err: str | None = None
+        exec_res: BoundedSubprocessResult | None = None
+        exec_exc: BaseException | None = None
+        pinned_checkout_id: tuple[int, int] | None = None
+
         try:
             os.chmod(ephemeral_dir, 0o700)
-            env_file = ephemeral_dir / "verify.env"
+            stash_dir.mkdir(mode=0o700)
+            os.chmod(stash_dir, 0o700)
+
+            _preflight_docker_exec_git_isolation(
+                checkout_real,
+                git_entry=git_entry,
+                git_is_dir=git_is_dir,
+                stash_dir=stash_dir,
+                container_info=container_info,
+                mount_mappings=self._config.mount_mappings,
+            )
+
+            try:
+                checkout_lstat = os.lstat(checkout_real)
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to stat verification checkout {checkout_real}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(checkout_lstat.st_mode) or not stat.S_ISDIR(checkout_lstat.st_mode):
+                raise WorkspaceError(
+                    f"Verification checkout path is not a regular directory: {checkout_real}"
+                )
+            pinned_checkout_id = (checkout_lstat.st_dev, checkout_lstat.st_ino)
+
             env_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             env_fd = os.open(env_file, env_flags, 0o600)
             try:
@@ -2071,6 +2512,13 @@ class DockerExecVerifyExecutor:
             finally:
                 os.close(env_fd)
             os.chmod(env_file, 0o600)
+
+            _stash_git_entry(git_entry, stash_path, is_dir=git_is_dir)
+            git_stashed = True
+            if os.path.lexists(git_entry):
+                raise WorkspaceError(
+                    f"Refusing docker_exec: .git entry still present at {git_entry} after stashing."
+                )
 
             cmd: list[str] = [
                 docker_bin,
@@ -2096,10 +2544,9 @@ class DockerExecVerifyExecutor:
                 request.verify_cmd,
             ]
 
-            exec_launched = False
             try:
                 exec_launched = True
-                res = _workspace_mod.run_subprocess_bounded(
+                exec_res = _workspace_mod.run_subprocess_bounded(
                     cmd,
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
@@ -2108,21 +2555,9 @@ class DockerExecVerifyExecutor:
                     supervise=False,
                 )
             except BaseException as exc:
-                if exec_launched:
-                    cleanup_err = self._confirm_in_container_cleanup(
-                        docker_bin,
-                        container=self._config.container,
-                        effective_user=effective_user,
-                        nonce=nonce,
-                        marker_dir=marker_dir,
-                    )
-                    if cleanup_err is not None:
-                        raise WorkspaceError(
-                            f"Docker exec verification interrupted ({exc}) and {cleanup_err}"
-                        ) from exc
-                raise
-
-            if res.timed_out or res.cancelled:
+                exec_exc = exc
+        finally:
+            if exec_launched:
                 cleanup_err = self._confirm_in_container_cleanup(
                     docker_bin,
                     container=self._config.container,
@@ -2130,23 +2565,128 @@ class DockerExecVerifyExecutor:
                     nonce=nonce,
                     marker_dir=marker_dir,
                 )
+
+            if git_stashed:
                 if cleanup_err is not None:
-                    merged_stderr = (
-                        f"{res.stderr.rstrip()}\n{cleanup_err}"
-                        if res.stderr.strip()
-                        else cleanup_err
+                    preserve_stash = True
+                    logger.warning(
+                        "Preserving stashed host .git at %s because container cleanup was "
+                        "unconfirmed for %s",
+                        stash_path,
+                        checkout_real,
                     )
-                    res = _workspace_mod.BoundedSubprocessResult(
-                        returncode=res.returncode if res.returncode != 0 else 1,
-                        stdout=res.stdout,
-                        stderr=merged_stderr,
-                        duration_ms=res.duration_ms,
-                        timed_out=res.timed_out,
-                        cancelled=res.cancelled,
-                    )
-            return res
-        finally:
-            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                else:
+                    identity_ok = False
+                    try:
+                        _assert_no_symlink_components(
+                            checkout_real, label="verification checkout path"
+                        )
+                        cur_checkout_st = os.lstat(checkout_real)
+                        identity_ok = (
+                            not stat.S_ISLNK(cur_checkout_st.st_mode)
+                            and stat.S_ISDIR(cur_checkout_st.st_mode)
+                            and pinned_checkout_id is not None
+                            and (cur_checkout_st.st_dev, cur_checkout_st.st_ino)
+                            == pinned_checkout_id
+                        )
+                    except (OSError, WorkspaceError) as exc:
+                        tamper_err = (
+                            f"Docker exec verification checkout identity check failed for "
+                            f"{checkout_real} ({exc}); preserving host .git at {stash_path}."
+                        )
+                        preserve_stash = True
+                    else:
+                        if not identity_ok:
+                            tamper_err = (
+                                f"Docker exec verification checkout identity changed or was "
+                                f"swapped during execution ({checkout_real}); preserving host "
+                                f".git at {stash_path}."
+                            )
+                            preserve_stash = True
+
+                    if not preserve_stash:
+                        tamper_st: os.stat_result | None = None
+                        try:
+                            tamper_st = os.lstat(git_entry)
+                        except FileNotFoundError:
+                            tamper_st = None
+                        except OSError as exc:
+                            restore_err = (
+                                f"Unable to inspect {git_entry} before .git restore "
+                                f"(preserved at {stash_path}): {exc}"
+                            )
+                            preserve_stash = True
+                            tamper_st = None
+
+                        if not preserve_stash and tamper_st is not None:
+                            entry_kind = _describe_lstat_mode(tamper_st.st_mode)
+                            tamper_err = (
+                                f"Docker exec verification detected container-created .git "
+                                f"{entry_kind} tamper at {git_entry}; refusing verification result."
+                            )
+                            try:
+                                _remove_entry_nofollow(git_entry)
+                            except OSError as exc:
+                                restore_err = (
+                                    f"Failed to remove container-created .git entry {git_entry} "
+                                    f"before restore (preserved at {stash_path}): {exc}"
+                                )
+                                preserve_stash = True
+
+                    if not preserve_stash:
+                        try:
+                            _restore_git_entry(stash_path, git_entry, is_dir=git_is_dir)
+                        except BaseException as exc:
+                            restore_err = (
+                                f"Failed to restore stashed host .git into {checkout_real} "
+                                f"(preserved at {stash_path}): {exc}"
+                            )
+                            preserve_stash = True
+                            logger.warning("%s", restore_err)
+
+            with contextlib.suppress(OSError):
+                if os.path.lexists(env_file):
+                    os.unlink(env_file)
+            if not preserve_stash:
+                shutil.rmtree(ephemeral_dir, ignore_errors=True)
+
+        diagnostics: list[str] = []
+        if cleanup_err is not None:
+            if preserve_stash:
+                diagnostics.append(f"{cleanup_err} (preserved stashed host .git at {stash_path})")
+            else:
+                diagnostics.append(cleanup_err)
+        if tamper_err is not None:
+            diagnostics.append(tamper_err)
+        if restore_err is not None:
+            diagnostics.append(restore_err)
+
+        if exec_exc is not None:
+            if diagnostics:
+                raise WorkspaceError(
+                    f"Docker exec verification interrupted ({exec_exc}) and "
+                    + "; ".join(diagnostics)
+                ) from exec_exc
+            raise exec_exc
+
+        assert exec_res is not None
+        if diagnostics:
+            diag_block = "\n".join(diagnostics)
+            merged_stderr = (
+                f"{exec_res.stderr.rstrip()}\n{diag_block}"
+                if exec_res.stderr.strip()
+                else diag_block
+            )
+            return _workspace_mod.BoundedSubprocessResult(
+                returncode=exec_res.returncode if exec_res.returncode != 0 else 1,
+                stdout=exec_res.stdout,
+                stderr=merged_stderr,
+                duration_ms=exec_res.duration_ms,
+                timed_out=exec_res.timed_out,
+                cancelled=exec_res.cancelled,
+                non_retryable=True,
+            )
+        return exec_res
 
 
 __all__ = [

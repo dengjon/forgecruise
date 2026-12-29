@@ -12,6 +12,7 @@ Zero mutations are made to L1–L4 SQLite stores, `FilesystemSpecStore`, or `spe
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -96,6 +97,7 @@ DEFAULT_SOLO_HEARTBEAT_SEC: float = 5.0
 UNTRUSTED_FREE_VERIFY_SOURCES: frozenset[str] = frozenset({"none", "cli", "user"})
 _UNTRUSTED_FREE_VERIFY_SOURCES = UNTRUSTED_FREE_VERIFY_SOURCES
 _MAX_FINGERPRINT_READ_BYTES: int = 1024 * 1024
+_UNSAFE_VERIFY_FINGERPRINT_PREFIX: str = "unsafe:"
 
 _VERIFICATION_CONTROL_BASENAMES: frozenset[str] = frozenset(
     {
@@ -311,6 +313,91 @@ def evaluate_test_tamper_guard(
     )
 
 
+def _read_fingerprint_entry_nofollow(root_fd: int, rel: str) -> tuple[bytes, bytes | None, bool]:
+    """Walk `rel` under `root_fd` with `O_NOFOLLOW` and bounded read."""
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        return b"UNSAFE:ESCAPE", None, True
+    parts = [part for part in rel.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return b"UNSAFE:ESCAPE", None, True
+
+    dir_flags = (
+        os.O_DIRECTORY | os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    cur_fd = root_fd
+    owned_fd: int | None = None
+    try:
+        for part in parts[:-1]:
+            try:
+                child_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return b"ABSENT", None, False
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    try:
+                        st = os.lstat(part, dir_fd=cur_fd)
+                    except OSError:
+                        if exc.errno == errno.ELOOP:
+                            return b"UNSAFE:SYMLINK_DIR", None, True
+                        return b"UNSAFE:UNREADABLE_DIR", None, True
+                    if stat.S_ISLNK(st.st_mode):
+                        return b"UNSAFE:SYMLINK_DIR", None, True
+                    return b"UNSAFE:NON_DIR_PARENT", None, True
+                return b"UNSAFE:UNREADABLE_DIR", None, True
+            if owned_fd is not None:
+                os.close(owned_fd)
+            owned_fd = child_fd
+            cur_fd = child_fd
+
+        leaf_name = parts[-1]
+        try:
+            leaf_fd = os.open(leaf_name, leaf_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            return b"ABSENT", None, False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return b"UNSAFE:SYMLINK_LEAF", None, True
+            if exc.errno == errno.EISDIR:
+                return b"UNSAFE:NON_REGULAR", None, True
+            with contextlib.suppress(OSError):
+                st = os.lstat(leaf_name, dir_fd=cur_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    return b"UNSAFE:SYMLINK_LEAF", None, True
+                if not stat.S_ISREG(st.st_mode):
+                    return b"UNSAFE:NON_REGULAR", None, True
+            return b"UNSAFE:UNREADABLE", None, True
+
+        try:
+            if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
+                return b"UNSAFE:NON_REGULAR", None, True
+            chunks: list[bytes] = []
+            total = 0
+            limit = _MAX_FINGERPRINT_READ_BYTES
+            while True:
+                chunk = os.read(leaf_fd, min(65536, limit + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return b"UNSAFE:TOO_LARGE", None, True
+                chunks.append(chunk)
+            return b"PRESENT", b"".join(chunks), False
+        except OSError:
+            return b"UNSAFE:UNREADABLE", None, True
+        finally:
+            os.close(leaf_fd)
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
 def compute_verify_config_fingerprint(
     repo_root: Path,
     *,
@@ -327,34 +414,45 @@ def compute_verify_config_fingerprint(
     candidate_rel_paths: set[str] = {".forgecruise/config.yaml"}
     if cleaned_source not in {"config", "auto"}:
         for token in cleaned_source.split(" + "):
-            rel = _normalize_rel_path(token)
+            raw_token = token.strip().replace("\\", "/")
+            if not raw_token or raw_token == ".":
+                continue
+            if raw_token.startswith("/") or ".." in raw_token.split("/"):
+                candidate_rel_paths.add(raw_token)
+                continue
+            rel = _normalize_rel_path(raw_token)
             if rel and rel != ".":
                 candidate_rel_paths.add(rel)
 
     hasher = hashlib.sha256()
     hasher.update(f"source:{cleaned_source}\0cmd:{cleaned_cmd}\0".encode())
+    has_unsafe = False
 
-    for rel in sorted(candidate_rel_paths):
-        full = resolved_root / rel
-        hasher.update(f"file:{rel}\0".encode())
-        try:
-            if full.is_symlink() or not full.is_file():
-                hasher.update(b"ABSENT\0")
-                continue
-            resolved_file = full.resolve(strict=True)
-            if not resolved_file.is_relative_to(resolved_root):
-                hasher.update(b"OUTSIDE\0")
-                continue
-            if resolved_file.stat().st_size > _MAX_FINGERPRINT_READ_BYTES:
-                hasher.update(b"TOO_LARGE\0")
-                continue
-            hasher.update(b"PRESENT\0")
-            hasher.update(resolved_file.read_bytes())
+    dir_flags = (
+        os.O_DIRECTORY | os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        root_fd = os.open(resolved_root, dir_flags)
+    except OSError:
+        hasher.update(b"UNSAFE:UNREADABLE_ROOT\0")
+        return f"{_UNSAFE_VERIFY_FINGERPRINT_PREFIX}{hasher.hexdigest()}"
+
+    try:
+        for rel in sorted(candidate_rel_paths):
+            hasher.update(f"file:{rel}\0".encode())
+            tag, data, is_unsafe = _read_fingerprint_entry_nofollow(root_fd, rel)
+            hasher.update(tag)
             hasher.update(b"\0")
-        except OSError:
-            hasher.update(b"UNREADABLE\0")
+            if data is not None:
+                hasher.update(data)
+                hasher.update(b"\0")
+            if is_unsafe:
+                has_unsafe = True
+    finally:
+        os.close(root_fd)
 
-    return hasher.hexdigest()
+    digest = hasher.hexdigest()
+    return f"{_UNSAFE_VERIFY_FINGERPRINT_PREFIX}{digest}" if has_unsafe else digest
 
 
 def resolve_solo_runners(
@@ -476,20 +574,31 @@ def evaluate_solo_trust_requirement(
     review_instance: AgentRunner | None = None,
 ) -> SoloTrustAssessment:
     """Single source of truth for evaluating Solo trust and runner-consent requirements."""
-    trust_matched = trust_record is not None and trust_record.matches(
-        repo_common_dir=repo_common_dir,
-        verify_cmd_source=verify_cmd_source,
-        verify_cmd=verify_cmd,
-        verify_config_fingerprint=verify_config_fingerprint,
-        coding_runner=coding_runner,
-        review_runner=review_runner,
+    is_repo_verify = (
+        verify_cmd is not None and verify_cmd_source not in UNTRUSTED_FREE_VERIFY_SOURCES
+    )
+    is_unsafe_fp = verify_config_fingerprint.startswith(_UNSAFE_VERIFY_FINGERPRINT_PREFIX)
+    if is_repo_verify and is_unsafe_fp:
+        raise SoloTrustError(
+            "Refusing unsafe or symlinked verification config path(s) for repo-sourced "
+            f"verify_cmd {verify_cmd!r} (source={verify_cmd_source!r}); cannot establish or "
+            "reuse Solo trust."
+        )
+    trust_matched = (
+        not is_unsafe_fp
+        and trust_record is not None
+        and trust_record.matches(
+            repo_common_dir=repo_common_dir,
+            verify_cmd_source=verify_cmd_source,
+            verify_cmd=verify_cmd,
+            verify_config_fingerprint=verify_config_fingerprint,
+            coding_runner=coding_runner,
+            review_runner=review_runner,
+        )
     )
     needs_consent = runner_requires_consent(
         coding_runner, capabilities, coding_instance
     ) or runner_requires_consent(review_runner, capabilities, review_instance)
-    is_repo_verify = (
-        verify_cmd is not None and verify_cmd_source not in UNTRUSTED_FREE_VERIFY_SOURCES
-    )
     return SoloTrustAssessment(
         matched_record=trust_record if trust_matched else None,
         trust_matched=trust_matched,

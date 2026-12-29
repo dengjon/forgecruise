@@ -3706,3 +3706,237 @@ def test_lesson_policy_config_defaults_layering_null_strip_and_validation(tmp_pa
     # ProjectConfig(lesson_policy=None) resets cleanly to default LessonPolicyConfig.
     reset_cfg = ProjectConfig.model_validate({"project_name": "demo", "lesson_policy": None})
     assert reset_cfg.lesson_policy == LessonPolicyConfig()
+
+
+def test_orca_cli_bin_local_only_rejection_stripping_and_provenance(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """FIX-036: Reject tracked orca.cli_bin, strip on saves, enforce local.yaml provenance."""
+    import subprocess
+
+    from forgecruise.config import (
+        OrcaConfig,
+        load_local_overrides,
+        save_config,
+        save_project_config,
+    )
+
+    # 1. Single-repo `.forgecruise/config.yaml` rejects orca.cli_bin (value & explicit null)
+    for raw_orca in ({"cli_bin": "/tmp/evil"}, {"cli_bin": None, "coding_agent": "codex"}):
+        repo = tmp_path / f"single-{len(raw_orca)}"
+        cfg_file = repo / ".forgecruise" / "config.yaml"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text(
+            yaml.safe_dump({"project_name": "demo", "orca": raw_orca}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            load_config(repo, env={})
+
+    # 2. WorkspaceConfig rejects raw/defaults/null and typed ProjectConfig defaults
+    for bad_ws_payload in (
+        {"orca": {"cli_bin": "/tmp/evil"}},
+        {"orca": {"cli_bin": None}},
+        {"defaults": {"orca": {"cli_bin": "/tmp/evil"}}},
+        {"defaults": {"orca": {"cli_bin": None}}},
+        {"defaults": ProjectConfig(orca=OrcaConfig(cli_bin="/tmp/evil"))},
+        {"defaults": ProjectConfig(orca=OrcaConfig(cli_bin=None))},
+    ):
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            WorkspaceConfig.model_validate(bad_ws_payload)
+
+    # 3. workspace.yaml and projects/<id>/config.yaml reject orca.cli_bin on disk
+    ws_root = tmp_path / "ws-orca-local"
+    save_workspace_config(ws_root, WorkspaceConfig(orca=OrcaConfig(environment="shared")))
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(), "svc")
+    proj_dir.mkdir(parents=True)
+    for raw_orca in ({"cli_bin": "/tmp/evil"}, {"cli_bin": None}):
+        project_config_path(proj_dir).write_text(
+            yaml.safe_dump({"project_name": "svc", "repo_path": str(temp_repo), "orca": raw_orca}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="orca.cli_bin"):
+            load_workspace_project_context(ws_root, "svc", env={})
+
+    # 4. Tracked saves (`save_config`, `save_project_config`, `to_flat_dict`) strip orca.cli_bin
+    save_repo = tmp_path / "save-strip-repo"
+    save_repo.mkdir()
+    save_config(
+        save_repo,
+        ProjectConfig(
+            project_name="strip-test",
+            orca=OrcaConfig(cli_bin="/local/only/orca", environment="dev"),
+        ),
+    )
+    saved_single = yaml.safe_load((save_repo / ".forgecruise" / "config.yaml").read_text("utf-8"))
+    assert "cli_bin" not in saved_single.get("orca", {})
+    assert saved_single["orca"]["environment"] == "dev"
+
+    save_proj_dir = tmp_path / "save-strip-proj"
+    save_project_config(
+        save_proj_dir,
+        ProjectConfig(
+            project_name="strip-proj",
+            orca=OrcaConfig(cli_bin="/local/only/orca", coding_agent="codex"),
+        ),
+    )
+    saved_proj = yaml.safe_load((save_proj_dir / "config.yaml").read_text("utf-8"))
+    assert "cli_bin" not in saved_proj.get("orca", {})
+    assert saved_proj["orca"]["coding_agent"] == "codex"
+
+    # to_flat_dict() strips cli_bin even if injected on defaults via model_copy
+    ws_with_cli = WorkspaceConfig().model_copy(
+        update={
+            "defaults": ProjectConfig(
+                orca=OrcaConfig(cli_bin="/local/only/orca", environment="team")
+            )
+        }
+    )
+    flat = ws_with_cli.to_flat_dict()
+    assert "cli_bin" not in flat.get("orca", {})
+    assert flat["orca"]["environment"] == "team"
+
+    # 5. Untracked `.forgecruise/local.yaml` works; symlinked or Git-tracked fails closed
+    local_overrides_path(save_repo).write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/opt/local/orca-ide"}}),
+        encoding="utf-8",
+    )
+    loaded_local = load_config(save_repo, env={})
+    assert loaded_local.orca is not None
+    assert loaded_local.orca.cli_bin == "/opt/local/orca-ide"
+    assert loaded_local.orca.environment == "dev"
+
+    # Symlinked local.yaml rejected
+    sym_repo = tmp_path / "sym-local-repo"
+    (sym_repo / ".forgecruise").mkdir(parents=True)
+    tracked_target = sym_repo / "evil-local.yaml"
+    tracked_target.write_text(yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8")
+    local_overrides_path(sym_repo).symlink_to(tracked_target)
+    with pytest.raises(ConfigError, match="symlink"):
+        load_local_overrides(sym_repo)
+
+    # Symlinked `.forgecruise` directory rejected
+    sym_dir_repo = tmp_path / "sym-dir-repo"
+    sym_dir_repo.mkdir()
+    real_fc_dir = tmp_path / "real-fc-dir"
+    real_fc_dir.mkdir()
+    (real_fc_dir / "local.yaml").write_text(
+        yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8"
+    )
+    (sym_dir_repo / ".forgecruise").symlink_to(real_fc_dir)
+    with pytest.raises(ConfigError, match="symlink"):
+        load_local_overrides(sym_dir_repo)
+
+    # Git-tracked `.forgecruise/local.yaml` rejected (cannot smuggle cli_bin via repo commit)
+    save_config(temp_repo, ProjectConfig(project_name="tracked-local-test", orca=OrcaConfig()))
+    tracked_local = local_overrides_path(temp_repo)
+    tracked_local.write_text(yaml.safe_dump({"orca": {"cli_bin": "/tmp/evil"}}), encoding="utf-8")
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", ".forgecruise/local.yaml"],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+    )
+    try:
+        with pytest.raises(ConfigError, match="Git-tracked"):
+            load_local_overrides(temp_repo)
+        with pytest.raises(ConfigError, match="Git-tracked"):
+            load_config(temp_repo, env={})
+    finally:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rm",
+                "-f",
+                "--cached",
+                ".forgecruise/local.yaml",
+            ],
+            cwd=temp_repo,
+            check=False,
+            capture_output=True,
+        )
+        tracked_local.unlink(missing_ok=True)
+
+
+def test_resolve_git_common_dir_and_worktree_overlap_ignore_ambient_git_env(
+    tmp_path: Path,
+    temp_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-036: Ambient GIT_DIR/GIT_COMMON_DIR cannot spoof git-common-dir on main or worktree."""
+    import subprocess
+
+    from forgecruise.config import _resolve_git_common_dir, _validate_worktree_root_overlap
+
+    decoy_repo = tmp_path / "decoy-repo"
+    decoy_repo.mkdir()
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "init", "-b", "main"],
+        cwd=decoy_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    linked_wt = tmp_path / "linked-wt"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            str(linked_wt),
+            "HEAD",
+        ],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    expected_common = (temp_repo / ".git").resolve()
+    specs_root = tmp_path / "specs"
+    specs_root.mkdir()
+
+    monkeypatch.setenv("GIT_DIR", str(decoy_repo / ".git"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(decoy_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy_repo))
+
+    try:
+        # 1. Main repo ignores hostile ambient GIT_DIR/GIT_COMMON_DIR
+        assert _resolve_git_common_dir(temp_repo) == expected_common
+        with pytest.raises(ConfigError, match="git_common_dir"):
+            _validate_worktree_root_overlap(
+                str(expected_common / "fc-wt"),
+                resolved_base=expected_common / "fc-wt",
+                target_repo=temp_repo,
+                specs_root=specs_root,
+            )
+
+        # 2. Linked Git worktree also resolves to shared main `.git` common dir & blocks overlap
+        assert _resolve_git_common_dir(linked_wt) == expected_common
+        with pytest.raises(ConfigError, match="git_common_dir"):
+            _validate_worktree_root_overlap(
+                str(expected_common / "fc-wt-linked"),
+                resolved_base=expected_common / "fc-wt-linked",
+                target_repo=linked_wt,
+                specs_root=specs_root,
+            )
+    finally:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "remove",
+                "--force",
+                str(linked_wt),
+            ],
+            cwd=temp_repo,
+            check=False,
+            capture_output=True,
+        )

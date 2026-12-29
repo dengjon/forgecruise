@@ -1580,3 +1580,102 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
     assert rec2.verify_status == SoloGateStatus.BLOCKED
     assert "cleanliness precheck" in (rec2.failure_reason or "").lower()
     assert not any(ev[0] == "run_verify" for ev in sandbox.events)
+
+
+def test_solo_fingerprint_descriptor_nofollow_bounded_and_blocks_symlink_trust(
+    tmp_path: Path,
+) -> None:
+    """FIX-036: Descriptor-relative O_NOFOLLOW bounded reads & fail-closed symlink trust gate."""
+    from forgecruise.solo import _MAX_FINGERPRINT_READ_BYTES, evaluate_solo_trust_requirement
+
+    repo = tmp_path / "repo-fp"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    outside_secret = tmp_path / "outside-secret.yaml"
+    outside_secret.write_text("default_verify_cmd: echo pwned\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "config.yaml").write_text("default_verify_cmd: echo pwned\n", encoding="utf-8")
+
+    # 1. Baseline safe fingerprint (regular pyproject.toml, absent .forgecruise/config.yaml)
+    fp_baseline = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    assert fp_baseline and not fp_baseline.startswith("unsafe:")
+
+    # 2. Leaf symlink at `.forgecruise/config.yaml` hashes distinctly from ABSENT & is unsafe
+    fc_dir = repo / ".forgecruise"
+    fc_dir.mkdir()
+    (fc_dir / "config.yaml").symlink_to(outside_secret)
+    fp_leaf_symlink = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    assert fp_leaf_symlink.startswith("unsafe:")
+    assert fp_leaf_symlink != fp_baseline
+
+    # Even a forged trust record matching `fp_leaf_symlink` is rejected by the trust gate
+    forged_trust = SoloTrustRecord(
+        repo_common_dir=str(store.repo_common_dir),
+        verify_cmd_source="pyproject.toml",
+        verify_cmd="pytest -q",
+        verify_config_fingerprint=fp_leaf_symlink,
+        coding_runner="codex",
+        review_runner="codex",
+    )
+    with pytest.raises(SoloTrustError, match="unsafe or symlinked"):
+        evaluate_solo_trust_requirement(
+            repo_common_dir=store.repo_common_dir,
+            trust_record=forged_trust,
+            capabilities={},
+            coding_runner="codex",
+            review_runner="codex",
+            verify_cmd="pytest -q",
+            verify_cmd_source="pyproject.toml",
+            verify_config_fingerprint=fp_leaf_symlink,
+        )
+
+    # SoloTaskRunner also fails closed even if trust.json holds baseline or forged fingerprint
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+    with pytest.raises(SoloTrustError, match="unsafe or symlinked"):
+        solo_runner.run(SoloRunOptions(goal="Blocked by symlink config", trust_record=forged_trust))
+    assert len(runner.coding_calls) == 0
+
+    # 3. Symlinked parent dir `.forgecruise -> outside_dir` hashes distinctly from baseline & leaf
+    (fc_dir / "config.yaml").unlink()
+    fc_dir.rmdir()
+    fc_dir.symlink_to(outside_dir)
+    fp_parent_symlink = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    assert fp_parent_symlink.startswith("unsafe:")
+    assert fp_parent_symlink != fp_baseline
+    assert fp_parent_symlink != fp_leaf_symlink
+    fc_dir.unlink()
+
+    # 4. Non-regular config entry (directory at `.forgecruise/config.yaml`) hashes distinctly
+    fc_dir.mkdir()
+    (fc_dir / "config.yaml").mkdir()
+    fp_dir_leaf = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    assert fp_dir_leaf.startswith("unsafe:")
+    assert fp_dir_leaf not in {fp_baseline, fp_leaf_symlink, fp_parent_symlink}
+    (fc_dir / "config.yaml").rmdir()
+
+    # 5. Oversized file (> _MAX_FINGERPRINT_READ_BYTES) is bounded and marked unsafe
+    (fc_dir / "config.yaml").write_bytes(b"a" * (_MAX_FINGERPRINT_READ_BYTES + 128))
+    fp_too_large = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    assert fp_too_large.startswith("unsafe:")
+    assert fp_too_large not in {fp_baseline, fp_leaf_symlink, fp_parent_symlink, fp_dir_leaf}
+    (fc_dir / "config.yaml").unlink()
+    fc_dir.rmdir()
+
+    # 6. Path-traversal escape in verify_cmd_source is rejected as unsafe
+    fp_escape = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="../outside-secret.yaml", verify_cmd="pytest -q"
+    )
+    assert fp_escape.startswith("unsafe:")

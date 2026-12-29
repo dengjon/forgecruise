@@ -99,9 +99,7 @@ def test_null_notification_fields_rejected(tmp_path: Path, key: str) -> None:
 def test_workspace_notifier_merges_local_orca(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    defaults = ProjectConfig(
-        orca=OrcaConfig(cli_bin="shared", environment="shared", setup_policy="run")
-    )
+    defaults = ProjectConfig(orca=OrcaConfig(environment="shared", setup_policy="run"))
     save_workspace_config(tmp_path, WorkspaceConfig(defaults=defaults))
     local_overrides_path(tmp_path).write_text(
         yaml.safe_dump({"orca": {"cli_bin": "/local/orca", "environment": "local"}}),

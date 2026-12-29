@@ -133,7 +133,11 @@ def test_docker_exec_live_inspect_longest_prefix_env_file_argv_and_cleanup(
                 "dev-box",
             ]
             return BoundedSubprocessResult(0, inspect_json + "\n", "", 4)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
         if cmd[1] == "exec":
+            # `.git` MUST be stashed outside checkout while docker exec runs
+            assert not os.path.lexists(checkout / ".git")
             env_files = _extract_flag_values(cmd, "--env-file")
             assert len(env_files) == 1
             env_file = Path(env_files[0])
@@ -290,6 +294,8 @@ def test_docker_exec_default_user_and_fail_closed_inspect_mount_and_symlink_chec
     def fake_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
         if cmd[1] == "inspect":
             return inspect_resp["res"]
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
         if cmd[1] == "exec":
             exec_cmds.append(list(cmd))
             return BoundedSubprocessResult(0, "ok\n", "", 3)
@@ -964,6 +970,8 @@ def test_docker_exec_sandbox_dirty_non_git_retry_and_tamper_detection(
                 return real_run(cmd, **kwargs)
             if cmd[1] == "inspect":
                 return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+            if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+                return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
             attempts["n"] += 1
             if attempts["n"] == 1:
                 return BoundedSubprocessResult(
@@ -986,6 +994,8 @@ def test_docker_exec_sandbox_dirty_non_git_retry_and_tamper_detection(
                 return real_run(cmd, **kwargs)
             if cmd[1] == "inspect":
                 return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+            if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+                return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
             checkout_dir = Path(kwargs["cwd"])
             (checkout_dir / "dirty.txt").write_text("tampered-in-container\n", encoding="utf-8")
             return BoundedSubprocessResult(0, "ok\n", "", 5)
@@ -1139,3 +1149,529 @@ def test_docker_exec_live_smoke(temp_repo: Path, tmp_path: Path) -> None:
             text=True,
             check=False,
         )
+
+
+def test_docker_exec_git_isolation_mount_exclusion_exdev_pin_cleanup_and_tamper(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-036: Mount exclusion, EXDEV stash/restore, checkout pin, cleanup, and tamper."""
+    import errno as _errno
+    import tempfile as _tempfile
+
+    from forgecruise.workspace import run_subprocess_bounded as real_run
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    mapped_root = tmp_path / "mapped-iso"
+    mapped_root.mkdir()
+    outside_root = tmp_path / "outside-iso"
+    outside_root.mkdir()
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_EXEC,
+        container="dev-box",
+        mount_mappings=[
+            ContainerMountMapping(host_prefix=str(mapped_root), container_prefix="/ws")
+        ],
+    )
+    executor = DockerExecVerifyExecutor(cfg)
+    inspect_json = _inspect_payload(
+        mounts=[{"Type": "bind", "Source": str(mapped_root), "Destination": "/ws", "RW": True}]
+    )
+
+    # 1. Preflight rejects stash dir overlapping container mounts BEFORE mutating .git
+    wt_stash = mapped_root / "wt-stash"
+    wt_stash.mkdir()
+    orig_ptr = f"gitdir: {outside_root / 'repo' / '.git' / 'worktrees' / 'w1'}\n"
+    (wt_stash / ".git").write_text(orig_ptr, encoding="utf-8")
+
+    def _inspect_only(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        raise AssertionError(f"docker exec must not run when preflight fails: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _inspect_only)
+    real_mkdtemp = _tempfile.mkdtemp
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.tempfile.mkdtemp",
+        lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(mapped_root)),
+    )
+    with pytest.raises(WorkspaceError, match="overlaps"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=wt_stash, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    assert (wt_stash / ".git").read_text(encoding="utf-8") == orig_ptr
+    monkeypatch.setattr("forgecruise.verify_executors.tempfile.mkdtemp", real_mkdtemp)
+
+    # 2. Preflight rejects worktree gitdir and resolved commondir overlapping container mounts
+    exposed_common = mapped_root / "exposed-repo" / ".git"
+    exposed_wt_gd = exposed_common / "worktrees" / "w2"
+    exposed_wt_gd.mkdir(parents=True)
+    (exposed_wt_gd / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_exposed = mapped_root / "wt-exposed"
+    wt_exposed.mkdir()
+    (wt_exposed / ".git").write_text(f"gitdir: {exposed_wt_gd}\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="worktree gitdir"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=wt_exposed, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    assert (wt_exposed / ".git").exists()
+
+    # Worktree gitdir outside mounts, but its commondir points INSIDE mounts -> rejected
+    ext_gd = outside_root / "ext-gd"
+    ext_gd.mkdir()
+    (ext_gd / "commondir").write_text(str(exposed_common) + "\n", encoding="utf-8")
+    wt_exposed_common = mapped_root / "wt-exposed-common"
+    wt_exposed_common.mkdir()
+    (wt_exposed_common / ".git").write_text(f"gitdir: {ext_gd}\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="git-common-dir"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=wt_exposed_common, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    assert (wt_exposed_common / ".git").exists()
+
+    # 3. Standalone `.git` dir: symlink inside .git rejected; detached + EXDEV-safe
+    standalone = mapped_root / "standalone-repo"
+    standalone.mkdir()
+    (standalone / ".git").mkdir()
+    (standalone / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (standalone / ".git" / "evil-link").symlink_to(outside_root)
+    with pytest.raises(WorkspaceError, match="symlink"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=standalone, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    (standalone / ".git" / "evil-link").unlink()
+
+    # Simulate EXDEV on cross-filesystem rename during both stash and restore!
+    real_rename = os.rename
+    exdev_calls = {"n": 0}
+
+    def _exdev_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        src_p, dst_p = Path(src), Path(dst)
+        if src_p.parent != dst_p.parent:
+            exdev_calls["n"] += 1
+            raise OSError(_errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst, *args, **kwargs)
+
+    observed_events: list[str] = []
+
+    def _standalone_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+            observed_events.append("exec")
+            assert not os.path.lexists(standalone / ".git"), ".git must be detached during exec"
+            return BoundedSubprocessResult(0, "standalone-ok\n", "", 4)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            observed_events.append("cleanup")
+            # Cleanup MUST run BEFORE .git is restored!
+            assert not os.path.lexists(standalone / ".git")
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.verify_executors.os.rename", _exdev_rename)
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _standalone_run)
+    res_exdev = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=standalone, verify_cmd="true", env={}, timeout_sec=15.0
+        )
+    )
+    assert res_exdev.returncode == 0
+    assert observed_events == ["exec", "cleanup"]
+    assert exdev_calls["n"] >= 2
+    assert (standalone / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+
+    # EXDEV staging copy failure must NOT delete original .git
+    monkeypatch.setattr(
+        "forgecruise.verify_executors._copy_dir_nofollow_verified",
+        lambda _s, _d: (_ for _ in ()).throw(WorkspaceError("simulated copy failure")),
+    )
+    with pytest.raises(WorkspaceError, match="simulated copy failure"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=standalone, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    assert (standalone / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+
+    # 4. Container-created `.git` tamper (file/dir/symlink) fails non-retryable & restores .git
+    for tamper_kind in ("file", "dir", "symlink"):
+        wt_t = mapped_root / f"wt-tamper-{tamper_kind}"
+        wt_t.mkdir()
+        (wt_t / ".git").write_text(orig_ptr, encoding="utf-8")
+        decoy_target = outside_root / f"decoy-{tamper_kind}"
+        decoy_target.write_text("do-not-delete\n", encoding="utf-8")
+
+        def _run_tamper(
+            cmd: list[str],
+            *,
+            _kind: str = tamper_kind,
+            _wt: Path = wt_t,
+            _decoy: Path = decoy_target,
+            **_kwargs: Any,
+        ) -> BoundedSubprocessResult:
+            if cmd[1] == "inspect":
+                return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+            if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+                if _kind == "file":
+                    (_wt / ".git").write_text("gitdir: /evil\n", encoding="utf-8")
+                elif _kind == "dir":
+                    (_wt / ".git").mkdir()
+                    (_wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                else:
+                    (_wt / ".git").symlink_to(_decoy)
+                return BoundedSubprocessResult(0, "fake-green\n", "", 3)
+            if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+                return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _run_tamper)
+        res_t = executor.execute(
+            VerifyExecutionRequest(checkout_path=wt_t, verify_cmd="true", env={}, timeout_sec=15.0)
+        )
+        assert res_t.returncode != 0
+        assert res_t.non_retryable is True
+        assert "container-created .git" in res_t.stderr
+        # Original host .git restored and symlink target untouched
+        assert (wt_t / ".git").read_text(encoding="utf-8") == orig_ptr
+        assert decoy_target.read_text(encoding="utf-8") == "do-not-delete\n"
+
+    # 5. Unconfirmed cleanup preserves stashed .git (does NOT restore) and stops sandbox retries
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", real_run)
+
+    scratch_root = mapped_root / "scratch-unconfirmed"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.0,
+    )
+    wt_sb, _ = sb.prepare_worktree("FIX-036", "fc/FIX-036-unconfirmed", "main")
+    preserved_paths: list[Path] = []
+    try:
+        outer_calls = {"n": 0}
+
+        def _unconfirmed_retry(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+            if cmd[0] != "/usr/bin/docker":
+                return real_run(cmd, **kwargs)
+            if cmd[1] == "inspect":
+                return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+            if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+                outer_calls["n"] += 1
+                return BoundedSubprocessResult(
+                    1,
+                    "",
+                    "npm error network ECONNRESET request to https://registry.npmjs.org/x failed",
+                    5,
+                )
+            if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+                return BoundedSubprocessResult(
+                    5, "FC_CLEANUP_UNCONFIRMED: processes with matching nonce still alive\n", "", 3
+                )
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _unconfirmed_retry)
+        res_unconf = sb.run_verify(wt_sb, "npm test")
+        assert not res_unconf.succeeded
+        assert outer_calls["n"] == 1, "Unconfirmed cleanup must stop retries immediately"
+        assert "cleanup unconfirmed" in res_unconf.stderr.lower()
+        assert "preserved stashed host .git at " in res_unconf.stderr
+        # Extract preserved stash path and verify it still exists on host!
+        marker = "preserved stashed host .git at "
+        idx = res_unconf.stderr.index(marker) + len(marker)
+        stash_str = res_unconf.stderr[idx:].split(")", 1)[0].strip()
+        stash_p = Path(stash_str)
+        preserved_paths.append(stash_p.parent.parent)
+        assert stash_p.is_file()
+        assert stash_p.read_text(encoding="utf-8").startswith("gitdir:")
+    finally:
+        sb.cleanup_worktree(wt_sb)
+        for p in preserved_paths:
+            shutil.rmtree(p, ignore_errors=True)
+
+    # 6. Pinned checkout identity swap preserves stashed .git and fails non-retryable
+    wt_pin = mapped_root / "wt-pin"
+    wt_pin.mkdir()
+    (wt_pin / ".git").write_text(orig_ptr, encoding="utf-8")
+    wt_swapped_backup = mapped_root / "wt-pin-orig"
+
+    def _run_swap(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+            os.rename(wt_pin, wt_swapped_backup)
+            wt_pin.mkdir()
+            return BoundedSubprocessResult(0, "ok\n", "", 3)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _run_swap)
+    res_swap = executor.execute(
+        VerifyExecutionRequest(checkout_path=wt_pin, verify_cmd="true", env={}, timeout_sec=15.0)
+    )
+    assert res_swap.returncode != 0
+    assert res_swap.non_retryable is True
+    assert "identity changed" in res_swap.stderr
+    assert not os.path.lexists(wt_pin / ".git")
+    marker = "preserving host .git at "
+    stash_swap = Path(res_swap.stderr.split(marker, 1)[1].rstrip("."))
+    try:
+        assert stash_swap.is_file()
+        assert stash_swap.read_text(encoding="utf-8") == orig_ptr
+    finally:
+        shutil.rmtree(stash_swap.parent.parent, ignore_errors=True)
+
+    # 7. Restore failure preserves stashed .git and returns non-zero non-retryable failure
+    wt_rf = mapped_root / "wt-restore-fail"
+    wt_rf.mkdir()
+    (wt_rf / ".git").write_text(orig_ptr, encoding="utf-8")
+
+    def _run_ok(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+            return BoundedSubprocessResult(0, "ok\n", "", 3)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _run_ok)
+    monkeypatch.setattr(
+        "forgecruise.verify_executors._restore_git_entry",
+        lambda _s, _d, **_kw: (_ for _ in ()).throw(OSError("simulated restore failure")),
+    )
+    res_rf = executor.execute(
+        VerifyExecutionRequest(checkout_path=wt_rf, verify_cmd="true", env={}, timeout_sec=15.0)
+    )
+    assert res_rf.returncode != 0
+    assert res_rf.non_retryable is True
+    assert "Failed to restore stashed host .git" in res_rf.stderr
+    rf_marker = "preserved at "
+    stash_rf = Path(res_rf.stderr.split(rf_marker, 1)[1].split(")", 1)[0])
+    try:
+        assert stash_rf.is_file()
+        assert stash_rf.read_text(encoding="utf-8") == orig_ptr
+    finally:
+        shutil.rmtree(stash_rf.parent.parent, ignore_errors=True)
+
+
+def test_docker_exec_cleanup_nonce_sweep_across_all_marker_branches(
+    tmp_path: Path,
+) -> None:
+    """FIX-036: Individual-PID nonce sweep runs on valid, absent, and mismatched marker branches."""
+    cleanup_env = {k: v for k, v in os.environ.items() if k != "FORGECRUISE_EXEC_NONCE"}
+
+    # 1. Valid marker branch: kills PGID AND sweeps detached `setsid` grandchild with same nonce,
+    #    while keeping innocent process alive.
+    valid_nonce = secrets.token_hex(12)
+    valid_marker_dir = tmp_path / f"fc-valid-{valid_nonce}"
+    detached_pid_file = tmp_path / "detached.pid"
+    valid_env = dict(
+        os.environ,
+        FORGECRUISE_EXEC_NONCE=valid_nonce,
+        FC_DETACHED_PID_FILE=str(detached_pid_file),
+    )
+    innocent = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 60"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    valid_proc = subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            _DOCKER_EXEC_OUTER_SCRIPT,
+            "fc-exec-outer",
+            valid_nonce,
+            str(valid_marker_dir),
+            _DOCKER_EXEC_INNER_SCRIPT,
+            _DOCKER_EXEC_PY_SETSID,
+            "/bin/sh",
+            "-c",
+            (
+                "python3 -c 'import os, subprocess; "
+                'p = subprocess.Popen(["sleep", "60"], start_new_session=True); '
+                'open(os.environ["FC_DETACHED_PID_FILE"], "w").write(str(p.pid))\'; '
+                "sleep 60"
+            ),
+        ],
+        env=valid_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    detached_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while (
+            not (valid_marker_dir / "pgid").exists() or not detached_pid_file.exists()
+        ) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (valid_marker_dir / "pgid").is_file()
+        assert detached_pid_file.is_file()
+        detached_pid = int(detached_pid_file.read_text(encoding="utf-8").strip())
+        assert _read_proc_stat(detached_pid) is not None
+
+        res_valid = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                _DOCKER_EXEC_CLEANUP_SCRIPT,
+                "fc-exec-cleanup",
+                valid_nonce,
+                str(valid_marker_dir),
+                "3",
+            ],
+            env=cleanup_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_valid.returncode == 0, f"stdout={res_valid.stdout}\nstderr={res_valid.stderr}"
+        assert "FC_CLEANUP_OK" in res_valid.stdout
+        assert not valid_marker_dir.exists()
+        valid_proc.wait(timeout=5)
+        # Detached setsid grandchild MUST be dead (or zombie awaiting parent reap)
+        det_st = _read_proc_stat(detached_pid)
+        assert det_st is None or det_st[0] == "Z"
+        assert innocent.poll() is None
+    finally:
+        if valid_proc.poll() is None:
+            valid_proc.kill()
+            valid_proc.wait(timeout=5)
+        if detached_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(detached_pid, signal.SIGKILL)
+        shutil.rmtree(valid_marker_dir, ignore_errors=True)
+
+    # 2. Absent marker branch: kills ONLY individual matching-nonce PID, never sibling in PGID!
+    absent_nonce = secrets.token_hex(12)
+    absent_marker_dir = tmp_path / f"fc-absent-{absent_nonce}"
+    sibling_pid_file = tmp_path / "sibling-innocent.pid"
+    stray_pid_file = tmp_path / "sibling-stray.pid"
+    shared_leader = subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            (
+                f"env -u FORGECRUISE_EXEC_NONCE sleep 60 & echo $! > {str(sibling_pid_file)!r}; "
+                f"FORGECRUISE_EXEC_NONCE={absent_nonce} sleep 60 & "
+                f"echo $! > {str(stray_pid_file)!r}; "
+                "wait"
+            ),
+        ],
+        start_new_session=True,
+        env=cleanup_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sibling_pid: int | None = None
+    stray_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while (
+            not sibling_pid_file.exists() or not stray_pid_file.exists()
+        ) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        sibling_pid = int(sibling_pid_file.read_text(encoding="utf-8").strip())
+        stray_pid = int(stray_pid_file.read_text(encoding="utf-8").strip())
+        # Confirm both live in the SAME PGID!
+        sib_st = _read_proc_stat(sibling_pid)
+        str_st = _read_proc_stat(stray_pid)
+        assert sib_st is not None and str_st is not None
+        assert sib_st[2] == str_st[2]
+
+        res_absent = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                _DOCKER_EXEC_CLEANUP_SCRIPT,
+                "fc-exec-cleanup",
+                absent_nonce,
+                str(absent_marker_dir),
+                "3",
+            ],
+            env=cleanup_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_absent.returncode == 0, f"stdout={res_absent.stdout}\nstderr={res_absent.stderr}"
+        assert "FC_CLEANUP_OK" in res_absent.stdout
+        # Matching-nonce stray is dead; innocent sibling in the SAME PGID is still alive!
+        str_after = _read_proc_stat(stray_pid)
+        assert str_after is None or str_after[0] == "Z"
+        sib_after = _read_proc_stat(sibling_pid)
+        assert sib_after is not None and sib_after[0] != "Z"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(shared_leader.pid, signal.SIGKILL)
+        shared_leader.wait(timeout=5)
+
+    # 3. Mismatched marker branch: sweeps matching-nonce stray PID, removes marker_dir,
+    #    keeps innocent process alive, and preserves exit code 3 (`FC_CLEANUP_MISMATCH`).
+    mm_nonce = secrets.token_hex(12)
+    mm_marker_dir = tmp_path / f"fc-mm-{mm_nonce}"
+    mm_marker_dir.mkdir(mode=0o700)
+    (mm_marker_dir / "pgid").write_text(f"{innocent.pid}:1:{mm_nonce}\n", encoding="utf-8")
+    mm_stray = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 60"],
+        start_new_session=True,
+        env=dict(os.environ, FORGECRUISE_EXEC_NONCE=mm_nonce),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert _read_proc_stat(mm_stray.pid) is not None
+        res_mm = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                _DOCKER_EXEC_CLEANUP_SCRIPT,
+                "fc-exec-cleanup",
+                mm_nonce,
+                str(mm_marker_dir),
+                "3",
+            ],
+            env=cleanup_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_mm.returncode == 3, f"stdout={res_mm.stdout}\nstderr={res_mm.stderr}"
+        assert "FC_CLEANUP_MISMATCH" in res_mm.stdout
+        assert not mm_marker_dir.exists()
+        # Stray process carrying mm_nonce was killed; innocent process untouched!
+        mm_stray.wait(timeout=5)
+        assert mm_stray.poll() is not None
+        assert innocent.poll() is None
+    finally:
+        if mm_stray.poll() is None:
+            mm_stray.kill()
+            mm_stray.wait(timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(innocent.pid, signal.SIGKILL)
+        innocent.wait(timeout=5)
+        shutil.rmtree(mm_marker_dir, ignore_errors=True)
