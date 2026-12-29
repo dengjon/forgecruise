@@ -903,6 +903,46 @@ def run_request_boundary_approval(
     )
 
 
+def _resolve_direct_hold_pending_intent(
+    runtime: EngineRuntime,
+    *,
+    kind: ControlIntentKind,
+    normalized_spec_id: str,
+    request_id: str | None,
+) -> tuple[ControlIntent | None, ControlIntent | None]:
+    """Return `(settled_replay, pending_to_apply)` for a direct `HOLD`/`UNHOLD` `request_id`."""
+    if request_id is None:
+        return None, None
+    existing = runtime.store.find_intent_by_request_id_immediate(
+        kind, normalized_spec_id, request_id
+    )
+    if existing is None:
+        return None, None
+    if existing.status != ControlIntentStatus.PENDING:
+        return existing, None
+    raw_expires = existing.payload.get("expires_at")
+    if raw_expires is not None:
+        from datetime import UTC, datetime
+
+        exp_dt = parse_iso_utc(str(raw_expires))
+        if exp_dt is None or exp_dt <= datetime.now(UTC):
+            failed = runtime.store.complete_intent(
+                existing.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Intent {existing.id} expired at {raw_expires!r}.",
+            )
+            return failed or existing, None
+    if existing.actor is not None:
+        try:
+            authorize_control_actor(runtime.config, kind, existing.actor)
+        except ValueError as exc:
+            failed = runtime.store.complete_intent(
+                existing.id, status=ControlIntentStatus.FAILED, error=str(exc)
+            )
+            return failed or existing, None
+    return None, existing
+
+
 def run_hold_spec(
     runtime: EngineRuntime,
     spec_id: str,
@@ -920,29 +960,61 @@ def run_hold_spec(
     normalized_spec_id = spec_id.strip().upper()
     if not normalized_spec_id:
         raise ValueError("spec_id cannot be empty")
-    if request_id is not None:
-        existing = runtime.store.find_intent_by_request_id_immediate(
-            ControlIntentKind.HOLD, normalized_spec_id, request_id
-        )
-        if existing is not None:
-            return runtime.store.get_spec_controls(normalized_spec_id), existing
-    spec = runtime.spec_store.get_spec(normalized_spec_id)
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.HOLD,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent
+
+    def _fail_or_raise(msg: str) -> tuple[SpecControls, ControlIntent | None]:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id, status=ControlIntentStatus.FAILED, error=msg
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise ValueError(msg)
+
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if (
         spec.archived
         or spec.status == SpecStatus.MERGED
         or (latest is not None and latest.phase == RunPhase.MERGED)
     ):
-        raise ValueError(f"already_merged: Cannot hold {spec.id}: Spec is already merged.")
+        return _fail_or_raise(f"already_merged: Cannot hold {spec.id}: Spec is already merged.")
     if spec.status == SpecStatus.CLOSED:
-        raise ValueError(f"Cannot hold {spec.id}: Spec is closed.")
+        return _fail_or_raise(f"Cannot hold {spec.id}: Spec is closed.")
+
+    raw_pending_reason = (
+        pending_intent.payload.get("reason") if pending_intent is not None else None
+    )
+    effective_reason = (
+        raw_pending_reason.strip()
+        if isinstance(raw_pending_reason, str) and raw_pending_reason.strip()
+        else reason.strip()
+    )
     controls, applied_intent, _event = runtime.store.apply_spec_hold(
         spec_id=spec.id,
         held=True,
-        reason=reason.strip(),
+        reason=effective_reason,
         actor=authorized_actor,
         request_id=request_id,
+        intent_id=pending_intent.id if pending_intent is not None else None,
         run_id=latest.id if latest is not None else None,
+        supersede_pending=True,
     )
     return controls, applied_intent
 
@@ -959,13 +1031,25 @@ def run_unhold_spec(
     normalized_spec_id = spec_id.strip().upper()
     if not normalized_spec_id:
         raise ValueError("spec_id cannot be empty")
-    if request_id is not None:
-        existing = runtime.store.find_intent_by_request_id_immediate(
-            ControlIntentKind.UNHOLD, normalized_spec_id, request_id
-        )
-        if existing is not None:
-            return runtime.store.get_spec_controls(normalized_spec_id), existing
-    spec = runtime.spec_store.get_spec(normalized_spec_id)
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.UNHOLD,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     controls, applied_intent, _event = runtime.store.apply_spec_hold(
         spec_id=spec.id,
@@ -973,7 +1057,9 @@ def run_unhold_spec(
         reason=None,
         actor=authorized_actor,
         request_id=request_id,
+        intent_id=pending_intent.id if pending_intent is not None else None,
         run_id=latest.id if latest is not None else None,
+        supersede_pending=True,
     )
     return controls, applied_intent
 

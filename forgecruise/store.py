@@ -2658,6 +2658,7 @@ class RuntimeStore:
         request_id: str | None = None,
         intent_id: int | None = None,
         run_id: str | None = None,
+        supersede_pending: bool = False,
     ) -> tuple[SpecControls, ControlIntent | None, RuntimeEvent | None]:
         """Atomically apply HOLD/UNHOLD updating only hold columns and emitting `run.held`/`unheld`.
 
@@ -2730,6 +2731,29 @@ class RuntimeStore:
                         clean_actor = applied_intent.actor
                     if clean_request_id is None:
                         clean_request_id = applied_intent.request_id
+
+            if supersede_pending:
+                self._conn.execute(
+                    """
+                    UPDATE control_intents
+                    SET status = ?, error = ?, processed_at = ?
+                    WHERE spec_id = ?
+                      AND status = ?
+                      AND kind IN (?, ?)
+                      AND (? IS NULL OR id != ?)
+                    """,
+                    (
+                        ControlIntentStatus.FAILED.value,
+                        "superseded_by_direct_control: Superseded by direct hold/unhold.",
+                        now,
+                        normalized_spec_id,
+                        ControlIntentStatus.PENDING.value,
+                        ControlIntentKind.HOLD.value,
+                        ControlIntentKind.UNHOLD.value,
+                        int(intent_id) if intent_id is not None else None,
+                        int(intent_id) if intent_id is not None else None,
+                    ),
+                )
 
             self._conn.execute(
                 """

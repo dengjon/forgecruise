@@ -1154,3 +1154,199 @@ def test_scheduler_hold_unhold_intents_control_policy_and_already_merged(
     ev_types = [ev.event_type for ev in runtime_store.list_events(limit=200)]
     assert "run.held" in ev_types
     assert "run.unheld" in ev_types
+
+
+def test_scheduler_hold_defers_during_merging_and_duplicate_dedupe_enforces_policy_and_digest(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """HOLD defers while MERGING; duplicate dedupe_key still enforces actor policy and digest."""
+    from forgecruise.config import ApprovalPolicyConfig, ControlPolicyConfig
+    from forgecruise.models import BoundaryApprovalGrant, PathBoundaryCheck
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 1,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "approval_policy": ApprovalPolicyConfig(
+                authorized_approvers=["pr-reviewer"],
+                bot_accounts=["fc-bot"],
+            ),
+            "control_policy": ControlPolicyConfig(
+                boundary_approvers=["sec-lead"],
+                hold_operators=["ops-oncall"],
+                require_actor=True,
+            ),
+        }
+    )
+    engine, spec_store = _build_engine(temp_repo, runtime_store, config=cfg)
+
+    spec_merging = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="hold-during-merging",
+        title="Hold during merging",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_merging.id)
+    merging_run = runtime_store.create_run(
+        RunRecord(
+            id="run-010",
+            spec_id=spec_merging.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec_merging.id}-hold-during-merging",
+            target_branch="main",
+            head_sha="a" * 40,
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+
+    # 1. HOLD arriving while run is in RunPhase.MERGING stays PENDING (never falsely APPLIED).
+    merging_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merging.id,
+        payload={"reason": "late freeze"},
+        actor="ops-oncall",
+        request_id="req-during-merging",
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    still_pending = runtime_store.get_intent(merging_hold.id)
+    assert still_pending is not None and still_pending.status == ControlIntentStatus.PENDING
+    assert runtime_store.get_spec_controls(spec_merging.id).held is False
+
+    # Once the in-flight merge lands (MERGED), the deferred HOLD fails cleanly as already_merged.
+    runtime_store.update_run(
+        merging_run.model_copy(update={"phase": RunPhase.MERGED, "merge_sha": "b" * 40})
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    settled_hold = runtime_store.get_intent(merging_hold.id)
+    assert settled_hold is not None and settled_hold.status == ControlIntentStatus.FAILED
+    assert "already_merged" in (settled_hold.error or "")
+    assert runtime_store.get_spec_controls(spec_merging.id).held is False
+
+    # 2. Duplicate dedupe_key MUST still enforce authorize_control_actor and expected_pause_digest!
+    spec_dup = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="dedupe-auth-and-digest",
+        title="Dedupe auth and digest",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_dup.id)
+    resumed_run = runtime_store.create_run(
+        RunRecord(
+            id="run-011",
+            spec_id=spec_dup.id,
+            phase=RunPhase.IN_REVIEW,
+            branch_name=f"fc/{spec_dup.id}-dedupe-auth-and-digest",
+            target_branch="main",
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            pause_revision=1,
+            boundary_check=PathBoundaryCheck(
+                passed=False,
+                changed_files=["other/a.py"],
+                outside_allowed=["other/a.py"],
+            ),
+            boundary_approval=BoundaryApprovalGrant(
+                run_id="run-011",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                spec_sha="c" * 64,
+                policy_digest="d" * 64,
+                approved_entries=[],
+            ),
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+    assert resumed_run.id == "run-011"
+
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+    proj_id = scheduler._projects[0].project_id  # noqa: SLF001
+
+    # Seed applied HOLD dedupe_key + active hold, then enqueue unauthorized duplicate HOLD.
+    applied_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="ops-oncall",
+    )
+    runtime_store.apply_spec_hold(
+        spec_id=spec_dup.id,
+        held=True,
+        reason="first hold",
+        actor="ops-oncall",
+        intent_id=applied_hold.id,
+    )
+    scheduler._remember_dedupe(proj_id, applied_hold)  # noqa: SLF001
+
+    unauth_dup_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="pr-reviewer",
+    )
+    bot_dup_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="fc-bot",
+    )
+
+    # Seed applied APPROVE_BOUNDARY dedupe_key with pause_digest, then test bad actor & bad digest.
+    good_digest = f"sha256:{'a' * 64}"
+    bad_digest = f"sha256:{'0' * 64}"
+    applied_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+    runtime_store.complete_intent(applied_ab.id, status=ControlIntentStatus.APPLIED)
+    scheduler._remember_dedupe(proj_id, applied_ab)  # noqa: SLF001
+
+    unauth_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="ops-oncall",
+    )
+    bad_digest_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": bad_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+    ok_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+
+    scheduler.run_forever(max_cycles=1)
+
+    for failed_id, expected_msg in (
+        (unauth_dup_hold.id, "not authorized"),
+        (bot_dup_hold.id, "bot_accounts"),
+        (unauth_dup_ab.id, "not authorized"),
+        (bad_digest_dup_ab.id, "Pause digest mismatch"),
+    ):
+        row = runtime_store.get_intent(failed_id)
+        assert row is not None and row.status == ControlIntentStatus.FAILED
+        assert expected_msg in (row.error or "")
+
+    ok_row = runtime_store.get_intent(ok_dup_ab.id)
+    assert ok_row is not None and ok_row.status == ControlIntentStatus.APPLIED

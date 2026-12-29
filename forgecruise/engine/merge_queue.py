@@ -285,12 +285,34 @@ class MergeQueue:
             if fresh.already_merged_pr is not None:
                 updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
-            if fresh.held and (
-                held_run := pause_run_if_spec_held(
+            if fresh.held:
+                if held_run := pause_run_if_spec_held(
                     self.runtime, spec, run, handoff_stage=handoff_stage
+                ):
+                    return MergeOutcome(run=held_run)
+                # Concurrent UNHOLD cleared the hold after the early short-circuit; re-run
+                # full freshness & promotion checks so cur_target_sha/trial are populated.
+                fresh = evaluate_branch_freshness_in_lock(
+                    self.runtime,
+                    spec=spec,
+                    run=run,
+                    pr_number=live_pr.number,
+                    base_sha=base_sha,
+                    pinned_head_sha=live_sha or run.head_sha,
+                    active_wt=active_wt,
+                    verify_cmd=resolved_cmd,
+                    step_round=step_round,
+                    stop_event=stop_event,
                 )
-            ):
-                return MergeOutcome(run=held_run)
+                run = fresh.run
+                if fresh.already_merged_pr is not None:
+                    updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
+                    return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+                if fresh.held:
+                    paused_held = pause_run_if_spec_held(
+                        self.runtime, spec, run, handoff_stage=handoff_stage, force=True
+                    )
+                    return MergeOutcome(run=paused_held or run)
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
             if fresh.regated_run is not None:

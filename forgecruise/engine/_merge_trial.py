@@ -617,11 +617,12 @@ def pause_run_if_spec_held(
     current_run: RunRecord,
     *,
     handoff_stage: HandoffStage,
+    force: bool = False,
 ) -> RunRecord | None:
     """Pause `current_run` at `AWAITING_PR_APPROVAL` (`spec_held`) if held or HOLD pending."""
     controls = runtime.store.get_spec_controls(spec.id)
     pending_hold = runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
-    if not controls.held and not pending_hold:
+    if not controls.held and not pending_hold and not force:
         return None
     if controls.held:
         raw_reason = redact_text((controls.hold_reason or "").strip()) or "operator hold active"

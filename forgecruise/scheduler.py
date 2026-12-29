@@ -888,6 +888,7 @@ class ConcurrentScheduler:
         self._admitted_boundary_intents: set[tuple[str, int]] = set()
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
+        self._applied_boundary_digests: dict[tuple[str, str, str, str], str | None] = {}
         self._last_fetch_monotonic: float | None = None
         self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
@@ -1525,6 +1526,13 @@ class ConcurrentScheduler:
         key = self._dedupe_tuple(project_id, intent)
         if key is not None:
             self._applied_dedupe_keys.add(key)
+            if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                raw_digest = intent.payload.get("pause_digest")
+                self._applied_boundary_digests[key] = (
+                    raw_digest.strip().lower()
+                    if isinstance(raw_digest, str) and raw_digest.strip()
+                    else None
+                )
 
     def _fail_intent(self, project: ScheduledProject, intent: ControlIntent, error: str) -> None:
         if project.engine.store.complete_intent(
@@ -1641,6 +1649,32 @@ class ConcurrentScheduler:
     ) -> bool:
         """Return True and mark APPLIED if a previously-applied dedupe key has converged."""
         kind = intent.kind
+        if kind == ControlIntentKind.APPROVE_BOUNDARY:
+            raw_expected_digest = intent.payload.get("expected_pause_digest")
+            if raw_expected_digest is not None:
+                key = self._dedupe_tuple(proj.project_id, intent)
+                expected_norm = (
+                    raw_expected_digest.strip().lower()
+                    if isinstance(raw_expected_digest, str)
+                    else ""
+                )
+                applied_digest = (
+                    self._applied_boundary_digests.get(key) if key is not None else None
+                )
+                live_digest = compute_boundary_pause_digest(latest)
+                reference_digest = live_digest or applied_digest
+                if (
+                    not expected_norm
+                    or reference_digest is None
+                    or reference_digest != expected_norm
+                ):
+                    self._fail_intent(
+                        proj,
+                        intent,
+                        f"Pause digest mismatch for {spec.id} "
+                        f"({latest.id if latest is not None else 'none'}).",
+                    )
+                    return True
         converged = (
             (
                 kind == ControlIntentKind.ABORT
@@ -1837,6 +1871,10 @@ class ConcurrentScheduler:
             return
         if spec.status == SpecStatus.CLOSED:
             self._fail_intent(proj, intent, f"Cannot hold {spec.id}: Spec is closed.")
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Defer while merge RPC is already in flight so this intent settles honestly
+            # as `already_merged` if the merge lands, or applies HOLD if the merge fails.
             return
         try:
             _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
@@ -2054,6 +2092,17 @@ class ConcurrentScheduler:
                         and in_flight_entry is None
                     ):
                         continue
+
+                    if intent.kind in {
+                        ControlIntentKind.APPROVE_BOUNDARY,
+                        ControlIntentKind.HOLD,
+                        ControlIntentKind.UNHOLD,
+                    }:
+                        try:
+                            authorize_control_actor(proj.engine.config, intent.kind, intent.actor)
+                        except ValueError as exc:
+                            self._fail_intent(proj, intent, str(exc))
+                            continue
 
                     dedupe_key = self._dedupe_tuple(proj.project_id, intent)
                     if (

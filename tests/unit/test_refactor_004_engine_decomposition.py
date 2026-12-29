@@ -5608,3 +5608,53 @@ def test_merge_queue_pre_cleanup_hold_and_pending_intent_retain_worktree(
             boundary_approval=paused.boundary_approval,
         ),
     )
+
+
+def test_merge_queue_unhold_race_after_freshness_short_circuit_re_evaluates_and_lands(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UNHOLD racing between freshness short-circuit and pause_run_if_spec_held must not trip G3."""
+    from forgecruise.engine import merge_queue as mq_mod
+
+    cfg = _init_fc_repo(temp_repo, protected_branches=["main"], default_verify_cmd="true")
+    engine, spec_store, _sandbox, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unhold-race",
+        title="Unhold race during freshness check",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1 and runs[0].pr_number is not None
+    paused = runs[0]
+    host.approve_pull_request(pr_number=paused.pr_number, approver="alice")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    engine.hold_spec(spec.id, reason="brief freeze")
+
+    orig_eval = mq_mod.evaluate_branch_freshness_in_lock
+    eval_calls = 0
+
+    def _racy_eval(*args: Any, **kwargs: Any) -> Any:
+        nonlocal eval_calls
+        eval_calls += 1
+        res = orig_eval(*args, **kwargs)
+        if eval_calls == 1:
+            assert res.held is True
+            assert res.cur_target_sha == ""
+            # Simulate concurrent UNHOLD on scheduler main thread before pause_run_if_spec_held!
+            runtime_store.apply_spec_hold(spec_id=spec.id, held=False, actor="ops")
+        return res
+
+    monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", _racy_eval)
+
+    outcome = engine.merge_queue.land(spec, paused, pr, allow_drift_autofix=False)
+    assert eval_calls == 2
+    assert outcome.merged is True
+    assert outcome.run.phase == RunPhase.MERGED
+    assert outcome.run.needs_human_gate is None

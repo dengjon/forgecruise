@@ -328,3 +328,128 @@ def test_store_spec_controls_hold_preserves_forced_profile_and_request_id_replay
                 ) VALUES ('hold', 'FEAT-078', '{}', 'pending', '2026-12-30T00:00:00Z', 'req-hold-1')
                 """
             )
+
+
+def test_direct_hold_unhold_supersedes_stale_pending_intents_and_applies_pending_request_id(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Direct hold/unhold supersedes stale PENDING intents and applies matching PENDING request."""
+    from forgecruise.config import load_config
+    from forgecruise.engine.workflow import WorkflowEngine
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.runners.mock import MockRunner
+    from forgecruise.scheduler import ConcurrentScheduler
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"default_verify_cmd": "true", "protected_branches": ["main"]}
+    )
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="direct-supersede",
+        title="Direct hold supersede",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # 1. Stale PENDING UNHOLD left by a stopped daemon is superseded by direct hold_spec().
+    stale_unhold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec.id,
+        payload={},
+        request_id="req-stale-unhold",
+    )
+    controls = engine.hold_spec(spec.id, reason="direct freeze")
+    assert controls.held is True
+    stale_unhold_after = runtime_store.get_intent(stale_unhold.id)
+    assert stale_unhold_after is not None
+    assert stale_unhold_after.status == ControlIntentStatus.FAILED
+    assert "superseded_by_direct_control" in (stale_unhold_after.error or "")
+
+    # Next scheduler cycle must NOT clear the direct hold.
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_spec_controls(spec.id).held is True
+
+    # 2. Stale PENDING HOLD left by a stopped daemon is superseded by direct unhold_spec().
+    stale_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec.id,
+        payload={"reason": "stale freeze"},
+        request_id="req-stale-hold",
+    )
+    unheld = engine.unhold_spec(spec.id)
+    assert unheld.held is False
+    assert runtime_store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,)) is False
+    stale_hold_after = runtime_store.get_intent(stale_hold.id)
+    assert stale_hold_after is not None
+    assert stale_hold_after.status == ControlIntentStatus.FAILED
+    assert "superseded_by_direct_control" in (stale_hold_after.error or "")
+
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_spec_controls(spec.id).held is False
+
+    # 3. Retrying direct hold/unhold with a request_id whose intent is still PENDING applies it!
+    pending_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec.id,
+        payload={"reason": "queued before stop"},
+        request_id="req-pending-hold",
+    )
+    applied_hold_controls = engine.hold_spec(
+        spec.id, reason="queued before stop", request_id="req-pending-hold"
+    )
+    assert applied_hold_controls.held is True
+    assert applied_hold_controls.hold_reason == "queued before stop"
+    pending_hold_after = runtime_store.get_intent(pending_hold.id)
+    assert pending_hold_after is not None
+    assert pending_hold_after.status == ControlIntentStatus.APPLIED
+
+    pending_unhold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec.id,
+        payload={},
+        request_id="req-pending-unhold",
+    )
+    applied_unhold_controls = engine.unhold_spec(spec.id, request_id="req-pending-unhold")
+    assert applied_unhold_controls.held is False
+    pending_unhold_after = runtime_store.get_intent(pending_unhold.id)
+    assert pending_unhold_after is not None
+    assert pending_unhold_after.status == ControlIntentStatus.APPLIED
+
+    # 4. Direct retry of PENDING HOLD after spec already merged marks it FAILED (already_merged).
+    run = runtime_store.create_run(
+        RunRecord(
+            id="run-099",
+            spec_id=spec.id,
+            phase=RunPhase.MERGED,
+            branch_name=f"fc/{spec.id}-direct-supersede",
+            target_branch="main",
+            merge_sha="b" * 40,
+        )
+    )
+    assert run.phase == RunPhase.MERGED
+    late_pending_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec.id,
+        payload={"reason": "too late"},
+        request_id="req-pending-late",
+    )
+    with pytest.raises(ValueError, match="already_merged"):
+        engine.hold_spec(spec.id, reason="too late", request_id="req-pending-late")
+    late_after = runtime_store.get_intent(late_pending_hold.id)
+    assert late_after is not None and late_after.status == ControlIntentStatus.FAILED
+    assert "already_merged" in (late_after.error or "")
