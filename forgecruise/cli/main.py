@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import selectors
 import shutil
 import signal
 import sqlite3
@@ -134,6 +136,7 @@ from forgecruise.models import (
     NeedsHumanGate,
     ReasoningEffort,
     ReviewCompletionStatus,
+    RunDetail,
     RunPhase,
     RunRecord,
     SpecContract,
@@ -5148,6 +5151,199 @@ def cmd_lesson_audit(
         )
 
 
+_DISTILL_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_DISTILL_GIT_STRIP_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_EXTERNAL_DIFF",
+    }
+)
+
+
+def _run_git_stdout_bounded(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout_sec: float,
+    max_bytes: int,
+) -> bytes | None:
+    """Run a local read-only Git command with strict timeout and stdout byte cap.
+
+    Returns complete raw stdout bytes when exit code is 0 and output fits within `max_bytes`;
+    discards incomplete/oversized/timed-out output gracefully by returning `None`.
+    """
+    try:
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        return None
+
+    assert proc.stdout is not None
+    out_buf = bytearray()
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    exceeded = False
+    timed_out = False
+
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = selector.select(min(0.05, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        # Drain any buffered trailing bytes before exiting.
+                        with suppress(BlockingIOError, OSError):
+                            while True:
+                                tail = os.read(proc.stdout.fileno(), 4096)
+                                if not tail:
+                                    break
+                                out_buf.extend(tail)
+                                if len(out_buf) > max_bytes:
+                                    exceeded = True
+                                    break
+                        break
+                    continue
+                try:
+                    chunk = os.read(proc.stdout.fileno(), min(4096, max_bytes + 1 - len(out_buf)))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    exceeded = True
+                    break
+                if not chunk:
+                    break
+                out_buf.extend(chunk)
+                if len(out_buf) > max_bytes:
+                    exceeded = True
+                    break
+    finally:
+        with suppress(OSError):
+            proc.stdout.close()
+        if timed_out or exceeded or proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+
+    if timed_out or exceeded or proc.returncode != 0:
+        return None
+    return bytes(out_buf)
+
+
+def _extract_local_commit_change_context(
+    target_repo: Path,
+    run_detail: RunDetail,
+    *,
+    timeout_sec: float = 5.0,
+    max_bytes: int = 8192,
+) -> tuple[str | None, bool]:
+    """Extract a bounded, hook/ext-diff/textconv-disabled local commit `--stat` summary.
+
+    Operates strictly on resolved full 40-char commit SHAs already present in `target_repo`
+    (never reads the working tree, never fetches, never claims aggregate diffs as verified fixes).
+    """
+    raw_base = (run_detail.base_sha or "").strip()
+    raw_head = (run_detail.head_sha or "").strip()
+    if (
+        not raw_base
+        or not raw_head
+        or not _DISTILL_FULL_SHA_RE.fullmatch(raw_base)
+        or not _DISTILL_FULL_SHA_RE.fullmatch(raw_head)
+        or raw_base.lower() == raw_head.lower()
+        or not target_repo.is_dir()
+    ):
+        return None, False
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None, False
+
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _DISTILL_GIT_STRIP_ENV_KEYS and not key.startswith("GIT_CONFIG_")
+    }
+    clean_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    base_cmd = [
+        git_bin,
+        "--no-optional-locks",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-C",
+        str(target_repo),
+    ]
+
+    resolved_shas: list[str] = []
+    for raw_sha in (raw_base, raw_head):
+        raw_out = _run_git_stdout_bounded(
+            [*base_cmd, "rev-parse", "--verify", "--quiet", f"{raw_sha}^{{commit}}"],
+            env=clean_env,
+            timeout_sec=timeout_sec,
+            max_bytes=128,
+        )
+        if raw_out is None:
+            return None, False
+        resolved = raw_out.decode("utf-8", errors="replace").strip()
+        if not _DISTILL_FULL_SHA_RE.fullmatch(resolved):
+            return None, False
+        resolved_shas.append(resolved)
+
+    if resolved_shas[0].lower() == resolved_shas[1].lower():
+        return None, False
+
+    stat_bytes = _run_git_stdout_bounded(
+        [
+            *base_cmd,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--stat=120,80",
+            "--stat-count=20",
+            resolved_shas[0],
+            resolved_shas[1],
+        ],
+        env=clean_env,
+        timeout_sec=timeout_sec,
+        max_bytes=max_bytes,
+    )
+    if stat_bytes is None:
+        return None, False
+
+    redacted = redact_text(stat_bytes.decode("utf-8", errors="replace")).strip()
+    if not redacted:
+        return None, False
+    # Aggregate base_sha..head_sha commits are never labeled as a proven adjacent fix pair.
+    return redacted, False
+
+
 @lesson_app.command("distill")
 def cmd_lesson_distill(
     run_id: Annotated[str | None, typer.Option("--run", help="Target Run ID.")] = None,
@@ -5194,7 +5390,18 @@ def cmd_lesson_distill(
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-        lesson = redact_lesson(lesson_store.distill_from_run(target_detail, spec))
+        change_ctx, change_verified = _extract_local_commit_change_context(
+            ctx.target_repo,
+            target_detail,
+        )
+        lesson = redact_lesson(
+            lesson_store.distill_from_run(
+                target_detail,
+                spec,
+                change_context=change_ctx,
+                change_context_verified=change_verified,
+            )
+        )
         store.append_event(
             "lesson.updated",
             f"Distilled candidate lesson {lesson.id} from {target_detail.id}.",

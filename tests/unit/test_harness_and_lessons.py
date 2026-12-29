@@ -2142,3 +2142,105 @@ def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
     assert by_proj[("alpha", "LES-001")].recurrence_runs_count == 0
     assert by_proj[("beta", "LES-001")].inject_runs_count == 1
     assert by_proj[("beta", "LES-001")].recurrence_runs_count == 1
+
+
+def test_distill_from_run_filters_refuted_and_labels_change_context_honestly(
+    tmp_path: Path,
+) -> None:
+    """Verify FEAT-071 dual-signal distillation, finding filtering, and LES-012 redaction."""
+    from forgecruise.models import RunDetail, SpecContract, SpecStatus
+
+    store = FilesystemLessonStore(tmp_path / "lessons")
+    spec = SpecContract(
+        id="FIX-071",
+        slug="distill-test",
+        title="Distill test",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["forgecruise/harness/lessons.py"],
+        body_markdown="## Goal\nTest distill.\n",
+    )
+
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_footer = "-----END " + "PRIVATE KEY-----"
+    secret_pem = f"{pem_header}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\nLEAK_SECRET\n{pem_footer}"
+
+    # 1. Refuted & out-of-scope findings MUST be ignored in favor of the active blocker;
+    #    change_context_verified=False labels neutrally as unverified aggregate context.
+    detail_unverified = RunDetail(
+        id="run-distill-1",
+        spec_id="FIX-071",
+        phase=RunPhase.MERGED,
+        branch_name="fc/fix-071",
+        target_branch="main",
+        autofix_round=1,
+        changed_files=["forgecruise/harness/lessons.py"],
+        findings=[
+            ReviewFinding(
+                id="f-refuted",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.BLOCKER,
+                category="security",
+                title="False positive refuted by skeptic",
+                disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            ),
+            ReviewFinding(
+                id="f-oos",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.BLOCKER,
+                category="scope",
+                title="Out of scope downgraded",
+                disposition=FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+            ),
+            ReviewFinding(
+                id="f-real",
+                run_id="run-distill-1",
+                round_num=0,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                title="Handle empty excerpt lines",
+                detail="Skip blank lines before indexing excerpt.",
+                disposition=FindingDisposition.ACTIVE,
+            ),
+        ],
+    )
+    stat_with_secret = (
+        f" forgecruise/harness/lessons.py | 12 ++++++------\n"
+        f" 1 file changed, 6 insertions(+), 6 deletions(-)\n"
+        f"{'A' * 550}\n{secret_pem}"
+    )
+    les_unverified = store.distill_from_run(
+        detail_unverified,
+        spec,
+        change_context=stat_with_secret,
+        change_context_verified=False,
+    )
+    assert "Handle empty excerpt lines" in les_unverified.title
+    assert "False positive" not in les_unverified.title
+    assert "Out of scope" not in les_unverified.title
+    assert "Aggregate committed change context (unverified):" in les_unverified.guidance
+    assert "Verified fix" not in les_unverified.guidance
+    assert "forgecruise/harness/lessons.py | 12" in les_unverified.guidance
+    assert "LEAK_SECRET" not in les_unverified.guidance
+    assert pem_header not in les_unverified.guidance
+
+    # 2. change_context_verified=True labels as verified fix change summary
+    detail_verified = detail_unverified.model_copy(update={"id": "run-distill-2"})
+    les_verified = store.distill_from_run(
+        detail_verified,
+        spec,
+        change_context=" forgecruise/harness/lessons.py | 4 ++--\n 1 file changed",
+        change_context_verified=True,
+    )
+    assert "Verified fix change summary:" in les_verified.guidance
+    assert "unverified" not in les_verified.guidance.lower()
+
+    # 3. Missing/None change_context falls back cleanly to idempotent baseline distillation
+    detail_fallback = detail_unverified.model_copy(update={"id": "run-distill-3"})
+    les_fallback = store.distill_from_run(detail_fallback, spec, change_context=None)
+    assert "change context" not in les_fallback.guidance.lower()
+    assert "change summary" not in les_fallback.guidance.lower()
+    assert store.distill_from_run(detail_fallback, spec).id == les_fallback.id

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import stat
+import subprocess
 import sys
 import time
 from collections import deque
@@ -47,6 +48,19 @@ from forgecruise.ops.harness_brief import (  # noqa: E402
     ServeMode,
     build_harness_evaluation_brief,
     fetch_remote_watch_branch,
+)
+from forgecruise.ops.lesson_curator import (  # noqa: E402
+    DEFAULT_GARDEN_INTERVAL_SEC,
+    DEFAULT_MIN_MERGES_FOR_GARDEN,
+    GardenGitRunnerFn,
+    LessonCuratorAdapter,
+    LessonGardenRunResult,
+    ProjectGardenState,
+    SubprocessLessonCurator,
+    build_lesson_garden_brief,
+    garden_lessons_and_materialize,
+    load_garden_state,
+    save_garden_state,
 )
 from forgecruise.ops.lifecycle import (  # noqa: E402
     DEFAULT_DRAIN_TIMEOUT_SEC,
@@ -284,6 +298,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass evaluation interval and minimum-merges cooldown checks.",
     )
     parser.add_argument(
+        "--garden-lessons",
+        action="store_true",
+        help="Opt in to running the decoupled read-only LessonCurator gardening pass.",
+    )
+    parser.add_argument(
+        "--garden-interval",
+        type=float,
+        default=DEFAULT_GARDEN_INTERVAL_SEC,
+        help=(
+            "Minimum seconds between LessonCurator gardening passes unless `--force-garden` "
+            f"is set (default: {DEFAULT_GARDEN_INTERVAL_SEC:.0f})."
+        ),
+    )
+    parser.add_argument(
+        "--min-merges-for-garden",
+        type=int,
+        default=DEFAULT_MIN_MERGES_FOR_GARDEN,
+        help=(
+            "Minimum newly merged runs required to trigger LessonCurator gardening "
+            f"(default: {DEFAULT_MIN_MERGES_FOR_GARDEN})."
+        ),
+    )
+    parser.add_argument(
+        "--force-garden",
+        action="store_true",
+        help="Bypass LessonCurator gardening interval and minimum-merges cooldown checks.",
+    )
+    parser.add_argument(
         "--runner",
         choices=("codex", "antigravity"),
         default="codex",
@@ -323,16 +365,39 @@ def _default_controller_factory(
     )
 
 
+def _adapt_harness_git_runner_for_garden(
+    git_runner: GitRunnerFn | None,
+) -> GardenGitRunnerFn | None:
+    """Adapt `harness_brief.GitRunnerFn` (subcommand args) for `collect_lesson_git_audit`."""
+    if git_runner is None:
+        return None
+
+    def _wrapped(
+        argv: list[str],
+        repo_dir: Path,
+        timeout_sec: float,
+    ) -> subprocess.CompletedProcess[Any]:
+        sub_args = list(argv)
+        if sub_args and sub_args[0] == "git":
+            sub_args = sub_args[1:]
+        while len(sub_args) >= 2 and sub_args[0] == "-c":
+            sub_args = sub_args[2:]
+        return git_runner(sub_args, repo_dir, timeout_sec)
+
+    return _wrapped
+
+
 def run_single_cycle(
     *,
     workspace_root: Path,
     contexts: Sequence[WorkspaceContext],
     args: argparse.Namespace,
     evaluator: HarnessEvaluatorAdapter | None = None,
+    curator: LessonCuratorAdapter | None = None,
     controller: SelfHostUpgradeController | None = None,
     git_runner: GitRunnerFn | None = None,
 ) -> dict[str, Any]:
-    """Execute one complete observe -> evaluate/propose -> upgrade/restart cycle."""
+    """Execute one complete observe -> evaluate/propose -> garden -> upgrade/restart cycle."""
     se_state_dir = state_dir_path(workspace_root) / "self_evolve"
     state_path = se_state_dir / "state.json"
     state = load_self_evolve_state(state_path)
@@ -351,6 +416,17 @@ def run_single_cycle(
     active_evaluator: HarnessEvaluatorAdapter = (
         evaluator if evaluator is not None else SubprocessHarnessEvaluator(runner_kind=args.runner)
     )
+    garden_enabled = bool(getattr(args, "garden_lessons", False))
+    active_curator: LessonCuratorAdapter | None = None
+    garden_state_path = se_state_dir / "garden_state.json"
+    garden_state = load_garden_state(garden_state_path) if garden_enabled else None
+    garden_git_runner = _adapt_harness_git_runner_for_garden(git_runner) if garden_enabled else None
+    if garden_enabled:
+        if curator is not None:
+            active_curator = curator
+        elif not bool(args.dry_run):
+            active_curator = SubprocessLessonCurator(runner_kind=args.runner)
+
     active_controller = (
         controller
         if controller is not None
@@ -359,7 +435,9 @@ def run_single_cycle(
 
     briefs: list[HarnessEvaluationBrief] = []
     eval_results: list[EvaluationRunResult] = []
+    garden_results: list[LessonGardenRunResult] = []
     state_mutated = False
+    garden_state_mutated = False
     allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
     legacy_last_evaluated_at = state.last_evaluated_at
     legacy_last_merged_count = state.last_merged_count
@@ -418,8 +496,43 @@ def run_single_cycle(
             )
             state_mutated = True
 
+        if garden_enabled and garden_state is not None:
+            garden_brief = build_lesson_garden_brief(ctx, git_runner=garden_git_runner)
+            proj_garden = garden_state.projects.get(proj_key)
+            garden_res = garden_lessons_and_materialize(
+                ctx,
+                garden_brief,
+                active_curator,
+                watch_branch=args.watch_branch,
+                last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
+                last_gardened_merged_count=(
+                    proj_garden.last_gardened_merged_count if proj_garden else 0
+                ),
+                garden_interval_sec=float(
+                    getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
+                ),
+                min_merges_for_garden=int(
+                    getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
+                ),
+                max_pending_proposals=int(args.max_pending_proposals),
+                force_garden=bool(getattr(args, "force_garden", False)),
+                auto_propose=not bool(args.no_auto_propose),
+                dry_run=bool(args.dry_run),
+            )
+            garden_results.append(garden_res)
+            if garden_res.gardened and not args.dry_run:
+                garden_state.projects[proj_key] = ProjectGardenState(
+                    last_gardened_at=garden_res.gardened_at,
+                    last_gardened_merged_count=garden_brief.merged_runs_count,
+                    last_report_path=garden_res.report_path,
+                )
+                garden_state_mutated = True
+
     if state_mutated and not args.dry_run:
         save_self_evolve_state(state_path, state, state_dir=se_state_dir)
+
+    if garden_state_mutated and garden_state is not None and not args.dry_run:
+        save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
 
     upgrade_result: UpgradeResult | None = None
     if briefs and not args.no_auto_restart:
@@ -436,6 +549,7 @@ def run_single_cycle(
         "projects": [c.project_id or c.config.project_name for c in contexts],
         "briefs": [b.model_dump(mode="json") for b in briefs],
         "evaluations": [r.model_dump(mode="json") for r in eval_results],
+        "gardens": [r.model_dump(mode="json") for r in garden_results],
         "upgrade": upgrade_result.model_dump(mode="json") if upgrade_result is not None else None,
     }
     sanitized: dict[str, Any] = redact_payload(payload)
@@ -470,9 +584,12 @@ def _emit_output(payload: dict[str, Any], *, json_mode: bool) -> None:
                 continue
             upgrade = cycle.get("upgrade") or {}
             evals = cycle.get("evaluations") or []
+            gardens = cycle.get("gardens") or []
+            garden_suffix = f" gardens={len(gardens)}" if gardens else ""
             sys.stdout.write(
                 f"[cycle {idx}] projects={','.join(cycle.get('projects', []))} "
-                f"evaluations={len(evals)} upgrade={upgrade.get('outcome', 'skipped')}\n"
+                f"evaluations={len(evals)}{garden_suffix} "
+                f"upgrade={upgrade.get('outcome', 'skipped')}\n"
             )
 
 
@@ -480,6 +597,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     evaluator: HarnessEvaluatorAdapter | None = None,
+    curator: LessonCuratorAdapter | None = None,
     controller_factory: ControllerFactoryFn | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     git_runner: GitRunnerFn | None = None,
@@ -496,9 +614,12 @@ def main(
     if (
         not math.isfinite(args.poll_interval)
         or not math.isfinite(args.eval_interval)
+        or not math.isfinite(args.garden_interval)
         or not math.isfinite(args.drain_timeout_sec)
         or args.poll_interval < 0
         or args.eval_interval < 0
+        or args.garden_interval < 0
+        or args.min_merges_for_garden < 0
         or args.drain_timeout_sec <= 0
     ):
         _emit_output(
@@ -610,6 +731,7 @@ def main(
                         contexts=contexts,
                         args=args,
                         evaluator=evaluator,
+                        curator=curator,
                         controller=controller,
                         git_runner=git_runner,
                     )

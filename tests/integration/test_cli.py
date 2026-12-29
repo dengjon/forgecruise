@@ -4687,3 +4687,146 @@ def test_cli_lesson_lifecycle_stats_audit_and_mutations(
     assert any("Validated lesson LES-001" in msg for msg in lesson_events)
     assert any("Superseded LES-001, LES-002 by LES-003" in msg for msg in lesson_events)
     assert any("Promoted lesson LES-003 to ruff:S603" in msg for msg in lesson_events)
+
+
+def test_cli_lesson_distill_local_commit_stat_and_fallback(tmp_path: Path) -> None:
+    """Verify `lesson distill` uses local commit `--stat` only and falls back cleanly."""
+    import subprocess
+
+    from forgecruise.models import (
+        FindingDisposition,
+        FindingSeverity,
+        ReviewFinding,
+        RunPhase,
+        RunRecord,
+        SpecContract,
+        SpecKind,
+        SpecStatus,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test Bot"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (repo / "src" / "app.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "fix"], cwd=repo, check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Add an uncommitted dirty file in the working tree that MUST NEVER appear in distilled stat!
+    (repo / "src" / "dirty_uncommitted.py").write_text("SECRET_DIRTY = 1\n", encoding="utf-8")
+
+    init_res = cli_runner.invoke(app, ["init", "--path", str(repo), "--json"])
+    assert init_res.exit_code == 0, init_res.stdout
+
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.save_spec(
+        SpecContract(
+            id="FIX-010",
+            slug="app-fix",
+            title="Fix app bug",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            allowed_paths=["src/app.py"],
+            body_markdown="## Goal\nFix app.\n",
+        )
+    )
+
+    runtime_db = repo / ".forgecruise" / "state" / "runtime.db"
+    with RuntimeStore(runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-commit-stat",
+                spec_id="FIX-010",
+                phase=RunPhase.MERGED,
+                branch_name="fc/fix-010",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                autofix_round=1,
+                changed_files=["src/app.py"],
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-active",
+                    run_id="run-commit-stat",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="correctness",
+                    title="Guard zero division",
+                    detail="Check divisor before dividing.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+        # Second run with missing/unavailable commit SHA -> must fall back cleanly
+        store.create_run(
+            RunRecord(
+                id="run-missing-sha",
+                spec_id="FIX-010",
+                phase=RunPhase.MERGED,
+                branch_name="fc/fix-010-2",
+                target_branch="main",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                autofix_round=1,
+                changed_files=["src/app.py"],
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-active-2",
+                    run_id="run-missing-sha",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    title="Validate input range",
+                    detail="Reject negative inputs.",
+                    disposition=FindingDisposition.ACTIVE,
+                )
+            ]
+        )
+
+    res_stat = cli_runner.invoke(
+        app,
+        ["lesson", "distill", "--run", "run-commit-stat", "--path", str(repo), "--json"],
+    )
+    assert res_stat.exit_code == 0, res_stat.stdout
+    les_stat = json.loads(res_stat.stdout)
+    assert "Aggregate committed change context (unverified):" in les_stat["guidance"]
+    assert "src/app.py" in les_stat["guidance"]
+    assert "dirty_uncommitted.py" not in les_stat["guidance"]
+    assert "Verified fix" not in les_stat["guidance"]
+
+    res_fallback = cli_runner.invoke(
+        app,
+        ["lesson", "distill", "--run", "run-missing-sha", "--path", str(repo), "--json"],
+    )
+    assert res_fallback.exit_code == 0, res_fallback.stdout
+    les_fallback = json.loads(res_fallback.stdout)
+    assert "Validate input range" in les_fallback["title"]
+    assert "Aggregate committed change context" not in les_fallback["guidance"]
