@@ -51,6 +51,8 @@ MAX_FINDING_SPEC_CLAUSE_BYTES = 1024
 MAX_FINDING_DISPOSITION_REASON_BYTES = 2 * 1024
 _TOOLLESS_INLINE_DIFF_BYTES = 64 * 1024
 _MAX_INLINE_MANIFEST_FILES = 200
+LARGE_DIFF_SUBAGENT_FILE_THRESHOLD = 25
+LARGE_DIFF_SUBAGENT_LINE_THRESHOLD = 5000
 
 _JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*(?:"|\})')
 
@@ -1999,6 +2001,71 @@ def _toolless_diff(request: ReviewRequest, *, delta_only: bool) -> str:
     return request.diff_text
 
 
+def _build_large_diff_subagent_protocol_lines(
+    *,
+    active_file_count: int,
+    active_changed_lines: int,
+    diff_from_sha: str,
+    head_sha: str,
+    is_dirty_tree: bool,
+) -> list[str]:
+    """Build concise partitioned read-only subagent guidance for large shell-enabled reviews."""
+    file_label = "file" if active_file_count == 1 else "files"
+    scope_desc = f"{active_file_count} {file_label}"
+    if active_changed_lines > 0:
+        line_label = "changed line" if active_changed_lines == 1 else "changed lines"
+        scope_desc = f"{scope_desc}, {active_changed_lines} {line_label}"
+
+    if is_dirty_tree:
+        inventory_clause = (
+            "including fallback paths, dirty untracked paths, and any paths beyond the "
+            f"{_MAX_INLINE_MANIFEST_FILES}-entry manifest display cap via pinned "
+            "`git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --name-status "
+            f"--no-renames {diff_from_sha} --` and "
+            "`git -c core.hooksPath=/dev/null status --short`"
+        )
+        pinned_ref_scope = (
+            f"the dirty working tree against `{diff_from_sha}` (tracked edits plus untracked files)"
+        )
+    else:
+        inventory_clause = (
+            "including fallback paths and any paths beyond the "
+            f"{_MAX_INLINE_MANIFEST_FILES}-entry manifest display cap via pinned "
+            "`git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --name-status "
+            f"--no-renames {diff_from_sha} {head_sha} --`"
+        )
+        pinned_ref_scope = f"`{diff_from_sha}..{head_sha}` and `{head_sha}:<path>`"
+
+    return [
+        "",
+        "## Large-Diff Partitioned Inspection & Read-Only Subagent Protocol",
+        f"- Large candidate scope detected ({scope_desc}); diffs are inspected on demand from "
+        "the pinned worktree rather than pasted inline.",
+        "- If read-only subagent / parallel worker delegation tools are available in this "
+        "runtime (e.g., `spawn_agent` / `wait_agent`), partition the complete deduplicated "
+        f"change inventory ({inventory_clause}) by directory/subsystem into bounded, disjoint "
+        "file batches and fan out parallel read-only subagents rather than attempting linear "
+        "single-context inspection and stopping early.",
+        "- Every delegated subagent MUST inherit ALL reviewer invariants:",
+        "  1. **Strictly Read-Only**: NEVER create, modify, delete, stage, or commit any file "
+        "in the worktree (worktree integrity is verified deterministically after review; any "
+        "mutation aborts the review).",
+        "  2. **Epistemic 0-Lessons Isolation**: NEVER read `specs/lessons/*`, "
+        "`.forgecruise/state/*`, or historical lessons/notes outside the pinned candidate diff, "
+        "callers, tests, and Spec contract.",
+        f"  3. **Pinned-Ref & Charter Grounding**: Inspect ONLY the assigned pinned refs "
+        f"({pinned_ref_scope}) while preserving the active review Charter/Rubric focus.",
+        "  4. **Lead-Reviewer Verification**: The lead reviewer MUST aggregate, deduplicate, "
+        "audit cross-subsystem caller/boundary interactions, and independently verify every "
+        "reported `blocker` / `major` finding's `file:line` premise against pinned refs before "
+        "emitting the final JSON verdict.",
+        '- Calibrated `"incomplete_reason"`: set `"incomplete_reason"` ONLY if, after '
+        "partitioned/subagent inspection (or when subagent tools are unavailable and batched "
+        "inspection still cannot complete within budget), specific required files or diff "
+        "ranges genuinely could not be inspected.",
+    ]
+
+
 def build_review_prompt(
     request: ReviewRequest,
     *,
@@ -2023,6 +2090,22 @@ def build_review_prompt(
     target_branch = request.target_branch or request.spec.target_branch
     active_manifest = request.delta_diff_manifest if use_delta_scope else request.diff_manifest
     active_files = request.delta_changed_files if use_delta_scope else request.changed_files
+    active_paths: set[str] = {entry.path for entry in active_manifest if entry.path}
+    active_paths.update(path for path in active_files if path)
+    if is_dirty_tree:
+        active_paths.update(path for path in request.untracked_files if path)
+    active_file_count = len(active_paths)
+    active_changed_lines = sum(
+        (entry.added_lines or 0) + (entry.deleted_lines or 0) for entry in active_manifest
+    )
+    use_large_diff_subagent_protocol = (
+        allow_shell_inspection is True
+        and request.review_mode == ReviewMode.DISCOVERY
+        and (
+            active_file_count >= LARGE_DIFF_SUBAGENT_FILE_THRESHOLD
+            or active_changed_lines >= LARGE_DIFF_SUBAGENT_LINE_THRESHOLD
+        )
+    )
 
     if is_skeptic:
         title_line = f"# Independent Skeptic Verifier — {request.spec.id}: {request.spec.title}"
@@ -2135,12 +2218,22 @@ def build_review_prompt(
                     "- Inspect callers, references, and tests directly in the worktree.",
                 ]
             )
-        inspection_lines.extend(
-            [
-                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
-                "- If any required file or diff range cannot be inspected completely, set "
-                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
-            ]
+        inspection_lines.append(
+            "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file."
+        )
+        if use_large_diff_subagent_protocol:
+            inspection_lines.extend(
+                _build_large_diff_subagent_protocol_lines(
+                    active_file_count=active_file_count,
+                    active_changed_lines=active_changed_lines,
+                    diff_from_sha=diff_from_sha,
+                    head_sha=request.head_sha,
+                    is_dirty_tree=is_dirty_tree,
+                )
+            )
+        inspection_lines.append(
+            "- If any required file or diff range cannot be inspected completely, set "
+            '`"incomplete_reason"` to a concrete explanation so the review fails closed.'
         )
     else:
         header_lines.append(
