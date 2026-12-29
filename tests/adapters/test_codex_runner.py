@@ -3190,6 +3190,7 @@ def test_codex_runner_idle_watchdog_propagation_and_zero_disable(
             stderr=f"timed out ({reason})",
             duration_ms=60_000,
             timed_out=True,
+            cancellation_confirmed=reason == "idle",
             timeout_reason=reason,
         )
 
@@ -3198,6 +3199,7 @@ def test_codex_runner_idle_watchdog_propagation_and_zero_disable(
     runner_active = CodexRunner(codex_bin="codex", agent_idle_timeout_sec=60, capabilities=caps)
     with pytest.raises(RunnerTimeoutError) as exc_idle:
         runner_active.run_coding(req, [])
+    assert exc_idle.value.cancellation_confirmed is True
     assert exc_idle.value.timeout_reason == "idle"
     assert exc_idle.value.timeout_sec == 60
     assert seen[0] == (1800, 60.0)
@@ -3205,6 +3207,7 @@ def test_codex_runner_idle_watchdog_propagation_and_zero_disable(
     runner_disabled = CodexRunner(codex_bin="codex", agent_idle_timeout_sec=0, capabilities=caps)
     with pytest.raises(RunnerTimeoutError) as exc_ceil:
         runner_disabled.run_coding(req, [])
+    assert exc_ceil.value.cancellation_confirmed is False
     assert exc_ceil.value.timeout_reason == "ceiling"
     assert exc_ceil.value.timeout_sec == 1800
     assert seen[1] == (1800, None)

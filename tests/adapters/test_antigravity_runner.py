@@ -1994,6 +1994,7 @@ def test_antigravity_print_timeout_0s_sole_outer_deadline_and_idle_watchdog(
                 stderr="hung stream",
                 duration_ms=45_000,
                 timed_out=True,
+                cancellation_confirmed=True,
                 timeout_reason="idle",
             )
         return BoundedSubprocessResult(
@@ -2011,6 +2012,7 @@ def test_antigravity_print_timeout_0s_sole_outer_deadline_and_idle_watchdog(
     runner_idle = AntigravityRunner(agy_bin="agy", agent_idle_timeout_sec=45)
     with pytest.raises(RunnerTimeoutError) as exc_idle:
         runner_idle.run_coding(req, [])
+    assert exc_idle.value.cancellation_confirmed is True
     assert exc_idle.value.timeout_reason == "idle"
     assert exc_idle.value.timeout_sec == 45
     assert "idle watchdog" in str(exc_idle.value)
@@ -2024,6 +2026,7 @@ def test_antigravity_print_timeout_0s_sole_outer_deadline_and_idle_watchdog(
     runner_disabled = AntigravityRunner(agy_bin="agy", agent_idle_timeout_sec=0)
     with pytest.raises(RunnerTimeoutError) as exc_ceil:
         runner_disabled.run_coding(req, [])
+    assert exc_ceil.value.cancellation_confirmed is False
     assert exc_ceil.value.timeout_reason == "ceiling"
     assert exc_ceil.value.timeout_sec == 1800
     assert calls[1]["timeout_sec"] == 1800

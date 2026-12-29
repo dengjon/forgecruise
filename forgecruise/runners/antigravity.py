@@ -379,6 +379,7 @@ class AntigravityRunner:
                     elapsed_ms=bounded.duration_ms,
                     partial_output=partial,
                     timeout_reason=reason,
+                    cancellation_confirmed=bounded.cancellation_confirmed,
                 )
             if bounded.cancelled:
                 raise RunnerExecutionError("agy cancelled by stop_event")

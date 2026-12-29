@@ -2261,11 +2261,13 @@ class OrcaAgentRunner:
             else f"Orca agent turn timed out after {timeout_sec}s and turn cancellation "
             f"could not be confirmed ({detail})"
         )
-        err = RunnerTimeoutError(
-            msg, timeout_sec=timeout_sec, elapsed_ms=elapsed_ms, partial_output=partial
+        raise RunnerTimeoutError(
+            msg,
+            timeout_sec=timeout_sec,
+            elapsed_ms=elapsed_ms,
+            partial_output=partial,
+            cancellation_confirmed=confirmed,
         )
-        err.cancellation_confirmed = confirmed  # type: ignore[attr-defined]
-        raise err
 
     def _wait_for_request(
         self,
@@ -2451,14 +2453,13 @@ class OrcaAgentRunner:
                     request_id=request_id,
                     prompt_text=prompt_text,
                 )
-                err = RunnerTimeoutError(
+                raise RunnerTimeoutError(
                     f"Orca agent turn timed out after {timeout_sec}s",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
+                    cancellation_confirmed=True,
                 )
-                err.cancellation_confirmed = True  # type: ignore[attr-defined]
-                raise err
             self._sleep(min(self.orca_config.poll_interval_sec, max(0.0, deadline - now)))
 
     def _build_coding_result(self, session_ref: str, text: str, elapsed_ms: int) -> CodingResult:

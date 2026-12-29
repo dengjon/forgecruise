@@ -834,6 +834,7 @@ class CodexRunner:
                 elapsed_ms=bounded.duration_ms,
                 partial_output=partial,
                 timeout_reason=reason,
+                cancellation_confirmed=bounded.cancellation_confirmed,
             )
         if bounded.cancelled:
             raise RunnerExecutionError("codex exec cancelled by stop_event")

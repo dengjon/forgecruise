@@ -786,10 +786,12 @@ class RunnerTimeoutError(RunnerExecutionError):
         elapsed_ms: int,
         partial_output: str = "",
         timeout_reason: Literal["idle", "ceiling"] = "ceiling",
+        cancellation_confirmed: bool = False,
     ) -> None:
         super().__init__(message)
         self.timeout_sec = timeout_sec
         self.elapsed_ms = elapsed_ms
+        self.cancellation_confirmed = cancellation_confirmed
         self.timeout_reason: Literal["idle", "ceiling"] = timeout_reason
         self.partial_output = (
             bound_runner_diagnostic(partial_output, max_chars=MAX_RUNNER_DIAGNOSTIC_CHARS)

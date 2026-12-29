@@ -595,6 +595,7 @@ class BoundedSubprocessResult:
     non_retryable: bool = False
     runtime_identity: str | None = None
     timeout_reason: Literal["idle", "ceiling"] | None = None
+    cancellation_confirmed: bool = False
 
 
 _WORKTREE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
@@ -738,8 +739,8 @@ def _terminate_process_group(
     pgid: int,
     *,
     grace_sec: float = 0.5,
-) -> None:
-    """Terminate an entire POSIX process group with SIGTERM -> grace -> SIGKILL."""
+) -> bool:
+    """Return whether the leader exited normally and the process group is gone."""
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
 
@@ -760,8 +761,20 @@ def _terminate_process_group(
     except subprocess.TimeoutExpired:
         with suppress(OSError):
             proc.kill()
-        with suppress(subprocess.TimeoutExpired):
+        try:
             proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            return False
+
+    # A killed subreaper cannot vouch for descendants that left the group.
+    # _supervise exits with the child's status (negative signals wrap to
+    # eight bits). Fail closed on ambiguous exits such as Python errors.
+    if proc.returncode not in (0, 256 - signal.SIGTERM, 256 - signal.SIGKILL):
+        return False
+    try:
+        return not _group_alive(pgid)
+    except PermissionError:
+        return False
 
 
 def _split_lf_lines(text: str) -> list[str]:
@@ -806,7 +819,8 @@ def run_subprocess_bounded(
     )
     last_activity = start
     argv = list(cmd)
-    if supervise and sys.platform == "linux":
+    supervised = supervise and sys.platform == "linux"
+    if supervised:
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_supervise.py")), *argv]
     proc = subprocess.Popen(
         argv,
@@ -821,7 +835,7 @@ def run_subprocess_bounded(
     stdout = bytearray()
     stderr = bytearray()
     offset = 0
-    timed_out = cancelled = False
+    timed_out = cancelled = cancellation_confirmed = False
     timeout_reason: Literal["idle", "ceiling"] | None = None
     drain_deadline: float | None = None
     try:
@@ -895,7 +909,9 @@ def run_subprocess_bounded(
             if stream is not None:
                 stream.close()
         if timed_out or cancelled or proc.poll() is None or _group_alive(proc.pid):
-            _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
+            reaped = _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
+            # Only the Linux supervisor waits until it has no children left.
+            cancellation_confirmed = supervised and reaped
 
     def decode_text(data: bytearray, *, keep_newlines: bool = False) -> str:
         decoded = data.decode("utf-8", errors="replace")
@@ -923,6 +939,7 @@ def run_subprocess_bounded(
         timed_out=timed_out,
         cancelled=cancelled,
         timeout_reason=timeout_reason,
+        cancellation_confirmed=cancellation_confirmed,
     )
 
 

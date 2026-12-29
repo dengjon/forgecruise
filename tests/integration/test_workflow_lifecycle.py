@@ -32,7 +32,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
-from forgecruise.runners.codex import RunnerExecutionError
+from forgecruise.runners.codex import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -831,6 +831,20 @@ def deterministic_coding_clock(
     return _set_measured_ms
 
 
+class _IdleTimeoutRunner(MockRunner):
+    """Model a synchronous idle watchdog with no outstanding subprocess."""
+
+    def run_coding(
+        self, request: CodingRequest, lessons: list[Lesson], **kwargs: object
+    ) -> CodingResult:
+        try:
+            return super().run_coding(request, lessons)
+        except RunnerTimeoutError as exc:
+            exc.timeout_reason = "idle"
+            exc.cancellation_confirmed = True
+            raise
+
+
 @pytest.mark.usefixtures("deterministic_coding_clock")
 def test_coding_timeout_with_progress_continues_accumulates_ms_and_merges(
     temp_repo: Path, runtime_store: RuntimeStore
@@ -842,7 +856,7 @@ def test_coding_timeout_with_progress_continues_accumulates_ms_and_merges(
     spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     host = LocalGitAdapter(temp_repo, runtime_store)
-    runner = MockRunner(
+    runner = _IdleTimeoutRunner(
         {
             "FIX-001": MockScenario(
                 initial_files={"app/feature.py": "def value() -> int:\n    return 42\n"},
@@ -917,7 +931,7 @@ def test_coding_timeout_zero_progress_stalls_immediately_to_gate3(
 ) -> None:
     deterministic_coding_clock(measured_ms)
     _create_branch(temp_repo, "feat/timeout-stalled")
-    runner = MockRunner(
+    runner = _IdleTimeoutRunner(
         {
             "FIX-001": MockScenario(
                 coding_duration_ms=60,
@@ -958,7 +972,7 @@ def test_coding_timeout_after_boundary_violation_triggers_gate2_without_continua
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     _create_branch(temp_repo, "feat/timeout-boundary")
-    runner = MockRunner(
+    runner = _IdleTimeoutRunner(
         {
             "FIX-001": MockScenario(
                 coding_duration_ms=55,
@@ -998,7 +1012,7 @@ def test_coding_timeout_budget_exhausted_and_zero_continuations_pause_cleanly(
     spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     host = LocalGitAdapter(temp_repo, runtime_store)
-    runner = MockRunner(
+    runner = _IdleTimeoutRunner(
         {
             "FIX-001": MockScenario(
                 initial_files={"app/slow.py": "X = 1\n"},
@@ -1067,7 +1081,7 @@ def test_autofix_timeout_with_progress_continues_accumulates_autofix_ms_and_merg
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     _create_branch(temp_repo, "feat/autofix-timeout")
-    runner = MockRunner(
+    runner = _IdleTimeoutRunner(
         {
             "FIX-001": MockScenario(
                 initial_files={
@@ -3598,7 +3612,6 @@ def test_feat_073_single_stage_coding_deadline_idle_continuation_and_semaphore_r
     import threading
 
     from forgecruise.models import StepOutcomeCode
-    from forgecruise.runners._protocol import RunnerTimeoutError
 
     _create_branch(temp_repo, "feat/stage-deadline")
     cfg = load_config(temp_repo).model_copy(
@@ -3618,6 +3631,7 @@ def test_feat_073_single_stage_coding_deadline_idle_continuation_and_semaphore_r
                     timeout_sec=120,
                     elapsed_ms=120_000,
                     partial_output="partial work before idle",
+                    cancellation_confirmed=True,
                     timeout_reason="idle",
                 )
             target.write_text("STEP = 2\n", encoding="utf-8")
@@ -3666,6 +3680,7 @@ def test_feat_073_single_stage_coding_deadline_idle_continuation_and_semaphore_r
                 timeout_sec=300,
                 elapsed_ms=300_000,
                 partial_output="partial work at ceiling",
+                cancellation_confirmed=True,
                 timeout_reason="ceiling",
             )
 
@@ -3985,3 +4000,43 @@ def test_feat_073_verify_timeout_skips_autofix_full_fast_trial_and_preserves_raw
     assert "auto-fix skipped" in run_t.status_reason.lower()
     trial_steps = [s for s in runtime_store.list_steps(run_t.id) if s.kind == StepKind.VERIFY]
     assert trial_steps[-1].outcome_code == StepOutcomeCode.VERIFY_TIMEOUT.value
+
+
+@pytest.mark.parametrize("early_ceiling", [True, False])
+def test_progress_requires_confirmed_idle_before_continuation(
+    temp_repo: Path, runtime_store: RuntimeStore, early_ceiling: bool
+) -> None:
+    class TimedOut(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **kwargs: object
+        ) -> CodingResult:
+            self.coding_calls.append((request, lessons))
+            (request.worktree_path / "app" / "partial.py").write_text("X = 1\n")
+            raise RunnerTimeoutError(
+                "provider timeout",
+                timeout_sec=1800,
+                elapsed_ms=1250,
+                timeout_reason="ceiling" if early_ceiling else "idle",
+                cancellation_confirmed=early_ceiling,
+            )
+
+    runner = TimedOut()
+    engine, specs, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+    spec = specs.create_spec(
+        kind=SpecKind.FIX,
+        slug="early-timeout",
+        title="Preserve partial work",
+        target_branch="main",
+        allowed_paths=["app/"],
+        max_coding_continuations=2,
+    )
+    specs.mark_ready(spec.id)
+    (run,) = engine.tick(spec_id=spec.id)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert (
+        "ceiling" if early_ceiling else "cancellation could not be confirmed"
+    ) in run.status_reason
+    assert len(runner.coding_calls) == 1
+    assert not any(
+        e.event_type == "run.coding_continuation" for e in runtime_store.list_events(since_id=0)
+    )

@@ -991,6 +991,22 @@ def test_run_subprocess_bounded_idle_watchdog_activity_reset_and_priority(
     assert idle_res.timed_out is True
     assert idle_res.timeout_reason == "idle"
     assert idle_res.returncode == 124
+    assert idle_res.cancellation_confirmed is (sys.platform == "linux")
+
+    if sys.platform == "linux":
+        # A stopped supervisor requires SIGKILL and cannot attest to cleanup.
+        killed = run_subprocess_bounded(
+            [
+                sys.executable,
+                "-c",
+                "import os,signal,time; os.kill(os.getppid(),signal.SIGSTOP); time.sleep(10)",
+            ],
+            timeout_sec=5,
+            idle_timeout_sec=0.4,
+            grace_sec=0.1,
+        )
+        assert killed.timeout_reason == "idle"
+        assert not killed.cancellation_confirmed
 
     # 3. idle_timeout_sec=0 disables idle watchdog (process finishes cleanly)
     disabled_res = run_subprocess_bounded(

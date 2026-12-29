@@ -5,15 +5,17 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from forgecruise.config import (
     SQUASH_FF_ONLY_ERROR,
@@ -36,6 +38,7 @@ from forgecruise.council import (
 )
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
+    DEFAULT_CLAIM_STALE_AFTER_SEC,
     LessonProvider,
     RunnerStage,
     _excerpt,
@@ -118,6 +121,7 @@ from forgecruise.workspace import (
     resolve_verify_passthrough_env,
 )
 
+_CLAIM_RENEW_INTERVAL_SEC = DEFAULT_CLAIM_STALE_AFTER_SEC / 4
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
@@ -171,6 +175,8 @@ class EngineRuntime:
         self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
         self.project_id, self.cli_flag = project_id, cli_flag
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
+        self._claim_stops: dict[str, threading.Event] = {}
+        self._claim_epoch = time.monotonic()
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
@@ -192,6 +198,80 @@ class EngineRuntime:
         return (
             self.config.handoff_mode == HandoffMode.GIT_STATE and self.handoff_channel is not None
         )
+
+    def _renew_active_claim(self, run: RunRecord, stopped: threading.Event) -> bool:
+        """Refresh only the live execution. Normal publish elides timestamp-only changes."""
+        channel = self.handoff_channel
+        assert channel is not None
+
+        def renew(
+            current: HandoffEnvelope | None,
+            oid: str | None,
+            execution_id: str | None,
+            initial_oid: str | None,
+            retry: bool,
+        ) -> tuple[Literal["write", "noop"], HandoffEnvelope | None, str, str | None]:
+            if (
+                stopped.is_set()
+                or current is None
+                or current.state not in {HandoffState.RUNNING, HandoffState.CONVERGING}
+                or current.executor_host != run.executor_host
+                or current.branch_name != run.branch_name
+                or execution_id not in {None, run.id}
+                or (retry and oid != initial_oid)
+            ):
+                return "noop", None, "", None
+            refreshed = current.model_copy(update={"updated_at": utc_now_iso()})
+            return "write", refreshed, f"fc(state): renew {run.spec_id}", execution_id
+
+        return (
+            channel._cas_update_envelope(
+                rel_path=channel.envelope_rel_path(self.channel_project_id(), run.spec_id),
+                op_label="renew",
+                spec_id=run.spec_id,
+                evaluate=renew,
+            )
+            is not None
+        )
+
+    def _start_claim_heartbeat(self, step: TimelineStep) -> None:
+        stopped = threading.Event()
+        self._claim_stops[step.id] = stopped
+        worker = threading.current_thread()
+
+        def heartbeat() -> None:
+            # Keep a common cadence across short steps as well as multi-hour calls.
+            interval = _CLAIM_RENEW_INTERVAL_SEC
+            delay = interval - (time.monotonic() - self._claim_epoch) % interval
+            while not stopped.wait(delay):
+                delay = interval
+                if not worker.is_alive():
+                    return
+                run = self.store.get_run(step.run_id)
+                if (
+                    run is None
+                    or not run.phase.is_transient
+                    or not any(
+                        s.id == step.id and s.status == StepStatus.RUNNING
+                        for s in self.store.list_steps(step.run_id)
+                    )
+                ):
+                    return
+                try:
+                    if not self._renew_active_claim(run, stopped):
+                        return
+                except (HandoffError, OSError):
+                    logging.getLogger(__name__).exception(
+                        "Cannot renew fc/state claim for %s", run.id
+                    )
+
+        def monitor() -> None:
+            try:
+                heartbeat()
+            finally:
+                self._claim_stops.pop(step.id, None)
+
+        threading.Thread(target=monitor, name=f"claim-{step.run_id}", daemon=True).start()
 
     def channel_project_id(self) -> str | None:
         if self.handoff_channel is not None and self.handoff_channel.single_repo:
@@ -1753,7 +1833,7 @@ class EngineRuntime:
         if resolved_outcome is None and status == StepStatus.PASSED:
             resolved_outcome = StepOutcomeCode.PASSED.value
         resolved_measured = bool(finished) if duration_measured is None else duration_measured
-        return self.store.add_step(
+        step = self.store.add_step(
             TimelineStep(
                 id=_step_id(),
                 run_id=run_id,
@@ -1774,6 +1854,9 @@ class EngineRuntime:
                 duration_measured=resolved_measured,
             )
         )
+        if not finished and status == StepStatus.RUNNING and self.handoff_enabled():
+            self._start_claim_heartbeat(step)
+        return step
 
     def finish_step(
         self,
@@ -1790,6 +1873,8 @@ class EngineRuntime:
         remote_checks_status: CheckStatus | None = None,
         duration_measured: bool | None = None,
     ) -> TimelineStep:
+        if stopped := self._claim_stops.pop(step.id, None):
+            stopped.set()
         resolved_outcome = outcome_code
         if resolved_outcome is None and status == StepStatus.PASSED:
             resolved_outcome = StepOutcomeCode.PASSED.value

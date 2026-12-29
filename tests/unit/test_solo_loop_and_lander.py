@@ -2071,6 +2071,18 @@ def test_solo_timeout_reasons_coding_autofix_review_and_total_budget_clamping(
     assert "Coding timed out" in (rec_c_ceil.failure_reason or "")
     assert "ceiling" in (rec_c_ceil.failure_reason or "")
 
+    def _provider_timeout(
+        _req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        raise RunnerTimeoutError("print_timeout", timeout_sec=1800, elapsed_ms=1250)
+
+    early = SoloTaskRunner(
+        store, coding_runner=_FakeRunner(coding_fn=_provider_timeout), review_runner=_FakeRunner()
+    ).run(SoloRunOptions(goal="Early provider timeout", skip_verify=True, total_timeout_sec=1800))
+    assert early.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "ceiling" in (early.failure_reason or "")
+    assert "total_budget" not in (early.failure_reason or "")
+
     # 3. Explicit total_timeout_sec clamps stage timeout and reports `total_budget`
     seen_req_timeouts: list[int | None] = []
 

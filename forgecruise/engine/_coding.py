@@ -516,7 +516,7 @@ class CodingExecutor:
                         f"{stage_label} timed out after {caught_exc.timeout_sec}s of inactivity "
                         f"(idle, attempt {attempt + 1})"
                         if timeout_reason == "idle"
-                        else f"{stage_label} timed out after {caught_exc.timeout_sec}s "
+                        else f"{stage_label} timed out after {step_elapsed_ms / 1000:g}s "
                         f"(ceiling, attempt {attempt + 1})"
                     )
                     self.runtime.finish_step(
@@ -574,9 +574,17 @@ class CodingExecutor:
                             spec_sha=effective_boundary_spec_sha,
                         ), False
 
-                    if not getattr(caught_exc, "cancellation_confirmed", True):
+                    if stop_event is not None and stop_event.is_set():
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            f"{stage_label} interrupted by graceful shutdown.",
+                            handoff_stage=handoff_stage,
+                        ), False
+
+                    if getattr(caught_exc, "cancellation_confirmed", False) is not True:
                         unconfirmed = (
-                            f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
+                            f"{stage_label} timed out ({timeout_reason}) and turn "
                             "cancellation could not be confirmed; pausing to preserve worktree."
                         )
                         return self.runtime.pause_cb(
@@ -585,6 +593,15 @@ class CodingExecutor:
                             unconfirmed,
                             handoff_stage=handoff_stage,
                             error_excerpt=caught_exc.partial_output or unconfirmed,
+                        ), False
+
+                    if timeout_reason != "idle":
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            timeout_summary,
+                            handoff_stage=handoff_stage,
+                            error_excerpt=caught_exc.partial_output or timeout_summary,
                         ), False
 
                     after_snap = self.runtime.sandbox.snapshot_worktree_state(worktree_path)

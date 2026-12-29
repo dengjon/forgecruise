@@ -708,13 +708,12 @@ def _resolve_runner_timeout_reason(
     guard_timed_out: bool,
     capped_by_total: bool,
 ) -> SoloTimeoutReason | None:
-    if isinstance(exc, RunnerTimeoutError):
-        if getattr(exc, "timeout_reason", None) == "idle":
-            return "idle"
-        return "total_budget" if capped_by_total else "ceiling"
+    if isinstance(exc, RunnerTimeoutError) and exc.timeout_reason == "idle":
+        return "idle"
     if guard_timed_out:
         return "total_budget" if capped_by_total else "ceiling"
-    return None
+    # Providers can signal timeout before the requested ceiling is reached.
+    return "ceiling" if isinstance(exc, RunnerTimeoutError) else None
 
 
 def _resolve_verify_timeout_reason(
@@ -1154,6 +1153,9 @@ class _SoloLoopState:
             return None
         return self.total_deadline - time.monotonic()
 
+    def total_expired(self) -> bool:
+        return self.total_deadline is not None and time.monotonic() >= self.total_deadline
+
     def resolve_stage_budget(self, stage_ceiling_sec: float) -> tuple[float, bool]:
         """Return `(effective_timeout_sec, capped_by_total_budget)` for one stage."""
         rem = self.remaining_total_sec()
@@ -1407,7 +1409,8 @@ class SoloTaskRunner:
             if cancelled
             else _resolve_runner_timeout_reason(
                 coding_exc,
-                guard_timed_out=stage_timed_out.is_set(),
+                guard_timed_out=stage_timed_out.is_set()
+                or (capped_by_total and st.total_expired()),
                 capped_by_total=capped_by_total,
             )
         )
@@ -1689,7 +1692,8 @@ class SoloTaskRunner:
             if cancelled or isinstance(rev_exc, ReadOnlyReviewViolationError)
             else _resolve_runner_timeout_reason(
                 rev_exc,
-                guard_timed_out=review_timed_out.is_set(),
+                guard_timed_out=review_timed_out.is_set()
+                or (capped_by_total and st.total_expired()),
                 capped_by_total=capped_by_total,
             )
         )
