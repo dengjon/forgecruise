@@ -11,6 +11,7 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
+    DiffManifestEntry,
     FindingSeverity,
     FindingVerificationVerdict,
     Lesson,
@@ -26,7 +27,11 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.review import ReviewOrchestrator
-from forgecruise.runners._protocol import build_review_prompt
+from forgecruise.runners._protocol import (
+    LARGE_DIFF_SUBAGENT_FILE_THRESHOLD,
+    LARGE_DIFF_SUBAGENT_LINE_THRESHOLD,
+    build_review_prompt,
+)
 from forgecruise.runners.mock import MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -781,3 +786,313 @@ def test_committed_review_never_auto_switches_to_dirty_tree(temp_repo: Path) -> 
         assert captured[0].untracked_files == []
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+# ---------------------------------------------------------------------------
+# 3. FIX-037: Large-Diff Partitioned Read-Only Subagent Protocol
+# ---------------------------------------------------------------------------
+
+_LARGE_DIFF_HEADING = "## Large-Diff Partitioned Inspection & Read-Only Subagent Protocol"
+
+
+def _manifest_entries(
+    count: int,
+    *,
+    prefix: str = "app/mod",
+    added_lines: int | None = 10,
+    deleted_lines: int | None = 2,
+    is_binary: bool = False,
+) -> list[DiffManifestEntry]:
+    return [
+        DiffManifestEntry(
+            path=f"{prefix}_{idx:03d}.py",
+            change_kind="M",
+            old_mode="100644",
+            new_mode="100644",
+            is_binary=is_binary,
+            added_lines=added_lines,
+            deleted_lines=deleted_lines,
+        )
+        for idx in range(count)
+    ]
+
+
+def _review_request(
+    tmp_path: Path,
+    *,
+    review_mode: ReviewMode = ReviewMode.DISCOVERY,
+    diff_manifest: list[DiffManifestEntry] | None = None,
+    changed_files: list[str] | None = None,
+    delta_diff_manifest: list[DiffManifestEntry] | None = None,
+    delta_changed_files: list[str] | None = None,
+    untracked_files: list[str] | None = None,
+    include_working_tree: bool = False,
+    scoped_followup: bool | None = None,
+    round_num: int = 0,
+    prev_head_sha: str | None = None,
+) -> ReviewRequest:
+    kwargs: dict[str, object] = {
+        "run_id": "run-fix-037",
+        "spec": _spec(spec_id="FIX-037", allowed_paths=["app/"]),
+        "worktree_path": tmp_path,
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "round_num": round_num,
+        "review_mode": review_mode,
+        "diff_manifest": diff_manifest or [],
+        "changed_files": changed_files or [],
+        "delta_diff_manifest": delta_diff_manifest or [],
+        "delta_changed_files": delta_changed_files or [],
+        "untracked_files": untracked_files or [],
+        "include_working_tree": include_working_tree,
+        "prev_head_sha": prev_head_sha,
+    }
+    if scoped_followup is not None:
+        kwargs["scoped_followup"] = scoped_followup
+    return ReviewRequest(**kwargs)  # type: ignore[arg-type]
+
+
+def test_large_diff_subagent_protocol_thresholds_and_gating(tmp_path: Path) -> None:
+    assert LARGE_DIFF_SUBAGENT_FILE_THRESHOLD == 25
+    assert LARGE_DIFF_SUBAGENT_LINE_THRESHOLD == 5000
+
+    # Normal-sized diff (24 files, 4999 lines) omits protocol.
+    below_req = _review_request(
+        tmp_path,
+        diff_manifest=[
+            *_manifest_entries(23, added_lines=100, deleted_lines=100),
+            DiffManifestEntry(
+                path="app/mod_023.py",
+                change_kind="M",
+                added_lines=399,
+                deleted_lines=0,
+            ),
+        ],
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(below_req, allow_shell_inspection=True)
+
+    # Tool-less review omits protocol even when far above both thresholds.
+    large_req = _review_request(
+        tmp_path,
+        diff_manifest=_manifest_entries(30, added_lines=300, deleted_lines=100),
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(large_req, allow_shell_inspection=False)
+
+    # Non-DISCOVERY ReviewMode variants omit protocol even with shell inspection enabled.
+    for mode in (
+        ReviewMode.SKEPTIC_VERIFY,
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.FULL,
+        ReviewMode.DELTA_VERIFY,
+        ReviewMode.DELTA_ATTACK,
+        ReviewMode.SHARD,
+        ReviewMode.FINAL_BLOCKER_AUDIT,
+    ):
+        mode_req = _review_request(
+            tmp_path,
+            review_mode=mode,
+            diff_manifest=_manifest_entries(30, added_lines=300, deleted_lines=100),
+            delta_diff_manifest=_manifest_entries(30, added_lines=300, deleted_lines=100),
+            prev_head_sha="c" * 40,
+            round_num=1,
+        )
+        assert _LARGE_DIFF_HEADING not in build_review_prompt(mode_req, allow_shell_inspection=True)
+
+
+def test_large_diff_subagent_protocol_file_boundaries_and_deduplication(tmp_path: Path) -> None:
+    # 1. Manifest path count: 24 vs 25.
+    req_24 = _review_request(tmp_path, diff_manifest=_manifest_entries(24))
+    req_25 = _review_request(tmp_path, diff_manifest=_manifest_entries(25))
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(req_24, allow_shell_inspection=True)
+    prompt_25 = build_review_prompt(req_25, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_25
+    assert "25 files, 300 changed lines" in prompt_25
+
+    # 2. Fallback changed_files when manifest is empty: 24 vs 25 (and omits 0 changed lines).
+    fallback_24 = _review_request(tmp_path, changed_files=[f"app/fb_{i:02d}.py" for i in range(24)])
+    fallback_25 = _review_request(tmp_path, changed_files=[f"app/fb_{i:02d}.py" for i in range(25)])
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(fallback_24, allow_shell_inspection=True)
+    prompt_fb_25 = build_review_prompt(fallback_25, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_fb_25
+    assert "(25 files)" in prompt_fb_25
+    assert "changed lines" not in prompt_fb_25
+
+    # 3. Untracked files in dirty-tree mode: 24 vs 25, and ignored when include_working_tree=False.
+    dirty_24 = _review_request(
+        tmp_path,
+        include_working_tree=True,
+        diff_manifest=_manifest_entries(20),
+        untracked_files=[f"app/untracked_{i:02d}.py" for i in range(4)],
+    )
+    dirty_25 = _review_request(
+        tmp_path,
+        include_working_tree=True,
+        diff_manifest=_manifest_entries(20),
+        untracked_files=[f"app/untracked_{i:02d}.py" for i in range(5)],
+    )
+    committed_with_untracked = _review_request(
+        tmp_path,
+        include_working_tree=False,
+        diff_manifest=_manifest_entries(20),
+        untracked_files=[f"app/untracked_{i:02d}.py" for i in range(10)],
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(dirty_24, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(
+        committed_with_untracked, allow_shell_inspection=True
+    )
+    prompt_dirty_25 = build_review_prompt(dirty_25, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_dirty_25
+    assert "25 files, 240 changed lines" in prompt_dirty_25
+    assert "dirty untracked paths" in prompt_dirty_25
+    assert "git -c core.hooksPath=/dev/null status --short" in prompt_dirty_25
+    assert f"dirty working tree against `{'a' * 40}`" in prompt_dirty_25
+
+    # 4. Deduplication across diff_manifest, changed_files, and untracked_files.
+    overlap_manifest = _manifest_entries(15, prefix="app/shared")
+    overlap_changed = [f"app/shared_{i:03d}.py" for i in range(15)] + [
+        f"app/only_changed_{i:02d}.py" for i in range(5)
+    ]
+    overlap_untracked_24 = [f"app/shared_{i:03d}.py" for i in range(4)] + [
+        f"app/only_untracked_{i:02d}.py" for i in range(4)
+    ]
+    dedup_24 = _review_request(
+        tmp_path,
+        include_working_tree=True,
+        diff_manifest=overlap_manifest,
+        changed_files=overlap_changed,
+        untracked_files=overlap_untracked_24,
+    )
+    dedup_25 = _review_request(
+        tmp_path,
+        include_working_tree=True,
+        diff_manifest=overlap_manifest,
+        changed_files=overlap_changed,
+        untracked_files=[*overlap_untracked_24, "app/only_untracked_04.py"],
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(dedup_24, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in build_review_prompt(dedup_25, allow_shell_inspection=True)
+
+
+def test_large_diff_subagent_protocol_line_boundaries_and_binary_entries(tmp_path: Path) -> None:
+    binary_entry = DiffManifestEntry(
+        path="app/assets/logo.png",
+        change_kind="M",
+        is_binary=True,
+        added_lines=None,
+        deleted_lines=None,
+    )
+    req_4999 = _review_request(
+        tmp_path,
+        diff_manifest=[
+            binary_entry,
+            DiffManifestEntry(
+                path="app/core.py",
+                change_kind="M",
+                added_lines=3000,
+                deleted_lines=1999,
+            ),
+        ],
+    )
+    req_5000 = _review_request(
+        tmp_path,
+        diff_manifest=[
+            binary_entry,
+            DiffManifestEntry(
+                path="app/core.py",
+                change_kind="M",
+                added_lines=3000,
+                deleted_lines=2000,
+            ),
+        ],
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(req_4999, allow_shell_inspection=True)
+    prompt_5000 = build_review_prompt(req_5000, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_5000
+    assert "2 files, 5000 changed lines" in prompt_5000
+
+
+def test_large_diff_subagent_protocol_scoped_followup_delta_scope(tmp_path: Path) -> None:
+    prev_sha = "c" * 40
+    # Small delta over a huge baseline diff_manifest must NOT trigger.
+    small_delta = _review_request(
+        tmp_path,
+        round_num=1,
+        prev_head_sha=prev_sha,
+        scoped_followup=True,
+        include_working_tree=True,
+        diff_manifest=_manifest_entries(100, added_lines=100, deleted_lines=50),
+        changed_files=[f"app/base_{i:03d}.py" for i in range(100)],
+        untracked_files=[f"app/untracked_{i:03d}.py" for i in range(30)],
+        delta_diff_manifest=_manifest_entries(
+            2, prefix="app/delta", added_lines=20, deleted_lines=5
+        ),
+        delta_changed_files=["app/delta_000.py", "app/delta_001.py"],
+    )
+    assert _LARGE_DIFF_HEADING not in build_review_prompt(small_delta, allow_shell_inspection=True)
+
+    # Large delta_diff_manifest triggers and cites prev_head_sha..head_sha.
+    large_delta_manifest = _review_request(
+        tmp_path,
+        round_num=1,
+        prev_head_sha=prev_sha,
+        scoped_followup=True,
+        diff_manifest=_manifest_entries(2, prefix="app/base"),
+        delta_diff_manifest=_manifest_entries(
+            25, prefix="app/delta", added_lines=10, deleted_lines=0
+        ),
+    )
+    prompt_delta_manifest = build_review_prompt(large_delta_manifest, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_delta_manifest
+    assert "25 files, 250 changed lines" in prompt_delta_manifest
+    assert f"`{prev_sha}..{'b' * 40}`" in prompt_delta_manifest
+    assert "dirty untracked paths" not in prompt_delta_manifest
+
+    # Large delta_changed_files fallback also triggers.
+    large_delta_files = _review_request(
+        tmp_path,
+        round_num=1,
+        prev_head_sha=prev_sha,
+        scoped_followup=True,
+        delta_changed_files=[f"app/delta_fb_{i:02d}.py" for i in range(25)],
+    )
+    prompt_delta_files = build_review_prompt(large_delta_files, allow_shell_inspection=True)
+    assert _LARGE_DIFF_HEADING in prompt_delta_files
+    assert "(25 files)" in prompt_delta_files
+
+
+def test_large_diff_subagent_protocol_invariants_placement_and_budget(tmp_path: Path) -> None:
+    req = _review_request(
+        tmp_path,
+        diff_manifest=_manifest_entries(177, added_lines=600, deleted_lines=297),
+    )
+    prompt = build_review_prompt(req, allow_shell_inspection=True)
+
+    # Concise prompt stays well under the 16 KiB budget even for 177 files / 158k+ lines.
+    assert len(prompt.encode("utf-8")) < 16 * 1024
+
+    # Emitted right before the fail-closed incomplete_reason bullet and Changed Files Summary.
+    heading_idx = prompt.index(_LARGE_DIFF_HEADING)
+    incomplete_bullet_idx = prompt.index(
+        "- If any required file or diff range cannot be inspected completely, set "
+        '`"incomplete_reason"`'
+    )
+    manifest_idx = prompt.index("## Changed Files Summary")
+    assert heading_idx < incomplete_bullet_idx < manifest_idx
+
+    section = prompt[heading_idx:manifest_idx]
+    assert "177 files, 158769 changed lines" in section
+    assert "spawn_agent" in section and "wait_agent" in section
+    assert "200-entry manifest display cap" in section
+    assert "disjoint" in section and "directory/subsystem" in section
+    assert "Strictly Read-Only" in section
+    assert "NEVER create, modify, delete, stage, or commit" in section
+    assert "0-Lessons Isolation" in section
+    assert "specs/lessons/*" in section
+    assert ".forgecruise/state/*" in section
+    assert f"`{'a' * 40}..{'b' * 40}`" in section
+    assert f"`{'b' * 40}:<path>`" in section
+    assert "Lead-Reviewer Verification" in section
+    assert "`blocker` / `major`" in section
+    assert "`file:line`" in section
+    assert 'Calibrated `"incomplete_reason"`' in section
+    assert "after partitioned/subagent inspection" in section
