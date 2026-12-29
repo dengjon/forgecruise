@@ -1,4 +1,4 @@
-"""Verification execution protocol, `HostVerifyExecutor`, `DockerRunVerifyExecutor`, and helpers."""
+"""Verification execution protocol, `HostVerifyExecutor`, `DockerRun`, `DockerExec`, and helpers."""
 
 from __future__ import annotations
 
@@ -7,19 +7,21 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shutil
 import stat
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from forgecruise.config import (
     SENSITIVE_ENV_KEYS,
+    ContainerMountMapping,
     HostReadOnlyMount,
     VerifyCacheMount,
     VerifyExecutorConfig,
@@ -92,6 +94,382 @@ _DAEMON_ERROR_MARKERS: tuple[str, ...] = (
 _DEFAULT_DOCKER_INSPECT_TIMEOUT_SEC = 15.0
 _DEFAULT_DOCKER_CLEANUP_TIMEOUT_SEC = 15.0
 _DEFAULT_DOCKER_VERSION_TIMEOUT_SEC = 10.0
+_DEFAULT_DOCKER_EXEC_CLEANUP_GRACE_STEPS = 10
+
+_DOCKER_EXEC_INNER_SCRIPT = r"""
+_fc_stat() {
+    set -f
+    _s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    _r="${_s##*) }"
+    set -- $_r
+    [ -n "${3:-}" ] && [ -n "${20:-}" ] || return 1
+    printf '%s:%s\n' "$3" "${20}"
+}
+nonce="$1"
+marker_dir="$2"
+outer_pgid="$3"
+shift 3
+if ! info=$(_fc_stat "$$"); then
+    echo "fc-exec: /proc/$$/stat unavailable; refusing unisolated execution" >&2
+    exit 125
+fi
+my_pgid="${info%%:*}"
+my_start="${info#*:}"
+case "$my_pgid" in
+    ''|*[!0-9]*) echo "fc-exec: invalid pgid $my_pgid" >&2; exit 125 ;;
+esac
+case "$my_start" in
+    ''|*[!0-9]*) echo "fc-exec: invalid start_marker $my_start" >&2; exit 125 ;;
+esac
+if [ "$my_pgid" != "$$" ] || [ "$my_pgid" = "$outer_pgid" ] || [ "$my_pgid" -le 1 ]; then
+    echo "fc-exec: process-group isolation failed (pid=$$ pgid=$my_pgid outer=$outer_pgid)" >&2
+    exit 125
+fi
+old_umask=$(umask)
+umask 077
+if ! mkdir -m 0700 "$marker_dir"; then
+    echo "fc-exec: failed to create private marker dir $marker_dir" >&2
+    exit 125
+fi
+if ! printf '%s:%s:%s\n' "$my_pgid" "$my_start" "$nonce" > "$marker_dir/pgid.tmp"; then
+    rm -rf "$marker_dir" 2>/dev/null || true
+    exit 125
+fi
+if ! mv -f "$marker_dir/pgid.tmp" "$marker_dir/pgid"; then
+    rm -rf "$marker_dir" 2>/dev/null || true
+    exit 125
+fi
+umask "$old_umask"
+exec "$@"
+""".strip()
+
+_DOCKER_EXEC_PY_SETSID = (
+    "import os, sys; os.setsid(); "
+    'os.execv("/bin/sh", ["/bin/sh", "-c", sys.argv[1], "fc-exec-inner"] + sys.argv[2:])'
+)
+
+_DOCKER_EXEC_OUTER_SCRIPT = r"""
+_fc_pgid() {
+    set -f
+    _s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    _r="${_s##*) }"
+    set -- $_r
+    [ -n "${3:-}" ] || return 1
+    printf '%s\n' "$3"
+}
+nonce="$1"
+marker_dir="$2"
+inner_script="$3"
+py_setsid="$4"
+shift 4
+if ! outer_pgid=$(_fc_pgid "$$"); then
+    echo "fc-exec: /proc/$$/stat unavailable; refusing unisolated execution" >&2
+    exit 125
+fi
+if command -v setsid >/dev/null 2>&1; then
+    (
+        :
+        exec setsid /bin/sh -c "$inner_script" fc-exec-inner \
+            "$nonce" "$marker_dir" "$outer_pgid" "$@"
+    )
+    rc=$?
+elif command -v python3 >/dev/null 2>&1; then
+    (
+        :
+        exec python3 -c "$py_setsid" "$inner_script" \
+            "$nonce" "$marker_dir" "$outer_pgid" "$@"
+    )
+    rc=$?
+elif command -v python >/dev/null 2>&1; then
+    (
+        :
+        exec python -c "$py_setsid" "$inner_script" \
+            "$nonce" "$marker_dir" "$outer_pgid" "$@"
+    )
+    rc=$?
+else
+    if set -m 2>/dev/null; then
+        /bin/sh -c "$inner_script" fc-exec-inner \
+            "$nonce" "$marker_dir" "$outer_pgid" "$@" &
+        cpid=$!
+        wait "$cpid"
+        rc=$?
+    else
+        echo "fc-exec: no setsid, python, or POSIX job control for process-group isolation" >&2
+        exit 125
+    fi
+fi
+rm -rf "$marker_dir" 2>/dev/null || true
+exit "$rc"
+""".strip()
+
+_DOCKER_EXEC_CLEANUP_SCRIPT = r"""
+nonce="$1"
+marker_dir="$2"
+grace_steps="${3:-10}"
+self_pid="$$"
+
+_fc_sleep_step() {
+    sleep 0.2 2>/dev/null || sleep 1
+}
+
+_fc_stat_fields() {
+    set -f
+    _s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    _r="${_s##*) }"
+    set -- $_r
+    [ -n "${1:-}" ] && [ -n "${3:-}" ] && [ -n "${20:-}" ] || return 1
+    printf '%s:%s:%s\n' "$1" "$3" "${20}"
+}
+
+_fc_environ_nonce_status() {
+    [ -r "/proc/$1/environ" ] || { printf 'unreadable\n'; return 0; }
+    _env=$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null) || { printf 'unreadable\n'; return 0; }
+    case "
+$_env
+" in
+        *"
+FORGECRUISE_EXEC_NONCE=${nonce}
+"*)
+            printf 'match\n'
+            ;;
+        *"
+FORGECRUISE_EXEC_NONCE="*)
+            printf 'conflict\n'
+            ;;
+        *)
+            printf 'absent\n'
+            ;;
+    esac
+}
+
+_fc_live_pids_in_pgid() {
+    _target="$1"
+    _found=""
+    for _d in /proc/[0-9]*; do
+        [ -d "$_d" ] || continue
+        _p="${_d#/proc/}"
+        [ "$_p" = "$self_pid" ] && continue
+        _st=$(_fc_stat_fields "$_p") || continue
+        _state="${_st%%:*}"
+        _rest="${_st#*:}"
+        _pg="${_rest%%:*}"
+        [ "$_pg" = "$_target" ] || continue
+        [ "$_state" = "Z" ] && continue
+        _found="${_found:+$_found }$_p"
+    done
+    printf '%s\n' "$_found"
+}
+
+_fc_live_pids_with_nonce() {
+    _found=""
+    for _d in /proc/[0-9]*; do
+        [ -d "$_d" ] || continue
+        _p="${_d#/proc/}"
+        [ "$_p" = "$self_pid" ] && continue
+        _st=$(_fc_stat_fields "$_p") || continue
+        _state="${_st%%:*}"
+        [ "$_state" = "Z" ] && continue
+        _ns=$(_fc_environ_nonce_status "$_p")
+        [ "$_ns" = "match" ] || continue
+        _found="${_found:+$_found }$_p"
+    done
+    printf '%s\n' "$_found"
+}
+
+if [ ! -d /proc ] || [ ! -r "/proc/$self_pid/stat" ]; then
+    echo "FC_CLEANUP_UNCONFIRMED: /proc unavailable inside container"
+    exit 5
+fi
+
+if ! self_fields=$(_fc_stat_fields "$self_pid"); then
+    echo "FC_CLEANUP_UNCONFIRMED: unable to read self stat"
+    exit 5
+fi
+self_rest="${self_fields#*:}"
+self_pgid="${self_rest%%:*}"
+
+if [ -f "$marker_dir/pgid" ]; then
+    if ! marker=$(cat "$marker_dir/pgid" 2>/dev/null); then
+        echo "FC_CLEANUP_UNCONFIRMED: unable to read $marker_dir/pgid"
+        exit 5
+    fi
+    pgid="${marker%%:*}"
+    mrest="${marker#*:}"
+    start_marker="${mrest%%:*}"
+    file_nonce="${mrest#*:}"
+    case "$pgid" in
+        ''|*[!0-9]*) echo "FC_CLEANUP_MISMATCH: invalid pgid in marker"; exit 3 ;;
+    esac
+    case "$start_marker" in
+        ''|*[!0-9]*) echo "FC_CLEANUP_MISMATCH: invalid start_marker in marker"; exit 3 ;;
+    esac
+    if [ "$file_nonce" != "$nonce" ] || [ "$pgid" -le 1 ] || [ "$pgid" = "$self_pgid" ]; then
+        echo "FC_CLEANUP_MISMATCH: marker nonce or pgid rejected (pgid=$pgid)"
+        exit 3
+    fi
+
+    if [ -r "/proc/$pgid/stat" ]; then
+        if ! lfields=$(_fc_stat_fields "$pgid"); then
+            echo "FC_CLEANUP_UNCONFIRMED: unable to parse leader stat"
+            exit 5
+        fi
+        lrest="${lfields#*:}"
+        lpgid="${lrest%%:*}"
+        lstart="${lrest#*:}"
+        if [ "$lpgid" != "$pgid" ] || [ "$lstart" != "$start_marker" ]; then
+            echo "FC_CLEANUP_MISMATCH: leader pid=$pgid changed (start=$lstart vs $start_marker)"
+            exit 3
+        fi
+        lnonce=$(_fc_environ_nonce_status "$pgid")
+        if [ "$lnonce" = "conflict" ]; then
+            echo "FC_CLEANUP_MISMATCH: leader pid=$pgid carries conflicting nonce"
+            exit 3
+        fi
+        live=$(_fc_live_pids_in_pgid "$pgid")
+    else
+        live=$(_fc_live_pids_in_pgid "$pgid")
+        if [ -n "$live" ]; then
+            matched_nonce=0
+            for _p in $live; do
+                _pfields=$(_fc_stat_fields "$_p") || continue
+                _prest="${_pfields#*:}"
+                _pstart="${_prest#*:}"
+                case "$_pstart" in ''|*[!0-9]*) continue ;; esac
+                if [ "$_pstart" -lt "$start_marker" ]; then
+                    echo "FC_CLEANUP_MISMATCH: member $_p predates start_marker=$start_marker"
+                    exit 3
+                fi
+                _pnonce=$(_fc_environ_nonce_status "$_p")
+                if [ "$_pnonce" = "conflict" ]; then
+                    echo "FC_CLEANUP_MISMATCH: member pid=$_p carries conflicting nonce"
+                    exit 3
+                fi
+                if [ "$_pnonce" = "match" ]; then
+                    matched_nonce=1
+                fi
+            done
+            if [ "$matched_nonce" -ne 1 ]; then
+                echo "FC_CLEANUP_MISMATCH: remaining pgid=$pgid members lack matching nonce"
+                exit 3
+            fi
+        fi
+    fi
+
+    if [ -n "$live" ]; then
+        kill -TERM -"$pgid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt "$grace_steps" ]; do
+            live=$(_fc_live_pids_in_pgid "$pgid")
+            [ -z "$live" ] && break
+            _fc_sleep_step
+            i=$((i + 1))
+        done
+        live=$(_fc_live_pids_in_pgid "$pgid")
+        if [ -n "$live" ]; then
+            kill -KILL -"$pgid" 2>/dev/null || true
+            j=0
+            while [ "$j" -lt "$grace_steps" ]; do
+                live=$(_fc_live_pids_in_pgid "$pgid")
+                [ -z "$live" ] && break
+                _fc_sleep_step
+                j=$((j + 1))
+            done
+        fi
+        live=$(_fc_live_pids_in_pgid "$pgid")
+        if [ -n "$live" ]; then
+            echo "FC_CLEANUP_UNCONFIRMED: processes still alive in pgid=$pgid: $live"
+            exit 4
+        fi
+    fi
+
+    rm -rf "$marker_dir" 2>/dev/null || true
+    if [ -e "$marker_dir" ]; then
+        echo "FC_CLEANUP_UNCONFIRMED: failed to remove marker dir $marker_dir"
+        exit 4
+    fi
+    echo "FC_CLEANUP_OK: confirmed_absent"
+    exit 0
+fi
+
+# Marker absent (already cleaned on normal exit or timeout before marker write):
+# verify zero live processes carry FORGECRUISE_EXEC_NONCE=<nonce>.
+stray=$(_fc_live_pids_with_nonce)
+if [ -n "$stray" ]; then
+    target_pgids=""
+    for _p in $stray; do
+        _pf=$(_fc_stat_fields "$_p") || continue
+        _pr="${_pf#*:}"
+        _pg="${_pr%%:*}"
+        case "$_pg" in ''|*[!0-9]*) continue ;; esac
+        if [ "$_pg" -gt 1 ] && [ "$_pg" != "$self_pgid" ]; then
+            case " $target_pgids " in
+                *" $_pg "*) ;;
+                *) target_pgids="${target_pgids:+$target_pgids }$_pg" ;;
+            esac
+        fi
+    done
+    for _pg in $target_pgids; do
+        kill -TERM -"$_pg" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt "$grace_steps" ]; do
+        stray=$(_fc_live_pids_with_nonce)
+        [ -z "$stray" ] && break
+        _fc_sleep_step
+        i=$((i + 1))
+    done
+    stray=$(_fc_live_pids_with_nonce)
+    if [ -n "$stray" ]; then
+        for _pg in $target_pgids; do
+            kill -KILL -"$_pg" 2>/dev/null || true
+        done
+        j=0
+        while [ "$j" -lt "$grace_steps" ]; do
+            stray=$(_fc_live_pids_with_nonce)
+            [ -z "$stray" ] && break
+            _fc_sleep_step
+            j=$((j + 1))
+        done
+    fi
+    stray=$(_fc_live_pids_with_nonce)
+    if [ -n "$stray" ]; then
+        echo "FC_CLEANUP_UNCONFIRMED: processes with matching nonce still alive: $stray"
+        exit 4
+    fi
+fi
+
+rm -rf "$marker_dir" 2>/dev/null || true
+if [ -e "$marker_dir" ]; then
+    echo "FC_CLEANUP_UNCONFIRMED: failed to remove marker dir $marker_dir"
+    exit 4
+fi
+echo "FC_CLEANUP_OK: confirmed_absent"
+exit 0
+""".strip()
+
+
+@dataclass(frozen=True)
+class DockerContainerMount:
+    """Single mount entry parsed from `docker inspect --format '{{json .}}'`."""
+
+    mount_type: str
+    source: str
+    destination: str
+    rw: bool
+
+
+@dataclass(frozen=True)
+class DockerContainerInspectInfo:
+    """Live container state and mounts parsed from `docker inspect`."""
+
+    container: str
+    container_id: str | None
+    running: bool
+    paused: bool
+    restarting: bool
+    status: str
+    mounts: tuple[DockerContainerMount, ...]
 
 
 def is_digest_pinned_image(image: str | None) -> bool:
@@ -258,6 +636,385 @@ def inspect_docker_image_id(
             False,
         )
     return lines[0], None, False
+
+
+def inspect_docker_container(
+    docker_bin: str,
+    container: str,
+    *,
+    timeout_sec: float = _DEFAULT_DOCKER_INSPECT_TIMEOUT_SEC,
+    stop_event: threading.Event | None = None,
+) -> tuple[DockerContainerInspectInfo | None, str | None, bool]:
+    """Inspect a live Docker container via bounded `docker inspect --format '{{json .}}'`.
+
+    Returns `(info, error_detail, cancelled)`.
+    """
+    from forgecruise import workspace as _workspace_mod
+
+    try:
+        res = _workspace_mod.run_subprocess_bounded(
+            [docker_bin, "inspect", "--format", "{{json .}}", "--", container],
+            env=build_docker_cli_env(),
+            timeout_sec=timeout_sec,
+            stop_event=stop_event,
+            supervise=False,
+        )
+    except OSError as exc:
+        return None, f"failed to execute {docker_bin!r}: {exc}", False
+    if res.cancelled:
+        return None, "cancelled by stop signal", True
+    if res.timed_out:
+        return None, f"docker inspect timed out after {timeout_sec}s", False
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        return None, detail, False
+
+    raw_out = res.stdout.strip()
+    if not raw_out:
+        return None, f"docker inspect returned empty output for {container!r}", False
+    try:
+        payload = json.loads(raw_out)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON from docker inspect for {container!r}: {exc}", False
+    if not isinstance(payload, dict):
+        return (
+            None,
+            f"unexpected docker inspect JSON payload type for {container!r}: "
+            f"{type(payload).__name__}",
+            False,
+        )
+
+    state = payload.get("State")
+    if not isinstance(state, dict):
+        return None, f"docker inspect output for {container!r} missing 'State' object", False
+
+    running = state.get("Running") is True
+    paused = state.get("Paused") is True
+    restarting = state.get("Restarting") is True
+    raw_status = state.get("Status")
+    status = (
+        raw_status.strip()
+        if isinstance(raw_status, str) and raw_status.strip()
+        else ("running" if running else "unknown")
+    )
+    raw_id = payload.get("Id")
+    container_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+
+    raw_mounts = payload.get("Mounts")
+    if raw_mounts is None:
+        raw_mounts = []
+    if not isinstance(raw_mounts, list):
+        return None, f"docker inspect output for {container!r} has invalid 'Mounts' field", False
+
+    mounts: list[DockerContainerMount] = []
+    for item in raw_mounts:
+        if not isinstance(item, dict):
+            return None, f"docker inspect output for {container!r} has non-object mount", False
+        mtype = str(item.get("Type") or "").strip().lower()
+        source = str(item.get("Source") or "").strip()
+        destination = str(item.get("Destination") or "").strip()
+        rw = item.get("RW") is True
+        mounts.append(
+            DockerContainerMount(
+                mount_type=mtype,
+                source=source,
+                destination=destination,
+                rw=rw,
+            )
+        )
+
+    return (
+        DockerContainerInspectInfo(
+            container=container,
+            container_id=container_id,
+            running=running,
+            paused=paused,
+            restarting=restarting,
+            status=status,
+            mounts=tuple(mounts),
+        ),
+        None,
+        False,
+    )
+
+
+def validate_live_container_state(info: DockerContainerInspectInfo) -> str | None:
+    """Return `None` iff `info` represents a live running (non-paused/restarting) container."""
+    if not info.running:
+        return f"Docker container {info.container!r} is not running (status={info.status!r})."
+    if info.paused:
+        return f"Docker container {info.container!r} is paused (status={info.status!r})."
+    if info.restarting:
+        return f"Docker container {info.container!r} is restarting (status={info.status!r})."
+    return None
+
+
+def _normalize_mount_posix_abs_path(raw: str) -> str | None:
+    """Normalize a POSIX absolute path from Docker inspect, rejecting invalid forms."""
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or _has_control_chars(raw)
+        or "\\" in raw
+        or not raw.startswith("/")
+        or raw.startswith("//")
+    ):
+        return None
+    norm = posixpath.normpath(raw)
+    if norm.startswith("//"):
+        return None
+    return norm
+
+
+def _is_posix_subpath(path: str, prefix: str) -> bool:
+    """Return True iff canonical POSIX absolute `path` is equal to or nested inside `prefix`."""
+    if prefix == "/":
+        return path.startswith("/")
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def _join_posix_rel(prefix: str, rel: Path) -> str:
+    """Join a canonical POSIX absolute `prefix` with a relative `Path` cleanly."""
+    rel_posix = rel.as_posix()
+    if rel_posix in {"", "."}:
+        return prefix
+    if prefix == "/":
+        return posixpath.normpath(f"/{rel_posix}")
+    return posixpath.normpath(f"{prefix}/{rel_posix}")
+
+
+def _verify_path_against_live_mounts(
+    host_real: Path,
+    expected_container_path: str,
+    *,
+    container_info: DockerContainerInspectInfo,
+    label: str,
+) -> DockerContainerMount:
+    """Verify `host_real -> expected_container_path` against live writable bind mounts."""
+    from forgecruise.workspace import WorkspaceError
+
+    covering: list[tuple[int, str, DockerContainerMount]] = []
+    for mount in container_info.mounts:
+        norm_dest = _normalize_mount_posix_abs_path(mount.destination)
+        if norm_dest is None:
+            continue
+        if _is_posix_subpath(expected_container_path, norm_dest):
+            covering.append((len(norm_dest), norm_dest, mount))
+
+    if not covering:
+        raise WorkspaceError(
+            f"{label}: container {container_info.container!r} has no live mount backing "
+            f"container path {expected_container_path!r}."
+        )
+
+    max_len = max(item[0] for item in covering)
+    deepest = [item for item in covering if item[0] == max_len]
+    if len(deepest) > 1:
+        raise WorkspaceError(
+            f"{label}: container {container_info.container!r} reports ambiguous mounts at "
+            f"{deepest[0][1]!r}."
+        )
+    _, norm_dest, mount = deepest[0]
+
+    if mount.mount_type != "bind":
+        raise WorkspaceError(
+            f"{label}: container path {expected_container_path!r} is backed by non-bind "
+            f"mount type {mount.mount_type!r} at {norm_dest!r}; a writable bind mount is required."
+        )
+    if not mount.rw:
+        raise WorkspaceError(
+            f"{label}: live bind mount {mount.source!r} -> {norm_dest!r} is read-only "
+            "(RW=false); a writable bind mount is required."
+        )
+
+    norm_source = _normalize_mount_posix_abs_path(mount.source)
+    if norm_source is None:
+        raise WorkspaceError(
+            f"{label}: live bind mount at {norm_dest!r} has invalid Source {mount.source!r}."
+        )
+    source_path = Path(norm_source)
+    _assert_no_symlink_components(
+        source_path, label=f"container bind mount Source ({norm_source!r})"
+    )
+    if not source_path.exists():
+        raise WorkspaceError(
+            f"{label}: live bind mount Source {norm_source!r} does not exist on host (stale mount)."
+        )
+    try:
+        source_real = source_path.resolve(strict=True)
+    except OSError as exc:
+        raise WorkspaceError(
+            f"{label}: unable to resolve live bind mount Source {norm_source!r}: {exc}"
+        ) from exc
+    if str(source_real) != norm_source:
+        raise WorkspaceError(
+            f"{label}: live bind mount Source {norm_source!r} resolved to {str(source_real)!r} "
+            "(symlinked bind mount Source is forbidden)."
+        )
+    if not source_real.is_dir():
+        raise WorkspaceError(f"{label}: live bind mount Source {norm_source!r} is not a directory.")
+
+    if not host_real.is_relative_to(source_real):
+        raise WorkspaceError(
+            f"{label}: host path {str(host_real)!r} is outside live bind mount Source "
+            f"{str(source_real)!r} (destination {norm_dest!r})."
+        )
+    live_rel = host_real.relative_to(source_real)
+    live_container_path = _join_posix_rel(norm_dest, live_rel)
+    if live_container_path != expected_container_path:
+        raise WorkspaceError(
+            f"{label}: declared mapping computes {expected_container_path!r}, but live bind "
+            f"mount {str(source_real)!r} -> {norm_dest!r} maps {str(host_real)!r} to "
+            f"{live_container_path!r}."
+        )
+    return mount
+
+
+def verify_container_mount_mapping(
+    mapping: ContainerMountMapping,
+    *,
+    container_info: DockerContainerInspectInfo,
+) -> tuple[Path, str]:
+    """Validate a single declared `mount_mappings` entry against live container bind mounts."""
+    from forgecruise.workspace import WorkspaceError
+
+    canonical_host = _validate_canonical_posix_abs_path(
+        mapping.host_prefix,
+        key_name="mount_mappings.host_prefix",
+        forbid_system_roots=True,
+        forbid_work_prefix=False,
+        forbid_docker_sock=True,
+        err_cls=WorkspaceError,
+    )
+    canonical_container = _validate_canonical_posix_abs_path(
+        mapping.container_prefix,
+        key_name="mount_mappings.container_prefix",
+        forbid_system_roots=True,
+        forbid_work_prefix=False,
+        forbid_docker_sock=True,
+        err_cls=WorkspaceError,
+    )
+    host_path = Path(canonical_host)
+    _assert_no_symlink_components(host_path, label="mount_mappings.host_prefix")
+    if not host_path.exists():
+        raise WorkspaceError(
+            f"Configured mount_mappings.host_prefix does not exist on host: {canonical_host}"
+        )
+    try:
+        host_real = host_path.resolve(strict=True)
+    except OSError as exc:
+        raise WorkspaceError(
+            f"Unable to resolve mount_mappings.host_prefix {canonical_host}: {exc}"
+        ) from exc
+    if str(host_real) != canonical_host:
+        raise WorkspaceError(
+            f"Invalid mount_mappings.host_prefix ({canonical_host!r}): "
+            f"resolved realpath {str(host_real)!r} differs (symlinks are forbidden)."
+        )
+    if not host_real.is_dir():
+        raise WorkspaceError(
+            f"Configured mount_mappings.host_prefix is not a directory: {canonical_host}"
+        )
+
+    _verify_path_against_live_mounts(
+        host_real,
+        canonical_container,
+        container_info=container_info,
+        label=f"mount_mappings ({canonical_host} -> {canonical_container})",
+    )
+    return host_real, canonical_container
+
+
+def resolve_verified_docker_exec_workdir(
+    host_path: Path,
+    *,
+    mount_mappings: Sequence[ContainerMountMapping],
+    container_info: DockerContainerInspectInfo,
+    must_exist: bool = True,
+) -> tuple[Path, str, ContainerMountMapping]:
+    """Resolve `host_path` via longest `mount_mappings` prefix and verify live bind mounts."""
+    from forgecruise.workspace import WorkspaceError
+
+    if not mount_mappings:
+        raise WorkspaceError("verify_executor.mount_mappings cannot be empty for docker_exec.")
+    if host_path.is_symlink():
+        raise WorkspaceError(f"Refusing symlinked verification path for docker_exec: {host_path}")
+    if not host_path.is_absolute():
+        raise WorkspaceError(f"Verification path for docker_exec must be absolute: {host_path}")
+    _assert_no_symlink_components(host_path, label="docker_exec verification path")
+
+    if must_exist:
+        try:
+            host_real = host_path.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Verification checkout path unavailable ({host_path}): {exc}"
+            ) from exc
+        if not host_real.is_dir():
+            raise WorkspaceError(f"Verification checkout path is not a directory: {host_real}")
+    else:
+        if host_path.exists() and not host_path.is_dir():
+            raise WorkspaceError(f"Configured path is not a directory: {host_path}")
+        host_real = host_path.resolve(strict=False)
+
+    candidates: list[tuple[int, int, Path, ContainerMountMapping]] = []
+    for mapping in mount_mappings:
+        canonical_host = _validate_canonical_posix_abs_path(
+            mapping.host_prefix,
+            key_name="mount_mappings.host_prefix",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+            err_cls=WorkspaceError,
+        )
+        _validate_canonical_posix_abs_path(
+            mapping.container_prefix,
+            key_name="mount_mappings.container_prefix",
+            forbid_system_roots=True,
+            forbid_work_prefix=False,
+            forbid_docker_sock=True,
+            err_cls=WorkspaceError,
+        )
+        hp = Path(canonical_host)
+        _assert_no_symlink_components(hp, label="mount_mappings.host_prefix")
+        if not hp.exists():
+            continue
+        try:
+            hp_real = hp.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Unable to resolve mount_mappings.host_prefix {canonical_host}: {exc}"
+            ) from exc
+        if str(hp_real) != canonical_host:
+            raise WorkspaceError(
+                f"Invalid mount_mappings.host_prefix ({canonical_host!r}): "
+                f"resolved realpath {str(hp_real)!r} differs (symlinks are forbidden)."
+            )
+        if not hp_real.is_dir():
+            continue
+        if host_real.is_relative_to(hp_real):
+            candidates.append((len(hp_real.parts), len(str(hp_real)), hp_real, mapping))
+
+    if not candidates:
+        raise WorkspaceError(
+            f"Host path {str(host_real)!r} does not match any configured "
+            "verify_executor.mount_mappings host_prefix. Set `worktree_root` in "
+            "`.forgecruise/local.yaml` inside a bind-mounted host prefix or add a matching "
+            "writable `mount_mappings` entry."
+        )
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, _, matched_hp_real, matched_mapping = candidates[0]
+    rel = host_real.relative_to(matched_hp_real)
+    container_workdir = _join_posix_rel(matched_mapping.container_prefix, rel)
+
+    _verify_path_against_live_mounts(
+        host_real,
+        container_workdir,
+        container_info=container_info,
+        label=f"docker_exec checkout ({str(host_real)} -> {container_workdir})",
+    )
+    return host_real, container_workdir, matched_mapping
 
 
 def _assert_no_symlink_components(path: Path, *, label: str) -> None:
@@ -1036,7 +1793,366 @@ class DockerRunVerifyExecutor:
             shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
 
+class DockerExecVerifyExecutor:
+    """Strictly machine-local, trusted dev-container `docker exec` verification executor."""
+
+    def __init__(
+        self,
+        config: VerifyExecutorConfig,
+        *,
+        prepend_worktree_pythonpath: bool = False,
+        inspect_timeout_sec: float = _DEFAULT_DOCKER_INSPECT_TIMEOUT_SEC,
+        cleanup_timeout_sec: float = _DEFAULT_DOCKER_CLEANUP_TIMEOUT_SEC,
+        cleanup_grace_steps: int = _DEFAULT_DOCKER_EXEC_CLEANUP_GRACE_STEPS,
+    ) -> None:
+        if config.mode != VerifyExecutorMode.DOCKER_EXEC:
+            raise ValueError(
+                f"DockerExecVerifyExecutor requires mode='docker_exec', got {config.mode.value!r}."
+            )
+        if not config.container:
+            raise ValueError("DockerExecVerifyExecutor requires a non-empty `container`.")
+        if not config.mount_mappings:
+            raise ValueError("DockerExecVerifyExecutor requires non-empty `mount_mappings`.")
+        self._config = config
+        self._prepend_worktree_pythonpath = bool(prepend_worktree_pythonpath)
+        self._inspect_timeout_sec = max(1.0, float(inspect_timeout_sec))
+        self._cleanup_timeout_sec = max(1.0, float(cleanup_timeout_sec))
+        self._cleanup_grace_steps = max(1, int(cleanup_grace_steps))
+
+    @property
+    def config(self) -> VerifyExecutorConfig:
+        """Return the active `VerifyExecutorConfig`."""
+        return self._config
+
+    @property
+    def mode(self) -> VerifyExecutorMode:
+        return VerifyExecutorMode.DOCKER_EXEC
+
+    @property
+    def requires_clean_detached_checkout(self) -> bool:
+        return True
+
+    def config_fingerprint(self) -> str:
+        return verify_executor_config_fingerprint(self._config)
+
+    def runtime_identity(self) -> str | None:
+        """Long-running dev containers are mutable; never claim an immutable runtime identity."""
+        return None
+
+    def allows_same_host_reuse(self) -> bool:
+        return False
+
+    def allows_cross_host_reuse(self) -> bool:
+        return False
+
+    def _build_container_env(
+        self,
+        request: VerifyExecutionRequest,
+        *,
+        container_workdir: str,
+        exec_nonce: str,
+    ) -> dict[str, str]:
+        """Translate sanitized host verify env into container-safe `docker exec` env pairs."""
+        from forgecruise import workspace as _workspace_mod
+
+        translated: dict[str, str] = {}
+        for key, value in request.env.items():
+            if key in _CONTAINER_EXCLUDED_HOST_ENV_KEYS or key in SENSITIVE_ENV_KEYS:
+                continue
+            _validate_env_file_entry(key, value)
+            translated[key] = value
+
+        for ctx_key, ctx_val in _workspace_mod._build_verify_context_env(
+            request.verify_context
+        ).items():
+            _validate_env_file_entry(ctx_key, ctx_val)
+            translated[ctx_key] = ctx_val
+
+        translated["FORGECRUISE_WORKTREE_DIR"] = container_workdir
+        translated["FORGECRUISE_VERIFY_EXECUTOR"] = VerifyExecutorMode.DOCKER_EXEC.value
+        translated["FORGECRUISE_EXEC_NONCE"] = exec_nonce
+        if request.project_id and "FORGECRUISE_PROJECT_ID" not in translated:
+            _validate_env_file_entry("FORGECRUISE_PROJECT_ID", request.project_id)
+            translated["FORGECRUISE_PROJECT_ID"] = request.project_id
+
+        translated.pop("FORGECRUISE_REPO_DIR", None)
+        translated.pop("FORGECRUISE_STATE_DIR", None)
+
+        translated["GIT_TERMINAL_PROMPT"] = "0"
+        translated["GIT_NO_REPLACE_OBJECTS"] = "1"
+        translated["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        translated["GIT_CONFIG_NOSYSTEM"] = "1"
+        translated.setdefault("LANG", "C.UTF-8")
+
+        prepend_pp = (
+            request.prepend_worktree_pythonpath
+            if request.prepend_worktree_pythonpath is not None
+            else self._prepend_worktree_pythonpath
+        )
+        if prepend_pp:
+            translated["PYTHONPATH"] = container_workdir
+
+        for k, v in translated.items():
+            _validate_env_file_entry(k, v)
+        return translated
+
+    def _confirm_in_container_cleanup(
+        self,
+        docker_bin: str,
+        *,
+        container: str,
+        effective_user: str,
+        nonce: str,
+        marker_dir: str,
+    ) -> str | None:
+        """Run bounded in-container process-group cleanup (`TERM` -> `KILL` -> confirm absent).
+
+        Returns `None` iff cleanup confirmed zero remaining processes in the recorded process
+        group and removed `marker_dir`; otherwise logs a warning and returns an explicit
+        non-silent diagnostic string.
+        """
+        from forgecruise import workspace as _workspace_mod
+
+        cleanup_cmd = [
+            docker_bin,
+            "exec",
+            "-u",
+            effective_user,
+            container,
+            "/bin/sh",
+            "-c",
+            _DOCKER_EXEC_CLEANUP_SCRIPT,
+            "fc-exec-cleanup",
+            nonce,
+            marker_dir,
+            str(self._cleanup_grace_steps),
+        ]
+        try:
+            res = _workspace_mod.run_subprocess_bounded(
+                cleanup_cmd,
+                env=build_docker_cli_env(),
+                timeout_sec=self._cleanup_timeout_sec,
+                stop_event=None,
+                supervise=False,
+            )
+        except OSError as exc:
+            diag = (
+                f"Docker exec process-group cleanup unconfirmed in container {container!r} "
+                f"(nonce={nonce}): cleanup command failed to execute ({exc})"
+            )
+            logger.warning("%s", diag)
+            return diag
+
+        if (
+            not res.timed_out
+            and not res.cancelled
+            and res.returncode == 0
+            and "FC_CLEANUP_OK" in res.stdout
+        ):
+            return None
+
+        if res.timed_out:
+            reason = f"cleanup docker exec timed out after {self._cleanup_timeout_sec}s"
+        else:
+            detail = (res.stdout.strip() + "\n" + res.stderr.strip()).strip()
+            reason = f"cleanup exited {res.returncode} without termination confirmation" + (
+                f" ({detail})" if detail else ""
+            )
+
+        diag = (
+            f"Docker exec process-group cleanup unconfirmed in container {container!r} "
+            f"(nonce={nonce}): {reason}"
+        )
+        logger.warning("%s", diag)
+        return diag
+
+    def execute(self, request: VerifyExecutionRequest) -> BoundedSubprocessResult:
+        """Execute `request.verify_cmd` inside a verified live container via supervised `exec`."""
+        from forgecruise import workspace as _workspace_mod
+        from forgecruise.workspace import WorkspaceError
+
+        if request.stop_event is not None and request.stop_event.is_set():
+            return _workspace_mod.BoundedSubprocessResult(
+                returncode=143,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                timed_out=False,
+                cancelled=True,
+            )
+
+        if request.checkout_path.is_symlink():
+            raise WorkspaceError(
+                f"Refusing symlinked verification checkout path: {request.checkout_path}"
+            )
+        _assert_no_symlink_components(request.checkout_path, label="verification checkout path")
+        try:
+            checkout_real = request.checkout_path.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Verification checkout path unavailable ({request.checkout_path}): {exc}"
+            ) from exc
+        if not checkout_real.is_dir():
+            raise WorkspaceError(f"Verification checkout path is not a directory: {checkout_real}")
+
+        git_entry = checkout_real / ".git"
+        if git_entry.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked .git entry in checkout: {git_entry}")
+        if not git_entry.exists():
+            raise WorkspaceError(
+                f"Docker exec verification requires a Git checkout containing .git: {checkout_real}"
+            )
+        try:
+            git_stat = os.lstat(git_entry)
+        except OSError as exc:
+            raise WorkspaceError(f"Unable to inspect {git_entry}: {exc}") from exc
+        if not (stat.S_ISDIR(git_stat.st_mode) or stat.S_ISREG(git_stat.st_mode)):
+            raise WorkspaceError(
+                f"Unsupported .git entry type in verification checkout: {git_entry}"
+            )
+
+        docker_bin = resolve_docker_bin(self._config.docker_bin)
+        if docker_bin is None:
+            raise WorkspaceError(
+                f"Docker executable not found: {self._config.docker_bin or 'docker'}"
+            )
+
+        assert self._config.container is not None
+        inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        container_info, inspect_err, inspect_cancelled = inspect_docker_container(
+            docker_bin,
+            self._config.container,
+            timeout_sec=inspect_timeout,
+            stop_event=request.stop_event,
+        )
+        if inspect_cancelled:
+            return _workspace_mod.BoundedSubprocessResult(
+                returncode=143,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                timed_out=False,
+                cancelled=True,
+            )
+        if container_info is None:
+            raise WorkspaceError(
+                f"Configured docker_exec container {self._config.container!r} could not be "
+                f"inspected: {inspect_err}"
+            )
+        state_err = validate_live_container_state(container_info)
+        if state_err is not None:
+            raise WorkspaceError(state_err)
+
+        _, container_workdir, _ = resolve_verified_docker_exec_workdir(
+            checkout_real,
+            mount_mappings=self._config.mount_mappings,
+            container_info=container_info,
+            must_exist=True,
+        )
+
+        nonce = secrets.token_hex(12)
+        marker_dir = f"/tmp/fc-exec-{nonce}"
+        container_env = self._build_container_env(
+            request,
+            container_workdir=container_workdir,
+            exec_nonce=nonce,
+        )
+        effective_user = self._config.user or f"{os.getuid()}:{os.getgid()}"
+
+        ephemeral_dir = Path(tempfile.mkdtemp(prefix="fc-docker-exec-"))
+        try:
+            os.chmod(ephemeral_dir, 0o700)
+            env_file = ephemeral_dir / "verify.env"
+            env_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            env_fd = os.open(env_file, env_flags, 0o600)
+            try:
+                lines = "".join(f"{k}={v}\n" for k, v in sorted(container_env.items()))
+                os.write(env_fd, lines.encode("utf-8"))
+            finally:
+                os.close(env_fd)
+            os.chmod(env_file, 0o600)
+
+            cmd: list[str] = [
+                docker_bin,
+                "exec",
+                "-w",
+                container_workdir,
+                "-u",
+                effective_user,
+                "--env-file",
+                str(env_file),
+                self._config.container,
+                "/bin/sh",
+                "-c",
+                _DOCKER_EXEC_OUTER_SCRIPT,
+                "fc-exec-outer",
+                nonce,
+                marker_dir,
+                _DOCKER_EXEC_INNER_SCRIPT,
+                _DOCKER_EXEC_PY_SETSID,
+                *self._config.entrypoint_prefix,
+                self._config.shell,
+                "-c",
+                request.verify_cmd,
+            ]
+
+            exec_launched = False
+            try:
+                exec_launched = True
+                res = _workspace_mod.run_subprocess_bounded(
+                    cmd,
+                    cwd=checkout_real,
+                    env=build_docker_cli_env(),
+                    timeout_sec=request.timeout_sec,
+                    stop_event=request.stop_event,
+                    supervise=False,
+                )
+            except BaseException as exc:
+                if exec_launched:
+                    cleanup_err = self._confirm_in_container_cleanup(
+                        docker_bin,
+                        container=self._config.container,
+                        effective_user=effective_user,
+                        nonce=nonce,
+                        marker_dir=marker_dir,
+                    )
+                    if cleanup_err is not None:
+                        raise WorkspaceError(
+                            f"Docker exec verification interrupted ({exc}) and {cleanup_err}"
+                        ) from exc
+                raise
+
+            if res.timed_out or res.cancelled:
+                cleanup_err = self._confirm_in_container_cleanup(
+                    docker_bin,
+                    container=self._config.container,
+                    effective_user=effective_user,
+                    nonce=nonce,
+                    marker_dir=marker_dir,
+                )
+                if cleanup_err is not None:
+                    merged_stderr = (
+                        f"{res.stderr.rstrip()}\n{cleanup_err}"
+                        if res.stderr.strip()
+                        else cleanup_err
+                    )
+                    res = _workspace_mod.BoundedSubprocessResult(
+                        returncode=res.returncode if res.returncode != 0 else 1,
+                        stdout=res.stdout,
+                        stderr=merged_stderr,
+                        duration_ms=res.duration_ms,
+                        timed_out=res.timed_out,
+                        cancelled=res.cancelled,
+                    )
+            return res
+        finally:
+            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+
+
 __all__ = [
+    "DockerContainerInspectInfo",
+    "DockerContainerMount",
+    "DockerExecVerifyExecutor",
     "DockerRunVerifyExecutor",
     "HostVerifyExecutor",
     "VerifyExecutionRequest",
@@ -1044,12 +2160,16 @@ __all__ = [
     "build_docker_cli_env",
     "config_allows_cross_host_reuse",
     "config_allows_same_host_reuse",
+    "inspect_docker_container",
     "inspect_docker_image_id",
     "is_digest_pinned_image",
     "probe_docker_daemon_version",
     "resolve_cache_mount_base",
     "resolve_cache_mount_host_dir",
     "resolve_docker_bin",
+    "resolve_verified_docker_exec_workdir",
     "validate_extra_ro_mount_host_path",
+    "validate_live_container_state",
+    "verify_container_mount_mapping",
     "verify_executor_config_fingerprint",
 ]
