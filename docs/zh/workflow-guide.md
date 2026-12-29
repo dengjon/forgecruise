@@ -166,6 +166,14 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 - **编码工作区与无 `.git` 隔离验证双形态**：编码 worktree（含 `GitWorktreeSandbox` 与 `OrcaWorktreeSandbox`）在工作区内部独立 detached 检出目标 OID（避免竞争共享 `.git/modules`）；独立验证与试合并检出（`_verification_checkout`、`run_detached_trial_merge_verify`，并在目标分支推进 gitlink 时于试合并提交后重新装配）则通过 `git archive` 导出零嵌套 `.git` 的纯净源码树，确保 `docker_run` 容器验证零 `.git` 泄漏。
 - **守卫、指纹与环境诊断**：Agent 对子模块或 `160000` gitlink 的任何修改仍被非豁免守卫 `UNSUPPORTED_GIT_ENTRY` 阻断；`submodules` 模式计入验证指纹（本机镜像路径不影响跨主机复用）；开启后运行 `forgecruise doctor` 会自动校验每个 `submodule_mirrors` 路径是否存在且为有效 Git 仓库。
 
+### 宿主机计算的差异清单（`FORGECRUISE_CHANGED_FILES_FILE`，Schema v1）
+
+为使基于差异的验证脚本在无 `.git` 的 `docker_run` 容器（以及 `host` 与 `docker_exec`）中安全运行而不削弱 `.git` 屏蔽或验证复用语义，ForgeCruise 在宿主机基于锚定提交（禁用 hooks 的 `git diff --raw --no-renames --ignore-submodules=none -z` 与 `git merge-base --all`）原子生成只读 JSON 清单并在 `finally:` 中无条件清理：
+
+- **三类独立差异视图**：清单（`schema_version: 1`）显式区分 `source_changes`（`merge_base..head` 候选改动）、`target_drift`（`merge_base..target` 目标分支漂移）与 `tested_tree_diff`（`target..tested_tree` 实际被测树差异，附带 `tested_tree_oid`、`merge_base_sha`、`target_sha`、`head_sha`、`verify_stage`、`verify_profile`、`target_branch`）。
+- **Fail-Closed 消费铁律**：当验证运行在脏工作树、非 Git 目录、缺少 `target_sha`、merge-base 为零或多个、或遇到不支持的 Git 状态/diff 错误时，控制面诚实标记 `complete: false` 并将不可证明的差异数组置为 `null`（绝不伪造 `[]`）。**下游 `verify_cmd` 脚本在 `FORGECRUISE_CHANGED_FILES_FILE` 未设置、文件不存在/不可读、JSON 非法或 `complete != true` 时，必须回退执行全量验证。**
+- **跨执行器投递**：`host` 导出宿主机临时清单路径（临时路径不计入 `verify_env_equivalence_snapshot`）；`docker_run` 保留 `/run/fc-meta/changed-files.json`（拒绝与 `workdir`、`cache_mounts` 或 `extra_ro_mounts` 重叠），在可遍历临时目录中以 `0444` 只读挂载 `:ro` 并在 `0600` `--env-file` 中导出该路径，同时保持 `<workdir>/.git:ro` 屏蔽不变；`docker_exec` 在经 `resolve_verified_docker_exec_workdir` 校验的 `verify_scratch_root` 同级临时目录落盘、导出容器内映射路径并在 `finally:` 清理，且保持零复用策略不变。
+
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：

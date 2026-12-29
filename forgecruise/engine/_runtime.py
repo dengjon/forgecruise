@@ -246,6 +246,22 @@ class EngineRuntime:
     def resolve_target_branch_sha(self, target_branch: str) -> str:
         return self.git_ops.resolve_target_branch_sha(target_branch)
 
+    def resolve_verify_target_sha(self, target_branch: str) -> str | None:
+        """Resolve `origin/<target_branch>` or `<target_branch>` directly via Git."""
+        cleaned = target_branch.strip()
+        if not cleaned or cleaned.startswith("-"):
+            return None
+        for ref in (f"refs/remotes/origin/{cleaned}", f"refs/heads/{cleaned}"):
+            proc = self.run_target_git(
+                ["rev-parse", "--verify", f"{ref}^{{commit}}"],
+                check=False,
+            )
+            if proc.returncode == 0:
+                oid = proc.stdout.strip()
+                if _FULL_HEX_SHA_RE.fullmatch(oid):
+                    return oid.lower()
+        return None
+
     def resolve_live_pr_head_sha(self, branch_name: str, pr: PullRequestInfo) -> str | None:
         return self.git_ops.resolve_live_pr_head_sha(branch_name, pr)
 
@@ -415,6 +431,7 @@ class EngineRuntime:
         spec: SpecContract,
         *,
         base_sha: str | None = None,
+        target_sha: str | None = None,
         head_sha: str | None = None,
         verify_stage: str | None = None,
     ) -> VerifyContext:
@@ -422,6 +439,7 @@ class EngineRuntime:
             self.config,
             spec,
             base_sha=base_sha,
+            target_sha=target_sha,
             head_sha=head_sha,
             verify_stage=verify_stage,
         )
@@ -847,6 +865,7 @@ class EngineRuntime:
             target_branch=verify_context.target_branch if verify_context is not None else None,
             base_sha=trial.target_sha,
             head_sha=trial.head_sha,
+            target_sha=trial.target_sha,
             spec_id=verify_context.spec_id if verify_context is not None else None,
             spec_kind=verify_context.spec_kind if verify_context is not None else None,
             verify_stage=(

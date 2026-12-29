@@ -877,6 +877,7 @@ def build_verify_context(
     spec: SpecContract,
     *,
     base_sha: str | None = None,
+    target_sha: str | None = None,
     head_sha: str | None = None,
     verify_stage: str | None = None,
 ) -> VerifyContext:
@@ -886,6 +887,7 @@ def build_verify_context(
         target_branch=spec.target_branch,
         base_sha=base_sha,
         head_sha=head_sha,
+        target_sha=target_sha,
         spec_id=spec.id,
         spec_kind=spec.kind.value,
         verify_stage=verify_stage,
@@ -906,9 +908,12 @@ def run_worktree_verify(
     """Resolve verify command/profile/context/timeout and invoke `sandbox.run_verify` once."""
     cmd = resolve_verify_cmd(config, spec, stage=stage, cli_cmd=verify_cmd)
     resolved_base: str | None = None
+    resolved_target: str | None = None
     resolved_head: str | None = None
     with contextlib.suppress(WorkspaceError, OSError):
         resolved_base = sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    with contextlib.suppress(WorkspaceError, OSError, AttributeError):
+        resolved_target = sandbox.resolve_branch_sha(spec.target_branch)
     with contextlib.suppress(WorkspaceError, OSError):
         resolved_head = sandbox.get_head_sha(worktree_path)
     exec_stage = (
@@ -918,6 +923,7 @@ def run_worktree_verify(
         config,
         spec,
         base_sha=resolved_base,
+        target_sha=resolved_target,
         head_sha=resolved_head,
         verify_stage=exec_stage,
     )

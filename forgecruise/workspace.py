@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from pydantic import PrivateAttr
 
-from forgecruise._safe_files import read_bytes_nofollow
+from forgecruise._safe_files import atomic_write_bytes_nofollow, read_bytes_nofollow
 from forgecruise.config import (
     SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
 )
@@ -109,12 +109,32 @@ class VerifyContext:
     spec_kind: str | None = None
     verify_stage: str | None = None
     verify_profile: str | None = None
+    target_sha: str | None = None
+
+
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _clean_verify_context_field(field_name: str, raw_val: object) -> str | None:
+    """Validate and strip an optional `VerifyContext` string field fail-closed."""
+    if raw_val is None:
+        return None
+    if not isinstance(raw_val, str):
+        raise WorkspaceError(f"Invalid verify context value type for {field_name!r}.")
+    if _has_control_chars(raw_val):
+        raise WorkspaceError(
+            f"Invalid control character in verify context value for {field_name!r}."
+        )
+    cleaned = raw_val.strip()
+    return cleaned or None
 
 
 def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str, str]:
     """Validate and serialize populated `VerifyContext` fields into `FORGECRUISE_*` env vars."""
     if verify_context is None:
         return {}
+    # Validate non-exported target_sha for type/control-character safety as well.
+    _clean_verify_context_field("target_sha", verify_context.target_sha)
     out: dict[str, str] = {}
     fields = (
         ("FORGECRUISE_TARGET_BRANCH", verify_context.target_branch),
@@ -126,19 +146,54 @@ def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str,
         ("FORGECRUISE_VERIFY_PROFILE", verify_context.verify_profile),
     )
     for env_key, raw_val in fields:
-        if raw_val is None:
-            continue
-        if not isinstance(raw_val, str):
-            raise WorkspaceError(f"Invalid verify context value type for {env_key!r}.")
-        if _has_control_chars(raw_val):
-            raise WorkspaceError(
-                f"Invalid control character in verify context value for {env_key!r}."
-            )
-        cleaned = raw_val.strip()
-        if not cleaned:
-            continue
-        out[env_key] = cleaned
+        cleaned = _clean_verify_context_field(env_key, raw_val)
+        if cleaned is not None:
+            out[env_key] = cleaned
     return out
+
+
+def _parse_manifest_raw_diff_z(raw_stdout: str) -> list[dict[str, str]] | None:
+    """Parse `git diff --raw --no-renames --ignore-submodules=none -z` fail-closed.
+
+    Returns a deterministic path-sorted list of `{"path": ..., "change_kind": ...}` entries,
+    or `None` on malformed records, unsupported Git statuses, duplicate paths, or invalid paths.
+    """
+    if not raw_stdout:
+        return []
+    tokens = raw_stdout.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    status_map = {"A": "added", "M": "modified", "D": "deleted"}
+    entries_by_path: dict[str, str] = {}
+    for meta, raw_path in zip(tokens[::2], tokens[1::2], strict=True):
+        if not meta.startswith(":"):
+            return None
+        fields = meta[1:].split()
+        if len(fields) != 5:
+            return None
+        _old_mode, _new_mode, _old_oid, _new_oid, status_raw = fields
+        change_kind = status_map.get(status_raw)
+        if change_kind is None:
+            return None
+        try:
+            raw_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return None
+        if not raw_path or "\x00" in raw_path:
+            return None
+        clean_path = raw_path
+        while clean_path.startswith("./"):
+            clean_path = clean_path[2:]
+        if not clean_path or clean_path == "." or clean_path.startswith("/"):
+            return None
+        if clean_path in entries_by_path:
+            return None
+        entries_by_path[clean_path] = change_kind
+    return [
+        {"path": path, "change_kind": entries_by_path[path]} for path in sorted(entries_by_path)
+    ]
 
 
 def resolve_verify_passthrough_env(
@@ -5987,7 +6042,8 @@ class GitWorktreeSandbox:
         stable_env = {
             k: v
             for k, v in sorted(env.items())
-            if not (
+            if k != "FORGECRUISE_CHANGED_FILES_FILE"
+            and not (
                 k in {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}
                 and (v == sentinel or v.startswith(f"{sentinel}/"))
             )
@@ -6019,6 +6075,292 @@ class GitWorktreeSandbox:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _resolve_manifest_commit_oid(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        rev: str,
+    ) -> str | None:
+        """Resolve `rev^{commit}` to a lowercase 40-hex commit OID, or return `None`."""
+        cleaned = rev.strip()
+        if not cleaned or cleaned.startswith("-") or _has_control_chars(cleaned):
+            return None
+        proc = self._run_git(
+            [*git_prefix, "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
+            cwd=git_cwd,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        oid = proc.stdout.strip()
+        return oid.lower() if _HEX40_RE.fullmatch(oid) else None
+
+    def _resolve_manifest_target_sha(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        *,
+        ctx_target_sha: str | None,
+        target_branch: str | None,
+    ) -> tuple[str | None, bool]:
+        """Resolve pinned `target_sha` from context or `origin/<branch>` / `<branch>`."""
+        if ctx_target_sha is not None:
+            if not _HEX40_RE.fullmatch(ctx_target_sha):
+                return None, False
+            resolved = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ctx_target_sha)
+            if resolved is None:
+                return None, False
+            return resolved, True
+        if target_branch is not None:
+            if (
+                not target_branch
+                or target_branch.startswith("-")
+                or _has_control_chars(target_branch)
+                or any(ch.isspace() for ch in target_branch)
+            ):
+                return None, False
+            for ref in (
+                f"refs/remotes/origin/{target_branch}",
+                f"refs/heads/{target_branch}",
+            ):
+                resolved = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ref)
+                if resolved is not None:
+                    return resolved, True
+        return None, False
+
+    def _compute_manifest_diff_entries(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        from_oid: str,
+        to_oid: str,
+    ) -> list[dict[str, str]] | None:
+        """Compute one hook-disabled NUL raw diff array or return `None` on any error."""
+        if not (_HEX40_RE.fullmatch(from_oid) and _HEX40_RE.fullmatch(to_oid)):
+            return None
+        proc = self._run_git(
+            [
+                *git_prefix,
+                "diff",
+                "--no-color",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                from_oid,
+                to_oid,
+                "--",
+            ],
+            cwd=git_cwd,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return _parse_manifest_raw_diff_z(proc.stdout)
+
+    def _build_changed_files_manifest_payload(
+        self,
+        verify_context: VerifyContext | None,
+        *,
+        git_snapshot: _CheckoutGitSnapshot | None,
+        is_clean_detached: bool,
+    ) -> dict[str, object]:
+        """Compute host-side schema v1 `FORGECRUISE_CHANGED_FILES_FILE` payload fail-closed."""
+        verify_stage = (
+            _clean_verify_context_field("FORGECRUISE_VERIFY_STAGE", verify_context.verify_stage)
+            if verify_context is not None
+            else None
+        )
+        verify_profile = (
+            _clean_verify_context_field("FORGECRUISE_VERIFY_PROFILE", verify_context.verify_profile)
+            if verify_context is not None
+            else None
+        )
+        target_branch = (
+            _clean_verify_context_field("FORGECRUISE_TARGET_BRANCH", verify_context.target_branch)
+            if verify_context is not None
+            else None
+        )
+        ctx_target_sha = (
+            _clean_verify_context_field("target_sha", verify_context.target_sha)
+            if verify_context is not None
+            else None
+        )
+        ctx_head_sha = (
+            _clean_verify_context_field("FORGECRUISE_HEAD_SHA", verify_context.head_sha)
+            if verify_context is not None
+            else None
+        )
+
+        merge_base_sha: str | None = None
+        target_sha: str | None = (
+            ctx_target_sha.lower()
+            if ctx_target_sha is not None and _HEX40_RE.fullmatch(ctx_target_sha)
+            else None
+        )
+        head_sha: str | None = (
+            ctx_head_sha.lower()
+            if ctx_head_sha is not None and _HEX40_RE.fullmatch(ctx_head_sha)
+            else None
+        )
+        tested_tree_oid: str | None = None
+        source_changes: list[dict[str, str]] | None = None
+        target_drift: list[dict[str, str]] | None = None
+        tested_tree_diff: list[dict[str, str]] | None = None
+        complete = False
+
+        if git_snapshot is None:
+            return {
+                "schema_version": 1,
+                "complete": False,
+                "verify_stage": verify_stage,
+                "verify_profile": verify_profile,
+                "target_branch": target_branch,
+                "merge_base_sha": None,
+                "target_sha": target_sha,
+                "head_sha": head_sha,
+                "tested_tree_oid": None,
+                "source_changes": None,
+                "target_drift": None,
+                "tested_tree_diff": None,
+            }
+
+        git_cwd = git_snapshot.checkout_real
+        git_prefix = [
+            "--git-dir",
+            str(git_snapshot.resolved_gitdir),
+            "--work-tree",
+            str(git_snapshot.checkout_real),
+        ]
+
+        if is_clean_detached:
+            is_dirty = False
+        else:
+            status_proc = self._run_git(
+                [*git_prefix, "status", "--porcelain", "--untracked-files=all", "-z"],
+                cwd=git_cwd,
+                check=False,
+            )
+            is_dirty = status_proc.returncode != 0 or bool(status_proc.stdout)
+
+        target_sha, target_commit_ok = self._resolve_manifest_target_sha(
+            git_cwd,
+            git_prefix,
+            ctx_target_sha=ctx_target_sha,
+            target_branch=target_branch,
+        )
+
+        head_commit_ok = False
+        if ctx_head_sha is not None:
+            if _HEX40_RE.fullmatch(ctx_head_sha):
+                resolved_head = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ctx_head_sha)
+                if resolved_head is not None:
+                    head_sha = resolved_head
+                    head_commit_ok = True
+                else:
+                    head_sha = None
+            else:
+                head_sha = None
+        else:
+            resolved_checkout_head = self._resolve_manifest_commit_oid(git_cwd, git_prefix, "HEAD")
+            if resolved_checkout_head is not None:
+                head_sha = resolved_checkout_head
+                head_commit_ok = True
+            else:
+                head_sha = None
+
+        if target_commit_ok and head_commit_ok and target_sha is not None and head_sha is not None:
+            mb_proc = self._run_git(
+                [*git_prefix, "merge-base", "--all", target_sha, head_sha],
+                cwd=git_cwd,
+                check=False,
+            )
+            if mb_proc.returncode == 0:
+                mb_lines = [
+                    line.strip().lower() for line in mb_proc.stdout.splitlines() if line.strip()
+                ]
+                if len(mb_lines) == 1 and _HEX40_RE.fullmatch(mb_lines[0]):
+                    merge_base_sha = mb_lines[0]
+
+        if not is_dirty:
+            tree_proc = self._run_git(
+                [*git_prefix, "rev-parse", "--verify", "HEAD^{tree}"],
+                cwd=git_cwd,
+                check=False,
+            )
+            if tree_proc.returncode == 0:
+                raw_tree = tree_proc.stdout.strip()
+                if _HEX40_RE.fullmatch(raw_tree):
+                    tested_tree_oid = raw_tree.lower()
+
+            if target_commit_ok and target_sha is not None and tested_tree_oid is not None:
+                tested_tree_diff = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, target_sha, tested_tree_oid
+                )
+
+            if (
+                merge_base_sha is not None
+                and target_commit_ok
+                and head_commit_ok
+                and target_sha is not None
+                and head_sha is not None
+            ):
+                source_changes = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, merge_base_sha, head_sha
+                )
+                target_drift = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, merge_base_sha, target_sha
+                )
+
+            complete = (
+                target_commit_ok
+                and head_commit_ok
+                and target_sha is not None
+                and head_sha is not None
+                and merge_base_sha is not None
+                and tested_tree_oid is not None
+                and source_changes is not None
+                and target_drift is not None
+                and tested_tree_diff is not None
+            )
+
+        return {
+            "schema_version": 1,
+            "complete": complete,
+            "verify_stage": verify_stage,
+            "verify_profile": verify_profile,
+            "target_branch": target_branch,
+            "merge_base_sha": merge_base_sha,
+            "target_sha": target_sha,
+            "head_sha": head_sha,
+            "tested_tree_oid": tested_tree_oid,
+            "source_changes": source_changes,
+            "target_drift": target_drift,
+            "tested_tree_diff": tested_tree_diff,
+        }
+
+    def _write_changed_files_manifest(self, payload: dict[str, object]) -> tuple[Path, Path]:
+        """Atomically write schema v1 manifest outside the tested checkout."""
+        manifest_dir = Path(tempfile.mkdtemp(prefix="fc-verify-meta-"))
+        try:
+            os.chmod(manifest_dir, 0o700)
+            manifest_path = manifest_dir / "changed-files.json"
+            encoded = (
+                json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            atomic_write_bytes_nofollow(
+                manifest_path,
+                encoded,
+                state_dir=manifest_dir,
+                file_mode=0o444,
+                sync_dir=True,
+            )
+            return manifest_dir, manifest_path
+        except BaseException:
+            shutil.rmtree(manifest_dir, ignore_errors=True)
+            raise
+
     def _run_verify_command(
         self,
         worktree_path: Path,
@@ -6038,6 +6380,43 @@ class GitWorktreeSandbox:
         effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
         if git_snapshot is None:
             git_snapshot = self._capture_checkout_git_snapshot(worktree_path)
+        manifest_payload = self._build_changed_files_manifest_payload(
+            verify_context,
+            git_snapshot=git_snapshot,
+            is_clean_detached=reset_checkout_sha is not None,
+        )
+        manifest_dir, manifest_path = self._write_changed_files_manifest(manifest_payload)
+        try:
+            return self._run_verify_command_with_manifest(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                reset_checkout_sha=reset_checkout_sha,
+                verify_context=verify_context,
+                effective_timeout_sec=effective_timeout_sec,
+                git_snapshot=git_snapshot,
+                manifest_path=manifest_path,
+            )
+        finally:
+            with suppress(OSError):
+                if manifest_path.exists():
+                    os.chmod(manifest_path, 0o600)
+            shutil.rmtree(manifest_dir, ignore_errors=True)
+
+    def _run_verify_command_with_manifest(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        cache_dir: Path | None,
+        reset_checkout_sha: str | None,
+        verify_context: VerifyContext | None,
+        effective_timeout_sec: int,
+        git_snapshot: _CheckoutGitSnapshot | None,
+        manifest_path: Path,
+    ) -> CommandExecutionResult:
         cache_overrides: dict[str, str] = {}
         if cache_dir is not None:
             if cache_dir.is_symlink():
@@ -6239,6 +6618,8 @@ class GitWorktreeSandbox:
                         project_id=self.project_id,
                         verify_cache_dir=self.verify_cache_dir,
                         prepend_worktree_pythonpath=self.prepend_worktree_pythonpath,
+                        changed_files_manifest=manifest_path,
+                        verify_scratch_root=self.verify_scratch_root,
                     )
                     res = self.verify_executor.execute(request)
             finally:
@@ -6504,6 +6885,7 @@ class GitWorktreeSandbox:
             target_branch=target_branch,
             base_sha=clean_target,
             head_sha=clean_head,
+            target_sha=clean_target,
             spec_id=verify_context.spec_id if verify_context is not None else None,
             spec_kind=verify_context.spec_kind if verify_context is not None else None,
             verify_stage=(
@@ -6520,13 +6902,32 @@ class GitWorktreeSandbox:
                 check=False,
             )
             if anc.returncode == 0:
-                return self._invoke_run_verify(
-                    worktree_path,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    verify_context=pinned_ctx,
-                    timeout_sec=timeout_sec,
-                )
+                can_use_worktree = False
+                if (
+                    not worktree_path.is_symlink()
+                    and (worktree_path / ".git").exists()
+                    and not (worktree_path / ".git").is_symlink()
+                ):
+                    with suppress(WorkspaceError, OSError):
+                        wt_dirty, _ = self.inspect_working_tree_changes(worktree_path)
+                        if not wt_dirty and self.get_head_sha(worktree_path) == clean_head:
+                            can_use_worktree = True
+                if can_use_worktree:
+                    return self._invoke_run_verify(
+                        worktree_path,
+                        verify_cmd,
+                        stop_event=stop_event,
+                        verify_context=pinned_ctx,
+                        timeout_sec=timeout_sec,
+                    )
+                with self._verification_checkout(clean_head) as scratch_dir:
+                    return self._invoke_run_verify(
+                        scratch_dir,
+                        verify_cmd,
+                        stop_event=stop_event,
+                        verify_context=pinned_ctx,
+                        timeout_sec=timeout_sec,
+                    )
 
         with self._verification_checkout(clean_head, materialize_submodules=False) as scratch_dir:
             merge_proc = self._run_git(

@@ -770,6 +770,9 @@ def test_docker_run_live_smoke(temp_repo: Path, tmp_path: Path) -> None:
         smoke_cmd = (
             'test "$FORGECRUISE_WORKTREE_DIR" = "/work" && '
             'test "$FORGECRUISE_VERIFY_EXECUTOR" = "docker_run" && '
+            'test "$FORGECRUISE_CHANGED_FILES_FILE" = "/run/fc-meta/changed-files.json" && '
+            "test -r /run/fc-meta/changed-files.json && "
+            '(! sh -c "echo bad > /run/fc-meta/changed-files.json" 2>/dev/null) && '
             'test "$HOME" = "/run/fc-home" && '
             'test "$PYTHONPATH" = "/work" && '
             'test -z "${FORGECRUISE_REPO_DIR:-}" && '
@@ -878,3 +881,210 @@ def test_docker_run_detached_verify_has_zero_nested_git_in_exported_submodules(
     plain_child.mkdir()
     with pytest.raises(WorkspaceError, match="non-Git directory"):
         sb.run_verify(plain_child, "true")
+
+
+def test_docker_run_changed_files_manifest_ro_mount_permissions_overlap_and_cleanup(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-076: Mount manifest `:ro` at `/run/fc-meta/changed-files.json` with `.git` masked."""
+    import json as _json
+
+    from forgecruise.verify_executors import DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH
+    from forgecruise.workspace import run_subprocess_bounded as real_run
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+    )
+    checkout = tmp_path / "dr-manifest-wt"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /host/secret/.git/worktrees/m\n", encoding="utf-8")
+
+    host_manifest = tmp_path / "host-changed-files.json"
+    sample_payload = {
+        "schema_version": 1,
+        "complete": True,
+        "verify_stage": "dispatch",
+        "source_changes": [{"path": "app/a.py", "change_kind": "modified"}],
+    }
+    host_manifest.write_text(_json.dumps(sample_payload) + "\n", encoding="utf-8")
+
+    # 1. Reserved /run/fc-meta overlap checks fail closed across workdir, cache & extra_ro mounts
+    #    at both config-validation time (ValidationError) and executor runtime (WorkspaceError).
+    from pydantic import ValidationError
+
+    ro_src = tmp_path / "ro-src"
+    ro_src.mkdir()
+    base_cfg_fields = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE
+    ).model_dump()
+    for raw_bad, runtime_bad in (
+        (
+            {"mode": "docker_run", "image": PINNED_IMAGE, "workdir": "/run/fc-meta"},
+            {"workdir": "/run/fc-meta"},
+        ),
+        (
+            {
+                "mode": "docker_run",
+                "image": PINNED_IMAGE,
+                "cache_mounts": [{"name": "meta", "target": "/run/fc-meta/c"}],
+            },
+            {
+                "cache_mounts": [
+                    VerifyCacheMount.model_construct(name="meta", target="/run/fc-meta/c")
+                ]
+            },
+        ),
+        (
+            {
+                "mode": "docker_run",
+                "image": PINNED_IMAGE,
+                "extra_ro_mounts": [
+                    {
+                        "host_path": str(ro_src),
+                        "container_path": "/run/fc-meta/changed-files.json",
+                    }
+                ],
+            },
+            {
+                "extra_ro_mounts": [
+                    HostReadOnlyMount.model_construct(
+                        host_path=str(ro_src),
+                        container_path="/run/fc-meta/changed-files.json",
+                    )
+                ]
+            },
+        ),
+    ):
+        with pytest.raises(ValidationError):
+            VerifyExecutorConfig.model_validate(raw_bad)
+        bad_cfg = VerifyExecutorConfig.model_construct(**{**base_cfg_fields, **runtime_bad})
+        with pytest.raises(WorkspaceError, match="reserved metadata path"):
+            DockerRunVerifyExecutor(bad_cfg, state_dir=tmp_path / "state").execute(
+                VerifyExecutionRequest(
+                    checkout_path=checkout,
+                    verify_cmd="true",
+                    env={},
+                    timeout_sec=30.0,
+                    changed_files_manifest=host_manifest,
+                )
+            )
+
+    # 2. Symlinked manifest fails closed
+    sym_manifest = tmp_path / "sym-manifest.json"
+    sym_manifest.symlink_to(host_manifest)
+    with pytest.raises(WorkspaceError, match="symlinked changed-files manifest"):
+        DockerRunVerifyExecutor(
+            VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+        ).execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout,
+                verify_cmd="true",
+                env={},
+                timeout_sec=30.0,
+                changed_files_manifest=sym_manifest,
+            )
+        )
+
+    # 3. Direct execute(): verifies :ro mount, 0444 inside 0755 dir (separate from 0700 env dir),
+    #    .git mask preserved, env-file value, host path excluded, and finally: cleanup.
+    observed: list[dict[str, Any]] = []
+
+    def _fake_docker(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            volumes = _extract_flag_values(cmd, "-v")
+            meta_mounts = [
+                v for v in volumes if v.endswith(f":{DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH}:ro")
+            ]
+            assert len(meta_mounts) == 1
+            staged_host = Path(meta_mounts[0].split(":", 1)[0])
+            stage_dir = staged_host.parent
+            assert staged_host.is_file()
+            assert stat.S_IMODE(staged_host.stat().st_mode) == 0o444
+            assert stat.S_IMODE(stage_dir.stat().st_mode) == 0o755
+
+            env_file = Path(_extract_flag_values(cmd, "--env-file")[0])
+            assert env_file.parent != stage_dir
+            assert stat.S_IMODE(env_file.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+            cenv = _parse_env_file(env_file)
+            assert cenv["FORGECRUISE_CHANGED_FILES_FILE"] == DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH
+
+            # .git mask remains intact
+            git_masks = [v for v in volumes if v.endswith(":/work/.git:ro")]
+            assert len(git_masks) == 1
+
+            observed.append(
+                {
+                    "staged_host": staged_host,
+                    "stage_dir": stage_dir,
+                    "content": _json.loads(staged_host.read_text(encoding="utf-8")),
+                }
+            )
+            return BoundedSubprocessResult(0, "ok\n", "", 5)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _fake_docker)
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        read_only_rootfs=True,
+        user="65534:65534",
+    )
+    executor = DockerRunVerifyExecutor(cfg)
+    res = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="true",
+            env={"FORGECRUISE_CHANGED_FILES_FILE": "/host/leaked/path.json"},
+            timeout_sec=30.0,
+            changed_files_manifest=host_manifest,
+        )
+    )
+    assert res.returncode == 0
+    assert len(observed) == 1
+    assert observed[0]["content"] == sample_payload
+    assert not observed[0]["staged_host"].exists()
+    assert not observed[0]["stage_dir"].exists()
+
+    # 4. End-to-end GitWorktreeSandbox + DockerRunVerifyExecutor computes real host diff manifest
+    observed.clear()
+    scratch_root = tmp_path / "dr-e2e-scratch"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+    )
+    wt, base_sha = sb.prepare_worktree("FEAT-076-DR", "fc/FEAT-076-dr", "main")
+    try:
+        (wt / "app" / "dr_added.py").write_text("DR = 1\n", encoding="utf-8")
+        head_sha = sb.commit_all(wt, "feat: dr added")
+        res_sb = sb.run_verify(
+            wt,
+            "true",
+            verify_context=VerifyContext(
+                target_branch="main",
+                base_sha=base_sha,
+                target_sha=base_sha,
+                head_sha=head_sha,
+                verify_stage="dispatch",
+            ),
+        )
+        assert res_sb.succeeded, res_sb.stderr
+        assert len(observed) == 1
+        m = observed[0]["content"]
+        assert m["schema_version"] == 1
+        assert m["complete"] is True
+        assert m["source_changes"] == [{"path": "app/dr_added.py", "change_kind": "added"}]
+        assert m["target_drift"] == []
+        assert m["tested_tree_diff"] == [{"path": "app/dr_added.py", "change_kind": "added"}]
+        assert not observed[0]["staged_host"].exists()
+        assert not observed[0]["stage_dir"].exists()
+        assert list(scratch_root.iterdir()) == []
+    finally:
+        sb.cleanup_worktree(wt)

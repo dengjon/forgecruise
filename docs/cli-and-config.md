@@ -404,6 +404,34 @@ Key guarantees:
 - **`docker_run` (ephemeral isolated container)**: Runs each verification attempt against a clean detached Git-free checkout (`.git` masked read-only) inside a fresh hardened container (`--rm --init --pull=never --cap-drop=ALL --security-opt=no-new-privileges:true`, default `--network none`, `--read-only` rootfs, `0600` `--env-file`, confirmed `docker rm -f` + `docker inspect` cleanup). Cross-host verification reuse is enabled only when `image` is `@sha256:` digest-pinned and no `extra_ro_mounts` are configured.
 - **`docker_exec` (trusted machine-local dev container)**: Convenience mode for engineers working against a pre-existing long-running dev container. **Does not claim ephemeral container isolation** (shares the existing dev container's trust domain) and **unconditionally disables verification evidence reuse**. Before every run, ForgeCruise runs bounded `docker inspect` to confirm `State.Running == true` and verify that the clean detached checkout resolves inside a declared `mount_mappings` prefix backed by a live writable (`Type == "bind"`, `RW == true`) container mount with zero symlink escapes. On timeout or cancellation, ForgeCruise executes supervised in-container process-group cleanup (`SIGTERM` -> `SIGKILL` with nonce + start-marker PID-reuse protection and explicit confirmation), then runs host-side `_verify_checkout` tamper verification on passing runs.
 
+#### Host-Computed Verification Diff Manifest (`FORGECRUISE_CHANGED_FILES_FILE`, Schema v1)
+
+To let diff-aware verification scripts run cleanly inside Git-free containers (`docker_run`) as well as `host` and `docker_exec` without exposing `.git`, ForgeCruise computes a deterministic schema v1 JSON diff manifest on the host from pinned commits via hook-disabled NUL `git diff --raw --no-renames --ignore-submodules=none -z` and `git merge-base --all`, writes it atomically outside the tested checkout, exports its path in `FORGECRUISE_CHANGED_FILES_FILE`, and deletes it unconditionally in `finally:`:
+
+```json
+{
+  "schema_version": 1,
+  "complete": true,
+  "verify_stage": "dispatch | converge | merge_trial | promotion | cli",
+  "verify_profile": "<profile-name-or-null>",
+  "target_branch": "<branch-or-null>",
+  "merge_base_sha": "<40-hex-or-null>",
+  "target_sha": "<40-hex-or-null>",
+  "head_sha": "<40-hex-or-null>",
+  "tested_tree_oid": "<40-hex-or-null>",
+  "source_changes": [{"path": "src/foo.py", "change_kind": "added|modified|deleted"}],
+  "target_drift": [{"path": "src/bar.py", "change_kind": "added|modified|deleted"}],
+  "tested_tree_diff": [{"path": "src/foo.py", "change_kind": "added|modified|deleted"}]
+}
+```
+
+- **Separated Diff Views**: `source_changes` reports `merge_base..head` (candidate changes), `target_drift` reports `merge_base..target` (upstream target-branch drift), and `tested_tree_diff` reports `target..tested_tree` (exact diff between `target_sha` and the tested checkout's `tested_tree_oid`, distinguishing direct verification from trial-merge verification).
+- **Fail-Closed Consumer Rule (Required)**: Whenever verification runs on a dirty host worktree, non-Git directory, missing `target_sha`, zero or multiple merge-bases, or an unsupported Git status/diff error, ForgeCruise sets `"complete": false` and leaves unprovable diff arrays as `null` (never fabricating `[]`). **Verification scripts must fall back to full verification whenever `FORGECRUISE_CHANGED_FILES_FILE` is unset, absent, unreadable, invalid JSON, `schema_version != 1`, or `complete != true`.**
+- **Executor Delivery**:
+  - `host`: exports `FORGECRUISE_CHANGED_FILES_FILE=<host_manifest_path>` in sanitized verify env (ephemeral temp path excluded from `verify_env_equivalence_snapshot`).
+  - `docker_run`: reserves `/run/fc-meta/changed-files.json` (rejecting overlap with `workdir`, `cache_mounts`, or `extra_ro_mounts`), stages the file `0444` inside a traversable temp dir for non-root UID readability under `--read-only` rootfs, mounts it read-only (`:ro`), and exports `FORGECRUISE_CHANGED_FILES_FILE=/run/fc-meta/changed-files.json` in the `0600` `--env-file` while keeping `<workdir>/.git:ro` masked.
+  - `docker_exec`: stages the file in a sibling directory under `verify_scratch_root` validated via `resolve_verified_docker_exec_workdir`, exports the translated container path in the `0600` `--env-file`, removes it unconditionally in `finally:`, and keeps verification reuse disabled.
+
 #### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
 
 ```yaml
