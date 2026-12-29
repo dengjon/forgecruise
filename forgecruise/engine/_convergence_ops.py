@@ -947,6 +947,7 @@ def execute_verify_and_ci(
                 verify_ctx = runtime.build_verify_context(
                     spec,
                     base_sha=trial.target_sha,
+                    target_sha=trial.target_sha,
                     head_sha=trial.head_sha,
                     verify_stage="merge_trial",
                 )
@@ -958,9 +959,11 @@ def execute_verify_and_ci(
                     timeout_sec=verify_timeout_sec,
                 )
             elif cfg.verify_with_trial_merge:
+                resolved_target_sha = runtime.resolve_verify_target_sha(spec.target_branch)
                 verify_ctx = runtime.build_verify_context(
                     spec,
                     base_sha=base_sha,
+                    target_sha=resolved_target_sha,
                     head_sha=head_sha,
                     verify_stage="merge_trial",
                 )
@@ -975,9 +978,11 @@ def execute_verify_and_ci(
                 )
             else:
                 exec_stage = "promotion" if spec.is_promotion else cfg.stage
+                resolved_target_sha = runtime.resolve_verify_target_sha(spec.target_branch)
                 verify_ctx = runtime.build_verify_context(
                     spec,
                     base_sha=base_sha,
+                    target_sha=resolved_target_sha,
                     head_sha=head_sha,
                     verify_stage=exec_stage,
                 )
@@ -1316,9 +1321,11 @@ def execute_fast_verify(
     )
     verify_t0 = time.monotonic()
     exec_stage = "promotion" if spec.is_promotion else cfg.stage
+    resolved_target_sha = runtime.resolve_verify_target_sha(spec.target_branch)
     verify_ctx = runtime.build_verify_context(
         spec,
         base_sha=base_sha,
+        target_sha=resolved_target_sha,
         head_sha=head_sha,
         verify_stage=exec_stage,
     )

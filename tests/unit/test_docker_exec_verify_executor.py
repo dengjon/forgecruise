@@ -1721,3 +1721,170 @@ def test_docker_exec_cleanup_nonce_sweep_across_all_marker_branches(
             os.killpg(innocent.pid, signal.SIGKILL)
         innocent.wait(timeout=5)
         shutil.rmtree(mm_marker_dir, ignore_errors=True)
+
+
+def test_docker_exec_changed_files_manifest_mapped_staging_cleanup_and_zero_reuse(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-076: Stage manifest under verified `verify_scratch_root`, cleanup, keep zero reuse."""
+    from forgecruise.workspace import run_subprocess_bounded as real_run
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+    )
+    mapped_root = tmp_path / "exec-mapped"
+    scratch_root = mapped_root / "scratch"
+    mapped_root.mkdir()
+    unmapped_scratch = tmp_path / "unmapped-scratch"
+    unmapped_scratch.mkdir()
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_EXEC,
+        container="dev-box",
+        mount_mappings=[
+            ContainerMountMapping(host_prefix=str(mapped_root), container_prefix="/ws")
+        ],
+        user="1000:1000",
+    )
+    executor = DockerExecVerifyExecutor(cfg)
+    assert executor.allows_same_host_reuse() is False
+    assert executor.allows_cross_host_reuse() is False
+    assert executor.runtime_identity() is None
+
+    inspect_json = _inspect_payload(
+        mounts=[{"Type": "bind", "Source": str(mapped_root), "Destination": "/ws", "RW": True}]
+    )
+
+    observed: list[dict[str, Any]] = []
+    fail_exec = {"flag": False}
+
+    def _fake_docker(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-outer" in cmd:
+            env_file = Path(_extract_flag_values(cmd, "--env-file")[0])
+            cenv = _parse_env_file(env_file)
+            ctr_manifest = cenv.get("FORGECRUISE_CHANGED_FILES_FILE")
+            assert ctr_manifest is not None
+            assert ctr_manifest.startswith("/ws/scratch/fc-meta-")
+            assert ctr_manifest.endswith("/changed-files.json")
+            rel = ctr_manifest.removeprefix("/ws/")
+            host_staged = mapped_root / rel
+            assert host_staged.is_file()
+            assert stat.S_IMODE(host_staged.stat().st_mode) == 0o444
+            assert stat.S_IMODE(host_staged.parent.stat().st_mode) == 0o755
+            observed.append(
+                {
+                    "container_path": ctr_manifest,
+                    "host_staged": host_staged,
+                    "stage_dir": host_staged.parent,
+                    "payload": json.loads(host_staged.read_text(encoding="utf-8")),
+                }
+            )
+            if fail_exec["flag"]:
+                return BoundedSubprocessResult(2, "", "verify failed\n", 5)
+            return BoundedSubprocessResult(0, "exec-manifest-ok\n", "", 5)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _fake_docker)
+
+    # 1. End-to-end GitWorktreeSandbox + DockerExecVerifyExecutor delivers real host manifest
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_executor=executor,
+    )
+    wt, base_sha = sb.prepare_worktree("FEAT-076-DE", "fc/FEAT-076-de", "main")
+    try:
+        (wt / "app" / "de_mod.py").write_text("DE = 1\n", encoding="utf-8")
+        head_sha = sb.commit_all(wt, "feat: de mod")
+
+        res_ok = sb.run_verify(
+            wt,
+            "true",
+            verify_context=VerifyContext(
+                target_branch="main",
+                base_sha=base_sha,
+                target_sha=base_sha,
+                head_sha=head_sha,
+                verify_stage="converge",
+            ),
+        )
+        assert res_ok.succeeded, res_ok.stderr
+        assert len(observed) == 1
+        rec = observed[0]
+        assert rec["payload"]["schema_version"] == 1
+        assert rec["payload"]["complete"] is True
+        assert rec["payload"]["verify_stage"] == "converge"
+        assert rec["payload"]["source_changes"] == [
+            {"path": "app/de_mod.py", "change_kind": "added"}
+        ]
+        assert rec["payload"]["target_drift"] == []
+        assert rec["payload"]["tested_tree_diff"] == [
+            {"path": "app/de_mod.py", "change_kind": "added"}
+        ]
+        # Staged sibling manifest dir removed unconditionally in finally:
+        assert not rec["host_staged"].exists()
+        assert not rec["stage_dir"].exists()
+        assert list(scratch_root.iterdir()) == []
+
+        # 2. Cleanup also runs when verify_cmd fails
+        observed.clear()
+        fail_exec["flag"] = True
+        res_fail = sb.run_verify(
+            wt,
+            "false",
+            verify_context=VerifyContext(
+                target_branch="main",
+                base_sha=base_sha,
+                target_sha=base_sha,
+                head_sha=head_sha,
+            ),
+        )
+        assert not res_fail.succeeded
+        assert len(observed) == 1
+        assert not observed[0]["stage_dir"].exists()
+        assert list(scratch_root.iterdir()) == []
+        fail_exec["flag"] = False
+
+        # 3. Unmapped verify_scratch_root & symlinked manifest fail closed before docker exec
+        direct_checkout = mapped_root / "direct-wt"
+        direct_checkout.mkdir()
+        (direct_checkout / ".git").write_text(
+            "gitdir: /host/outside/.git/worktrees/d\n", encoding="utf-8"
+        )
+        raw_manifest = tmp_path / "raw-manifest.json"
+        raw_manifest.write_text('{"schema_version": 1, "complete": false}\n', encoding="utf-8")
+
+        with pytest.raises(WorkspaceError, match="mount_mappings"):
+            executor.execute(
+                VerifyExecutionRequest(
+                    checkout_path=direct_checkout,
+                    verify_cmd="true",
+                    env={},
+                    timeout_sec=30.0,
+                    changed_files_manifest=raw_manifest,
+                    verify_scratch_root=unmapped_scratch,
+                )
+            )
+
+        sym_manifest = tmp_path / "sym-exec-manifest.json"
+        sym_manifest.symlink_to(raw_manifest)
+        with pytest.raises(WorkspaceError, match="symlinked changed-files manifest"):
+            executor.execute(
+                VerifyExecutionRequest(
+                    checkout_path=direct_checkout,
+                    verify_cmd="true",
+                    env={},
+                    timeout_sec=30.0,
+                    changed_files_manifest=sym_manifest,
+                    verify_scratch_root=scratch_root,
+                )
+            )
+    finally:
+        sb.cleanup_worktree(wt)

@@ -257,6 +257,7 @@ def run_trial_merge_verify(
     verify_ctx = runtime.build_verify_context(
         spec,
         base_sha=cur_target_sha,
+        target_sha=cur_target_sha,
         head_sha=head_sha or run.head_sha,
         verify_stage="merge_trial",
     )

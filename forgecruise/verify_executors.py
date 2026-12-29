@@ -76,8 +76,12 @@ _CONTAINER_EXCLUDED_HOST_ENV_KEYS: frozenset[str] = frozenset(
         "npm_config_cache",
         "FORGECRUISE_REPO_DIR",
         "FORGECRUISE_STATE_DIR",
+        "FORGECRUISE_CHANGED_FILES_FILE",
     }
 )
+
+DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH = "/run/fc-meta/changed-files.json"
+_DOCKER_RUN_META_DIR = "/run/fc-meta"
 
 _CONTAINER_ABSENCE_MARKERS: tuple[str, ...] = (
     "no such object",
@@ -1119,6 +1123,11 @@ def validate_extra_ro_mount_host_path(
             f"Invalid extra_ro_mounts.container_path {canonical_container!r}: "
             f"overlaps workdir {workdir!r}."
         )
+    if _posix_paths_overlap(canonical_container, _DOCKER_RUN_META_DIR):
+        raise WorkspaceError(
+            f"Invalid extra_ro_mounts.container_path {canonical_container!r}: "
+            f"overlaps reserved metadata path {_DOCKER_RUN_META_DIR!r}."
+        )
 
     host_path = Path(canonical_host)
     _assert_no_symlink_components(host_path, label="extra_ro_mounts.host_path")
@@ -1223,6 +1232,11 @@ def resolve_cache_mount_host_dir(
         raise WorkspaceError(
             f"Invalid cache_mounts.target {canonical_target!r}: overlaps workdir {workdir!r}."
         )
+    if _posix_paths_overlap(canonical_target, _DOCKER_RUN_META_DIR):
+        raise WorkspaceError(
+            f"Invalid cache_mounts.target {canonical_target!r}: "
+            f"overlaps reserved metadata path {_DOCKER_RUN_META_DIR!r}."
+        )
 
     cache_root, from_verify_cache_dir = resolve_cache_mount_base(
         verify_cache_dir=verify_cache_dir,
@@ -1315,6 +1329,8 @@ class VerifyExecutionRequest:
     project_id: str | None = None
     verify_cache_dir: str | None = None
     prepend_worktree_pythonpath: bool | None = None
+    changed_files_manifest: Path | None = None
+    verify_scratch_root: Path | None = None
 
 
 @runtime_checkable
@@ -1367,10 +1383,32 @@ class HostVerifyExecutor:
     def execute(self, request: VerifyExecutionRequest) -> BoundedSubprocessResult:
         from forgecruise import workspace as _workspace_mod
 
+        env = dict(request.env)
+        if request.changed_files_manifest is not None:
+            manifest_path = request.changed_files_manifest
+            if manifest_path.is_symlink():
+                raise _workspace_mod.WorkspaceError(
+                    f"Refusing symlinked changed-files manifest path: {manifest_path}"
+                )
+            try:
+                resolved_manifest = manifest_path.resolve(strict=True)
+                manifest_st = os.lstat(resolved_manifest)
+            except OSError as exc:
+                raise _workspace_mod.WorkspaceError(
+                    f"Changed-files manifest unavailable ({manifest_path}): {exc}"
+                ) from exc
+            if stat.S_ISLNK(manifest_st.st_mode) or not stat.S_ISREG(manifest_st.st_mode):
+                raise _workspace_mod.WorkspaceError(
+                    f"Changed-files manifest is not a regular file: {resolved_manifest}"
+                )
+            env["FORGECRUISE_CHANGED_FILES_FILE"] = str(resolved_manifest)
+        else:
+            env.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
+
         return _workspace_mod.run_subprocess_bounded(
             ["/bin/sh", "-c", request.verify_cmd],
             cwd=request.checkout_path,
-            env=request.env,
+            env=env,
             timeout_sec=request.timeout_sec,
             stop_event=request.stop_event,
         )
@@ -1507,6 +1545,10 @@ class DockerRunVerifyExecutor:
 
         translated.pop("FORGECRUISE_REPO_DIR", None)
         translated.pop("FORGECRUISE_STATE_DIR", None)
+        if request.changed_files_manifest is not None:
+            translated["FORGECRUISE_CHANGED_FILES_FILE"] = DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH
+        else:
+            translated.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
 
         translated["GIT_TERMINAL_PROMPT"] = "0"
         translated["GIT_NO_REPLACE_OBJECTS"] = "1"
@@ -1657,6 +1699,41 @@ class DockerRunVerifyExecutor:
                 f"Unsupported .git entry type in verification checkout: {git_entry}"
             )
 
+        if _posix_paths_overlap(self._config.workdir, _DOCKER_RUN_META_DIR):
+            raise WorkspaceError(
+                f"Invalid verify_executor.workdir {self._config.workdir!r}: "
+                f"overlaps reserved metadata path {_DOCKER_RUN_META_DIR!r}."
+            )
+        for cm in self._config.cache_mounts:
+            if _posix_paths_overlap(cm.target, _DOCKER_RUN_META_DIR):
+                raise WorkspaceError(
+                    f"Invalid cache_mounts.target {cm.target!r}: "
+                    f"overlaps reserved metadata path {_DOCKER_RUN_META_DIR!r}."
+                )
+        for ro in self._config.extra_ro_mounts:
+            if _posix_paths_overlap(ro.container_path, _DOCKER_RUN_META_DIR):
+                raise WorkspaceError(
+                    f"Invalid extra_ro_mounts.container_path {ro.container_path!r}: "
+                    f"overlaps reserved metadata path {_DOCKER_RUN_META_DIR!r}."
+                )
+
+        manifest_bytes: bytes | None = None
+        if request.changed_files_manifest is not None:
+            if request.changed_files_manifest.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing symlinked changed-files manifest path: "
+                    f"{request.changed_files_manifest}"
+                )
+            raw_manifest, manifest_exists, manifest_err = read_bytes_nofollow(
+                request.changed_files_manifest
+            )
+            if manifest_err is not None or not manifest_exists or raw_manifest is None:
+                raise WorkspaceError(
+                    f"Unable to read changed-files manifest {request.changed_files_manifest}: "
+                    f"{manifest_err or 'missing'}"
+                )
+            manifest_bytes = raw_manifest
+
         docker_bin = resolve_docker_bin(self._config.docker_bin)
         if docker_bin is None:
             raise WorkspaceError(
@@ -1719,6 +1796,8 @@ class DockerRunVerifyExecutor:
 
         ephemeral_dir = Path(tempfile.mkdtemp(prefix="fc-docker-verify-"))
         mask_path: Path | None = None
+        manifest_stage_dir: Path | None = None
+        staged_manifest_path: Path | None = None
         try:
             os.chmod(ephemeral_dir, 0o700)
             if git_is_dir:
@@ -1731,6 +1810,34 @@ class DockerRunVerifyExecutor:
                 mask_fd = os.open(mask_path, mask_flags, 0o444)
                 os.close(mask_fd)
                 os.chmod(mask_path, 0o444)
+
+            if manifest_bytes is not None:
+                manifest_stage_dir = Path(tempfile.mkdtemp(prefix="fc-docker-meta-"))
+                os.chmod(manifest_stage_dir, 0o755)
+                staged_manifest_path = manifest_stage_dir / "changed-files.json"
+                if ":" in str(staged_manifest_path):
+                    raise WorkspaceError(
+                        "Staged changed-files manifest path cannot contain ':' for Docker mount: "
+                        f"{staged_manifest_path}"
+                    )
+                mf_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                mf_fd = os.open(staged_manifest_path, mf_flags, 0o444)
+                try:
+                    view = memoryview(manifest_bytes)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(mf_fd, view[written:])
+                    os.fsync(mf_fd)
+                finally:
+                    os.close(mf_fd)
+                os.chmod(staged_manifest_path, 0o444)
+                os.chmod(manifest_stage_dir, 0o755)
 
             env_file = ephemeral_dir / "verify.env"
             env_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -1783,6 +1890,10 @@ class DockerRunVerifyExecutor:
             cmd.extend(["--env-file", str(env_file)])
             cmd.extend(["-v", f"{checkout_real}:{self._config.workdir}:rw"])
             cmd.extend(["-v", f"{mask_path}:{self._config.workdir}/.git:ro"])
+            if staged_manifest_path is not None:
+                cmd.extend(
+                    ["-v", f"{staged_manifest_path}:{DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH}:ro"]
+                )
             for host_cache, target in resolved_cache_mounts:
                 cmd.extend(["-v", f"{host_cache}:{target}:rw"])
             for host_ro, container_ro in resolved_ro_mounts:
@@ -1837,6 +1948,11 @@ class DockerRunVerifyExecutor:
             if mask_path is not None and mask_path.exists():
                 with contextlib.suppress(OSError):
                     os.chmod(mask_path, 0o700 if mask_path.is_dir() else 0o600)
+            if staged_manifest_path is not None and staged_manifest_path.exists():
+                with contextlib.suppress(OSError):
+                    os.chmod(staged_manifest_path, 0o600)
+            if manifest_stage_dir is not None:
+                shutil.rmtree(manifest_stage_dir, ignore_errors=True)
             shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
 
@@ -2263,6 +2379,7 @@ class DockerExecVerifyExecutor:
         *,
         container_workdir: str,
         exec_nonce: str,
+        changed_files_manifest_path: str | None = None,
     ) -> dict[str, str]:
         """Translate sanitized host verify env into container-safe `docker exec` env pairs."""
         from forgecruise import workspace as _workspace_mod
@@ -2289,6 +2406,11 @@ class DockerExecVerifyExecutor:
 
         translated.pop("FORGECRUISE_REPO_DIR", None)
         translated.pop("FORGECRUISE_STATE_DIR", None)
+        if changed_files_manifest_path is not None:
+            _validate_env_file_entry("FORGECRUISE_CHANGED_FILES_FILE", changed_files_manifest_path)
+            translated["FORGECRUISE_CHANGED_FILES_FILE"] = changed_files_manifest_path
+        else:
+            translated.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
 
         translated["GIT_TERMINAL_PROMPT"] = "0"
         translated["GIT_NO_REPLACE_OBJECTS"] = "1"
@@ -2469,19 +2591,44 @@ class DockerExecVerifyExecutor:
             must_exist=True,
         )
 
+        manifest_bytes: bytes | None = None
+        manifest_parent_candidate: Path | None = None
+        if request.changed_files_manifest is not None:
+            if request.changed_files_manifest.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing symlinked changed-files manifest path: "
+                    f"{request.changed_files_manifest}"
+                )
+            raw_manifest, manifest_exists, manifest_err = read_bytes_nofollow(
+                request.changed_files_manifest
+            )
+            if manifest_err is not None or not manifest_exists or raw_manifest is None:
+                raise WorkspaceError(
+                    f"Unable to read changed-files manifest {request.changed_files_manifest}: "
+                    f"{manifest_err or 'missing'}"
+                )
+            manifest_bytes = raw_manifest
+            manifest_parent_candidate = (
+                request.verify_scratch_root
+                if request.verify_scratch_root is not None
+                else checkout_real.parent
+            )
+            resolve_verified_docker_exec_workdir(
+                manifest_parent_candidate,
+                mount_mappings=self._config.mount_mappings,
+                container_info=container_info,
+                must_exist=False,
+            )
+
         nonce = secrets.token_hex(12)
         marker_dir = f"/tmp/fc-exec-{nonce}"
-        container_env = self._build_container_env(
-            request,
-            container_workdir=container_workdir,
-            exec_nonce=nonce,
-        )
         effective_user = self._config.user or f"{os.getuid()}:{os.getgid()}"
 
         ephemeral_dir = Path(tempfile.mkdtemp(prefix="fc-docker-exec-"))
         env_file = ephemeral_dir / "verify.env"
         stash_dir = ephemeral_dir / "git-stash"
         stash_path = stash_dir / ".git"
+        staged_meta_dir: Path | None = None
         git_stashed = False
         exec_launched = False
         preserve_stash = False
@@ -2504,6 +2651,55 @@ class DockerExecVerifyExecutor:
                 stash_dir=stash_dir,
                 container_info=container_info,
                 mount_mappings=self._config.mount_mappings,
+            )
+
+            container_manifest_path: str | None = None
+            if manifest_bytes is not None:
+                assert manifest_parent_candidate is not None
+                manifest_parent_candidate.mkdir(parents=True, exist_ok=True)
+                parent_real, _, _ = resolve_verified_docker_exec_workdir(
+                    manifest_parent_candidate,
+                    mount_mappings=self._config.mount_mappings,
+                    container_info=container_info,
+                    must_exist=True,
+                )
+                staged_meta_dir = parent_real / f"fc-meta-{nonce}"
+                os.mkdir(staged_meta_dir, 0o755)
+                os.chmod(staged_meta_dir, 0o755)
+                staged_meta_real, container_meta_dir, _ = resolve_verified_docker_exec_workdir(
+                    staged_meta_dir,
+                    mount_mappings=self._config.mount_mappings,
+                    container_info=container_info,
+                    must_exist=True,
+                )
+                staged_meta_file = staged_meta_real / "changed-files.json"
+                mf_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                mf_fd = os.open(staged_meta_file, mf_flags, 0o444)
+                try:
+                    view = memoryview(manifest_bytes)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(mf_fd, view[written:])
+                    os.fsync(mf_fd)
+                finally:
+                    os.close(mf_fd)
+                os.chmod(staged_meta_file, 0o444)
+                os.chmod(staged_meta_real, 0o755)
+                container_manifest_path = _join_posix_rel(
+                    container_meta_dir, Path("changed-files.json")
+                )
+
+            container_env = self._build_container_env(
+                request,
+                container_workdir=container_workdir,
+                exec_nonce=nonce,
+                changed_files_manifest_path=container_manifest_path,
             )
 
             try:
@@ -2670,6 +2866,9 @@ class DockerExecVerifyExecutor:
                             logger.warning("%s", restore_err)
 
             with contextlib.suppress(OSError):
+                if staged_meta_dir is not None and os.path.lexists(staged_meta_dir):
+                    _remove_entry_nofollow(staged_meta_dir)
+            with contextlib.suppress(OSError):
                 if os.path.lexists(env_file):
                     os.unlink(env_file)
             if not preserve_stash:
@@ -2715,6 +2914,7 @@ class DockerExecVerifyExecutor:
 
 
 __all__ = [
+    "DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH",
     "DockerContainerInspectInfo",
     "DockerContainerMount",
     "DockerExecVerifyExecutor",
