@@ -552,12 +552,12 @@ class CompositeEventNotifier:
 
     def notify(self, event: NotificationEvent) -> None:
         """Sanitize and enqueue `event` non-blockingly (drop-newest on overflow)."""
-        with self._state_lock:
-            if self._closed:
-                return
         sanitized = sanitize_notification_event(event, secret_values=self._secret_values)
         try:
-            self._queue.put_nowait(sanitized)
+            with self._state_lock:
+                if self._closed:
+                    return
+                self._queue.put_nowait(sanitized)
         except queue.Full:
             with self._state_lock:
                 self._dropped_count += 1
@@ -599,6 +599,9 @@ class CompositeEventNotifier:
 
     def _run_worker(self) -> None:
         while True:
+            with self._state_lock:
+                if self._closed and self._queue.empty():
+                    return
             item = self._queue.get()
             try:
                 if item is None:
@@ -610,22 +613,13 @@ class CompositeEventNotifier:
     def close(self, timeout_sec: float = 5.0) -> None:
         """Flush queued events up to `timeout_sec`, join worker thread, and log drops."""
         with self._state_lock:
-            if self._closed:
-                return
-            self._closed = True
+            if not self._closed:
+                self._closed = True
+                # A full queue already guarantees the worker wakes and checks _closed.
+                if self._queue.empty():
+                    self._queue.put_nowait(None)
 
-        deadline = time.monotonic() + max(0.0, float(timeout_sec))
-        while True:
-            try:
-                self._queue.put_nowait(None)
-                break
-            except queue.Full:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.01, remaining))
-
-        remaining = max(0.0, deadline - time.monotonic())
+        remaining = max(0.0, timeout_sec)
         if self._worker.is_alive():
             self._worker.join(timeout=remaining)
 

@@ -809,6 +809,13 @@ def build_same_run_dispatch_proof(
     if (
         not runtime.verify_executor_allows_same_host_reuse()
         or spec.is_promotion
+        or (
+            outcome.verified_identity
+            and verify_profile
+            != runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=outcome.verified_identity
+            )
+        )
         or dispatch_cfg.stage != "dispatch"
         or dispatch_cfg.skip_review
         or not outcome.passed
@@ -1038,7 +1045,9 @@ def _finalize_dispatch_handoff(
             ade_session_ref=run.coding_session_ref,
             reviewed_head_sha=out.reviewed_head_sha,
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
-            verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
+            verify_profile=runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=out.verified_identity
+            ),
             publish_state=False,
             force_push=run.boundary_approval is None,
             expected_remote_sha=expected_remote_sha,

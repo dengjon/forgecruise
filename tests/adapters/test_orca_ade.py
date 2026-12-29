@@ -1523,6 +1523,15 @@ def test_orca_worktree_branch_normalization_ownership_and_ambiguity_guards(
     wt_path, _base_sha = sandbox.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
     assert wt_path.resolve() == owned_wt.resolve()
 
+    _git(owned_wt, "checkout", "-b", "other-work")
+    notes = owned_wt / "untracked.txt"
+    notes.write_text("keep")
+    with pytest.raises(WorkspaceError, match="other-work"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
+    assert notes.read_text() == "keep"
+    assert _git(owned_wt, "branch", "--show-current") == "other-work"
+    _git(owned_wt, "checkout", "fc/FIX-010-hardening")
+
     # 2. Non-local hostId rejected on fresh sandbox
     sandbox_remote = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
     list_items = [

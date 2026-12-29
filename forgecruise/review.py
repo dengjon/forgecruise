@@ -1259,10 +1259,15 @@ def reconcile_prior_findings(
         )
 
     ledger_by_id: dict[str, ReviewFinding] = {}
+    ambiguous: set[str] = set()
     for item in blocking_ledger:
-        ledger_by_id[item.id] = item
-        if item.origin_finding_id:
-            ledger_by_id.setdefault(item.origin_finding_id, item)
+        for key in {item.id, item.origin_finding_id}:
+            if key:
+                if key in ledger_by_id:
+                    ambiguous.add(key)
+                ledger_by_id[key] = item
+    for key in ambiguous:
+        del ledger_by_id[key]
 
     resolved_ids, parse_err = _extract_result_resolved_ids(
         raw_result, allow_implicit_mock_closure=allow_implicit_mock_closure
@@ -3669,7 +3674,7 @@ class ReviewOrchestrator:
         if review_exc is not None:
             if (
                 use_delta
-                and isinstance(review_exc, RunnerExecutionError)
+                and type(review_exc) is RunnerExecutionError
                 and not (immediate is not None and immediate.is_set())
             ):
                 diag = f"Follow-up review protocol failure: {review_exc}"
@@ -3816,7 +3821,7 @@ class ReviewOrchestrator:
             )
 
         final_findings = self._assign_stage_round_ids(
-            list(raw_result.findings),
+            [f.model_copy(update={"origin_finding_id": None}) for f in raw_result.findings],
             run_id=run_id,
             round_num=round_num,
             stage=stage,

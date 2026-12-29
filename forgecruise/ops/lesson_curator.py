@@ -652,7 +652,7 @@ def build_lesson_garden_brief(
         if store_res.store is not None:
             store_res.store.close()
 
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     lessons, lesson_errors = lesson_store.list_lessons_with_errors()
     if lesson_errors:
         raise BriefInputError(
@@ -1159,7 +1159,7 @@ def garden_lessons_and_materialize(
     decision = curator.curate(brief)
 
     # Load existing lessons read-only to validate edit/merge targets and build isolation guard.
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     all_existing_lessons = lesson_store.list_lessons(strict=False)
     existing_by_id = {item.id: item for item in all_existing_lessons}
     forbidden_snippets = _collect_forbidden_lesson_snippets(

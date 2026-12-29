@@ -123,6 +123,7 @@ class ConvergenceLoop:
                 reviewed,
                 ext_merge,
                 cfg.force_push,
+                verified_identity=skips.verified_identity,
             )
 
         def _resolve_conflict(conflict_pr: _m.PullRequestInfo | None) -> bool:

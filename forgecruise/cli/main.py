@@ -375,14 +375,20 @@ def _enqueue_and_maybe_wait_intent(
     wait_sec: float = 0.0,
 ) -> tuple[ControlIntent, bool]:
     """Persist a `ControlIntent` for a live daemon and optionally poll up to `wait_sec`."""
-    with RuntimeStore(ctx.runtime_db) as store:
+    with (
+        ProcessFileLock(ctx.state_dir / "intents.lock", mode="control"),
+        RuntimeStore(ctx.runtime_db) as store,
+    ):
         intent = store.enqueue_intent(
             kind=kind,
             spec_id=spec_id,
             project_id=ctx.project_id or ctx.config.project_name,
             payload=payload,
         )
-        return _poll_intent_until_settled(store, intent, wait_sec)
+    if wait_sec <= 0:
+        return intent, intent.status == ControlIntentStatus.PENDING
+    with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+        return _poll_intent_until_settled(reader, intent, wait_sec)
 
 
 def _require_daemon_lock_holder(
@@ -3558,7 +3564,10 @@ def cmd_run_drain(
 
     intent_id: int | None = None
     if target_db is not None:
-        with RuntimeStore(target_db) as store:
+        with (
+            ProcessFileLock(target_db.parent / "intents.lock", mode="control"),
+            RuntimeStore(target_db) as store,
+        ):
             intent_id = store.enqueue_intent(
                 kind=ControlIntentKind.DRAIN,
                 spec_id=DAEMON_CONTROL_SPEC_ID,
@@ -3910,7 +3919,10 @@ def cmd_run_approve_boundary(
                 return
             daemon_locked = True
 
-        with RuntimeStore(ctx.runtime_db) as store:
+        with (
+            ProcessFileLock(ctx.state_dir / "intents.lock", mode="control"),
+            RuntimeStore(ctx.runtime_db) as store,
+        ):
             engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             try:
                 intent = engine.request_boundary_approval(spec_id, run_id=run_id, expected_sha=sha)
@@ -3925,8 +3937,9 @@ def cmd_run_approve_boundary(
                 _fail(str(exc), json_mode=json_mode, exit_code=1)
                 return
 
-            if daemon_locked and wait > 0:
-                intent, _ = _poll_intent_until_settled(store, intent, wait)
+        if daemon_locked and wait > 0:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                intent, _ = _poll_intent_until_settled(reader, intent, wait)
 
     if intent.status == ControlIntentStatus.FAILED:
         _fail(

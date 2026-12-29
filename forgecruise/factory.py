@@ -417,7 +417,9 @@ def build_engine(
     resolved_spec_store = spec_store or FilesystemSpecStore(
         ctx.specs_root, repo_root=ctx.control_root
     )
-    resolved_lesson_store = lesson_store or FilesystemLessonStore(ctx.lessons_dir)
+    resolved_lesson_store = lesson_store or FilesystemLessonStore(
+        ctx.lessons_dir, tx_dir=ctx.state_dir
+    )
     token_provider = build_github_token_provider(cfg)
     resolved_locks = repo_locks if repo_locks is not None else GitRepoLocks()
     resolved_verify_sem = (

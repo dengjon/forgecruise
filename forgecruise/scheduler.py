@@ -194,7 +194,7 @@ def inspect_daemon_status(
                 lock_error = f"Lock path is not a regular file: {lock_path}"
             else:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except OSError as exc:
                     if not _is_flock_contention(exc):
                         lock_error = f"Failed probing lock {lock_path}: {exc}"

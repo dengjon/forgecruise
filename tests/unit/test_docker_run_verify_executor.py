@@ -191,6 +191,7 @@ def test_docker_run_argv_env_file_permissions_git_mask_and_cleanup(
 
     res = executor.execute(req)
     assert res.returncode == 0
+    assert res.runtime_identity == IMAGE_ID_V1
     assert res.stdout == "ok-inside-container\n"
     assert len(captured) == 1
 
@@ -203,6 +204,7 @@ def test_docker_run_argv_env_file_permissions_git_mask_and_cleanup(
 
     # Exact hardening flags
     assert cmd[:5] == ["/usr/bin/docker", "run", "--rm", "--init", "--pull=never"]
+    assert cmd[-8:-6] == ["--entrypoint", ""]
     assert "--cap-drop=ALL" in cmd
     assert "--security-opt=no-new-privileges:true" in cmd
     assert "--read-only" in cmd

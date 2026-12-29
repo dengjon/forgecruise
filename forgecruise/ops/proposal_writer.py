@@ -442,7 +442,7 @@ def materialize_candidate_lessons(
 
     Never overwrites or mutates any existing or active Lesson YAML file.
     """
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     lesson_cap = max(0, max_new_lessons)
     created_lesson_ids: list[str] = []
     planned_lessons: list[str] = []

@@ -1798,6 +1798,14 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 f"{', '.join(str(p) for _, p in matches)}); refusing to reuse."
             )
         if len(matches) == 1:
+            clean_id, matched = matches[0]
+            if target_branch is not None:
+                actual = linked_worktrees[matched.expanduser().resolve()][0]
+                if actual != target_branch:
+                    raise WorkspaceError(
+                        f"Orca worktree {clean_id!r} has Git branch {actual!r}, "
+                        f"expected {target_branch!r}; refusing to reuse."
+                    )
             return matches[0]
         if coverage_error:
             raise WorkspaceError(

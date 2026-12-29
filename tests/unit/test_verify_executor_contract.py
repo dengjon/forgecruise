@@ -1051,6 +1051,11 @@ def test_execution_identity_digest_and_reuse_rules_across_modes(
         spec, stage="converge"
     ) != eng_v2.runtime.resolve_verify_profile(spec, stage="converge")
 
+    # Finalization must preserve A even if the floating tag already points to B.
+    assert eng_v2.runtime.verification_fingerprint(
+        spec, "a" * 40, verified_identity="sha256:" + "1" * 64
+    ) == eng_v1.runtime.verification_fingerprint(spec, "a" * 40)
+
     # docker_exec ALWAYS disables cross-stage and cross-host reuse
     exec_cfg = VerifyExecutorConfig(
         mode=VerifyExecutorMode.DOCKER_EXEC,

@@ -1126,6 +1126,8 @@ def test_supersede_interrupted_write_recovery(
     assert ro_store.get_lesson("LES-001").status == LessonStatus.ACTIVE
     assert ro_store.get_lesson("LES-001").superseded_by is None
     assert len(ro_store.list_lessons(strict=True)) == 2
+    active = ro_store.list_lessons(status=LessonStatus.ACTIVE, strict=True)
+    assert [lesson.id for lesson in active] == ["LES-002"]
     assert journal_path.is_file()
     assert journal_path.read_text(encoding="utf-8") == journal_before_ro
 

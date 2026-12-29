@@ -359,6 +359,7 @@ class FilesystemLessonStore:
     def __init__(self, lessons_dir: Path, *, tx_dir: Path | None = None) -> None:
         self.lessons_dir = lessons_dir
         self._tx_dir = tx_dir
+        self._writing = False
         self._lock = threading.RLock()
 
     def _validate_dir_safe(self, directory: Path, *, label: str = "lessons_dir") -> None:
@@ -405,6 +406,10 @@ class FilesystemLessonStore:
             raise LessonValidationError(f"Unsafe or unreadable lesson file {path}: {err}")
         if not exists or raw_bytes is None:
             raise LessonNotFoundError(f"Lesson file {path} does not exist")
+        return self._parse_lesson(safe_path, raw_bytes)
+
+    @staticmethod
+    def _parse_lesson(path: Path, raw_bytes: bytes) -> Lesson:
         try:
             text = raw_bytes.decode("utf-8")
             raw: Any = yaml.safe_load(text)
@@ -416,9 +421,9 @@ class FilesystemLessonStore:
             lesson = Lesson.model_validate(raw)
         except ValidationError as exc:
             raise LessonValidationError(f"Invalid Lesson schema in {path}: {exc}") from exc
-        if safe_path.stem != lesson.id:
+        if path.stem != lesson.id:
             raise LessonValidationError(
-                f"Lesson filename {safe_path.name!r} does not match lesson ID {lesson.id!r}"
+                f"Lesson filename {path.name!r} does not match lesson ID {lesson.id!r}"
             )
         return lesson
 
@@ -465,7 +470,11 @@ class FilesystemLessonStore:
                             candidate_dir,
                             allow_foreign=not (for_supersede and candidate_dir == effective_tx_dir),
                         )
-                yield effective_tx_dir
+                self._writing = True
+                try:
+                    yield effective_tx_dir
+                finally:
+                    self._writing = False
             finally:
                 with contextlib.suppress(OSError):
                     fcntl.flock(dir_fd, fcntl.LOCK_UN)
@@ -485,16 +494,16 @@ class FilesystemLessonStore:
         except ValueError as exc:
             raise LessonValidationError(str(exc)) from exc
 
-    def _recover_interrupted_journal_locked(
+    def _journal_entries_locked(
         self,
         tx_dir: Path,
         *,
         allow_foreign: bool = True,
-    ) -> bool:
-        """Replay an interrupted `supersede` journal atomically under writer lock."""
+    ) -> list[tuple[Path, str, str]]:
+        """Validate an interrupted `supersede` journal under the directory lock."""
         journal_path = tx_dir / SUPERSEDE_JOURNAL_FILENAME
         if not os.path.lexists(journal_path):
-            return False
+            return []
         try:
             safe_journal = validate_state_file_target(journal_path, state_dir=tx_dir)
         except ValueError as exc:
@@ -506,7 +515,7 @@ class FilesystemLessonStore:
                 f"Corrupt or unsafe supersede journal {safe_journal}: {err}"
             )
         if not exists or payload is None:
-            return False
+            return []
 
         if payload.get("op") != "supersede" or not isinstance(payload.get("files"), list):
             raise LessonValidationError(f"Malformed supersede journal at {safe_journal}")
@@ -518,7 +527,7 @@ class FilesystemLessonStore:
             )
         if Path(raw_lessons_dir).resolve() != self.lessons_dir.resolve():
             if allow_foreign:
-                return False
+                return []
             raise LessonValidationError(
                 f"Refusing to overwrite foreign supersede journal at {safe_journal} "
                 f"belonging to {raw_lessons_dir!r}"
@@ -562,6 +571,18 @@ class FilesystemLessonStore:
                 )
             entries.append((target_path, before_text, after_text))
 
+        return entries
+
+    def _recover_interrupted_journal_locked(
+        self,
+        tx_dir: Path,
+        *,
+        allow_foreign: bool = True,
+    ) -> bool:
+        entries = self._journal_entries_locked(tx_dir, allow_foreign=allow_foreign)
+        if not entries:
+            return False
+        safe_journal = tx_dir / SUPERSEDE_JOURNAL_FILENAME
         # Deterministically replay `after` for every file in the committed journal.
         for target_path, _before_text, after_text in entries:
             self._write_lesson_bytes_locked(target_path, after_text.encode("utf-8"))
@@ -571,21 +592,44 @@ class FilesystemLessonStore:
         fsync_dir(tx_dir)
         return True
 
+    @contextlib.contextmanager
+    def _read_snapshot(self) -> Iterator[dict[Path, str]]:
+        """Share the directory lock and project a committed journal without replaying it."""
+        with self._lock:
+            self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+            if self._writing or not self.lessons_dir.is_dir():
+                yield {}
+                return
+            fd = os.open(self.lessons_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                yield {
+                    path: after
+                    for directory in {self._tx_dir, self.lessons_dir}
+                    if directory is not None
+                    for path, _, after in self._journal_entries_locked(directory)
+                }
+            finally:
+                os.close(fd)
+
     def list_lessons_with_errors(
         self,
         *,
         status: LessonStatus | None = None,
     ) -> tuple[list[Lesson], list[str]]:
         """Read-only: load valid `*.yaml` lessons sorted by ID while isolating corrupt files."""
-        with self._lock:
-            self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+        with self._read_snapshot() as pending:
             if not self.lessons_dir.is_dir():
                 return [], []
             lessons: list[Lesson] = []
             errors: list[str] = []
             for path in sorted(self.lessons_dir.glob("*.yaml"), key=lambda p: p.name):
                 try:
-                    lesson = self._load_lesson_file_checked(path)
+                    lesson = (
+                        self._parse_lesson(path, pending[path].encode("utf-8"))
+                        if path in pending
+                        else self._load_lesson_file_checked(path)
+                    )
                 except (LessonValidationError, LessonNotFoundError) as exc:
                     msg = str(exc)
                     logger.warning("Skipping invalid lesson file %s: %s", path, msg)
@@ -610,8 +654,8 @@ class FilesystemLessonStore:
     def get_lesson(self, lesson_id: str) -> Lesson:
         """Read-only: fetch a single `Lesson` by validated ID without mutating files."""
         target = validate_lesson_id(lesson_id)
-        with self._lock:
-            self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+        # Single-file inspection returns the physical file, including during recovery.
+        with self._read_snapshot():
             direct_path = self.lessons_dir / f"{target}.yaml"
             if os.path.lexists(direct_path):
                 return self._load_lesson_file_checked(direct_path)

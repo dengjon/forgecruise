@@ -465,7 +465,7 @@ def _audit_lessons_against_tracked_files(
     tracked_files: Sequence[str],
 ) -> tuple[list[LessonGlobAudit], list[str], list[str]]:
     """Audit Lesson metadata (`id`, `status`, `title`, `path_globs` ONLY) against tracked files."""
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     lessons, lesson_errors = lesson_store.list_lessons_with_errors()
     if lesson_errors:
         raise BriefInputError(

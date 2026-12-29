@@ -116,7 +116,7 @@ class TargetGitOps:
         if not self.has_origin():
             return
         refs = []
-        for branch in (source, target):
+        for branch in dict.fromkeys((source, target)):
             check_branch_arg(branch)
             refs.append(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
         fetch_args = [
@@ -157,9 +157,11 @@ class TargetGitOps:
                 ) -> subprocess.CompletedProcess[str]:
                     nonlocal aborted_flag
                     _ = (capture_output, text, check)
-                    eff_timeout = (
-                        min(float(timeout), budget_sec) if timeout is not None else budget_sec
-                    )
+                    remaining = min(budget_sec, deadline - time.monotonic())
+                    eff_timeout = min(timeout, remaining) if timeout is not None else remaining
+                    if eff_timeout <= 0:
+                        aborted_flag = True
+                        raise subprocess.TimeoutExpired(run_cmd, budget_sec)
                     res = run_subprocess_bounded(
                         run_cmd,
                         cwd=cwd or self.repo_root,
@@ -174,7 +176,9 @@ class TargetGitOps:
                         run_cmd, res.returncode, res.stdout, res.stderr
                     )
 
-                if orig_runner is None and hasattr(bounded_host, "_runner_fn"):
+                if (orig_runner is None or orig_runner is subprocess.run) and hasattr(
+                    bounded_host, "_runner_fn"
+                ):
                     bounded_host._runner_fn = _bounded_runner
                 transport = getattr(bounded_host, "_exec_git", None) or getattr(
                     bounded_host, "_run_git", None
@@ -315,11 +319,17 @@ class TargetGitOps:
             self._remote_git(args, check=True)
         return host
 
+    def _fetch(self, args: list[str]) -> None:
+        try:
+            self._remote_git(["fetch", *args], check=True)
+        except GitHostError as exc:
+            raise WorkspaceError(str(exc)) from exc
+
     def fetch_origin(self) -> None:
         if not self.has_origin():
             return
         with self.repo_locks.git_admin():
-            self.run_git(["fetch", "origin", "--prune"], check=True, allow_network=True)
+            self._fetch(["origin", "--prune"])
 
     def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         if not self.has_origin():
@@ -377,11 +387,7 @@ class TargetGitOps:
             return
         with self.repo_locks.git_admin():
             ref = f"refs/remotes/origin/{target_branch}"
-            self.run_git(
-                ["fetch", "origin", f"+refs/heads/{target_branch}:{ref}"],
-                check=True,
-                allow_network=True,
-            )
+            self._fetch(["origin", f"+refs/heads/{target_branch}:{ref}"])
             if self.run_git(["rev-parse", "--verify", ref], check=True).stdout.strip() != expected:
                 raise WorkspaceError("Remote target changed during merge verification")
 

@@ -103,6 +103,8 @@ def record_external_merge(
 ) -> RunRecord:
     """Record an already-merged external PR immediately as `RunPhase.MERGED`."""
     if reason := external_merge_error(runtime, spec, run, pr):
+        if run.phase == RunPhase.NEEDS_HUMAN and run.status_reason == reason:
+            return run
         return runtime.pause_cb(spec, run, reason)
     now = utc_now_iso()
     merge_sha = (pr.merge_sha or "").strip() or "merged"

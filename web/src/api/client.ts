@@ -144,6 +144,7 @@ export const SSE_EVENT_NAMES = [
   "spec.approved",
   "spec.review_required",
   "spec.retried",
+  "spec.converted",
   "run.started",
   "run.phase_changed",
   "run.coding_continuation",

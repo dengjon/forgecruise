@@ -3035,6 +3035,9 @@ def backup_runtime_db(
                 f"Backup destination already exists: {dst} (pass overwrite=True / --overwrite)."
             )
 
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.lexists(f"{dst}{suffix}"):
+                raise ValueError(f"Refusing backup with existing SQLite sidecar: {dst}{suffix}")
         os.replace(tmp_path, dst)
     except BaseException:
         if src_conn is not None:

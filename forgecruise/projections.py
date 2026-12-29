@@ -1312,7 +1312,7 @@ def load_project_harness_data(
 
     lessons: list[Lesson] = []
     if include_lessons:
-        lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+        lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
         raw_lessons = lesson_store.list_lessons(strict=False)
         lessons = [
             (

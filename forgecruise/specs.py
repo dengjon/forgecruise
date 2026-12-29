@@ -1305,7 +1305,7 @@ class FilesystemSpecStore:
                 )
 
             old_spec_sha = compute_spec_sha(spec)
-            updates: dict[str, Any] = {"kind": to_kind}
+            updates: dict[str, Any] = {"kind": to_kind, "converted_from_spike_sha": old_spec_sha}
             if to_kind == SpecKind.FEAT or spec.spec_review:
                 updates["spec_review"] = True
                 updates["spec_approved"] = False

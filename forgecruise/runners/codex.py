@@ -376,6 +376,8 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
                     _extract_codex_event_error_detail(event),
                 )
             if ev_type == "turn.started":
+                if final_only:
+                    assistant_messages.clear()
                 turn_completed = False
                 saw_turn_started = True
                 saw_turn_activity = False

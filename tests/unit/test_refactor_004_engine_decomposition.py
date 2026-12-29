@@ -1742,6 +1742,62 @@ def test_promotion_live_sha_drift_while_awaiting_approval_trips_circuit_breaker(
     assert polled[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
 
 
+def test_conversion_without_local_history_requires_fresh_approval(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    cfg = _init_fc_repo(temp_repo, protected_branches=["main"])
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spike = specs.create_spec(kind=SpecKind.SPIKE, slug="probe", target_branch="main")
+    converted, _ = specs.convert_spec(spike.id, to_kind=SpecKind.FIX)
+    spec = specs.get_spec(spike.id)
+    run = RunRecord(
+        id="run-1",
+        spec_id=converted.id,
+        branch_name="fc/probe",
+        phase=RunPhase.NEEDS_HUMAN,
+        target_branch="main",
+        head_sha="a" * 40,
+        pr_number=8,
+    )
+    payload = {"pr_number": 8, "head_sha": run.head_sha}
+    runtime_store.append_event("pr.approved", "Old review", spec_id=spec.id, payload=payload)
+    assert engine.runtime.has_stale_spike_approval(spec, run)
+    runtime_store.append_event(
+        "pr.approved",
+        "Fresh review",
+        spec_id=spec.id,
+        payload={**payload, "converted_from_spike_sha": spec.converted_from_spike_sha},
+    )
+    assert not engine.runtime.has_stale_spike_approval(spec, run)
+
+
+def test_promotion_rechecks_pending_members_at_approval(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/staged")
+    _commit_on_branch(temp_repo, "feat/staged", "app/new.py", "N = 1\n", "feat: new")
+    cfg = _init_fc_repo(temp_repo, protected_branches=["main"])
+    engine, specs, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    promo = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote",
+        target_branch="main",
+        promote_from="feat/staged",
+        spec_review=False,
+        allowed_paths=["app/"],
+    )
+    specs.mark_ready(promo.id)
+    paused = engine.execute_promotion(promo)
+    assert paused.pr_number and paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    before = _git(temp_repo, "rev-parse", "main")
+    pending = specs.create_spec(kind=SpecKind.FIX, slug="late", target_branch="feat/staged")
+    specs.mark_ready(pending.id)
+    host.approve_pull_request(pr_number=paused.pr_number, approver="alice")
+    engine.poll_approved_prs(spec_id=promo.id)
+    assert _git(temp_repo, "rev-parse", "main") == before
+    assert runtime_store.get_latest_run_for_spec(promo.id).phase == RunPhase.NEEDS_HUMAN
+
+
 def test_select_unpromoted_members_excludes_prior_squash_heads_and_prefix_collisions(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -1814,6 +1870,13 @@ def test_select_unpromoted_members_excludes_prior_squash_heads_and_prefix_collis
         target_branch="main",
         promote_from="feat/long-lived",
         spec_review=False,
+    )
+    _commit_on_branch(
+        temp_repo,
+        "feat/long-lived",
+        "app/other.py",
+        "N = 2\n",
+        f"fix: unrelated reference to {s1.id} in release notes",
     )
     all_specs = [*spec_store.list_specs(include_archived=True), prefix_member]
     selected = engine.promotion.select_unpromoted_members(promo2, all_specs)
@@ -2099,8 +2162,16 @@ def test_planner_awaiting_pr_conflict_probe_fetches_only_when_writable(
     fetch_flags: list[bool] = []
 
     def _fake_probe(
-        _rt: Any, *, target_branch: str, head_sha: str, fetch: bool = False
+        _rt: Any,
+        *,
+        target_branch: str,
+        head_sha: str,
+        fetch: bool = False,
+        stop_event: threading.Event | None = None,
+        timeout_sec: float | None = None,
     ) -> MergeTreeProbeResult:
+        if fetch:
+            assert timeout_sec is not None and 0 < timeout_sec <= 5
         fetch_flags.append(fetch)
         return MergeTreeProbeResult(
             status="conflict",
@@ -2119,6 +2190,10 @@ def test_planner_awaiting_pr_conflict_probe_fetches_only_when_writable(
         assert len(plans) == 1
         assert plans[0].action == "converge"
         assert fetch_flags == [True]
+
+        fetch_flags.clear()
+        engine.inspect_pending_work(spec_id=spec.id)
+        assert fetch_flags == [False]
 
         # Read-only runtime store -> fetch=False (side-effect-free inspection)
         fetch_flags.clear()
@@ -3917,7 +3992,9 @@ def test_fix_027_guarded_snapshot_blocks_tamper_poll_races_across_all_vectors(
     assert eng_spec_store.get_spec(primary.id).verify_cmd == "pytest -q"
 
 
+@pytest.mark.parametrize("unconfirmed", [False, True])
 def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
+    unconfirmed: bool,
     temp_repo: Path,
     runtime_store: RuntimeStore,
 ) -> None:
@@ -3985,6 +4062,10 @@ def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
             spec_path.write_text(tampered, encoding="utf-8")
             tampered_evt.set()
             assert release_evt.wait(timeout=10.0), "Timed out waiting for conflict barrier"
+            if unconfirmed:
+                from forgecruise.ade.orca import OrcaCancellationUnconfirmedError
+
+                raise OrcaCancellationUnconfirmedError("cancellation unconfirmed")
             return CodingResult(summary="tampered during conflict resolve", duration_ms=5)
 
     worker_out: dict[str, Any] = {}
@@ -4029,6 +4110,7 @@ def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
     assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
     assert spec_path.read_bytes() == original_raw
 
+    assert bool(_git(wt_path, "ls-files", "-u")) == unconfirmed
     # Guard unregistered after restore: non-guarded corruption now fails closed.
     spec_path.write_text("---\n[broken\n", encoding="utf-8")
     with pytest.raises(SpecValidationError):

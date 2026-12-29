@@ -45,7 +45,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
-from forgecruise.workspace import WorkspaceError, paths_may_overlap
+from forgecruise.workspace import MergeTreeProbeResult, WorkspaceError, paths_may_overlap
 
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
@@ -64,6 +64,39 @@ def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bo
             if member.id != spec.id and member.target_branch == spec.promote_from
         )
     )
+
+
+ConflictProbe = Callable[[str, str], MergeTreeProbeResult | None]
+
+
+def dispatch_conflict_probe(
+    runtime: EngineRuntime, stop_event: threading.Event | None
+) -> ConflictProbe:
+    """Bound target refreshes across this dispatch pass, including failed fetches."""
+    refreshed: dict[str, bool] = {}
+    deadline: float | None = None
+
+    def probe(target: str, head: str) -> MergeTreeProbeResult | None:
+        nonlocal deadline
+        if refreshed.get(target) is False or (stop_event and stop_event.is_set()):
+            return None
+        if deadline is None:
+            deadline = time.monotonic() + PROMOTION_FETCH_TIMEOUT_SEC
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        result = probe_pinned_conflict(
+            runtime,
+            target_branch=target,
+            head_sha=head,
+            fetch=target not in refreshed,
+            stop_event=stop_event,
+            timeout_sec=remaining,
+        )
+        refreshed[target] = bool(result.target_sha)
+        return result
+
+    return probe
 
 
 def dispatch_promotion_check(
@@ -497,6 +530,7 @@ def plan_awaiting_or_paused_phase1(
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
     make_plan: Callable[..., Any],
     by_id: dict[str, SpecContract] | None = None,
+    conflict_probe: ConflictProbe | None = None,
 ) -> tuple[bool, Any | None]:
     """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
     if spec.is_promotion and (latest is None or latest.pr_number is None):
@@ -593,13 +627,14 @@ def plan_awaiting_or_paused_phase1(
                 runtime, spec_id=spec.id, branch_name=latest.branch_name
             )
             if len(prior_attempts) < runtime.config.max_conflict_resolve_rounds:
-                probe = probe_pinned_conflict(
-                    runtime,
-                    target_branch=spec.target_branch,
-                    head_sha=latest.head_sha,
-                    fetch=not runtime.store.read_only,
+                probe = (
+                    conflict_probe(spec.target_branch, latest.head_sha)
+                    if conflict_probe
+                    else probe_pinned_conflict(
+                        runtime, target_branch=spec.target_branch, head_sha=latest.head_sha
+                    )
                 )
-                if probe.status == "conflict":
+                if probe is not None and probe.status == "conflict":
                     msg = (
                         f"PR #{pr.number} has a verified merge conflict with "
                         f"{spec.target_branch!r}; routing to workspace-backed Converge."

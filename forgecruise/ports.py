@@ -287,7 +287,9 @@ class WorkspaceSandbox(Protocol):
     ) -> None:
         """Verify direct-child registration, branch, and state before `git worktree remove`."""
 
-    def delete_local_branch(self, branch_name: str, *, force: bool = False) -> None:
+    def delete_local_branch(
+        self, branch_name: str, *, force: bool = False, expected_sha: str | None = None
+    ) -> None:
         """Delete local `branch_name` under `repo_locks.git_admin()` (`-d` unless `force=True`)."""
 
 

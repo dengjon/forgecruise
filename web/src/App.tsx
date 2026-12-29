@@ -145,7 +145,7 @@ export function scopeForEventType(eventType: string): RefreshScope {
       projects: true,
       overview: true,
       specs: true,
-      runs: false,
+      runs: normalized === "spec.converted",
       harness: false,
     };
   }

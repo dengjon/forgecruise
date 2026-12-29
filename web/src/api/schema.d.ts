@@ -1178,6 +1178,8 @@ export interface components {
             coding_model?: string | null;
             /** Coding Timeout Sec */
             coding_timeout_sec?: number | null;
+            /** Converted From Spike Sha */
+            converted_from_spike_sha?: string | null;
             /** Dependents */
             dependents?: string[];
             /** Depends On */

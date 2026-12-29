@@ -1119,7 +1119,7 @@ def _build_unified_app(
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
-            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
             store_res = runtime.open_store_for_context(ctx)
 
             handoff_snap: HandoffSnapshotResult = load_handoff_envelopes_readonly(ctx, ctx.config)

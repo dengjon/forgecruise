@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from forgecruise.config import ProjectConfig
 from forgecruise.engine._coding import SpecImmutabilityGuard, record_lesson_exposure
+from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
 from forgecruise.engine._helpers import (
     _excerpt,
     call_with_optional_stop_event,
@@ -21,7 +22,6 @@ from forgecruise.engine._helpers import (
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.harness.lessons import select_lessons_within_budget
-from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryNonWaivableReason,
     CodingRequest,
@@ -256,14 +256,20 @@ def probe_pinned_conflict(
     target_branch: str,
     head_sha: str,
     fetch: bool = False,
+    timeout_sec: float = PROMOTION_FETCH_TIMEOUT_SEC,
+    stop_event: threading.Event | None = None,
 ) -> MergeTreeProbeResult:
     """Pin authoritative `(T, H)` and run hook-disabled NUL `git merge-tree` probe."""
     try:
-        if fetch and (not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin()):
-            runtime.fetch_target_origin()
-            if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-                runtime.sync_local_target_branch_from_origin(target_branch)
-        target_sha = runtime.resolve_target_branch_sha(target_branch)
+        if fetch and runtime.should_check_remote_publication():
+            runtime.git_ops.fetch_promotion_refs(
+                target_branch, target_branch, stop_event=stop_event, timeout_sec=timeout_sec
+            )
+        target_sha = (
+            runtime.sandbox.resolve_branch_sha(target_branch)
+            if runtime.handoff_enabled()
+            else runtime.resolve_target_branch_sha(target_branch)
+        )
     except WorkspaceError as exc:
         return MergeTreeProbeResult(
             status="error",
@@ -666,8 +672,12 @@ def resolve_merge_conflict(
 
     guard_violation = guard_detail[0] if guard_detail is not None else None
 
+    preserve = getattr(caught_exc, "preserve_worktree", False)
     if guard_violation is not None:
-        runtime.sandbox.abort_conflict_merge(active_merge)
+        if not preserve:
+            runtime.sandbox.abort_conflict_merge(active_merge)
+        else:
+            guard_violation += " Worktree retained pending runner reconciliation."
         runtime.finish_step(
             step,
             StepStatus.FAILED,
@@ -690,7 +700,8 @@ def resolve_merge_conflict(
         return _fail_outcome(guard_violation, path_violation=True)
 
     if caught_exc is not None:
-        runtime.sandbox.abort_conflict_merge(active_merge)
+        if not preserve:
+            runtime.sandbox.abort_conflict_merge(active_merge)
         safe_err = redact_text(str(caught_exc)) or type(caught_exc).__name__
         msg = f"Conflict resolution runner failed: {safe_err}"
         cr_ms = elapsed_ms_since(cr_started_mono)

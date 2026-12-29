@@ -10,10 +10,12 @@ from typing import Any
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
+    ConflictProbe,
     PromotionCheck,
     cached_get_pr,
     collect_active_running_specs,
     collect_boundary_resume_plans,
+    dispatch_conflict_probe,
     dispatch_promotion_check,
     filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
@@ -80,11 +82,7 @@ class WorkPlanner:
     def sort_dispatch_candidates(specs: Sequence[SpecContract]) -> list[SpecContract]:
         return sorted(specs, key=lambda item: item.id)
 
-    @staticmethod
-    def has_branch_promotion_conflict(
-        candidate: SpecContract, running_specs: Sequence[SpecContract]
-    ) -> bool:
-        return has_branch_promotion_conflict(candidate, running_specs)
+    has_branch_promotion_conflict = staticmethod(has_branch_promotion_conflict)
 
     def find_path_overlap_conflict(
         self, candidate: SpecContract, running_specs: Sequence[SpecContract]
@@ -101,6 +99,7 @@ class WorkPlanner:
         effective_role: WorkerRole,
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
         by_id: dict[str, SpecContract] | None = None,
+        conflict_probe: ConflictProbe | None = None,
     ) -> WorkPlan | None:
         needs_spec_approval = spec.spec_review and not spec.spec_approved
         handled, phase1_plan = plan_awaiting_or_paused_phase1(
@@ -112,6 +111,7 @@ class WorkPlanner:
             pr_cache=pr_cache,
             make_plan=WorkPlan,
             by_id=by_id,
+            conflict_probe=conflict_probe,
         )
         if handled:
             allow = not needs_spec_approval or (
@@ -191,6 +191,7 @@ class WorkPlanner:
         effective_owner: str | None,
         normalized_spec_id: str | None,
         promotion_check: PromotionCheck | None = None,
+        conflict_probe: ConflictProbe | None = None,
     ) -> list[WorkPlan]:
         by_id = {spec.id: spec for spec in specs}
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
@@ -226,6 +227,7 @@ class WorkPlanner:
                     effective_role=effective_role,
                     pr_cache=pr_cache,
                     by_id=by_id,
+                    conflict_probe=conflict_probe,
                 )
                 if plan is not None:
                     plans.append(plan)
@@ -319,6 +321,9 @@ class WorkPlanner:
             effective_owner=owner,
             normalized_spec_id=norm_id,
             promotion_check=promotion_members_ready,
+            conflict_probe=None
+            if self.runtime.store.read_only
+            else dispatch_conflict_probe(self.runtime, stop_event),
         )
         executable = {
             p.spec.id: p
@@ -427,11 +432,9 @@ class WorkPlanner:
             if cached_ok and cached.stage in {RunStage.CONVERGE, RunStage.FULL}:
                 return cached.stage
             self.invalidate_plan(spec.id)
-        envelopes = (
-            envelopes_by_id
-            if envelopes_by_id is not None
-            else self.runtime.read_handoff_envelopes(pull_first=False)
-        )
+        envelopes = envelopes_by_id
+        if envelopes is None:
+            envelopes = self.runtime.read_handoff_envelopes(pull_first=False)
         plans = self.collect_plans(
             specs=self.runtime.spec_store.list_specs(include_archived=True),
             envelopes_by_id=envelopes,

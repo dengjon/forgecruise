@@ -31,7 +31,6 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.pr_report import PrReportContext, render_promotion_pr_body_structured
-from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
@@ -189,7 +188,10 @@ class PromotionEnvelope:
                 if self._is_commit_ancestor(merge_sha, source_sha):
                     unpromoted.append(member)
                 continue
-            if _exact_spec_id_in_text(member.id, unmerged_subjects):
+            if any(
+                line.startswith(f"{member.kind.value}: ") and line.endswith(f" ({member.id})")
+                for line in unmerged_subjects.splitlines()
+            ):
                 unpromoted.append(member)
         return unpromoted
 

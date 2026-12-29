@@ -1046,6 +1046,41 @@ def test_ff_only_landing_fails_closed_on_drift_wrong_branch_dirty_or_collision(
     assert _git(repo, "rev-parse", "HEAD") == drifted_sha
 
 
+def test_solo_detected_venv_runs_from_detached_checkout(tmp_path: Path) -> None:
+    from forgecruise.detect import detect_solo_environment
+    from forgecruise.solo import resolve_solo_verify
+
+    repo = tmp_path / "with spaces"
+    _init_repo(repo)
+    runner = repo / ".venv/bin/pytest"
+    runner.parent.mkdir(parents=True)
+    runner.write_text('#!/bin/sh\ntest -f app/service.py && test ! -d .venv && test "$1" = -q\n')
+    runner.chmod(0o755)
+    (repo / ".git/info/exclude").write_text(".venv/\n")
+    cmd, _ = resolve_solo_verify(verify_cmd=None, env=detect_solo_environment(repo))
+    assert cmd is not None
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[], worktrees_root=tmp_path / "trees")
+    wt, _ = sandbox.prepare_worktree("FIX-001", "fc/FIX-001-test", "main")
+    assert sandbox.run_verify(wt, cmd).succeeded
+
+
+def test_drop_missing_worktree_preserves_advanced_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    runner = _FakeRunner()
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(goal="Preserve branch", verify_cmd="true", heartbeat_interval_sec=None)
+    )
+    assert rec.worktree_path and rec.head_sha
+    _git(repo, "worktree", "remove", rec.worktree_path)
+    tip = _git(repo, "commit-tree", f"{rec.head_sha}^{{tree}}", "-p", rec.head_sha, "-m", "later")
+    _git(repo, "update-ref", f"refs/heads/{rec.branch_name}", tip, rec.head_sha)
+    with pytest.raises(SoloLandingError):
+        SoloLander(store).drop(rec.task_id)
+    assert _git(repo, "rev-parse", rec.branch_name) == tip
+
+
 def test_drop_refuses_active_or_dirty_worktree_unless_force(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)

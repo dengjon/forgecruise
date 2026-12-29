@@ -263,6 +263,7 @@ def _count_conflict_marker_lines(text: str, *, marker_width: int = 7) -> Counter
 class _VerifyExecutionResult(CommandExecutionResult):
     """Internal verify result carrying control-plane-only transient retry metadata."""
 
+    runtime_identity: str | None = None
     _attempts: int = PrivateAttr(default=1)
     _max_attempts: int = PrivateAttr(default=1)
     _transient_reason_code: str | None = PrivateAttr(default=None)
@@ -279,6 +280,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
         stdout: str = "",
         stderr: str = "",
         duration_ms: int = 0,
+        runtime_identity: str | None = None,
         attempts: int = 1,
         max_attempts: int = 1,
         transient_reason_code: str | None = None,
@@ -293,6 +295,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
             stderr=stderr,
             duration_ms=duration_ms,
         )
+        obj.runtime_identity = runtime_identity
         obj._attempts = attempts
         obj._max_attempts = max_attempts
         obj._transient_reason_code = transient_reason_code
@@ -569,6 +572,7 @@ class BoundedSubprocessResult:
     timed_out: bool = False
     cancelled: bool = False
     non_retryable: bool = False
+    runtime_identity: str | None = None
 
 
 _WORKTREE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
@@ -3591,7 +3595,7 @@ class GitWorktreeSandbox:
                 "Candidate HEAD, index and worktree do not match the pinned commit"
             )
         nonwaivable.update(self._contract_violations(spec, raw_changed))
-        if ignored and spec.allowed_paths:
+        if ignored:
             nonwaivable.add(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
             extra_reasons.append(
                 f"Untrusted ignored input in worktree: {_display_path(ignored[0])!r}"
@@ -5505,6 +5509,7 @@ class GitWorktreeSandbox:
                 return _VerifyExecutionResult.create(
                     command=verify_cmd,
                     exit_code=0,
+                    runtime_identity=res.runtime_identity,
                     stdout=res.stdout,
                     stderr=res.stderr,
                     duration_ms=total_duration_ms,
@@ -5973,7 +5978,9 @@ class GitWorktreeSandbox:
             self._run_git(rm_args, check=True)
             self._run_git(["worktree", "prune"], check=True)
 
-    def delete_local_branch(self, branch_name: str, *, force: bool = False) -> None:
+    def delete_local_branch(
+        self, branch_name: str, *, force: bool = False, expected_sha: str | None = None
+    ) -> None:
         """Delete local `branch_name` under `repo_locks.git_admin()` (`-d` unless `force=True`)."""
         cleaned = branch_name.strip()
         if (
@@ -5985,4 +5992,13 @@ class GitWorktreeSandbox:
             raise WorkspaceError(f"Invalid local branch name: {branch_name!r}")
         flag = "-D" if force else "-d"
         with self.repo_locks.git_admin():
+            if expected_sha is not None:
+                ref = f"refs/heads/{cleaned}"
+                listing = self._run_git(["worktree", "list", "--porcelain"], check=True)
+                if f"branch {ref}" in listing.stdout.splitlines():
+                    raise WorkspaceError(f"Branch {cleaned} is still checked out")
+                if not force:
+                    self._run_git(["merge-base", "--is-ancestor", expected_sha, "HEAD"], check=True)
+                self._run_git(["update-ref", "--no-deref", "-d", ref, expected_sha], check=True)
+                return
             self._run_git(["branch", flag, "--", cleaned], check=True)

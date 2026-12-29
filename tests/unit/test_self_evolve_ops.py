@@ -1679,7 +1679,50 @@ def test_lifecycle_drain_timeout_aborts_untouched(tmp_path: Path) -> None:
     assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
 
 
-def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_backup_refuses_destination_sidecars(tmp_path: Path, suffix: str) -> None:
+    from forgecruise.store import backup_runtime_db
+
+    src, dst = tmp_path / "src.db", tmp_path / "dst.db"
+    with RuntimeStore(src):
+        dst.write_bytes(b"previous")
+        Path(f"{dst}{suffix}").write_bytes(b"pending")
+        with pytest.raises(ValueError, match="sidecar"):
+            backup_runtime_db(src, dst, overwrite=True)
+        assert dst.read_bytes() == b"previous"
+
+
+def test_lifecycle_rollback_preserves_concurrent_edits(tmp_path: Path) -> None:
+    branch = "test/basic_func_v0.0.1"
+    repo, bare, base = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=repo)
+    target = _push_remote_commit(
+        tmp_path,
+        bare,
+        repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 3\n"},
+        message="candidate",
+    )
+    ctrl = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=repo,
+        watch_branch=branch,
+    )
+    _git(repo, "merge", "--ff-only", target)
+    path = repo / "forgecruise/core.py"
+    path.write_text("edited during smoke")
+    with pytest.raises(RuntimeError, match="checkout changed"):
+        ctrl._restore_git_commit(base, target, branch)
+    assert _git(repo, "rev-parse", "HEAD") == target
+    assert path.read_text() == "edited during smoke"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(
+    tmp_path: Path, interrupted: bool
+) -> None:
     branch = "test/basic_func_v0.0.1"
     engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
     ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
@@ -1702,6 +1745,8 @@ def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(tmp_path:
         ctx.runtime_db.write_bytes(b"corrupted candidate schema")
         Path(f"{ctx.runtime_db}-wal").write_bytes(b"stale wal bytes")
         Path(f"{ctx.runtime_db}-shm").write_bytes(b"stale shm bytes")
+        if interrupted:
+            raise KeyboardInterrupt
         return SmokeCheckResult(
             passed=False, detail=f"migration crashed with token {synthetic_secret}"
         )
@@ -1744,6 +1789,13 @@ def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(tmp_path:
         changed_files=["forgecruise/core.py"],
         restart_scope=RestartScope.FULL_RESTART,
     )
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            controller.apply_upgrade(drift)
+        assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+        assert start_calls == ["daemon", "serve"]
+        assert bad_sha in load_self_evolve_state(controller.state_path).quarantined_commits
+        return
     res = controller.apply_upgrade(drift)
     assert res.outcome == "rolled_back"
     assert res.quarantined is True

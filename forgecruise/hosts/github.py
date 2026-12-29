@@ -211,6 +211,9 @@ _ALREADY_EXISTS_PR_MARKERS: tuple[str, ...] = (
     "status 409",
 )
 
+_GH_TOKEN_KEYS = frozenset(
+    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+)
 _GH_EXTRA_ENV_ALLOW: frozenset[str] = frozenset(
     {
         "GH_CONFIG_DIR",
@@ -976,14 +979,21 @@ class GitHubCLIAdapter:
         cached = self.token_provider.get_cached_token()
         return (cached,) if cached else ()
 
+    def _bot_env(self) -> dict[str, str]:
+        assert self.token_provider is not None
+        token = self.token_provider.get_token()
+        host = urllib.parse.urlsplit(self.token_provider.config.api_base_url).hostname
+        if host and host != "api.github.com" and not host.endswith(".ghe.com"):
+            return {"GH_ENTERPRISE_TOKEN": token}
+        return {"GH_TOKEN": token}
+
     def _build_gh_env(self, *, use_bot_token: bool) -> dict[str, str]:
         extra_env: dict[str, str] = {}
         strip_keys: set[str] = set()
         if self.token_provider is not None:
             if use_bot_token:
-                extra_env["GH_TOKEN"] = self.token_provider.get_token()
-            else:
-                strip_keys.update({"GH_TOKEN", "GITHUB_TOKEN"})
+                extra_env = self._bot_env()
+            strip_keys.update(_GH_TOKEN_KEYS - extra_env.keys())
         return build_host_subprocess_env(
             extra_allow=_GH_EXTRA_ENV_ALLOW,
             extra_env=extra_env,
@@ -1056,7 +1066,7 @@ class GitHubCLIAdapter:
         extra_env: dict[str, str] = {}
         credential_helper: str | None = None
         if self.token_provider is not None:
-            extra_env["GH_TOKEN"] = self.token_provider.get_token()
+            extra_env = self._bot_env()
             credential_helper = "!gh auth git-credential"
         return run_host_git(
             self.repo_root,
@@ -1065,6 +1075,9 @@ class GitHubCLIAdapter:
             runner_fn=self._runner_fn,
             extra_allow=_GH_EXTRA_ENV_ALLOW,
             extra_env=extra_env,
+            strip_env_keys=_GH_TOKEN_KEYS - extra_env.keys()
+            if self.token_provider is not None
+            else (),
             credential_helper=credential_helper,
             allow_ssh=self.token_provider is None,
             secrets=self._known_secrets(),

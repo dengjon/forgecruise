@@ -259,6 +259,8 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "ambient-enterprise")
     monkeypatch.setenv(ENV_GITHUB_APP_PRIVATE_KEY, _dummy_pem())
     monkeypatch.setenv(
         ENV_GITHUB_APP_PRIVATE_KEY_B64,
@@ -324,6 +326,8 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
     push_argv, push_env = calls[0]
     assert "credential.helper=!gh auth git-credential" in push_argv
     assert push_env is not None and push_env.get("GH_TOKEN") == "ghs_bot_live_token"
+    for _, env in calls:
+        assert env and "GITHUB_TOKEN" not in env and "GH_ENTERPRISE_TOKEN" not in env
     assert ENV_GITHUB_APP_PRIVATE_KEY not in push_env
     assert ENV_GITHUB_APP_PRIVATE_KEY_B64 not in push_env
 

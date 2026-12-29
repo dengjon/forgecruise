@@ -710,6 +710,20 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
             json.dumps({"type": "turn.completed"}),
         ]
     )
+    terminal = (
+        jsonl_stream
+        + "\n"
+        + "\n".join(
+            json.dumps(ev)
+            for ev in [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "command_execution", "command": "pwd"}},
+                {"type": "turn.completed"},
+            ]
+        )
+    )
+    assert not _extract_codex_text(terminal, final_only=True)
+    assert "Caught blocking regression" in _extract_codex_text(terminal)
     extracted = _extract_codex_text(jsonl_stream, final_only=True)
     summary, findings = parse_review_json(extracted, run_id="run-x", round_num=1)
     assert summary == "Caught blocking regression."

@@ -16,7 +16,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -201,7 +201,6 @@ else
         exit 125
     fi
 fi
-rm -rf "$marker_dir" 2>/dev/null || true
 exit "$rc"
 """.strip()
 
@@ -1786,7 +1785,7 @@ class DockerRunVerifyExecutor:
             for host_ro, container_ro in resolved_ro_mounts:
                 cmd.extend(["-v", f"{host_ro}:{container_ro}:ro"])
 
-            cmd.append(image_id)
+            cmd.extend(["--entrypoint", "", image_id])
             cmd.extend(self._config.entrypoint_prefix)
             cmd.extend([self._config.shell, "-c", request.verify_cmd])
 
@@ -1830,7 +1829,7 @@ class DockerRunVerifyExecutor:
                         timed_out=res.timed_out,
                         cancelled=res.cancelled,
                     )
-            return res
+            return replace(res, runtime_identity=image_id)
         finally:
             if mask_path is not None and mask_path.exists():
                 with contextlib.suppress(OSError):

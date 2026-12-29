@@ -107,6 +107,7 @@ class ConvergenceOutcome:
     reviewed_head_sha: str | None = None
     external_merge_pr: PullRequestInfo | None = None
     force_push: bool = True
+    verified_identity: str | None = None
 
 
 def build_promotion_member_rows(
@@ -616,8 +617,13 @@ def finalize_passed_convergence(
         cfg.stage,
         boundary_approval=run.boundary_approval,
         council_plan=council_plan,
+        verified_identity=outcome.verified_identity,
     )
-    runtime.store.record_verification(run.id, fp)
+    # A skipped Docker execution has no newly observed image. Never relabel it
+    # with the current tag, which may have moved since the reuse decision.
+    executor = runtime.verify_executor()
+    if not skip_local or executor is None or executor.mode.value != "docker_run":
+        runtime.store.record_verification(run.id, fp)
     pr_info = outcome.pr
     pr_head_synced = not cfg.check_remote_ci or (
         pr_info is not None and (not pr_info.head_sha or pr_info.head_sha == outcome.head_sha)
@@ -883,6 +889,7 @@ def execute_verify_and_ci(
     coding_notes: CodingPrNotes | None = None,
     spec_sha: str | None = None,
     stop_event: threading.Event | None = None,
+    evidence: ConvergenceSkipState | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check, strictly separated from conflicts."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
@@ -1251,6 +1258,8 @@ def execute_verify_and_ci(
             },
         )
         return "conflict", run, refreshed_pr, ""
+    if evidence is not None:
+        evidence.verified_identity = getattr(cmd_res, "runtime_identity", None)
     return "passed", run, refreshed_pr, ""
 
 
@@ -1685,6 +1694,7 @@ class ConvergenceSkipState:
     skip_local_verify: bool
     reused_proof: Any | None = None
     verify_only_proof: Any | None = None
+    verified_identity: str | None = None
 
     @classmethod
     def from_initial(cls, skip_initial: bool) -> ConvergenceSkipState:
@@ -1696,6 +1706,7 @@ class ConvergenceSkipState:
         self.skip_local_verify = False
         self.reused_proof = None
         self.verify_only_proof = None
+        self.verified_identity = None
 
     def activate_full(self, proof: Any) -> None:
         self.skip_fast_verify = True
@@ -1852,6 +1863,7 @@ def run_step5_verify_with_revalidation(
         return v_reval, run, boundary, head_sha, current_pr, ""
     v_status, run, refreshed_pr, failure_log = execute_verify_and_ci(
         runtime,
+        evidence=skips,
         spec=spec,
         eval_spec=eval_spec,
         spec_sha=effective_spec_sha,

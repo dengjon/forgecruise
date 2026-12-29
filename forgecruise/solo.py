@@ -16,6 +16,7 @@ import errno
 import hashlib
 import os
 import re
+import shlex
 import stat
 import threading
 import time
@@ -43,6 +44,7 @@ from forgecruise.engine._helpers import (
 )
 from forgecruise.factory import build_runner
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
@@ -532,7 +534,17 @@ def resolve_solo_verify(
     if env.explicit_verify_cmd:
         return env.explicit_verify_cmd, ".forgecruise/config.yaml"
     if env.recommended_verify is not None:
-        return env.recommended_verify.command, env.recommended_verify.source
+        candidate = env.recommended_verify
+        command = candidate.command
+        # The detached verification checkout omits the ignored source virtualenv.
+        if env.repo_root and ".venv/bin/pytest" in command:
+            parts = shlex.split(command.strip("()"))
+            if parts[-2:] == [".venv/bin/pytest", "-q"]:
+                base = env.repo_root / parts[1] if parts[0] == "cd" else env.repo_root
+                command = command.replace(
+                    ".venv/bin/pytest", shlex.quote(str(base / ".venv/bin/pytest"))
+                )
+        return command, candidate.source
     return None, "none"
 
 
@@ -1421,6 +1433,15 @@ class SoloTaskRunner:
             head_sha=st.head_sha,
         )
         boundary = st.sandbox.check_path_boundaries(st.worktree_path, st.base_sha, st.spec)
+        if (
+            boundary.nonwaivable_reasons == [BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT]
+            and not boundary.unauthorized_protected
+            and not boundary.outside_allowed
+        ):
+            # Solo owns this isolated checkout. Remove ignored artifacts and require
+            # a clean second audit of the frozen commit before review or verification.
+            st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
+            boundary = st.sandbox.check_path_boundaries(st.worktree_path, st.base_sha, st.spec)
         changed_files = list(boundary.changed_files)
         if not boundary.passed:
             return st.finish(
@@ -2081,7 +2102,9 @@ class SoloLander:
                 allow_dirty=allow_dirty,
             )
         if _local_branch_exists(self.sandbox, record.branch_name):
-            self.sandbox.delete_local_branch(record.branch_name, force=force_branch_delete)
+            self.sandbox.delete_local_branch(
+                record.branch_name, force=force_branch_delete, expected_sha=expected_head_sha
+            )
         _safe_remove_task_cache(self.store, record.task_id)
 
     def diff(self, task_id: str, *, stat: bool = False) -> str:

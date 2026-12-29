@@ -890,6 +890,19 @@ def test_retry_refuses_aborted_latest_run_with_merged_or_unverifiable_pr(
         _assert_zero_destructive_side_effects(fx, snap)
 
 
+def test_external_merge_error_pauses_only_once(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    with _build_fixture(tmp_path, git_repo_factory) as fx:
+        pr = _make_pr(fx, state=PullRequestState.MERGED, head_sha="f" * 40)
+        fx.host.pr_fn = lambda _branch, _num: pr
+        first = fx.engine.poll_approved_prs(spec_id=fx.spec.id)
+        assert len(first) == 1 and first[0].phase == RunPhase.NEEDS_HUMAN
+        before = _take_snapshot(fx)
+        assert fx.engine.poll_approved_prs(spec_id=fx.spec.id) == []
+        _assert_zero_destructive_side_effects(fx, before)
+
+
 def test_retry_allows_aborted_latest_run_with_verified_open_pr(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],
@@ -948,6 +961,24 @@ def test_retry_refuses_handed_off_latest_run_when_pr_merged(
         assert fx.run.id in msg
         assert "#104" in msg
         _assert_zero_destructive_side_effects(fx, snap)
+
+
+@pytest.mark.parametrize("phase", [RunPhase.HANDED_OFF, RunPhase.ABORTED])
+def test_retry_preserves_active_convergence_claim(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], phase: RunPhase
+) -> None:
+    with _build_fixture(
+        tmp_path,
+        git_repo_factory,
+        run_phase=phase,
+        run_gate=None,
+        handoff_state=HandoffState.CONVERGING,
+    ) as fx:
+        fx.host.pr_fn = lambda _branch, _num: _make_pr(fx, state=PullRequestState.OPEN)
+        before = _take_snapshot(fx)
+        with pytest.raises(ValueError, match="conflicting handoff"):
+            run_retry_spec(fx.engine.runtime, fx.spec.id)
+        _assert_zero_destructive_side_effects(fx, before)
 
 
 def test_retry_allows_handed_off_latest_run_when_pr_open(

@@ -402,7 +402,9 @@ def run_poll_approved_prs(
             if latest.status_reason != reason:
                 processed.append(runtime.pause_cb(spec, latest, reason))
         elif pr.state == PullRequestState.MERGED:
-            processed.append(merge_queue.record_external_merge(spec, latest, pr))
+            result = merge_queue.record_external_merge(spec, latest, pr)
+            if result != latest:
+                processed.append(result)
         elif awaiting:
             if spec.kind == SpecKind.SPIKE:
                 continue
@@ -1330,7 +1332,12 @@ def run_approve_pr(
         f"PR #{pr.number} for {spec.id} approved by {approver}.",
         spec_id=spec.id,
         run_id=run.id,
-        payload={"pr_number": pr.number, "head_sha": run.head_sha, "approver": approver},
+        payload={
+            "pr_number": pr.number,
+            "head_sha": run.head_sha,
+            "approver": approver,
+            "converted_from_spike_sha": spec.converted_from_spike_sha,
+        },
     )
     if (
         run.phase == RunPhase.NEEDS_HUMAN
@@ -1572,6 +1579,31 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
         )
     if latest is not None:
         _guard_retry_pr_state(runtime, spec, latest)
+    if runtime.handoff_enabled():
+        channel = runtime.handoff_channel
+        assert channel is not None
+        project = runtime.channel_project_id()
+        env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
+        if env is not None:
+            expected = (
+                HandoffState.READY_FOR_CONVERGE
+                if latest and latest.phase == RunPhase.HANDED_OFF
+                else HandoffState.NEEDS_HUMAN
+            )
+            if (
+                not oid
+                or env.state != expected
+                or (latest and latest.head_sha and env.head_sha != latest.head_sha)
+            ):
+                raise ValueError(f"Cannot retry {spec.id}: conflicting handoff ({env.state.value})")
+            channel.clear_envelope(
+                project,
+                spec.id,
+                expected_blob_oid=oid,
+                expected_state=expected,
+                expected_host=runtime.config.resolved_host_id() if latest else env.executor_host,
+                execution_id=latest.id if latest else None,
+            )
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
@@ -1591,19 +1623,6 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
                 }
             )
         )
-    if runtime.handoff_enabled():
-        assert runtime.handoff_channel is not None
-        clear_expected_state = (
-            HandoffState.NEEDS_HUMAN
-            if (latest is None or latest.phase == RunPhase.NEEDS_HUMAN)
-            else None
-        )
-        with contextlib.suppress(HandoffError):
-            runtime.handoff_channel.clear_envelope(
-                runtime.channel_project_id(),
-                spec.id,
-                expected_state=clear_expected_state,
-            )
     updated = (
         runtime.spec_store.set_status(spec.id, SpecStatus.READY)
         if spec.status != SpecStatus.READY

@@ -64,6 +64,8 @@ from forgecruise.ops.lesson_curator import (  # noqa: E402
 )
 from forgecruise.ops.lifecycle import (  # noqa: E402
     DEFAULT_DRAIN_TIMEOUT_SEC,
+    DEFAULT_VERIFY_INTERVAL_SEC,
+    DEFAULT_VERIFY_PROBES,
     MIN_DAEMON_INTERVAL_SEC,
     ProjectEvaluationState,
     SelfHostUpgradeController,
@@ -227,6 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DRAIN_TIMEOUT_SEC,
         help="Maximum seconds to wait for graceful daemon drain before aborting upgrade.",
     )
+    parser.add_argument("--verify-probes", type=int, default=DEFAULT_VERIFY_PROBES)
+    parser.add_argument("--verify-interval-sec", type=float, default=DEFAULT_VERIFY_INTERVAL_SEC)
     parser.add_argument(
         "--serve-url",
         type=str,
@@ -362,6 +366,8 @@ def _default_controller_factory(
         daemon_interval=getattr(args, "daemon_interval", None),
         all_projects=bool(args.all_projects),
         drain_timeout_sec=float(args.drain_timeout_sec),
+        verify_probes=args.verify_probes,
+        verify_interval_sec=args.verify_interval_sec,
     )
 
 
@@ -721,7 +727,8 @@ def main(
 
     def _execute_cycles() -> int:
         factory = controller_factory or _default_controller_factory
-        controller = factory(workspace_root, contexts, args)
+        cycle_contexts = contexts
+        controller = factory(workspace_root, cycle_contexts, args)
         mode: Literal["once", "loop"] = args.mode
         max_cycles = 1 if mode == "once" else args.max_cycles
         cycles_output: deque[dict[str, Any]] = deque(maxlen=max(1, max_cycle_history))
@@ -730,9 +737,18 @@ def main(
             while True:
                 cycle_num += 1
                 try:
+                    if args.all_projects and cycle_num > 1:
+                        root, cycle_contexts = _resolve_contexts(
+                            workspace_path=args.workspace_path,
+                            project=args.project,
+                            all_projects=True,
+                        )
+                        if root != workspace_root:
+                            raise ConfigError("Workspace root changed during loop")
+                        controller = factory(workspace_root, cycle_contexts, args)
                     cycle_res = run_single_cycle(
                         workspace_root=workspace_root,
-                        contexts=contexts,
+                        contexts=cycle_contexts,
                         args=args,
                         evaluator=evaluator,
                         curator=curator,
@@ -771,7 +787,11 @@ def main(
                 if args.poll_interval > 0:
                     sleep_fn(float(args.poll_interval))
         except KeyboardInterrupt:
-            pass
+            _emit_output(
+                {"ok": False, "error": "Interrupted", "cycles": list(cycles_output)},
+                json_mode=bool(args.json_mode),
+            )
+            return 130
         except (ConfigError, ValueError, OSError, RuntimeError) as exc:
             _emit_output(
                 {"ok": False, "error": redact_text(str(exc)), "cycles": list(cycles_output)},

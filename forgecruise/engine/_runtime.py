@@ -309,10 +309,16 @@ class EngineRuntime:
             return False
         number = pr.number if pr is not None else run.pr_number
         events = self.store.list_events_by_types(["spec.converted", "pr.approved"])
+        matching_local_approval = False
         for event in reversed(events):
             if event.spec_id != spec.id:
                 continue
             if event.event_type == "spec.converted":
+                if spec.converted_from_spike_sha:
+                    return not (
+                        matching_local_approval
+                        and event.payload.get("old_spec_sha") == spec.converted_from_spike_sha
+                    )
                 # Hosts can retain reviews across pushes to the same PR.
                 return event.payload.get("invalidated_head_sha") == run.head_sha or (
                     number is not None and event.payload.get("invalidated_pr_number") == number
@@ -323,8 +329,11 @@ class EngineRuntime:
                 and event.payload.get("pr_number") == number
                 and event.payload.get("head_sha") == run.head_sha
             ):
-                return False
-        return False
+                if event.payload.get("converted_from_spike_sha") == spec.converted_from_spike_sha:
+                    return False
+                matching_local_approval = True
+        # The converting host may be the only one with a spec.converted event.
+        return bool(spec.converted_from_spike_sha)
 
     def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         return resolve_merge_strategy(self.config, spec)
@@ -395,7 +404,9 @@ class EngineRuntime:
         executor = getattr(self.sandbox, "verify_executor", None)
         return executor if isinstance(executor, VerifyExecutor) else None
 
-    def verify_executor_identity_fields(self) -> tuple[str, str, str | None]:
+    def verify_executor_identity_fields(
+        self, verified_identity: str | None = None
+    ) -> tuple[str, str, str | None]:
         """Return `(mode, config_fingerprint, runtime_identity)` for the active verify executor."""
         executor = self.verify_executor()
         cfg_exec = self.config.verify_executor
@@ -405,12 +416,12 @@ class EngineRuntime:
             return (
                 executor.mode.value,
                 executor.config_fingerprint(),
-                executor.runtime_identity(),
+                verified_identity or executor.runtime_identity(),
             )
         return (
             cfg_exec.mode.value,
             verify_executor_config_fingerprint(cfg_exec),
-            executor.runtime_identity() if executor is not None else None,
+            verified_identity or (executor.runtime_identity() if executor is not None else None),
         )
 
     def verify_executor_allows_same_host_reuse(self) -> bool:
@@ -439,17 +450,27 @@ class EngineRuntime:
             return self.verify_executor_allows_cross_host_reuse()
         return True
 
-    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
+    def resolve_verify_profile(
+        self, spec: SpecContract, *, stage: str, verified_identity: str | None = None
+    ) -> str:
         verify_cmd = self.resolve_verify_cmd(spec, stage=stage)
         fast_cmd = self.resolve_fast_verify_cmd(spec)
         profile = self.match_verify_profile(spec)
         timeout_sec = self.resolve_verify_timeout_sec(spec)
-        exec_mode, exec_config_fp, exec_runtime_id = self.verify_executor_identity_fields()
+        exec_mode, exec_config_fp, exec_runtime_id = self.verify_executor_identity_fields(
+            verified_identity
+        )
         stage_sensitive = (
             bool(self.config.verify_profiles)
             or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
             or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
-            or not self.verify_executor_allows_same_host_reuse()
+            or not (
+                config_allows_same_host_reuse(
+                    self.config.verify_executor, runtime_identity=verified_identity
+                )
+                if verified_identity
+                else self.verify_executor_allows_same_host_reuse()
+            )
         )
         payload: dict[str, object] = {
             "verify_cmd": verify_cmd,
@@ -633,6 +654,7 @@ class EngineRuntime:
         *,
         boundary_approval: BoundaryApprovalGrant | None = None,
         council_plan: CouncilExecutionPlan | None = None,
+        verified_identity: str | None = None,
     ) -> str:
         grant_digest: str | None = None
         if boundary_approval is not None:
@@ -652,7 +674,7 @@ class EngineRuntime:
             # Lifecycle eligibility is checked against the live Spec separately.
             compute_spec_sha(spec.model_copy(update={"status": SpecStatus.READY})),
             head,
-            self.resolve_verify_profile(spec, stage=stage),
+            self.resolve_verify_profile(spec, stage=stage, verified_identity=verified_identity),
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,

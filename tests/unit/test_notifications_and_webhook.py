@@ -677,8 +677,11 @@ def test_composite_notifier_dedupe_overflow_redaction_and_isolation() -> None:
     assert entered_first.wait(timeout=2.0)
     for idx in range(1, 10):
         overflow_notifier.notify(_sample_event(dedupe_key=f"k{idx}"))
+    overflow_notifier.close(timeout_sec=0)
+    overflow_notifier.notify(_sample_event(dedupe_key="late"))
     gate_block.set()
     overflow_notifier.close(timeout_sec=5.0)
+    assert not overflow_notifier._worker.is_alive()
     assert overflow_notifier.dropped_count == 7
     assert len(overflow_bucket) == 3
 

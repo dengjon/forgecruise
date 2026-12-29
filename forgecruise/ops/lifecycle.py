@@ -29,7 +29,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise._safe_files import atomic_write_json_checked
 from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
-from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
+from forgecruise.config import (
+    WorkspaceContext,
+    WorkspaceMode,
+    list_workspace_projects,
+    state_dir_path,
+)
 from forgecruise.hosts._common import GitHostError, validate_commit_sha
 from forgecruise.models import utc_now_iso, validate_git_branch_name
 from forgecruise.ops.harness_brief import EngineDriftStatus, RestartScope, ServeMode
@@ -50,7 +55,7 @@ MAX_DIAGNOSTIC_CHARS = 512
 MAX_STATE_JSON_BYTES = 60 * 1024  # Safely below legacy 64 KiB single-read cap
 DEFAULT_DRAIN_TIMEOUT_SEC = 600.0
 DEFAULT_HEALTH_TIMEOUT_SEC = 5.0
-DEFAULT_VERIFY_PROBES = 3
+DEFAULT_VERIFY_PROBES = 16
 DEFAULT_VERIFY_INTERVAL_SEC = 1.0
 MIN_DAEMON_INTERVAL_SEC = 0.2
 
@@ -442,6 +447,7 @@ class WriterFence:
         for ctx in sorted_contexts:
             label = ctx.project_id or ctx.config.project_name
             _add(f"project:{label}:orchestrator", ctx.state_dir / "orchestrator.lock")
+            _add(f"project:{label}:intents", ctx.state_dir / "intents.lock")
         for ctx in sorted_contexts:
             label = ctx.project_id or ctx.config.project_name
             _add(f"project:{label}:specs", ctx.state_dir / "specs.lock")
@@ -1342,12 +1348,17 @@ class SelfHostUpgradeController:
     def _spawn_managed_process(
         self, role: Literal["daemon", "serve"], argv: list[str], log_name: str
     ) -> StartedProcess:
+        env = _build_child_env(self._active_python_executable)
+        if role == "daemon" and self.all_projects:
+            env["FORGECRUISE_EXPECTED_PROJECTS"] = json.dumps(
+                sorted(ctx.project_id for ctx in self.project_contexts if ctx.project_id)
+            )
         log_fd = _open_trusted_log_fd(self.state_dir, log_name)
         try:
             proc = subprocess.Popen(
                 argv,
                 cwd=self.workspace_root,
-                env=_build_child_env(self._active_python_executable),
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fd,
                 stderr=subprocess.STDOUT,
@@ -1585,10 +1596,25 @@ class SelfHostUpgradeController:
             target_sha, branch_args=("merge", "--ff-only"), label="Fast-forward checkout"
         )
 
-    def _restore_git_commit(self, lkg_commit: str) -> None:
-        self._checkout_engine_commit(
-            lkg_commit, branch_args=("reset", "--hard"), label="LKG restore"
-        )
+    def _restore_git_commit(self, lkg_commit: str, candidate: str, branch: str | None) -> None:
+        status = self._run_git_readonly("status", "--porcelain")
+        if (
+            status.returncode
+            or status.stdout.strip()
+            or self._current_branch_name() != branch
+            or self._current_head_sha() != candidate
+        ):
+            raise RuntimeError("Refusing rollback: checkout changed during upgrade")
+        args = ("reset", "--keep", lkg_commit) if branch else ("checkout", "--detach", lkg_commit)
+        result = self._run_git(*args)
+        if result.returncode:
+            raise RuntimeError(f"LKG restore failed: {_outcome_detail(result)}")
+
+    def _check_project_inventory(self) -> None:
+        if self.all_projects and any(ctx.project_id for ctx in self.project_contexts):
+            expected = {ctx.project_id for ctx in self.project_contexts}
+            if set(list_workspace_projects(self.workspace_root)) != expected:
+                raise RuntimeError("Workspace project inventory changed during upgrade")
 
     def _acquire_fence_with_retry(self, fence: WriterFence, *, attempts: int = 10) -> None:
         for attempt in range(attempts):
@@ -2005,7 +2031,8 @@ class SelfHostUpgradeController:
         target_sha: str,
     ) -> UpgradeResult:
         """Upgrade ONLY controller-owned `serve` while leaving `daemon` completely untouched."""
-        lkg_commit = state.serve_release.commit or current_head
+        lkg_commit = current_head
+        branch = self._current_branch_name()
         prev_epoch = state.serve_release.event_epoch
         lkg_serve_python = _resolve_valid_python_executable(
             state.serve_release.python_executable or state.daemon_release.python_executable
@@ -2021,12 +2048,16 @@ class SelfHostUpgradeController:
                 reason=ownership_err,
             )
 
-        web_changed, _pyproject_changed = self._detect_build_flags(lkg_commit, target_sha, drift)
+        web_changed, _pyproject_changed = self._detect_build_flags(
+            state.serve_release.commit or current_head, target_sha, drift
+        )
+        web_changed |= state.serve_release.commit not in (None, current_head)
         lkg_artifact_dir = self.artifacts_dir / lkg_commit
         new_serve_pid: int | None = None
         checked_out = web_build_attempted = prev_serve_stopped = False
         prev_owned_pid = self._owned_serve_pid(state)
         self._active_python_executable = lkg_serve_python
+        interrupted = False
 
         try:
             self._checkout_fast_forward(target_sha)
@@ -2064,13 +2095,14 @@ class SelfHostUpgradeController:
                 detail=f"serve upgraded with event_epoch={probe.event_epoch}",
                 reason="ok",
             )
-        except Exception as exc:
-            err_msg = _bound_diagnostic_text(str(exc))
+        except (Exception, KeyboardInterrupt) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            err_msg = _bound_diagnostic_text(str(exc) or type(exc).__name__)
             try:
                 if new_serve_pid is not None:
                     self._stop_serve(new_serve_pid)
                 if checked_out:
-                    self._restore_git_commit(lkg_commit)
+                    self._restore_git_commit(lkg_commit, target_sha, branch)
                 if web_build_attempted:
                     self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
 
@@ -2126,6 +2158,8 @@ class SelfHostUpgradeController:
             )
         finally:
             self._active_python_executable = sys.executable
+            if interrupted:
+                raise KeyboardInterrupt
 
     def _record_abort(
         self, state: SelfEvolveState, *, lkg_commit: str, target_sha: str, reason: str
@@ -2235,6 +2269,8 @@ class SelfHostUpgradeController:
     ) -> UpgradeResult:
         """Execute full fenced drain -> backup -> stage -> smoke -> restart -> verify / rollback."""
         lkg_commit = state.daemon_release.commit or current_head
+        branch = self._current_branch_name()
+        serve_commit = state.serve_release.commit or current_head
         prev_serve_epoch = state.serve_release.event_epoch
         manage_serve = self.serve_mode == ServeMode.MANAGED
         lkg_daemon_python = _resolve_valid_python_executable(state.daemon_release.python_executable)
@@ -2261,6 +2297,7 @@ class SelfHostUpgradeController:
         self._pending_lkg_python = lkg_daemon_python
         self._pending_candidate_venv = None
 
+        interrupted = False
         try:
             # 1. Quiesce via FEAT-055 graceful drain.
             drain_res = self._drain_daemon(self.drain_timeout_sec)
@@ -2324,8 +2361,8 @@ class SelfHostUpgradeController:
                     state, lkg_commit=lkg_commit, target_sha=target_sha, reason=reason
                 )
 
-            web_changed, pyproject_changed = self._detect_build_flags(lkg_commit, target_sha, drift)
             lkg_artifact_dir = self.artifacts_dir / lkg_commit
+            web_backup_dir = self.artifacts_dir / serve_commit
             backups: list[ProjectDbBackup] = []
             checked_out = False
             python_env_sync_attempted = False
@@ -2335,6 +2372,12 @@ class SelfHostUpgradeController:
             candidate_serve_pid: int | None = None
 
             try:
+                self._check_project_inventory()
+                web_changed, pyproject_changed = self._detect_build_flags(
+                    lkg_commit, target_sha, drift
+                )
+                if serve_commit != lkg_commit:
+                    web_changed |= self._detect_build_flags(serve_commit, target_sha, drift)[0]
                 # 3. Backup all managed project DBs under writer fence.
                 backups = self._backup_all_project_dbs(lkg_commit)
 
@@ -2346,13 +2389,14 @@ class SelfHostUpgradeController:
                     self._sync_python_env(self.engine_repo, lkg_artifact_dir)
                 if web_changed:
                     web_build_attempted = True
-                    self._build_web_assets(self.engine_repo, lkg_artifact_dir)
+                    self._build_web_assets(self.engine_repo, web_backup_dir)
 
                 smoke = self._run_smoke_check(self.engine_repo)
                 if not smoke.passed:
                     raise RuntimeError(f"Pre-start smoke check failed: {smoke.detail}")
 
                 # 5. Release fence, optional pre-dispatch precheck, start candidate daemon (+serve).
+                self._check_project_inventory()
                 fence_release_attempted = True
                 fence.release()
 
@@ -2409,8 +2453,9 @@ class SelfHostUpgradeController:
                     reason="ok",
                     backups=backups,
                 )
-            except Exception as exc:
-                err_msg = _bound_diagnostic_text(str(exc))
+            except (Exception, KeyboardInterrupt) as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
+                err_msg = _bound_diagnostic_text(str(exc) or type(exc).__name__)
                 db_rewound = False
 
                 # 6. Strict phase-based recovery rule:
@@ -2445,11 +2490,17 @@ class SelfHostUpgradeController:
                 try:
                     try:
                         if checked_out:
-                            self._restore_git_commit(lkg_commit)
+                            self._restore_git_commit(lkg_commit, target_sha, branch)
                         if python_env_sync_attempted:
                             self._restore_python_env(self.engine_repo, lkg_artifact_dir)
-                        if web_build_attempted:
-                            self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
+                        if checked_out and serve_commit != lkg_commit:
+                            # The installed console came from a different release. Rebuild
+                            # for the restored daemon checkout, never restore B under A.
+                            self._build_web_assets(
+                                self.engine_repo, self.artifacts_dir / target_sha
+                            )
+                        elif web_build_attempted:
+                            self._restore_web_assets(self.engine_repo, web_backup_dir)
 
                         for item in backups:
                             restore_runtime_db_from_backup(
@@ -2502,3 +2553,5 @@ class SelfHostUpgradeController:
             self._pending_target_sha = None
             self._pending_lkg_python = None
             self._pending_candidate_venv = None
+            if interrupted:
+                raise KeyboardInterrupt

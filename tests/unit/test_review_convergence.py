@@ -79,6 +79,21 @@ def _sample_spec() -> SpecContract:
     )
 
 
+def test_shared_origin_cannot_close_multiple_blockers() -> None:
+    from forgecruise.review import reconcile_prior_findings
+
+    prior = [_make_finding(fid=fid, origin_finding_id="shared") for fid in ("one", "two")]
+    retained, _, closed, error = reconcile_prior_findings(
+        prior, ReviewResult(summary="done", resolved_finding_ids=["shared"]), round_num=1
+    )
+    assert error and not closed
+    assert [f.id for f in retained] == ["one", "two"]
+    retained, _, closed, error = reconcile_prior_findings(
+        prior, ReviewResult(summary="done", resolved_finding_ids=["one"]), round_num=1
+    )
+    assert not error and closed == ["one"] and [f.id for f in retained] == ["two"]
+
+
 def test_normalize_finding_fingerprint_and_build_issue_ledger() -> None:
     f1 = _make_finding(
         fid="run-001-r0-f1",
@@ -521,6 +536,27 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
         assert res_r1_full.passed is False
         assert runner.review_calls[2].review_mode == ReviewMode.DISCOVERY
         assert runner.review_calls[2].scoped_followup is False
+
+        from forgecruise.runners._protocol import RunnerTimeoutError
+
+        class TimeoutRunner(MockRunner):
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                raise RunnerTimeoutError("deadline", timeout_sec=5, elapsed_ms=5012)
+
+        with pytest.raises(RunnerTimeoutError) as timeout:
+            ReviewOrchestrator(sandbox=sandbox, runner=TimeoutRunner()).execute_review(
+                run_id="run-001",
+                spec=spec,
+                worktree_path=wt_path,
+                base_sha=base_sha,
+                head_sha=sha_r1,
+                round_num=1,
+                diff_text=full_diff_r1,
+                changed_files=["app/fix_target.py", "app/untouched.py"],
+                prev_head_sha=sha_r0,
+                prior_findings=build_issue_ledger(res_r0.findings),
+            )
+        assert timeout.value.elapsed_ms == 5012
 
         # Read-only snapshot guard trips if a rogue reviewer writes into the worktree
         class MutatingReviewRunner(MockRunner):

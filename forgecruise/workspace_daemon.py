@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import logging
 import os
 import secrets
@@ -278,7 +279,7 @@ class WorkspaceDaemon:
             proj_id = ctx.project_id or ctx.config.project_name
             try:
                 spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
                 with RuntimeStore.for_inspection(ctx.runtime_db) as store:
                     engine = _invoke_engine_factory(
                         self._engine_factory,
@@ -350,7 +351,7 @@ class WorkspaceDaemon:
                         )
                         continue
                     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                    lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
                     with RuntimeStore(ctx.runtime_db) as store:
                         engine = _invoke_engine_factory(
                             self._engine_factory,
@@ -414,7 +415,7 @@ class WorkspaceDaemon:
                         run_setup_on_clone=True,
                     )
                 spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
                 store = RuntimeStore(ctx.runtime_db)
                 engine = _invoke_engine_factory(
                     self._engine_factory,
@@ -624,6 +625,12 @@ class WorkspaceDaemon:
         ws_cfg = self._load_workspace_defaults()
         local_cfg = load_local_overrides(self.workspace_root)
         contexts, errors = self._discover_project_contexts()
+        expected = os.environ.get("FORGECRUISE_EXPECTED_PROJECTS")
+        if expected is not None and (
+            errors
+            or sorted(ctx.project_id for ctx in contexts if ctx.project_id) != json.loads(expected)
+        ):
+            raise RuntimeError("Daemon project inventory differs from the upgrade fence")
         global_cap = self._effective_global_cap(ws_cfg, local_cfg)
 
         daemon_nonce = secrets.token_hex(16)

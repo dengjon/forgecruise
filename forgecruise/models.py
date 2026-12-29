@@ -481,6 +481,7 @@ class SpecFrontmatter(BaseModel):
     target_branch: str = Field(default="main", min_length=1)
     base_branch: str | None = Field(default=None)
     promote_from: str | None = Field(default=None)
+    converted_from_spike_sha: str | None = None
     wait_for_branch_specs: bool = Field(default=True)
     merge_strategy: MergeStrategy | None = Field(default=None)
     integration_review: bool = Field(default=True)
@@ -698,6 +699,8 @@ class SpecFrontmatter(BaseModel):
         """Omit unset optional ordering/backport keys on pure `SpecFrontmatter` dumps."""
         dumped: dict[str, Any] = super().model_dump(*args, **kwargs)
         if type(self) is SpecFrontmatter:
+            if self.converted_from_spike_sha is None:
+                dumped.pop("converted_from_spike_sha", None)
             if not self.merge_after:
                 dumped.pop("merge_after", None)
             if not self.backport_targets:
@@ -725,6 +728,7 @@ class SpecContract(SpecFrontmatter):
             target_branch=self.target_branch,
             base_branch=self.base_branch,
             promote_from=self.promote_from,
+            converted_from_spike_sha=self.converted_from_spike_sha,
             wait_for_branch_specs=self.wait_for_branch_specs,
             merge_strategy=self.merge_strategy,
             integration_review=self.integration_review,
