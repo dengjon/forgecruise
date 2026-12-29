@@ -31,6 +31,7 @@ from forgecruise.hosts._common import (
     execute_http_with_retry,
     is_non_http_remote,
     push_remote_branch,
+    qualifying_approval_dates,
     run_host_git,
     scrub_secrets,
     truncate_utf8,
@@ -643,6 +644,21 @@ class GitLabAdapter:
             return None, "commit statuses unavailable (pagination limit)"
         return collected, None
 
+    def _approval_notes(self, iid: int) -> Iterable[tuple[Any, Any]]:
+        for page in range(1, _MAX_PAGES + 1):
+            notes = self._api_json("GET", f"merge_requests/{iid}/notes?per_page=100&page={page}")
+            if not isinstance(notes, list):
+                return
+            for note in notes:
+                if (
+                    isinstance(note, Mapping)
+                    and note.get("system") is True
+                    and note.get("body") == "approved this merge request"
+                ):
+                    yield note.get("author"), note.get("created_at")
+            if len(notes) < 100:
+                return
+
     def _hydrate_mr(self, mr_data: Mapping[str, Any]) -> PullRequestInfo:
         iid = int(mr_data["iid"])
         branch_name = str(mr_data.get("source_branch") or "")
@@ -697,12 +713,22 @@ class GitLabAdapter:
             approved=approved,
             approval_time_floor=approval_time_floor(
                 mr_data.get("created_at"),
-                (
-                    item.get("approved_at")
-                    for item in ((approvals_data or {}).get("approved_by") or [])
-                    if isinstance(item, Mapping)
+                qualifying_approval_dates(
+                    (
+                        item
+                        for item in approvals_data["approved_by"]
+                        if isinstance(item, Mapping)
+                        and _is_gitlab_mr_approved(
+                            {"approved_by": [item]},
+                            mr_data,
+                            approval_policy=self.approval_policy,
+                            bot_identities=self._effective_bot_identities(),
+                        )
+                    ),
+                    date_key="approved_at",
+                    history=lambda: self._approval_notes(iid),
                 )
-                if approved
+                if approved and approvals_data
                 else (),
             ),
             checks_status=checks_status,

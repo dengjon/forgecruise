@@ -1849,3 +1849,25 @@ def test_empty_commit_no_changes_is_droppable(tmp_path: Path) -> None:
     assert rec.head_sha != base and rec.head_sha == _git(repo, "rev-parse", rec.branch_name)
     SoloLander(store).drop(rec.task_id)
     assert not _git(repo, "branch", "--list", rec.branch_name)
+
+
+def test_pinned_discovery_skips_irrelevant_and_unreadable_manifests(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for name in ("docs", "examples/demo", ".hidden", "other/nested", "apps/ok/deeper", "app"):
+        (repo / name).mkdir(parents=True, exist_ok=True)
+        (repo / name / "Makefile").symlink_to("/missing")
+        (repo / name / "package.json").write_bytes(b" " * (1024 * 1024 + 1))
+    (repo / "apps/ok/go.mod").write_text("module valid\n")
+    (repo / "app/go.mod").symlink_to("../apps/ok/go.mod")
+    _git(repo, "add", "-f", ".")
+    _git(repo, "commit", "-m", "mixed discovery inputs")
+    env = detect_solo_environment(repo, explicit_branch="main")
+    assert env.precondition_error is None
+    assert {c.source for c in env.verify_candidates} == {"pyproject.toml", "apps/ok/go.mod"}
+
+    (repo / ".forgecruise").mkdir(exist_ok=True)
+    (repo / ".forgecruise/config.yaml").symlink_to("../pyproject.toml")
+    _git(repo, "add", "-f", ".forgecruise/config.yaml")
+    _git(repo, "commit", "-m", "unsafe pinned configuration")
+    assert detect_solo_environment(repo, explicit_branch="main").precondition_error

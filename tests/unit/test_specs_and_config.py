@@ -3962,3 +3962,41 @@ def test_idle_config_git_probes_invalidate_on_index_change(temp_repo: Path) -> N
     )
     with pytest.raises(ConfigError, match="tracked"):
         load_local_overrides(temp_repo)
+
+
+def test_relative_git_probes_follow_cwd_and_parent_index(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    for name in ("first", "second"):
+        sub = temp_repo / name
+        (sub / ".forgecruise").mkdir(parents=True)
+        (sub / ".git").mkdir()
+        (sub / ".forgecruise/local.yaml").write_text("{}\n")
+        monkeypatch.chdir(sub)
+        assert _resolve_git_common_dir(Path(".")) == temp_repo / ".git"
+        load_local_overrides(Path("."))
+        if name == "first":
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", ".forgecruise/local.yaml"],
+                check=True,
+            )
+            with pytest.raises(ConfigError, match="Git-tracked"):
+                load_local_overrides(Path("."))
+
+
+@pytest.mark.parametrize("pointer", [b"regular", b"invalid\x00path"])
+def test_invalid_git_metadata_is_config_error(tmp_path: Path, pointer: bytes) -> None:
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    (tmp_path / ".git").write_bytes(b"gitdir: " + pointer + b"\n")
+    (tmp_path / "regular").touch()
+    (tmp_path / ".forgecruise").mkdir()
+    (tmp_path / ".forgecruise/local.yaml").write_text("{}\n")
+    with pytest.raises(ConfigError):
+        _resolve_git_common_dir(tmp_path)
+    with pytest.raises(ConfigError):
+        load_local_overrides(tmp_path)

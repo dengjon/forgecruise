@@ -18,6 +18,7 @@ from forgecruise.hosts._common import (
     evaluate_pr_approval,
     expand_bot_identities,
     push_remote_branch,
+    qualifying_approval_dates,
     truncate_utf8,
     validate_commit_sha,
     validate_http_url,
@@ -280,6 +281,13 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             raise GitHostError("Cannot verify abbreviated Bitbucket Cloud commit")
         return validate_commit_sha(sha)
 
+    def _approval_activity(self, repo_api: str, pr_id: int) -> Iterable[tuple[Any, Any]]:
+        activities, _ = self._paginate_values(f"{repo_api}/pullrequests/{pr_id}/activity")
+        for item in activities or ():
+            approval = item.get("approval")
+            if isinstance(approval, Mapping):
+                yield approval.get("user"), approval.get("date")
+
     def _hydrate_pr(self, pr_data: Mapping[str, Any]) -> PullRequestInfo:
         _api, web_base, workspace, repo_slug, repo_api = self._repo_prefix()
         pr_id = int(pr_data["id"])
@@ -333,11 +341,19 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             approved=approved,
             approval_time_floor=approval_time_floor(
                 pr_data.get("created_on"),
-                (
-                    item.get("participated_on")
-                    for item in pr_data["participants"]
-                    if item.get("approved") is True
-                    or str(item.get("state")).strip().lower() == "approved"
+                qualifying_approval_dates(
+                    (
+                        item
+                        for item in pr_data["participants"]
+                        if _is_cloud_pr_approved(
+                            {"participants": [item]},
+                            approval_policy=self.approval_policy,
+                            bot_identities=self._effective_bot_identities(),
+                        )
+                    ),
+                    date_key="participated_on",
+                    actor_key="uuid",
+                    history=lambda: self._approval_activity(repo_api, pr_id),
                 )
                 if approved
                 else (),

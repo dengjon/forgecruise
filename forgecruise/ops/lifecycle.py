@@ -2239,7 +2239,11 @@ class SelfHostUpgradeController:
                 commit=lkg_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
                 pid=restored_pid,
-                process_identity=_process_identity(restored_pid),
+                process_identity=(
+                    _process_identity(restored_pid)
+                    if prev_serve_stopped
+                    else state.serve_release.process_identity
+                ),
                 event_epoch=restored_epoch,
                 python_executable=lkg_serve_python,
                 updated_at=utc_now_iso(),

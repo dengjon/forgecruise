@@ -2324,9 +2324,13 @@ def test_lifecycle_invalid_sha_handled_cleanly_in_upgrade_and_clear_quarantine(
     assert "Invalid commit SHA" in err_payload["error"]
 
 
+@pytest.mark.parametrize("owned", [True, False])
 def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplicate(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owned: bool,
 ) -> None:
+    monkeypatch.setattr("forgecruise.ops.lifecycle._process_identity", lambda pid: "recycled")
     branch = "test/basic_func_v0.0.1"
     engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
     ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
@@ -2359,7 +2363,8 @@ def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplica
         stop_serve=lambda pid: stop_calls.append(pid),
         build_web_assets=_failing_web_build,
         restore_web_assets=_restore_web,
-        verify_pid_owned=lambda pid, _role: pid == 5000,
+        verify_pid_owned=lambda pid, _role: owned and pid == 5000,
+        probe_health=lambda _url: HealthProbeResult(healthy=False),
         is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
@@ -2368,7 +2373,11 @@ def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplica
         SelfEvolveState(
             daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=4000),
             serve_release=ServeReleaseState(
-                commit=base_sha, lkg_commit=base_sha, pid=5000, event_epoch="epoch-live-1"
+                commit=base_sha,
+                lkg_commit=base_sha,
+                pid=5000,
+                event_epoch="epoch-live-1",
+                process_identity="original",
             ),
         ),
         state_dir=controller.state_dir,
@@ -2393,6 +2402,7 @@ def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplica
 
     st = load_self_evolve_state(controller.state_path)
     assert st.serve_release.pid == 5000
+    assert st.serve_release.process_identity == "original"
     assert st.serve_release.event_epoch == "epoch-live-1"
     assert bad_web_sha in st.quarantined_commits
 

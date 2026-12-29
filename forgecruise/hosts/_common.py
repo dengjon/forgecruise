@@ -723,10 +723,7 @@ def expand_bot_identities(bot_names: Iterable[str]) -> frozenset[str]:
 
 
 def approval_time_floor(created: Any, approvals: Iterable[Any] = ()) -> datetime | None:
-    """Bound the age of a host approval without attributing an unrelated review to it.
-
-    If even one approval is undated, only PR creation is a reliable lower bound.
-    """
+    """Return the latest individually qualifying approval time, or PR creation if undated."""
 
     def parse(value: Any) -> datetime | None:
         try:
@@ -740,10 +737,37 @@ def approval_time_floor(created: Any, approvals: Iterable[Any] = ()) -> datetime
             pass
         return None
 
-    dates = [parse(value) for value in approvals]
-    if dates and None not in dates:
-        return min(date for date in dates if date is not None)
-    return parse(created)
+    return max(
+        (stamp for value in approvals if (stamp := parse(value)) is not None),
+        default=parse(created),
+    )
+
+
+def qualifying_approval_dates(
+    entries: Iterable[Mapping[str, Any]],
+    *,
+    date_key: str | None,
+    history: Callable[[], Iterable[tuple[Any, Any]]],
+    actor_key: str = "id",
+) -> Iterable[Any]:
+    """Supplement undated, currently qualifying votes with matching host approval events."""
+    undated: set[int | str] = set()
+    for entry in entries:
+        value = entry.get(date_key) if date_key else None
+        if approval_time_floor(value) is not None:
+            yield value
+            continue
+        actor = entry["user"].get(actor_key)
+        if type(actor) in (int, str) and str(actor).strip():
+            undated.add(actor)
+    if undated:
+        # Unavailable history cannot prove freshness. Keep other dated votes intact.
+        with contextlib.suppress(GitHostError):
+            for user, date in history():
+                if isinstance(user, Mapping):
+                    actor = user.get(actor_key)
+                    if type(actor) in (int, str) and actor in undated:
+                        yield date
 
 
 def evaluate_pr_approval(

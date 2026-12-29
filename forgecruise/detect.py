@@ -590,6 +590,10 @@ def _discover_node_candidates(
     return [DetectedVerifyCandidate(command=_wrap_cmd(rel_dir, pm_cmd), source=pkg_src)]
 
 
+def _scan_dir_name(name: str) -> bool:
+    return not name.startswith(".") and name not in _SKIP_SCAN_DIRS
+
+
 def _iter_monorepo_subdirs(repo_root: Path) -> list[tuple[str, Path]]:
     resolved_root = repo_root.resolve()
 
@@ -601,8 +605,7 @@ def _iter_monorepo_subdirs(repo_root: Path) -> list[tuple[str, Path]]:
         return [
             e
             for e in entries
-            if not e.name.startswith(".")
-            and e.name not in _SKIP_SCAN_DIRS
+            if _scan_dir_name(e.name)
             and not e.is_symlink()
             and e.is_dir()
             and e.resolve().is_relative_to(resolved_root)
@@ -974,9 +977,6 @@ def _materialize_discovery_inputs(git_bin: str, repo: Path, sha: str, root: Path
         "package.json",
         "Cargo.toml",
         "go.mod",
-        "Makefile",
-        "GNUmakefile",
-        "makefile",
     }
     locks = {name for name, _ in (*_PYTHON_LOCKFILES, *_NODE_LOCKFILES)}
     for record in git("ls-tree", "-rltz", sha).split(b"\0"):
@@ -989,16 +989,31 @@ def _materialize_discovery_inputs(git_bin: str, repo: Path, sha: str, root: Path
             raise ValueError("Unsafe Solo discovery path")
         if raw == b".forgecruise" and kind != b"tree":
             raise ValueError("Cannot inspect pinned .forgecruise directory")
-        if len(path.parts) > 5 or "tests" in path.parts[:-1]:
-            continue
         target = root / path
+        if raw == b".forgecruise/config.yaml":
+            if kind != b"blob" or mode == b"120000" or int(size) > _MAX_STATIC_READ_BYTES:
+                raise ValueError(f"Unsafe Solo discovery input: {path}")
+        else:
+            # Match _iter_monorepo_subdirs, including per-project venv markers.
+            dirs = path.parts[:-3] if path.match(".venv/bin/pytest") else path.parts[:-1]
+            if (
+                len(dirs) > 2
+                or (len(dirs) == 2 and dirs[0] not in _MONOREPO_CONTAINER_DIRS)
+                or not all(map(_scan_dir_name, dirs))
+            ):
+                continue
         if kind == b"tree" and path.name == "tests":
             target.mkdir(parents=True, exist_ok=True)
-        if kind != b"blob":
+        if kind != b"blob" or mode == b"120000":
             continue
-        if path.name in manifests or raw == b".forgecruise/config.yaml":
-            if mode == b"120000" or int(size) > _MAX_STATIC_READ_BYTES:
-                raise ValueError(f"Unsafe Solo discovery input: {path}")
+        if path.name in manifests or raw in {
+            b".forgecruise/config.yaml",
+            b"Makefile",
+            b"GNUmakefile",
+            b"makefile",
+        }:
+            if int(size) > _MAX_STATIC_READ_BYTES:
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(git("cat-file", "blob", oid.decode("ascii")))
         elif path.name in locks or path.match("test_*.py") or path.match(".venv/bin/pytest"):

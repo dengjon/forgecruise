@@ -877,31 +877,41 @@ def _clean_git_env() -> dict[str, str]:
 def _git_metadata_key(repo: Path, *, include_index: bool) -> tuple[object, ...]:
     """Invalidate Git probes on repository, linked-worktree or index changes."""
 
-    def stamp(path: Path) -> tuple[object, ...]:
+    def stamp(path: Path) -> tuple[object, ...] | None:
         try:
             st = path.stat()
         except FileNotFoundError:
-            return (path, None)
+            return None
         return path, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
 
-    for root in (repo, *repo.parents):
-        entry = root / ".git"
-        if not entry.exists():
-            continue
-        gitdir = entry
-        if entry.is_file():
-            with entry.open("rb") as pointer:
-                raw = pointer.readline(65536)
-            gitdir = root / os.fsdecode(raw.removeprefix(b"gitdir: ").rstrip(b"\r\n"))
-        return (
-            stamp(entry),
-            stamp(gitdir / "commondir"),
-            stamp(gitdir / "index") if include_index else None,
-        )
+    try:
+        for root in (repo, *repo.parents):
+            entry = root / ".git"
+            entry_stamp = stamp(entry)
+            if entry_stamp is None:
+                continue
+            # Git walks past empty .git directories to find the enclosing repository.
+            if entry.is_dir():
+                with os.scandir(entry) as contents:
+                    if next(contents, None) is None:
+                        continue
+            gitdir = entry
+            if entry.is_file():
+                with entry.open("rb") as pointer:
+                    raw = pointer.readline(65536)
+                gitdir = root / os.fsdecode(raw.removeprefix(b"gitdir: ").rstrip(b"\r\n"))
+            return (
+                entry_stamp,
+                stamp(gitdir / "commondir"),
+                stamp(gitdir / "index") if include_index else None,
+            )
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Cannot inspect Git metadata for {repo}") from exc
     return ()
 
 
 def _resolve_git_common_dir(target_repo: Path) -> Path:
+    target_repo = target_repo.expanduser().resolve()
     return _probe_common_dir(target_repo, _git_metadata_key(target_repo, include_index=False))
 
 
@@ -933,6 +943,7 @@ def _probe_common_dir(target_repo: Path, metadata: tuple[object, ...]) -> Path:
 
 
 def _is_git_tracked_file(repo_dir: Path, rel_path: str) -> bool:
+    repo_dir = repo_dir.expanduser().resolve()
     return _probe_tracked_file(repo_dir, rel_path, _git_metadata_key(repo_dir, include_index=True))
 
 

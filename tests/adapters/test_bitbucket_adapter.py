@@ -893,3 +893,85 @@ def test_bitbucket_server_approval_commit_sha_binding_and_veto_preservation(
     pr = adapter.get_pull_request(branch_name="fc/FIX-035", pr_number=99)
     assert pr is not None
     assert pr.approved is False
+
+
+def test_server_approval_activity_requires_current_qualifying_reviewer(tmp_path: Path) -> None:
+    from forgecruise.config import ApprovalPolicyConfig
+    from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
+
+    def fake_http(method: str, url: str, *args: Any) -> HttpResponse:
+        if "/pull-requests/7/activities" in url:
+            return _json_resp(
+                {
+                    "values": [
+                        {"action": "APPROVED", "user": {"id": 1}, "createdDate": 3000},
+                        {"action": "COMMENTED", "user": {"id": 1}, "createdDate": 4000},
+                        {"action": "APPROVED", "user": {"id": 2}, "createdDate": 5000},
+                        {"action": "APPROVED", "user": {"id": 3}, "createdDate": 6000},
+                    ]
+                }
+            )
+        return _json_resp({"values": []})
+
+    adapter = BitbucketServerAdapter(
+        tmp_path,
+        repo_url="https://bitbucket.example.org/scm/ENG/app.git",
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="server", token_env="BB"),
+        env={"BB": "test"},
+        approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice", "bob"]),
+        http_fn=fake_http,
+    )
+    data = {
+        "id": 7,
+        "state": "OPEN",
+        "createdDate": 1000,
+        "fromRef": {"latestCommit": "abc1234"},
+        "reviewers": [
+            {"user": {"id": i, "name": name}, "approved": True, "lastReviewedCommit": sha}
+            for i, name, sha in [(1, "alice", "abc1234"), (2, "bob", "old"), (3, "eve", "abc1234")]
+        ],
+    }
+    pr = adapter._hydrate_pr(data)
+    assert pr.approved and pr.approval_time_floor is not None
+    assert pr.approval_time_floor.timestamp() == 3
+
+
+@pytest.mark.parametrize("dated", [True, False])
+def test_cloud_latest_qualifying_approval(tmp_path: Path, dated: bool) -> None:
+    from forgecruise.config import ApprovalPolicyConfig
+    from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter
+
+    old = "2026-12-19T00:00:00+00:00"
+    fresh = "2026-12-20T00:00:00+00:00"
+    later = "2026-12-21T00:00:00+00:00"
+
+    def fake_http(method: str, url: str, *args: Any) -> HttpResponse:
+        if url.endswith("/activity"):
+            return _json_resp({"values": [{"approval": {"user": {"uuid": "bob"}, "date": fresh}}]})
+        return _json_resp({"values": []})
+
+    adapter = BitbucketCloudAdapter(
+        tmp_path,
+        repo_url="https://bitbucket.org/org/app.git",
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="cloud", token_env="BB"),
+        env={"BB": "test"},
+        approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice", "bob"]),
+        http_fn=fake_http,
+    )
+    pr = adapter._hydrate_pr(
+        {
+            "id": 7,
+            "state": "OPEN",
+            "created_on": old,
+            "participants": [
+                {"user": {"uuid": name}, "approved": True, "participated_on": stamp}
+                for name, stamp in [
+                    ("alice", old),
+                    ("bob", fresh if dated else None),
+                    ("eve", later),
+                ]
+            ],
+        }
+    )
+    assert pr.approved and pr.approval_time_floor is not None
+    assert pr.approval_time_floor.isoformat() == fresh

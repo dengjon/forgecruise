@@ -35,6 +35,7 @@ from forgecruise.hosts._common import (
     execute_http_with_retry,
     is_non_http_remote,
     push_remote_branch,
+    qualifying_approval_dates,
     run_host_git,
     scrub_secrets,
     truncate_utf8,
@@ -745,6 +746,12 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     return False
         return True
 
+    def _approval_activity(self, repo_api: str, pr_id: int) -> Iterable[tuple[Any, Any]]:
+        url = f"{repo_api}/pull-requests/{pr_id}/activities?limit=100"
+        for item in self._list_values(url):
+            if item.get("action") == "APPROVED":
+                yield item.get("user"), item.get("createdDate")
+
     def _hydrate_pr(self, pr_data: Mapping[str, Any]) -> PullRequestInfo:
         base_url, project_key, repo_slug, repo_api = self._repo_prefix()
         pr_id = int(pr_data["id"])
@@ -801,7 +808,25 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             merge_sha=merge_sha,
             state=state,
             approved=approved,
-            approval_time_floor=approval_time_floor(pr_data.get("createdDate")),
+            approval_time_floor=approval_time_floor(
+                pr_data.get("createdDate"),
+                qualifying_approval_dates(
+                    (
+                        item
+                        for key in ("reviewers", "participants")
+                        for item in (pr_data.get(key) or [])
+                        if _is_server_pr_approved(
+                            {"fromRef": from_ref, key: [item]},
+                            approval_policy=self.approval_policy,
+                            bot_identities=self._effective_bot_identities(),
+                        )
+                    ),
+                    date_key=None,
+                    history=lambda: self._approval_activity(repo_api, pr_id),
+                )
+                if approved
+                else (),
+            ),
             checks_status=checks_status,
             checks_summary=checks_summary,
             mergeable=mergeable,
@@ -811,11 +836,18 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         self, query: str, *, strict: bool = False, max_pages: int = _MAX_PAGES
     ) -> list[dict[str, Any]]:
         _base, _proj, _slug, repo_api = self._repo_prefix()
+        return self._list_values(
+            f"{repo_api}/pull-requests?{query}", strict=strict, max_pages=max_pages
+        )
+
+    def _list_values(
+        self, initial_url: str, *, strict: bool = False, max_pages: int = _MAX_PAGES
+    ) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         start: int | None = None
         seen_starts: set[int] = set()
         for _ in range(max_pages):
-            url = f"{repo_api}/pull-requests?{query}"
+            url = initial_url
             if start is not None:
                 url = f"{url}&start={start}"
             data = self._api_json("GET", url)
