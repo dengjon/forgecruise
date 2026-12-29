@@ -1671,3 +1671,60 @@ def test_github_approval_commit_sha_binding_and_graphql_hydration(tmp_path: Path
     listed_fresh = adapter.list_open_pull_requests("fc/")
     assert len(listed_fresh) == 1 and listed_fresh[0].approved is True
     assert sum(cmd[1:3] == ["api", "graphql"] for cmd in seen_cmds) == 2
+
+
+def test_github_cli_adapter_ignores_only_self_status_context_pending(tmp_path: Path) -> None:
+    rollup_items: list[dict[str, Any]] = [
+        {"__typename": "StatusContext", "context": "forgecruise/verify", "state": "PENDING"}
+    ]
+
+    def fake_gh(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "number": 42,
+            "url": "https://github.com/org/repo/pull/42",
+            "headRefName": "fc/FIX-077-status",
+            "baseRefName": "main",
+            "headRefOid": "a" * 40,
+            "state": "OPEN",
+            "reviewDecision": "",
+            "latestReviews": [],
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": rollup_items,
+        }
+        if argv[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+        if argv[1:3] == ["pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps([payload]), "")
+        raise AssertionError(f"Unexpected gh command: {argv}")
+
+    adapter = GitHubCLIAdapter(
+        tmp_path,
+        gh_bin="gh",
+        runner_fn=fake_gh,
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+
+    # 1. Exact StatusContext pending is ignored on both get_pull_request and list_open_pull_requests
+    pr = adapter.get_pull_request(branch_name="fc/FIX-077-status")
+    assert pr is not None and pr.checks_status == CheckStatus.PASSED
+    listed = adapter.list_open_pull_requests("fc/")
+    assert len(listed) == 1 and listed[0].checks_status == CheckStatus.PASSED
+
+    # 2. CheckRun with identical name is NEVER ignored
+    rollup_items[:] = [
+        {
+            "__typename": "CheckRun",
+            "name": "forgecruise/verify",
+            "status": "IN_PROGRESS",
+            "conclusion": "",
+        }
+    ]
+    pr_cr = adapter.get_pull_request(branch_name="fc/FIX-077-status")
+    assert pr_cr is not None and pr_cr.checks_status == CheckStatus.PENDING
+
+    # 3. StatusContext FAILURE is NEVER ignored
+    rollup_items[:] = [
+        {"__typename": "StatusContext", "context": "forgecruise/verify", "state": "FAILURE"}
+    ]
+    pr_fail = adapter.get_pull_request(branch_name="fc/FIX-077-status")
+    assert pr_fail is not None and pr_fail.checks_status == CheckStatus.FAILED

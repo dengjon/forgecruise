@@ -34,6 +34,7 @@ from forgecruise.hosts._common import (
     evaluate_pr_approval,
     execute_http_with_retry,
     is_non_http_remote,
+    normalize_ignored_pending_contexts,
     push_remote_branch,
     qualifying_approval_dates,
     run_host_git,
@@ -141,8 +142,10 @@ def rollup_bitbucket_build_statuses(
     values: list[dict[str, Any]] | None,
     *,
     status_error: str | None = None,
+    ignored_pending_status_contexts: Iterable[str] = (),
 ) -> tuple[CheckStatus, str]:
     """Fail-closed rollup of Bitbucket commit build statuses."""
+    ignored_contexts = normalize_ignored_pending_contexts(ignored_pending_status_contexts)
     failed_names: list[str] = []
     pending_names: list[str] = []
     counted = 0
@@ -157,6 +160,10 @@ def rollup_bitbucket_build_statuses(
                 continue
             state = str(item.get("state") or "").strip().upper()
             if not state:
+                continue
+            raw_key = item.get("key")
+            exact_key = raw_key.strip() if isinstance(raw_key, str) else ""
+            if state == "INPROGRESS" and exact_key and exact_key in ignored_contexts:
                 continue
             counted += 1
             name = str(item.get("name") or item.get("key") or "build").strip() or "build"
@@ -384,6 +391,7 @@ class BitbucketBaseAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         approval_policy: ApprovalPolicyConfig | None = None,
         bot_identities: Iterable[str] = (),
+        ignored_pending_status_contexts: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -403,6 +411,9 @@ class BitbucketBaseAdapter:
             approval_policy if approval_policy is not None else ApprovalPolicyConfig()
         )
         self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+        self.ignored_pending_status_contexts: frozenset[str] = normalize_ignored_pending_contexts(
+            ignored_pending_status_contexts
+        )
 
     def _effective_bot_identities(self) -> tuple[str, ...]:
         names: list[str] = list(self._extra_bot_identities)
@@ -779,7 +790,9 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         )
         statuses, status_error = self._fetch_build_statuses(base_url, head_sha)
         checks_status, checks_summary = rollup_bitbucket_build_statuses(
-            statuses, status_error=status_error
+            statuses,
+            status_error=status_error,
+            ignored_pending_status_contexts=self.ignored_pending_status_contexts,
         )
         mergeable = self._is_mergeable(repo_api, pr_data, pr_id, state)
         merge_sha: str | None = None

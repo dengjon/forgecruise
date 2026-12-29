@@ -928,3 +928,44 @@ def test_gitlab_approval_freshness_uses_only_qualifying_reviews(
     stale = adapter._hydrate_mr(mr)
     assert stale.approved and stale.approval_time_floor is not None
     assert stale.approval_time_floor.isoformat() == old
+
+
+def test_gitlab_adapter_deduplicates_statuses_then_ignores_only_self_pending(
+    tmp_path: Path,
+) -> None:
+    statuses_payload: list[dict[str, Any]] = [
+        {"id": 1, "name": "forgecruise/verify", "status": "failed"},
+        {"id": 2, "name": "forgecruise/verify", "status": "pending"},
+    ]
+
+    def fake_http(_method: str, url: str, *_args: Any) -> HttpResponse:
+        if url.endswith("/approvals"):
+            return _json_resp({"approved_by": []})
+        if "/statuses" in url:
+            return _json_resp(statuses_payload)
+        return _json_resp([])
+
+    adapter = GitLabAdapter(
+        tmp_path,
+        host_auth=HostAuthConfig(
+            provider="gitlab", namespace="org", repo_slug="app", token_env="GL"
+        ),
+        env={"GL": "test"},
+        http_fn=fake_http,
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    mr = {"iid": 9, "state": "opened", "sha": "abcd1234", "head_pipeline": None}
+
+    # Latest id=2 is self-context pending -> ignored (PASSED)
+    pr_ok = adapter._hydrate_mr(mr)
+    assert pr_ok.checks_status == CheckStatus.PASSED
+
+    # Latest id=3 is self-context failed -> NEVER ignored (FAILED)
+    statuses_payload.append({"id": 3, "name": "forgecruise/verify", "status": "failed"})
+    pr_fail = adapter._hydrate_mr(mr)
+    assert pr_fail.checks_status == CheckStatus.FAILED
+
+    # Independent head_pipeline in running state -> NEVER ignored (PENDING)
+    statuses_payload[:] = [{"id": 4, "name": "forgecruise/verify", "status": "pending"}]
+    pr_pipe = adapter._hydrate_mr({**mr, "head_pipeline": {"id": 55, "status": "running"}})
+    assert pr_pipe.checks_status == CheckStatus.PENDING

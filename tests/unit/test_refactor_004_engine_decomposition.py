@@ -5450,3 +5450,72 @@ def test_feat_066_docker_exec_disables_two_pass_same_run_dispatch_reuse(
     assert runs[0].phase == RunPhase.MERGED, runs[0].status_reason
     # Both Dispatch and Converge executed verify_cmd independently (zero reuse).
     assert executed == ["pytest -q", "pytest -q"]
+
+
+def test_merge_queue_preserves_unprotected_rules_and_publishes_trial_merge_commit_status(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.engine._merge_trial import is_pr_checks_and_approval_ready
+    from forgecruise.models import PullRequestState
+
+    cfg = ProjectConfig(
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        require_checks_on_unprotected=False,
+        publish_commit_status=True,
+        commit_status_context="forgecruise/verify",
+    )
+    engine, spec_store, _, host = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=MockRunner({"FIX-001": MockScenario(initial_files={"app/m.py": "X = 1\n"})}),
+    )
+    rt = engine.runtime
+
+    # Unprotected branch rules: PENDING does not block when require_checks_on_unprotected=False,
+    # FAILED always blocks, and require_checks_on_unprotected=True requires PASSED.
+    pr_pending = PullRequestInfo(
+        number=1,
+        url="local://pr/1",
+        branch_name="fc/FIX-001-dev",
+        target_branch="dev",
+        head_sha="a" * 40,
+        state=PullRequestState.OPEN,
+        approved=False,
+        checks_status=CheckStatus.PENDING,
+        mergeable=True,
+    )
+    assert is_pr_checks_and_approval_ready(rt, "dev", pr_pending) is True
+    assert (
+        is_pr_checks_and_approval_ready(
+            rt, "dev", pr_pending.model_copy(update={"checks_status": CheckStatus.FAILED})
+        )
+        is False
+    )
+    rt.config = cfg.model_copy(update={"require_checks_on_unprotected": True})
+    assert is_pr_checks_and_approval_ready(rt, "dev", pr_pending) is False
+    assert (
+        is_pr_checks_and_approval_ready(
+            rt, "dev", pr_pending.model_copy(update={"checks_status": CheckStatus.PASSED})
+        )
+        is True
+    )
+
+    # Full run with target drift publishes terminal success during trial_merge_verify
+    rt.config = cfg.model_copy(update={"protected_branches": []})
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="trial-status",
+        title="Trial merge status",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1 and runs[0].phase == RunPhase.MERGED
+    assert runs[0].head_sha is not None
+    statuses = host.pr_store.list_local_commit_statuses(sha=runs[0].head_sha)
+    assert len(statuses) == 1
+    assert statuses[0]["context"] == "forgecruise/verify"
+    assert statuses[0]["state"] == "success"

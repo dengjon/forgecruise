@@ -303,6 +303,9 @@ def build_host(
     """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
     cfg = ctx.config
     bot_identities = _configured_bot_identities(cfg)
+    ignored_pending_status_contexts: tuple[str, ...] = (
+        (cfg.commit_status_context,) if cfg.publish_commit_status else ()
+    )
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else build_github_token_provider(cfg)
@@ -313,6 +316,7 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
@@ -322,6 +326,7 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
@@ -331,9 +336,15 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.LOCAL:
-        return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
+        return LocalGitAdapter(
+            ctx.target_repo,
+            store,
+            repo_locks=repo_locks,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
+        )
     raise GitHostError(
         f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
     )

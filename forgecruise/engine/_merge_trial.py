@@ -254,6 +254,20 @@ def run_trial_merge_verify(
         duration_measured=False,
     )
     trial_t0 = time.monotonic()
+    effective_head_sha = (head_sha or run.head_sha or "").strip()
+    matched_profile = runtime.match_verify_profile(spec)
+    verify_profile_name = matched_profile.name if matched_profile is not None else "default"
+    if effective_head_sha:
+        runtime.safe_publish_commit_status(
+            effective_head_sha,
+            "pending",
+            description=f"Running trial-merge verification ({verify_cmd})",
+            target_branch=spec.target_branch,
+            target_sha=cur_target_sha,
+            profile_name=verify_profile_name,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
     verify_ctx = runtime.build_verify_context(
         spec,
         base_sha=cur_target_sha,
@@ -346,6 +360,26 @@ def run_trial_merge_verify(
         run_id=run.id,
         payload=event_payload,
     )
+    if effective_head_sha:
+        trial_status_detail = (
+            f"Trial-merge verification passed ({verify_cmd})"
+            if res.succeeded
+            else (
+                f"Trial-merge verification infra failure ({transient.reason_code})"
+                if transient is not None
+                else f"Trial-merge verification failed (exit={res.exit_code})"
+            )
+        )
+        runtime.safe_publish_commit_status(
+            effective_head_sha,
+            "success" if res.succeeded else "failure",
+            description=trial_status_detail,
+            target_branch=spec.target_branch,
+            target_sha=cur_target_sha,
+            profile_name=verify_profile_name,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
     return run, res.succeeded, fail_log, transient
 
 

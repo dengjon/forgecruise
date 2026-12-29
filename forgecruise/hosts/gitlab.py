@@ -30,6 +30,7 @@ from forgecruise.hosts._common import (
     evaluate_pr_approval,
     execute_http_with_retry,
     is_non_http_remote,
+    normalize_ignored_pending_contexts,
     push_remote_branch,
     qualifying_approval_dates,
     run_host_git,
@@ -230,7 +231,9 @@ def _rollup_gitlab_checks(
     commit_statuses: list[dict[str, Any]] | None,
     *,
     status_error: str | None = None,
+    ignored_pending_status_contexts: Iterable[str] = (),
 ) -> tuple[CheckStatus, str]:
+    ignored_contexts = normalize_ignored_pending_contexts(ignored_pending_status_contexts)
     failed_names: list[str] = []
     pending_names: list[str] = []
     total_checks = 0
@@ -270,6 +273,10 @@ def _rollup_gitlab_checks(
     for name, entry in latest_by_name.items():
         status = str(entry.get("status") or "").strip().lower()
         if not status:
+            continue
+        raw_entry_name = entry.get("name")
+        exact_name = raw_entry_name.strip() if isinstance(raw_entry_name, str) else ""
+        if status in {"pending", "running"} and exact_name and exact_name in ignored_contexts:
             continue
         total_checks += 1
         if status in _GITLAB_FAILED_STATUSES:
@@ -348,6 +355,7 @@ class GitLabAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         approval_policy: ApprovalPolicyConfig | None = None,
         bot_identities: Iterable[str] = (),
+        ignored_pending_status_contexts: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -369,6 +377,9 @@ class GitLabAdapter:
             approval_policy if approval_policy is not None else ApprovalPolicyConfig()
         )
         self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+        self.ignored_pending_status_contexts: frozenset[str] = normalize_ignored_pending_contexts(
+            ignored_pending_status_contexts
+        )
 
     def _effective_bot_identities(self) -> tuple[str, ...]:
         names: list[str] = list(self._extra_bot_identities)
@@ -692,7 +703,10 @@ class GitLabAdapter:
 
         commit_statuses, status_error = self._fetch_commit_statuses(head_sha)
         checks_status, checks_summary = _rollup_gitlab_checks(
-            pipeline_map, commit_statuses, status_error=status_error
+            pipeline_map,
+            commit_statuses,
+            status_error=status_error,
+            ignored_pending_status_contexts=self.ignored_pending_status_contexts,
         )
         merge_sha: str | None = None
         if state == PullRequestState.MERGED:

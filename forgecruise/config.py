@@ -171,6 +171,7 @@ _OCI_REGISTRY_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0
 _OCI_REPO_COMP_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 _POSIX_SHELL_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+:-]+$")
 _DOCKER_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_COMMIT_STATUS_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
 SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -2816,6 +2817,25 @@ class VerifyExecutorConfig(BaseModel):
         return self
 
 
+def validate_commit_status_context(
+    value: Any,
+    *,
+    err_cls: type[Exception] = ValueError,
+) -> str:
+    """Validate `commit_status_context` as a strict safe token (<= 128 chars)."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or not _COMMIT_STATUS_CONTEXT_RE.fullmatch(value)
+    ):
+        raise err_cls(
+            "Invalid commit_status_context: must match ^[A-Za-z0-9._:/-]+$ "
+            "and be at most 128 characters."
+        )
+    return value
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -2891,6 +2911,9 @@ class ProjectConfig(BaseModel):
     default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
+    publish_commit_status: bool = Field(default=False)
+    commit_status_context: str = Field(default="forgecruise/verify", min_length=1, max_length=128)
+    publish_pending_commit_status: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
@@ -3051,6 +3074,11 @@ class ProjectConfig(BaseModel):
     @classmethod
     def _validate_branch(cls, value: str) -> str:
         return validate_git_branch_name(value)
+
+    @field_validator("commit_status_context")
+    @classmethod
+    def _validate_commit_status_context(cls, value: str) -> str:
+        return validate_commit_status_context(value)
 
     @field_validator(
         "repo_url",

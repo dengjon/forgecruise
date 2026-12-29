@@ -154,9 +154,16 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 - **控制面权威与两阶段诚实刷新**：默认 `pr_report.format: structured`（可在配置中设为 `minimal` 回退极简模式）。审查前首次同步 PR 时诚实展示 `Pending` 状态；收敛阶段审查与验证全部通过后，控制面在不重新推送（`force_push=False`，正文编辑仍可能触发描述校验）的前提下将 PR 正文刷新为最终通过证据（含 Promotion PR 的 `Included Specs` 汇总表与零 `<!-- forgecruise:... -->` 遗留注释）；即使刷新遇到瞬时远端错误也仅记录 `pr.body_refresh_failed` 事件，不会阻断已通过的运行。
 - **可选非权威编码摘要**：编码 Agent 可在 stdout 末尾输出可选 `forgecruise-pr-notes` JSON 块补充自然语言说明（严禁在 worktree 落盘报告文件），且经过密钥脱敏与 HTML 清理；改动文件统计、路径审计、`verify_cmd` 结果、CI 状态与独立审查结论（`0 Lessons injected`）始终由控制面确定性渲染，编码摘要绝不注入独立审查提示词。
 
-### GitLab 与 Bitbucket 托管配置（`host_auth`）
+### GitLab 与 Bitbucket 托管配置（`host_auth`）与可选提交状态回写（`publish_commit_status`）
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
+
+若希望将控制面验证结果作为非致命展示遥测回写到 GitHub、GitLab、Bitbucket（Server / Cloud）或 Local 的提交状态中，可在受跟踪配置（含 `workspace.yaml` `defaults`）中按需开启：
+- `publish_commit_status: true`（默认 `false`，对既有项目零行为变更）；
+- `commit_status_context: "forgecruise/verify"`（严格安全标识符 `^[A-Za-z0-9._:/-]+$`，最长 128 字符）；
+- `publish_pending_commit_status: false`（可选开启，仅在 `head_sha` 确认推送后发布 `pending`，推送前自动抑制）。
+
+控制面严格在**确认远端分支推送之后、首次轮询远端 PR 检查之前**（以及 `trial_merge_verify` 完成时）发布带脱敏截断元数据（`target=<branch> base=<target_sha[:12]> profile=<name>`，兼容 GitHub 140 字符上限）的终态 `success`/`failure`（同 SHA 重试通过会自动覆盖先前自发 `failure`），绝不从 `fast_verify_cmd` 发布终态 `success`；所有托管平台检查汇总仅按协议精确键排除自身 `PENDING`/`INPROGRESS` 条目（Bitbucket 按 `key`、GitHub 仅按 `StatusContext.context` 绝不过滤 `CheckRun`、GitLab 先按最新 `id` 去重再按提交状态 `name` 绝不过滤独立 pipeline、Local 合并 `local_prs` 与 `local_commit_statuses`），绝不忽略失败、未知状态、拉取错误或外部 CI 检查；提交状态 RPC 瞬时异常仅记录脱敏告警与 `run.commit_status_failed` 事件，不会阻断收敛流程。
 
 ### 只读 Gitlink 锚定 Submodule 装配与本机可信镜像（`submodules` / `submodule_mirrors`）
 

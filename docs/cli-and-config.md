@@ -227,6 +227,10 @@ host: local           # local | github
 | `converge_runner` | `null` | Optional dedicated runner override for shared Converge review/autofix. |
 | `default_merge_strategy` | `"squash"` | Default merge strategy (`squash`, `merge`, `rebase`) for standard Specs. |
 | `default_promotion_merge_strategy` | `"merge"` | Default merge strategy for Promotion Specs (`promote_from`). |
+| `require_checks_on_unprotected` | `false` | Require host PR checks to be `passed` (not merely non-failing) before auto-merging into unprotected target branches. |
+| `publish_commit_status` | `false` | Opt-in non-fatal publication of local verification and `trial_merge_verify` outcomes (`success`/`failure`) to the configured Git host commit status API (`GitHostAdapter.set_commit_status`). When enabled, host check rollups ignore only ForgeCruise's exact self-context in `PENDING`/`INPROGRESS` state to prevent self-blocking deadlocks while never ignoring failures, external CI checks, CheckRuns, or pipelines. |
+| `commit_status_context` | `"forgecruise/verify"` | Exact commit-status context / build key used when `publish_commit_status: true` (strict safe token matching `^[A-Za-z0-9._:/-]+$`, at most 128 characters). |
+| `publish_pending_commit_status` | `false` | When `publish_commit_status: true`, optionally emit `pending` commit status before local or `trial_merge_verify` execution strictly after `head_sha` is pushed (suppressed pre-push). |
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |

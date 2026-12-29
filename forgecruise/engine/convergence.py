@@ -88,7 +88,7 @@ class ConvergenceLoop:
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
-        skips = _ops.ConvergenceSkipState.from_initial(cfg.skip_initial_local_checks)
+        skips = _ops.ConvergenceSkipState.from_initial(cfg.skip_initial_local_checks, initial_pr)
         if cfg.skip_initial_local_checks:
             skips.verified_identity = cfg.reused_identity
         last_diff, first_iter, skip_next_commit = "", True, False
@@ -150,7 +150,7 @@ class ConvergenceLoop:
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
             current_pr, prev_head_sha, frozen_ledger = None, None, []
-            skips.clear_all()
+            skips.clear_with_push()
             skip_next_commit, first_iter = True, False
             cfg = replace(
                 _ops.build_post_conflict_convergence_cfg(cfg), full_review_round=round_num
@@ -282,6 +282,7 @@ class ConvergenceLoop:
                 cfg=cfg,
                 coding_notes=notes,
                 cov_warns=cov_warns,
+                skips=skips,
             )
             if pr_status == "conflict":
                 if _resolve_conflict(current_pr):
