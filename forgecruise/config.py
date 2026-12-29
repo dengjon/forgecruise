@@ -1444,7 +1444,12 @@ def authorize_control_actor(
         canonical_action = norm_action
         allowlist_field = "hold_operators"
         allowlist = cp.hold_operators
-    elif norm_action in {"escalate_profile", "profile_escalation", "verify_profile"}:
+    elif norm_action in {
+        "set_verify_profile",
+        "escalate_profile",
+        "profile_escalation",
+        "verify_profile",
+    }:
         canonical_action = "escalate_profile"
         allowlist_field = "profile_escalators"
         allowlist = cp.profile_escalators
@@ -2021,6 +2026,7 @@ class VerifyProfileRule(BaseModel):
 
     name: str = Field(min_length=1)
     branches: list[str] = Field(min_length=1)
+    rank: StrictInt = Field(default=0, ge=0, le=100)
     default_verify_cmd: str | None = None
     dispatch_verify_cmd: str | None = None
     converge_verify_cmd: str | None = None

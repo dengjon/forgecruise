@@ -192,6 +192,7 @@ class ControlIntentKind(StrEnum):
     DRAIN = "drain"
     HOLD = "hold"
     UNHOLD = "unhold"
+    SET_VERIFY_PROFILE = "set_verify_profile"
 
 
 class AllowedPathsMode(StrEnum):

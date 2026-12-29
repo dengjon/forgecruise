@@ -1799,3 +1799,129 @@ def test_changed_files_manifest_fail_closed_incomplete_states_and_cleanup(
             sandbox.run_verify(wt, "true", verify_context=VerifyContext(target_sha="abc\ndef"))
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_escalated_profile_unifies_context_execution_and_invalidates_handoff_reuse(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Unified plan syncs FORGECRUISE_VERIFY_PROFILE across 2 commands & invalidates handoff."""
+    _create_branch(temp_repo, "feat/escalate-reuse")
+    spec_marker = temp_repo.parent / "escalate_reuse_runs.log"
+    if spec_marker.exists():
+        spec_marker.unlink()
+    spec_cmd = (
+        f'python3 -c \'import os; p = os.environ.get("FORGECRUISE_VERIFY_PROFILE"); '
+        f'open("{spec_marker}", "a").write(f"SPEC:{{p}}\\n"); print(f"SPEC:{{p}}")\''
+    )
+    strict_cmd = (
+        f'python3 -c \'import os; p = os.environ.get("FORGECRUISE_VERIFY_PROFILE"); '
+        f'open("{spec_marker}", "a").write(f"PROFILE:{{p}}\\n"); print(f"PROFILE:{{p}}")\''
+    )
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "default_verify_cmd": "echo base_cmd",
+            "verify_timeout_sec": 300,
+            "verify_profiles": [
+                VerifyProfileRule(
+                    name="fast-dev",
+                    branches=["feat/*"],
+                    rank=10,
+                    default_verify_cmd="echo fast_cmd",
+                    timeout_sec=360,
+                ),
+                VerifyProfileRule(
+                    name="strict-audit",
+                    branches=["release/*"],
+                    rank=50,
+                    default_verify_cmd=strict_cmd,
+                    timeout_sec=720,
+                ),
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="escalate-reuse",
+        title="Escalated profile reuse invalidation",
+        target_branch="feat/escalate-reuse",
+        allowed_paths=["app/"],
+        verify_cmd=spec_cmd,
+    )
+    spec_store.mark_ready(spec.id)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    low_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    engine.set_verify_profile(spec.id, profile="strict-audit")
+    high_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    assert high_profile_fp != low_profile_fp
+
+    # Both distinct commands in the escalated 2-tuple see FORGECRUISE_VERIFY_PROFILE=strict-audit
+    # and share the max(spec_timeout=360, profile_timeout=720)=720 budget.
+    plan = engine.runtime.resolve_verify_plan(spec, stage="converge")
+    assert plan.profile_name == "strict-audit"
+    assert plan.timeout_sec == 720
+    assert len(plan.commands) == 2
+    assert plan.commands == (spec_cmd, strict_cmd)
+
+    branch_name = f"fc/{spec.id}-{spec.slug}"
+    wt, _base = sandbox.prepare_worktree(spec.id, branch_name, spec.target_branch)
+    try:
+        (wt / "app" / "esc_reuse.py").write_text("X = 1\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "fix: escalated reuse test")
+        res = engine.verify_worktree(spec, wt, stage="converge")
+        assert res.succeeded, res.stderr
+        assert "SPEC:strict-audit" in res.stdout
+        assert "PROFILE:strict-audit" in res.stdout
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+    # Actual converge_spec handoff reuse MUST be invalidated by escalation and run BOTH commands!
+    spec_marker.unlink()
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch_name,
+        target_branch=spec.target_branch,
+        head_sha=head_sha,
+        body="test pr",
+        force_push=True,
+    )
+    stale_handoff = HandoffEnvelope(
+        project_id=cfg.project_name,
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host=cfg.resolved_host_id(),
+        stage=HandoffStage.HANDOFF,
+        state=HandoffState.READY_FOR_CONVERGE,
+        branch_name=branch_name,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        head_sha=head_sha,
+        reviewed_head_sha=head_sha,
+        review_profile=engine.runtime.resolve_review_profile(stage="converge", spec=spec),
+        verify_profile=low_profile_fp,
+    )
+    conv_run = engine.converge_spec(
+        spec,
+        handoff=stale_handoff,
+        pr=pr,
+        resume_verified_head_sha=head_sha,
+    )
+    assert conv_run.phase == RunPhase.MERGED, conv_run.status_reason
+    assert spec_marker.read_text(encoding="utf-8").splitlines() == [
+        "SPEC:strict-audit",
+        "PROFILE:strict-audit",
+    ]

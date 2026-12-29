@@ -21,9 +21,10 @@ from forgecruise.engine._controls import (
     run_request_boundary_approval,
     run_retry_spec,
     run_review_worktree,
+    run_set_verify_profile_checked,
     run_unhold_spec_checked,
 )
-from forgecruise.engine._helpers import LessonProvider
+from forgecruise.engine._helpers import LessonProvider, VerifyProfileError
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine._stages import (
     dispatch_claimed_spec,
@@ -41,6 +42,7 @@ from forgecruise.models import (
     CommandExecutionResult,
     ControlIntent,
     HandoffEnvelope,
+    HandoffStage,
     Lesson,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -383,7 +385,20 @@ class WorkflowEngine:
         )
 
     def execute_promotion(self, spec: SpecContract, **kwargs: Any) -> RunRecord:
-        return self.promotion.execute_promotion(spec, **kwargs)
+        try:
+            return self.promotion.execute_promotion(spec, **kwargs)
+        except VerifyProfileError as exc:
+            claimed = kwargs.get("claimed_run")
+            active = (
+                self.store.get_run(claimed.id)
+                if claimed is not None
+                else self.store.get_latest_run_for_spec(spec.id)
+            )
+            if active is not None:
+                return self.runtime.pause_cb(
+                    spec, active, str(exc), handoff_stage=HandoffStage.CONVERGE
+                )
+            raise
 
     def approve_pr(self, spec_id: str, **kwargs: Any) -> RunRecord:
         return run_approve_pr(self.runtime, self.merge_queue, spec_id, **kwargs)
@@ -411,22 +426,14 @@ class WorkflowEngine:
             request_id=request_id,
         )
 
-    def hold_spec(
-        self,
-        spec_id: str,
-        *,
-        reason: str,
-        actor: str | None = None,
-        request_id: str | None = None,
-    ) -> SpecControls:
-        return run_hold_spec_checked(
-            self.runtime, spec_id, reason=reason, actor=actor, request_id=request_id
-        )
+    def hold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_hold_spec_checked(self.runtime, spec_id, **kwargs)
 
-    def unhold_spec(
-        self, spec_id: str, *, actor: str | None = None, request_id: str | None = None
-    ) -> SpecControls:
-        return run_unhold_spec_checked(self.runtime, spec_id, actor=actor, request_id=request_id)
+    def unhold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_unhold_spec_checked(self.runtime, spec_id, **kwargs)
+
+    def set_verify_profile(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_set_verify_profile_checked(self.runtime, spec_id, **kwargs)
 
     def retry_spec(self, spec_id: str) -> SpecContract:
         self.planner.invalidate_plan(spec_id)

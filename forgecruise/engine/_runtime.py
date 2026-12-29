@@ -38,7 +38,9 @@ from forgecruise.council import (
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
     LessonProvider,
+    ResolvedVerifyPlan,
     RunnerStage,
+    VerifyProfileError,
     _excerpt,
     _step_id,
     build_handoff_envelope,
@@ -48,18 +50,16 @@ from forgecruise.engine._helpers import (
     format_commit_status_description,
     format_spike_pause,
     is_pr_ready_to_merge,
-    match_verify_profile,
     pr_approval_policy_error,
     requires_human_approval,
     resolve_coding_model_effort,
     resolve_effective_runner_identity,
-    resolve_fast_verify_cmd,
     resolve_merge_strategy,
     resolve_review_model_effort,
     resolve_review_profile,
     resolve_stage_runner_config,
-    resolve_verify_cmd,
-    resolve_verify_timeout_sec,
+    resolve_verify_plan,
+    run_verify_commands_supervised,
     run_worktree_verify,
     safe_attach_worktree_reference,
     safe_get_pull_request,
@@ -175,6 +175,8 @@ class EngineRuntime:
         self.project_id, self.cli_flag = project_id, cli_flag
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
         self._commit_status_lock = threading.Lock()
+        self._last_verified_profile_lock = threading.Lock()
+        self._last_verified_profile_by_run: dict[str, tuple[str, str]] = {}
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
@@ -490,17 +492,91 @@ class EngineRuntime:
             self.config, spec, self.cli_flag
         ) or self.merge_strategy_error(self.resolve_merge_strategy(spec))
 
-    def match_verify_profile(self, spec: SpecContract) -> VerifyProfileRule | None:
-        return match_verify_profile(self.config, spec.target_branch)
+    def get_forced_verify_profile(self, spec_id: str) -> str | None:
+        return self.store.get_spec_controls(spec_id).forced_verify_profile
 
-    def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
-        return resolve_verify_cmd(self.config, spec, stage=stage)
+    def record_last_verified_profile(
+        self, run_id: str, head_sha: str, verify_profile_digest: str
+    ) -> None:
+        with self._last_verified_profile_lock:
+            self._last_verified_profile_by_run[run_id] = (head_sha, verify_profile_digest)
 
-    def resolve_fast_verify_cmd(self, spec: SpecContract) -> str | None:
-        return resolve_fast_verify_cmd(self.config, spec)
+    def get_last_verified_profile(self, run_id: str) -> tuple[str, str] | None:
+        with self._last_verified_profile_lock:
+            return self._last_verified_profile_by_run.get(run_id)
 
-    def resolve_verify_timeout_sec(self, spec: SpecContract) -> int:
-        return resolve_verify_timeout_sec(self.config, spec)
+    def resolve_verify_plan(
+        self,
+        spec: SpecContract,
+        *,
+        stage: str,
+        forced_verify_profile: str | None = _UNSET,
+        cli_cmd: str | None = None,
+    ) -> ResolvedVerifyPlan:
+        forced = (
+            self.get_forced_verify_profile(spec.id)
+            if forced_verify_profile is _UNSET
+            else forced_verify_profile
+        )
+        return resolve_verify_plan(
+            self.config,
+            spec,
+            stage=stage,
+            forced_verify_profile=forced,
+            cli_cmd=cli_cmd,
+        )
+
+    def match_verify_profile(
+        self,
+        spec: SpecContract,
+        *,
+        forced_verify_profile: str | None = _UNSET,
+    ) -> VerifyProfileRule | None:
+        return self.resolve_verify_plan(
+            spec, stage="converge", forced_verify_profile=forced_verify_profile
+        ).effective_profile
+
+    def resolve_verify_commands(
+        self,
+        spec: SpecContract,
+        *,
+        stage: str,
+        forced_verify_profile: str | None = _UNSET,
+    ) -> tuple[str, ...]:
+        return self.resolve_verify_plan(
+            spec, stage=stage, forced_verify_profile=forced_verify_profile
+        ).commands
+
+    def resolve_verify_cmd(
+        self,
+        spec: SpecContract,
+        *,
+        stage: str,
+        forced_verify_profile: str | None = _UNSET,
+    ) -> str:
+        return self.resolve_verify_plan(
+            spec, stage=stage, forced_verify_profile=forced_verify_profile
+        ).display_command
+
+    def resolve_fast_verify_cmd(
+        self,
+        spec: SpecContract,
+        *,
+        forced_verify_profile: str | None = _UNSET,
+    ) -> str | None:
+        return self.resolve_verify_plan(
+            spec, stage="dispatch", forced_verify_profile=forced_verify_profile
+        ).fast_verify_cmd
+
+    def resolve_verify_timeout_sec(
+        self,
+        spec: SpecContract,
+        *,
+        forced_verify_profile: str | None = _UNSET,
+    ) -> int:
+        return self.resolve_verify_plan(
+            spec, stage="converge", forced_verify_profile=forced_verify_profile
+        ).timeout_sec
 
     def build_verify_context(
         self,
@@ -510,7 +586,13 @@ class EngineRuntime:
         target_sha: str | None = None,
         head_sha: str | None = None,
         verify_stage: str | None = None,
+        forced_verify_profile: str | None = _UNSET,
     ) -> VerifyContext:
+        forced = (
+            self.get_forced_verify_profile(spec.id)
+            if forced_verify_profile is _UNSET
+            else forced_verify_profile
+        )
         return build_verify_context(
             self.config,
             spec,
@@ -518,6 +600,7 @@ class EngineRuntime:
             target_sha=target_sha,
             head_sha=head_sha,
             verify_stage=verify_stage,
+            forced_verify_profile=forced,
         )
 
     def verify_worktree(
@@ -529,7 +612,13 @@ class EngineRuntime:
         verify_cmd: str | None = None,
     ) -> CommandExecutionResult:
         return run_worktree_verify(
-            self.sandbox, self.config, spec, worktree_path, stage=stage, verify_cmd=verify_cmd
+            self.sandbox,
+            self.config,
+            spec,
+            worktree_path,
+            stage=stage,
+            verify_cmd=verify_cmd,
+            forced_verify_profile=self.get_forced_verify_profile(spec.id),
         )
 
     def verify_executor(self) -> VerifyExecutor | None:
@@ -584,19 +673,27 @@ class EngineRuntime:
         return True
 
     def resolve_verify_profile(
-        self, spec: SpecContract, *, stage: str, verified_identity: str | None = None
+        self,
+        spec: SpecContract,
+        *,
+        stage: str,
+        verified_identity: str | None = None,
+        forced_verify_profile: str | None = _UNSET,
     ) -> str:
-        verify_cmd = self.resolve_verify_cmd(spec, stage=stage)
-        fast_cmd = self.resolve_fast_verify_cmd(spec)
-        profile = self.match_verify_profile(spec)
-        timeout_sec = self.resolve_verify_timeout_sec(spec)
+        plan = self.resolve_verify_plan(
+            spec, stage=stage, forced_verify_profile=forced_verify_profile
+        )
         exec_mode, exec_config_fp, exec_runtime_id = self.verify_executor_identity_fields(
             verified_identity
         )
         stage_sensitive = (
             bool(self.config.verify_profiles)
-            or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
-            or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
+            or plan.forced_verify_profile_name is not None
+            or any("FORGECRUISE_VERIFY_STAGE" in cmd for cmd in plan.commands)
+            or (
+                plan.fast_verify_cmd is not None
+                and "FORGECRUISE_VERIFY_STAGE" in plan.fast_verify_cmd
+            )
             or not (
                 config_allows_same_host_reuse(
                     self.config.verify_executor, runtime_identity=verified_identity
@@ -606,10 +703,12 @@ class EngineRuntime:
             )
         )
         payload: dict[str, object] = {
-            "verify_cmd": verify_cmd,
-            "fast_verify_cmd": fast_cmd,
-            "verify_profile": profile.name if profile is not None else None,
-            "timeout_sec": timeout_sec,
+            "verify_cmd": plan.commands[0] if len(plan.commands) == 1 else list(plan.commands),
+            "verify_commands": list(plan.commands),
+            "fast_verify_cmd": plan.fast_verify_cmd,
+            "verify_profile": plan.profile_name,
+            "forced_verify_profile": plan.forced_verify_profile_name,
+            "timeout_sec": plan.timeout_sec,
             "target_branch": spec.target_branch,
             "submodules": self.config.submodules.value,
             "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
@@ -789,6 +888,7 @@ class EngineRuntime:
         boundary_approval: BoundaryApprovalGrant | None = None,
         council_plan: CouncilExecutionPlan | None = None,
         verified_identity: str | None = None,
+        resolved_verify_profile: str | None = None,
     ) -> str:
         grant_digest: str | None = None
         if boundary_approval is not None:
@@ -808,7 +908,11 @@ class EngineRuntime:
             # Lifecycle eligibility is checked against the live Spec separately.
             compute_spec_sha(spec.model_copy(update={"status": SpecStatus.READY})),
             head,
-            self.resolve_verify_profile(spec, stage=stage, verified_identity=verified_identity),
+            resolved_verify_profile
+            if resolved_verify_profile is not None
+            else self.resolve_verify_profile(
+                spec, stage=stage, verified_identity=verified_identity
+            ),
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,
@@ -926,7 +1030,7 @@ class EngineRuntime:
     def verify_merge_trial(
         self,
         trial: MergeTrial,
-        verify_cmd: str,
+        verify_cmd: str | Sequence[str],
         *,
         stop_event: threading.Event | None,
         verify_context: VerifyContext | None = None,
@@ -937,6 +1041,7 @@ class EngineRuntime:
 
         if not isinstance(self.sandbox, GitWorktreeSandbox):
             raise WorkspaceError("Pinned merge checkout unavailable")
+        commands = (verify_cmd,) if isinstance(verify_cmd, str) else tuple(verify_cmd)
         pinned_ctx = VerifyContext(
             target_branch=verify_context.target_branch if verify_context is not None else None,
             base_sha=trial.target_sha,
@@ -951,15 +1056,26 @@ class EngineRuntime:
             ),
             verify_profile=verify_context.verify_profile if verify_context is not None else None,
         )
-        with self.sandbox._verification_checkout(trial.checkout_sha) as checkout:
-            return call_with_optional_stop_event(
-                self.sandbox.run_verify,
-                checkout,
-                verify_cmd,
-                stop_event=stop_event,
-                verify_context=pinned_ctx,
-                timeout_sec=timeout_sec,
-            )
+
+        git_sandbox = self.sandbox
+
+        def _run_one(cmd: str, step_timeout: int | None) -> CommandExecutionResult:
+            with git_sandbox._verification_checkout(trial.checkout_sha) as checkout:
+                return call_with_optional_stop_event(
+                    git_sandbox.run_verify,
+                    checkout,
+                    cmd,
+                    stop_event=stop_event,
+                    verify_context=pinned_ctx,
+                    timeout_sec=step_timeout,
+                )
+
+        return run_verify_commands_supervised(
+            commands,
+            run_one=_run_one,
+            timeout_sec=timeout_sec,
+            stop_event=stop_event,
+        )
 
     def _snapshot_tree_entries(
         self, checkout: Path, ref: str, paths: Sequence[str]
@@ -1623,12 +1739,13 @@ class EngineRuntime:
             or (current.spec_review and not current.spec_approved)
         ):
             return "Spec is no longer eligible for approval"
-        if not self.store.verification_matches(
-            run.id,
-            self.verification_fingerprint(
+        try:
+            expected_fp = self.verification_fingerprint(
                 current, run.head_sha, boundary_approval=run.boundary_approval
-            ),
-        ):
+            )
+        except VerifyProfileError as exc:
+            return str(exc)
+        if not self.store.verification_matches(run.id, expected_fp):
             return "Missing or changed verification evidence, retry to review the current Spec"
         return None
 

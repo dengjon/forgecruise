@@ -15,7 +15,7 @@ from forgecruise.engine._conflict_resolve import (
 )
 from forgecruise.engine._convergence_ops import poll_pr_for_head_sha
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
-from forgecruise.engine._helpers import _normalize_worker_role
+from forgecruise.engine._helpers import VerifyProfileError, _normalize_worker_role
 from forgecruise.engine._lifecycle import init_converge_run
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import can_skip_initial_local_checks
@@ -25,6 +25,7 @@ from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError, HandoffError
 from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
+    ControlIntentKind,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
@@ -227,19 +228,27 @@ def run_converge_stage(
         reused_identity = executor.runtime_identity()
         if not reused_identity:
             verified = False
-    expected_fp = runtime.verification_fingerprint(
-        spec,
-        head_sha,
-        stage="converge",
-        council_plan=council_plan,
-        verified_identity=reused_identity,
-    )
-    if verified and not runtime.verify_executor_allows_same_host_reuse():
+    if verified and runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+    ):
         verified = False
-    if verified and resolved_handoff is not None:
+    try:
         expected_verify_profile = runtime.resolve_verify_profile(
             spec, stage="converge", verified_identity=reused_identity
         )
+        expected_fp = runtime.verification_fingerprint(
+            spec,
+            head_sha,
+            stage="converge",
+            council_plan=council_plan,
+            verified_identity=reused_identity,
+        )
+        c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
+    if verified and not runtime.verify_executor_allows_same_host_reuse():
+        verified = False
+    if verified and resolved_handoff is not None:
         expected_review_profile = runtime.resolve_review_profile(stage="converge", spec=spec)
         if (
             not runtime.verify_executor_allows_reuse(source_host=resolved_handoff.executor_host)
@@ -350,15 +359,20 @@ def run_converge_stage(
                 )
                 if not (run_self_verified or source_verified):
                     verified = False
-            elif runtime.resolve_verify_profile(
-                spec, stage="dispatch"
-            ) != runtime.resolve_verify_profile(spec, stage="converge") or (
-                resolved_handoff is None
-                and not runtime.verify_executor_allows_reuse(source_host=None)
-            ):
-                verified = False
+            else:
+                try:
+                    dispatch_vprof = runtime.resolve_verify_profile(spec, stage="dispatch")
+                    converge_vprof = runtime.resolve_verify_profile(spec, stage="converge")
+                except VerifyProfileError as exc:
+                    return runtime.pause_cb(
+                        spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE
+                    )
+                if dispatch_vprof != converge_vprof or (
+                    resolved_handoff is None
+                    and not runtime.verify_executor_allows_reuse(source_host=None)
+                ):
+                    verified = False
 
-    c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     force_push = not has_committed_conflict_resolution(runtime, spec_id=spec.id, branch_name=branch)
     sync_after_local = False
     conflict_reentry = False
@@ -440,6 +454,7 @@ def run_converge_stage(
         skip_review=skip_review,
         skip_initial_local_checks=verified,
         reused_identity=reused_identity if verified else None,
+        reused_verify_profile=expected_verify_profile if verified else None,
         post_review_comments=True,
     )
     out = convergence.run(

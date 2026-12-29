@@ -37,7 +37,11 @@ from forgecruise._safe_files import (
 )
 from forgecruise.config import WorkerRole, authorize_control_actor
 from forgecruise.engine._controls import restore_interrupted_boundary_claim
-from forgecruise.engine._helpers import _normalize_worker_role
+from forgecruise.engine._helpers import (
+    VerifyProfileError,
+    _normalize_worker_role,
+    validate_verify_profile_escalation,
+)
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
@@ -1927,6 +1931,79 @@ class ConcurrentScheduler:
             self._intents_applied += 1
             self._remember_dedupe(proj.project_id, intent)
 
+    def _handle_set_verify_profile_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.SET_VERIFY_PROFILE, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        raw_profile = intent.payload.get("profile")
+        if not isinstance(raw_profile, str) or not raw_profile.strip():
+            self._fail_intent(
+                proj, intent, "Set-verify-profile intent is missing a non-empty profile name."
+            )
+            return
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_profile):
+            self._fail_intent(
+                proj, intent, "Set-verify-profile intent profile contains control characters."
+            )
+            return
+        clean_profile = raw_profile.strip()
+        if (
+            spec.archived
+            or spec.status == SpecStatus.MERGED
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"already_merged: Cannot escalate verify profile for {spec.id}: "
+                "Spec is already merged.",
+            )
+            return
+        if spec.status == SpecStatus.CLOSED:
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot escalate verify profile for {spec.id}: Spec is closed.",
+            )
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Defer while merge RPC is already in flight so this intent settles honestly
+            # as `already_merged` if the merge lands, or applies escalation if the merge fails.
+            return
+        try:
+            _controls, applied_intent, _event, _changed = (
+                proj.engine.store.apply_spec_verify_profile(
+                    spec_id=spec.id,
+                    profile_name=clean_profile,
+                    validator=lambda current_forced: validate_verify_profile_escalation(
+                        proj.engine.config,
+                        spec,
+                        clean_profile,
+                        current_forced_profile=current_forced,
+                    ),
+                    actor=authorized_actor,
+                    request_id=intent.request_id,
+                    intent_id=intent.id,
+                    run_id=latest.id if latest is not None else None,
+                )
+            )
+        except (VerifyProfileError, Exception) as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
+
     def _handle_approve_pr_intent(
         self,
         proj: ScheduledProject,
@@ -2101,6 +2178,7 @@ class ConcurrentScheduler:
                         ControlIntentKind.APPROVE_BOUNDARY,
                         ControlIntentKind.HOLD,
                         ControlIntentKind.UNHOLD,
+                        ControlIntentKind.SET_VERIFY_PROFILE,
                     }:
                         try:
                             authorize_control_actor(proj.engine.config, intent.kind, intent.actor)
@@ -2108,7 +2186,11 @@ class ConcurrentScheduler:
                             self._fail_intent(proj, intent, str(exc))
                             continue
 
-                    if intent.kind in {ControlIntentKind.HOLD, ControlIntentKind.UNHOLD} and (
+                    if intent.kind in {
+                        ControlIntentKind.HOLD,
+                        ControlIntentKind.UNHOLD,
+                        ControlIntentKind.SET_VERIFY_PROFILE,
+                    } and (
                         (proj.project_id, spec.id) in deferred_hold_specs
                         or (latest is not None and latest.phase == RunPhase.MERGING)
                     ):
@@ -2170,6 +2252,8 @@ class ConcurrentScheduler:
                         self._handle_hold_intent(proj, intent, spec, latest)
                     elif intent.kind == ControlIntentKind.UNHOLD:
                         self._handle_unhold_intent(proj, intent, spec, latest)
+                    elif intent.kind == ControlIntentKind.SET_VERIFY_PROFILE:
+                        self._handle_set_verify_profile_intent(proj, intent, spec, latest)
                 except Exception as exc:
                     self._report_error(
                         f"Failed processing intent {intent.id}: {exc}",

@@ -80,11 +80,18 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
-from forgecruise.engine._controls import run_convert_spec, run_hold_spec, run_unhold_spec
+from forgecruise.engine._controls import (
+    run_convert_spec,
+    run_hold_spec,
+    run_set_verify_profile,
+    run_unhold_spec,
+)
 from forgecruise.engine._helpers import (
+    VerifyProfileError,
     pr_approval_policy_error,
     resolve_stage_runner_config,
     run_worktree_verify,
+    validate_verify_profile_escalation,
 )
 from forgecruise.engine._spec_drift import (
     SpecDriftReport,
@@ -4451,6 +4458,266 @@ def cmd_run_unhold(
         console.print(
             f"[cyan]Accepted unhold intent #{intent.id}[/cyan] for {rich_escape(intent.spec_id)} "
             "(status: pending daemon execution)."
+        )
+
+
+@run_app.command("set-verify-profile")
+def cmd_run_set_verify_profile(
+    spec_id: str,
+    profile: Annotated[
+        str,
+        typer.Option(
+            "--profile",
+            help="Target verify profile name in config.verify_profiles (strict rank escalation).",
+        ),
+    ],
+    actor: Annotated[
+        str | None,
+        typer.Option(
+            "--actor",
+            help="Operator identity validated against control_policy.profile_escalators.",
+        ),
+    ] = None,
+    request_id: Annotated[
+        str | None,
+        typer.Option(
+            "--request-id",
+            help="Optional idempotency key for safe gateway retries.",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Monotonically escalate `spec_id`'s effective verify profile without mutating `spec.md`."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        authorized_actor = authorize_control_actor(
+            ctx.config, ControlIntentKind.SET_VERIFY_PROFILE, actor
+        )
+        if not profile.strip():
+            raise VerifyProfileError("Verify --profile cannot be empty or whitespace-only.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in profile):
+            raise VerifyProfileError("Verify --profile cannot contain control characters.")
+        clean_profile = profile.strip()
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+    except (VerifyProfileError, ValueError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if not lock.skipped:
+            with (
+                _resource_lock(
+                    ctx.state_dir / "intents.lock",
+                    mode="control",
+                    scope="intents",
+                    json_mode=json_mode,
+                ),
+                RuntimeStore(ctx.runtime_db) as store,
+            ):
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                try:
+                    controls, intent, changed = run_set_verify_profile(
+                        engine.runtime,
+                        normalized_spec_id,
+                        profile=clean_profile,
+                        actor=authorized_actor,
+                        request_id=request_id,
+                    )
+                except (
+                    sqlite3.Error,
+                    SpecNotFoundError,
+                    SpecValidationError,
+                    VerifyProfileError,
+                    ValueError,
+                ) as exc:
+                    _fail(str(exc), json_mode=json_mode, exit_code=1)
+                    return
+
+            if intent is not None and intent.status == ControlIntentStatus.FAILED:
+                _fail(
+                    intent.error
+                    or f"Set-verify-profile intent {intent.id} failed for {intent.spec_id}.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+            reported_profile = (
+                str(intent.payload["profile"]).strip()
+                if (
+                    intent is not None
+                    and isinstance(intent.payload.get("profile"), str)
+                    and str(intent.payload["profile"]).strip()
+                )
+                else (controls.forced_verify_profile or clean_profile)
+            )
+            if json_mode:
+                _emit_json(
+                    {
+                        "ok": True,
+                        "spec_id": controls.spec_id,
+                        "profile": reported_profile,
+                        "forced_verify_profile": controls.forced_verify_profile,
+                        "changed": changed,
+                        "updated_at": controls.updated_at,
+                        "intent_id": intent.id if intent is not None else None,
+                        "actor": intent.actor if intent is not None else authorized_actor,
+                        "request_id": intent.request_id if intent is not None else request_id,
+                        "status": (
+                            intent.status.value
+                            if intent is not None
+                            else ControlIntentStatus.APPLIED.value
+                        ),
+                        "completed": (
+                            intent.status == ControlIntentStatus.APPLIED
+                            if intent is not None
+                            else True
+                        ),
+                    }
+                )
+                return
+            if changed:
+                console.print(
+                    f"[green]Escalated verify profile for {rich_escape(controls.spec_id)}[/green] "
+                    f"to [bold]{rich_escape(reported_profile)}[/bold]."
+                )
+            else:
+                console.print(
+                    f"[cyan]Verify profile for {rich_escape(controls.spec_id)} already at "
+                    f"[bold]{rich_escape(reported_profile)}[/bold] (idempotent no-op).[/cyan]"
+                )
+            return
+
+        if not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"set-verify-profile {normalized_spec_id}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
+        with (
+            _resource_lock(
+                ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+            ),
+            RuntimeStore(ctx.runtime_db) as store,
+        ):
+            try:
+                existing = (
+                    store.find_intent_by_request_id_immediate(
+                        ControlIntentKind.SET_VERIFY_PROFILE, normalized_spec_id, request_id
+                    )
+                    if request_id is not None
+                    else None
+                )
+                if existing is not None:
+                    intent = existing
+                else:
+                    spec = spec_store.get_spec(normalized_spec_id)
+                    latest = store.get_latest_run_for_spec(spec.id)
+                    if (
+                        spec.archived
+                        or spec.status == SpecStatus.MERGED
+                        or (latest is not None and latest.phase == RunPhase.MERGED)
+                    ):
+                        raise ValueError(
+                            f"already_merged: Cannot escalate verify profile for {spec.id}: "
+                            "Spec is already merged."
+                        )
+                    if spec.status == SpecStatus.CLOSED:
+                        raise ValueError(
+                            f"Cannot escalate verify profile for {spec.id}: Spec is closed."
+                        )
+                    current_forced = store.get_spec_controls(spec.id).forced_verify_profile
+                    validate_verify_profile_escalation(
+                        ctx.config,
+                        spec,
+                        clean_profile,
+                        current_forced_profile=current_forced,
+                    )
+                    intent = store.enqueue_intent(
+                        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+                        spec_id=spec.id,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                        payload={"profile": clean_profile},
+                        request_id=request_id,
+                        actor=authorized_actor,
+                    )
+            except (
+                sqlite3.Error,
+                OSError,
+                SpecNotFoundError,
+                SpecValidationError,
+                VerifyProfileError,
+                ValueError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
+
+        if wait > 0 and intent.status == ControlIntentStatus.PENDING:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                intent, _ = _poll_intent_until_settled(reader, intent, wait)
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error
+            or f"Daemon failed to apply set-verify-profile intent {intent.id} "
+            f"for {intent.spec_id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    queued_profile = (
+        str(intent.payload["profile"]).strip()
+        if isinstance(intent.payload.get("profile"), str) and str(intent.payload["profile"]).strip()
+        else clean_profile
+    )
+    if json_mode:
+        _emit_json(
+            {
+                "ok": True,
+                "accepted": True,
+                "intent_id": intent.id,
+                "kind": intent.kind.value,
+                "spec_id": intent.spec_id,
+                "profile": queued_profile,
+                "actor": intent.actor,
+                "request_id": intent.request_id,
+                "status": intent.status.value,
+                "completed": intent.status == ControlIntentStatus.APPLIED,
+            }
+        )
+        return
+    if intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[green]Applied set-verify-profile intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(queued_profile)})."
+        )
+    else:
+        console.print(
+            f"[cyan]Accepted set-verify-profile intent #{intent.id}[/cyan] for "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(queued_profile)}; "
+            "status: pending daemon execution)."
         )
 
 

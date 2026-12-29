@@ -5658,3 +5658,591 @@ def test_merge_queue_unhold_race_after_freshness_short_circuit_re_evaluates_and_
     assert outcome.merged is True
     assert outcome.run.phase == RunPhase.MERGED
     assert outcome.run.needs_human_gate is None
+
+
+def test_inflight_verify_profile_escalation_rejects_stale_result_before_status_and_verified_runs(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-verify escalation must discard stale pass before commit status or verified_runs."""
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        publish_commit_status=True,
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="inflight-escalate",
+        title="In-flight escalation guard",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    statuses_published: list[tuple[str, str]] = []
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    orig_set_status = host.set_commit_status
+
+    def _recording_status(sha: str, state: str, context: str, **kwargs: Any) -> Any:
+        statuses_published.append((sha, state))
+        return orig_set_status(sha, state, context, **kwargs)
+
+    monkeypatch.setattr(host, "set_commit_status", _recording_status)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    orig_run_verify = sandbox.run_verify
+    escalated_once = False
+
+    def _escalating_run_verify(*args: Any, **kwargs: Any) -> Any:
+        nonlocal escalated_once
+        res = orig_run_verify(*args, **kwargs)
+        if not escalated_once:
+            escalated_once = True
+            runtime_store.apply_spec_verify_profile(
+                spec_id=spec.id,
+                profile_name="strict",
+                validator=lambda cur: (cur, -1, 50, True),
+                actor="ops",
+            )
+        return res
+
+    monkeypatch.setattr(sandbox, "run_verify", _escalating_run_verify)
+    engine, _spec_store, _host, _sandbox = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        host=host,
+        runner=MockRunner(),
+    )
+    engine.sandbox = sandbox
+    engine.runtime.sandbox = sandbox
+    engine.review_orchestrator.sandbox = sandbox
+
+    run = engine.execute_spec(spec)
+    assert escalated_once is True
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale in-flight verification rejected" in run.status_reason
+    # Commit status must NEVER publish "success" for stale lower-profile verification!
+    assert all(state != "success" for _sha, state in statuses_published)
+    # verified_runs must NOT record the stale verification!
+    assert (
+        runtime_store.verification_matches(
+            run.id, engine.runtime.verification_fingerprint(spec, run.head_sha)
+        )
+        is False
+    )
+
+
+def test_merge_queue_blocks_pending_set_verify_profile_before_merging_and_cleanup(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """MergeQueue.land() blocks pending SET_VERIFY_PROFILE before MERGING and cleanup_worktrees."""
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=["main"],
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pending-profile-land",
+        title="Pending profile blocks merge before cleanup",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, _spec_store, _host, _sandbox = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        host=host,
+        runner=MockRunner(),
+    )
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert paused.pr_number is not None
+    assert paused.worktree_path is not None
+    wt_path = Path(paused.worktree_path)
+    assert wt_path.exists()
+
+    host.approve_pull_request(pr_number=paused.pr_number, approver="alice")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    # Enqueue a PENDING SET_VERIFY_PROFILE intent before MergeQueue.land() runs.
+    runtime_store.enqueue_intent(
+        kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="ops",
+    )
+
+    outcome = engine.merge_queue.land(spec, paused, pr, worktree_path=wt_path)
+    assert outcome.merged is False
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "verify_profile_escalation_pending" in outcome.run.status_reason
+    # Worktree must still exist (never cleaned up before pending-intent recheck)!
+    assert wt_path.exists()
+    # Run must never have entered RunPhase.MERGING!
+    phase_events = runtime_store.list_events_by_types(["run.phase_changed"], run_ids=[paused.id])
+    assert all(ev.payload.get("phase") != RunPhase.MERGING.value for ev in phase_events)
+
+
+def test_reused_skip_local_escalation_during_ci_poll_cannot_forge_verified_runs(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Escalation during skip_local=True CI poll fails closed and never writes verified_runs."""
+    from forgecruise.config import VerifyProfileRule
+    from forgecruise.engine import _convergence_ops as conv_ops
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="false",
+            )
+        ],
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, spec_store, sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="skip-local-forge",
+        title="Skip local escalation guard",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Create a verified prior run at head_sha with lower profile.
+    branch = f"fc/{spec.id}-{spec.slug}"
+    wt, base_sha = sandbox.prepare_worktree(spec.id, branch, "main")
+    try:
+        (wt / "app" / "f1.py").write_text("F1 = 1\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "fix: f1")
+    finally:
+        sandbox.cleanup_worktree(wt)
+    pr = host.ensure_pull_request(
+        spec=spec, branch_name=branch, target_branch="main", head_sha=head_sha, body="pr"
+    )
+    prior_run = runtime_store.create_run(
+        RunRecord(
+            id="run-prior-low",
+            spec_id=spec.id,
+            phase=RunPhase.ABORTED,
+            branch_name=branch,
+            target_branch="main",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            executor_host=cfg.resolved_host_id(),
+        )
+    )
+    low_fp = engine.runtime.verification_fingerprint(spec, head_sha, stage="converge")
+    runtime_store.record_verification(prior_run.id, low_fp)
+    low_vprof = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    handoff = HandoffEnvelope(
+        project_id=cfg.project_name,
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host=cfg.resolved_host_id(),
+        stage=HandoffStage.HANDOFF,
+        state=HandoffState.READY_FOR_CONVERGE,
+        branch_name=branch,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        head_sha=head_sha,
+        reviewed_head_sha=head_sha,
+        review_profile=engine.runtime.resolve_review_profile(stage="converge", spec=spec),
+        verify_profile=low_vprof,
+    )
+
+    # Escalate and settle `strict` mid-poll_pr_for_head_sha while skip_local=True!
+    orig_poll = conv_ops.poll_pr_for_head_sha
+    escalated_during_poll = False
+
+    def _escalating_poll(*args: Any, **kwargs: Any) -> Any:
+        nonlocal escalated_during_poll
+        if not escalated_during_poll:
+            escalated_during_poll = True
+            engine.set_verify_profile(spec.id, profile="strict")
+        return orig_poll(*args, **kwargs)
+
+    monkeypatch.setattr(conv_ops, "poll_pr_for_head_sha", _escalating_poll)
+    res_run = engine.converge_spec(spec, handoff=handoff, pr=pr, resume_verified_head_sha=head_sha)
+    assert escalated_during_poll is True
+    assert res_run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale verification rejected" in res_run.status_reason
+    high_fp = engine.runtime.verification_fingerprint(spec, head_sha, stage="converge")
+    assert runtime_store.verification_matches(res_run.id, high_fp) is False
+
+
+def test_trial_merge_inflight_escalation_pauses_without_drift_autofix(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight escalation during run_trial_merge_verify pauses cleanly without drift autofix."""
+    from forgecruise.config import VerifyProfileRule
+
+    _create_branch(temp_repo, "feat/tm-esc")
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, spec_store, sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="tm-esc",
+        title="Trial merge in-flight escalation",
+        target_branch="feat/tm-esc",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # First run passes verification and pauses via hold so we have a verified run + open PR.
+    engine.hold_spec(spec.id, reason="prep")
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN and paused.pr_number is not None
+    engine.unhold_spec(spec.id)
+    # Advance target branch non-conflictingly so MergeQueue.land() executes run_trial_merge_verify.
+    _commit_on_branch(temp_repo, "feat/tm-esc", "app/drift_tm.py", "D = 1\n", "feat: drift")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    orig_run_verify = sandbox.run_verify
+    escalated_in_trial = False
+
+    def _escalating_verify(*args: Any, **kwargs: Any) -> Any:
+        nonlocal escalated_in_trial
+        res = orig_run_verify(*args, **kwargs)
+        if not escalated_in_trial:
+            escalated_in_trial = True
+            engine.set_verify_profile(spec.id, profile="strict")
+        return res
+
+    monkeypatch.setattr(sandbox, "run_verify", _escalating_verify)
+    outcome = engine.merge_queue.land(spec, paused, pr, allow_drift_autofix=True)
+    assert escalated_in_trial is True
+    assert outcome.merged is False
+    assert outcome.drift_verify_failure is None
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale trial-merge verification rejected" in outcome.run.status_reason
+
+
+def test_finalize_dispatch_handoff_rejects_post_verify_profile_escalation(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Escalation between dispatch convergence and handoff publication must fail closed."""
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, spec_store, _sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="dispatch-post-esc",
+        title="Dispatch post-verify escalation guard",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    orig_conv_run = engine.convergence.run
+
+    def _escalate_after_conv(*args: Any, **kwargs: Any) -> Any:
+        out = orig_conv_run(*args, **kwargs)
+        engine.set_verify_profile(spec.id, profile="strict")
+        return out
+
+    monkeypatch.setattr(engine.convergence, "run", _escalate_after_conv)
+    run = engine.dispatch_spec(spec)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale dispatch verification rejected" in run.status_reason
+    assert host.get_pull_request(branch_name=run.branch_name) is None
+
+
+def test_deleted_active_forced_profile_pauses_cleanly_in_pre_review_fast_verify(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Deleting an active forced_verify_profile mid-run must pause cleanly, never crash uncaught."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._convergence_ops import ConvergenceConfig, run_pre_review_fast_verify
+
+    cfg = _init_fc_repo(temp_repo, protected_branches=[], default_verify_cmd="true")
+    engine, spec_store, sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="deleted-forced-fast",
+        title="Deleted forced profile in fast verify",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    # Persist a forced_verify_profile name that no longer exists in config.verify_profiles.
+    runtime_store.apply_spec_verify_profile(
+        spec_id=spec.id,
+        profile_name="removed-profile",
+        validator=lambda cur: (cur, -1, 50, True),
+    )
+    wt, base_sha = sandbox.prepare_worktree(spec.id, f"fc/{spec.id}-{spec.slug}", "main")
+    try:
+        head_sha = sandbox.get_head_sha(wt)
+        run = runtime_store.create_run(
+            RunRecord(
+                id="run-del-prof",
+                spec_id=spec.id,
+                phase=RunPhase.CODING,
+                branch_name=f"fc/{spec.id}-{spec.slug}",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+        )
+        conv_cfg = ConvergenceConfig(
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            max_autofix_rounds=1,
+            verify_cmd="true",
+            coding_runner=engine.runner,
+            review_runner=engine.review_runner,
+        )
+        status, paused_run, _round = run_pre_review_fast_verify(
+            engine.runtime,
+            engine.coding_executor,
+            spec=spec,
+            eval_spec=spec,
+            spec_sha=compute_spec_sha(spec),
+            run=run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            skip_local=False,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, spec),
+            cfg=conv_cfg,
+        )
+        assert status == "paused"
+        assert paused_run.phase == RunPhase.NEEDS_HUMAN
+        assert "removed-profile" in paused_run.status_reason
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_profile_change_during_final_fingerprint_rejects_write(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="false"
+            )
+        ],
+    )
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="profile-race", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    fingerprint = engine.runtime.verification_fingerprint
+    observed = []
+
+    def change_profile(*args: Any, **kwargs: Any) -> str:
+        if pending:
+            runtime_store.enqueue_intent(
+                kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+                spec_id=spec.id,
+                payload={"profile": "strict"},
+            )
+        else:
+            engine.set_verify_profile(spec.id, profile="strict")
+        observed.append(fingerprint(*args, **kwargs))
+        return observed[-1]
+
+    monkeypatch.setattr(engine.runtime, "verification_fingerprint", change_profile)
+    run = engine.dispatch_spec(spec)
+    assert len(observed) == 1
+    assert not runtime_store.verification_matches(run.id, observed[0])
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale verification rejected" in run.status_reason
+
+
+@pytest.mark.parametrize("boundary", [True, False])
+def test_late_control_cannot_replace_in_lock_failure(
+    temp_repo: Path, runtime_store: RuntimeStore, boundary: bool
+) -> None:
+    from forgecruise.engine._merge_trial import BranchFreshnessResult, resolve_in_lock_control_gate
+
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store)
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="late-control", allowed_paths=["app/"])
+    run = runtime_store.create_run(
+        RunRecord(
+            id="run-late",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/late",
+            target_branch="main",
+        )
+    )
+    regated = engine.runtime.pause_path(spec, run, "boundary failure") if boundary else None
+    fresh = BranchFreshnessResult(
+        run=run,
+        cur_target_sha="a" * 40,
+        regated_run=regated,
+        in_lock_pr_error=None if boundary else "closed PR",
+    )
+    runtime_store.enqueue_intent(kind=fc_models.ControlIntentKind.HOLD, spec_id=spec.id)
+    result, control = resolve_in_lock_control_gate(
+        engine.runtime,
+        fresh=fresh,
+        spec=spec,
+        handoff_stage=HandoffStage.CONVERGE,
+        reevaluate=lambda: pytest.fail("unexpected reevaluation"),
+    )
+    assert result == fresh and control is None
+    assert runtime_store.get_run(run.id) == (regated or run)
+
+
+def test_deleted_profile_pauses_claimed_promotion_with_live_metadata(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_branch(temp_repo, "feat/promo-profile")
+    sha = _commit_on_branch(temp_repo, "feat/promo-profile", "app/p.py", "P = 1\n", "feat: p")
+    engine, specs, _, _ = _make_engine(temp_repo, runtime_store)
+    spec = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-profile",
+        target_branch="main",
+        promote_from="feat/promo-profile",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    specs.mark_ready(spec.id)
+    claim = engine.claim_spec_run(specs.get_spec(spec.id), stage=RunStage.CONVERGE)
+    assert claim is not None
+    runtime_store.apply_spec_verify_profile(
+        spec_id=spec.id, profile_name="deleted", validator=lambda cur: (cur, -1, 50, True)
+    )
+    pause = engine.runtime.pause_cb
+    stages = []
+
+    def capture_pause(*args: Any, **kwargs: Any) -> RunRecord:
+        stages.append(kwargs.get("handoff_stage"))
+        return pause(*args, **kwargs)
+
+    monkeypatch.setattr(engine.runtime, "pause_cb", capture_pause)
+    paused = engine.execute_promotion(spec, claimed_run=claim[0])
+    assert paused.phase == RunPhase.NEEDS_HUMAN and "deleted" in paused.status_reason
+    assert paused.head_sha == sha and paused.base_sha
+    assert paused.worktree_path and Path(paused.worktree_path).is_dir()
+    assert runtime_store.get_run(claim[0].id) == paused
+    assert stages == [HandoffStage.CONVERGE]
+
+
+@pytest.mark.parametrize("point", ["reuse", "audit"])
+def test_unavailable_profile_during_converge_reuse_pauses(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    from forgecruise.engine import _convergence_ops as ops
+
+    cfg = _init_fc_repo(temp_repo, default_verify_cmd="true")
+    reviewer = MockRunner()
+    engine, specs, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        converge_runner=MockRunner(),
+        review_runner=reviewer,
+        converge_review_runner=reviewer,
+    )
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="deleted-reuse", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    fingerprint = engine.runtime.verification_fingerprint
+    guard = ops.evaluate_pre_round_audit_guard
+
+    def delete_profile() -> None:
+        runtime_store.apply_spec_verify_profile(
+            spec_id=spec.id, profile_name="removed", validator=lambda cur: (cur, -1, 50, True)
+        )
+
+    def fingerprint_at_reuse(spec: SpecContract, head: str, stage: str, **kwargs: Any) -> str:
+        if stage == "converge" and "resolved_verify_profile" not in kwargs:
+            delete_profile()
+        return fingerprint(spec, head, stage, **kwargs)
+
+    def guard_with_deleted_profile(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["cfg"].stage == "converge" and kwargs["skip_local"]:
+            delete_profile()
+            fingerprint(spec, kwargs["head_sha"])
+        return guard(*args, **kwargs)
+
+    if point == "reuse":
+        monkeypatch.setattr(engine.runtime, "verification_fingerprint", fingerprint_at_reuse)
+    else:
+        monkeypatch.setattr(ops, "evaluate_pre_round_audit_guard", guard_with_deleted_profile)
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN and "removed" in paused.status_reason
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
