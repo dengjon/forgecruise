@@ -1306,6 +1306,7 @@ class VerifyExecutionRequest:
     verify_cmd: str
     env: Mapping[str, str]
     timeout_sec: float
+    idle_timeout_sec: float | None = None
     stop_event: threading.Event | None = None
     verify_context: VerifyContext | None = None
     cache_dir: Path | None = None
@@ -1372,6 +1373,7 @@ class HostVerifyExecutor:
             cwd=request.checkout_path,
             env=request.env,
             timeout_sec=request.timeout_sec,
+            idle_timeout_sec=request.idle_timeout_sec,
             stop_event=request.stop_event,
         )
 
@@ -1800,6 +1802,7 @@ class DockerRunVerifyExecutor:
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
                     timeout_sec=request.timeout_sec,
+                    idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,
                 )
@@ -1831,6 +1834,7 @@ class DockerRunVerifyExecutor:
                         duration_ms=res.duration_ms,
                         timed_out=res.timed_out,
                         cancelled=res.cancelled,
+                        timeout_reason=res.timeout_reason,
                     )
             return replace(res, runtime_identity=image_id)
         finally:
@@ -2576,6 +2580,7 @@ class DockerExecVerifyExecutor:
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
                     timeout_sec=request.timeout_sec,
+                    idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,
                 )
@@ -2710,6 +2715,7 @@ class DockerExecVerifyExecutor:
                 timed_out=exec_res.timed_out,
                 cancelled=exec_res.cancelled,
                 non_retryable=True,
+                timeout_reason=exec_res.timeout_reason,
             )
         return exec_res
 

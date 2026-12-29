@@ -30,9 +30,8 @@ from pydantic import PrivateAttr
 
 from forgecruise._safe_files import read_bytes_nofollow
 from forgecruise.config import (
-    SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
-)
-from forgecruise.config import (
+    DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_TIMEOUT_SEC,
     VERIFY_ENV_ALLOWED_KEYS,
     VERIFY_ENV_CASE_PAIRS,
     VERIFY_PROXY_ENV_KEYS,
@@ -46,6 +45,9 @@ from forgecruise.config import (
     validate_verify_env_value,
     validate_verify_proxy_url,
     worktrees_dir_path,
+)
+from forgecruise.config import (
+    SENSITIVE_ENV_KEYS as SENSITIVE_ENV_KEYS,
 )
 from forgecruise.models import (
     AllowedPathsMode,
@@ -269,6 +271,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
     _transient_reason_code: str | None = PrivateAttr(default=None)
     _transient_exhausted: bool = PrivateAttr(default=False)
     _timed_out: bool = PrivateAttr(default=False)
+    _timeout_reason: Literal["idle", "ceiling"] | None = PrivateAttr(default=None)
     _cancelled: bool = PrivateAttr(default=False)
 
     @classmethod
@@ -286,6 +289,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
         transient_reason_code: str | None = None,
         transient_exhausted: bool = False,
         timed_out: bool = False,
+        timeout_reason: Literal["idle", "ceiling"] | None = None,
         cancelled: bool = False,
     ) -> _VerifyExecutionResult:
         obj = cls(
@@ -301,6 +305,7 @@ class _VerifyExecutionResult(CommandExecutionResult):
         obj._transient_reason_code = transient_reason_code
         obj._transient_exhausted = transient_exhausted
         obj._timed_out = timed_out
+        obj._timeout_reason = timeout_reason
         obj._cancelled = cancelled
         return obj
 
@@ -323,6 +328,10 @@ class _VerifyExecutionResult(CommandExecutionResult):
     @property
     def timed_out(self) -> bool:
         return self._timed_out
+
+    @property
+    def timeout_reason(self) -> Literal["idle", "ceiling"] | None:
+        return self._timeout_reason
 
     @property
     def cancelled(self) -> bool:
@@ -585,6 +594,7 @@ class BoundedSubprocessResult:
     cancelled: bool = False
     non_retryable: bool = False
     runtime_identity: str | None = None
+    timeout_reason: Literal["idle", "ceiling"] | None = None
 
 
 _WORKTREE_GITDIR_METADATA_KEYS: tuple[str, ...] = (
@@ -775,6 +785,7 @@ def run_subprocess_bounded(
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     timeout_sec: float | None = None,
+    idle_timeout_sec: float | None = None,
     stop_event: threading.Event | None = None,
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
@@ -790,6 +801,10 @@ def run_subprocess_bounded(
     payload = os.fsencode(stdin_text or "") if filesystem_io else (stdin_text or "").encode()
     start = time.monotonic()
     deadline = (start + timeout_sec) if timeout_sec is not None else None
+    effective_idle = (
+        float(idle_timeout_sec) if idle_timeout_sec is not None and idle_timeout_sec > 0 else None
+    )
+    last_activity = start
     argv = list(cmd)
     if supervise and sys.platform == "linux":
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_supervise.py")), *argv]
@@ -807,6 +822,7 @@ def run_subprocess_bounded(
     stderr = bytearray()
     offset = 0
     timed_out = cancelled = False
+    timeout_reason: Literal["idle", "ceiling"] | None = None
     drain_deadline: float | None = None
     try:
         with selectors.DefaultSelector() as selector:
@@ -837,11 +853,19 @@ def run_subprocess_bounded(
                         break
                 if deadline is not None and now >= deadline:
                     timed_out = True
+                    timeout_reason = "ceiling"
+                    break
+                idle_deadline = (
+                    (last_activity + effective_idle) if effective_idle is not None else None
+                )
+                if idle_deadline is not None and now >= idle_deadline:
+                    timed_out = True
+                    timeout_reason = "idle"
                     break
                 wait = 0.05
-                for limit in (deadline, drain_deadline):
+                for limit in (deadline, idle_deadline, drain_deadline):
                     if limit is not None:
-                        wait = min(wait, limit - now)
+                        wait = min(wait, max(0.0, limit - now))
                 if not selector.get_map():
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=wait)
@@ -856,6 +880,7 @@ def run_subprocess_bounded(
                             chunk = os.read(key.fd, 65536)
                             if chunk:
                                 key.data.extend(chunk)
+                                last_activity = time.monotonic()
                                 continue
                     except BlockingIOError:
                         continue
@@ -897,6 +922,7 @@ def run_subprocess_bounded(
         duration_ms=elapsed_ms,
         timed_out=timed_out,
         cancelled=cancelled,
+        timeout_reason=timeout_reason,
     )
 
 
@@ -1733,7 +1759,8 @@ class GitWorktreeSandbox:
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
         git_timeout_sec: int = 120,
-        verify_timeout_sec: int = 300,
+        verify_timeout_sec: int = DEFAULT_VERIFY_TIMEOUT_SEC,
+        verify_idle_timeout_sec: int = DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
         verify_env_allowlist: Sequence[str] | None = None,
         verify_env_passthrough: Sequence[str] | None = None,
         verify_env_forbidden_keys: Sequence[str] | None = None,
@@ -1749,6 +1776,12 @@ class GitWorktreeSandbox:
     ) -> None:
         if isinstance(verify_transient_retries, bool) or not (0 <= verify_transient_retries <= 3):
             raise WorkspaceError("Invalid verify_transient_retries: expected integer in 0..3.")
+        if (
+            isinstance(verify_idle_timeout_sec, bool)
+            or not isinstance(verify_idle_timeout_sec, int)
+            or verify_idle_timeout_sec < 0
+        ):
+            raise WorkspaceError("Invalid verify_idle_timeout_sec: expected non-negative integer.")
         if verify_total_budget_sec is not None and (
             isinstance(verify_total_budget_sec, bool) or verify_total_budget_sec < 1
         ):
@@ -1802,6 +1835,7 @@ class GitWorktreeSandbox:
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.git_timeout_sec = git_timeout_sec
         self.verify_timeout_sec = verify_timeout_sec
+        self.verify_idle_timeout_sec = verify_idle_timeout_sec
         self.verify_env_allowlist: tuple[str, ...] = tuple(validated_allowlist)
         self.verify_env_passthrough: tuple[str, ...] = tuple(validated_passthrough)
         self.verify_env_forbidden_keys: tuple[str, ...] = normalized_forbidden
@@ -5218,6 +5252,7 @@ class GitWorktreeSandbox:
             "verify_proxy_url": self.verify_proxy_url,
             "verify_cache_dir": self.verify_cache_dir,
             "verify_timeout_sec": self.verify_timeout_sec,
+            "verify_idle_timeout_sec": self.verify_idle_timeout_sec,
             "verify_total_budget_sec": self.verify_total_budget_sec,
             "boundary_policy_digest": compute_boundary_policy_digest(
                 self.protected_paths, self.boundary_policy
@@ -5390,6 +5425,7 @@ class GitWorktreeSandbox:
                     attempts=0,
                     max_attempts=max_attempts,
                     timed_out=True,
+                    timeout_reason="ceiling",
                 )
 
             try:
@@ -5423,6 +5459,7 @@ class GitWorktreeSandbox:
                             attempts=0,
                             max_attempts=max_attempts,
                             timed_out=True,
+                            timeout_reason="ceiling",
                         )
                     if remaining_budget < attempt_timeout:
                         attempt_timeout = remaining_budget
@@ -5435,11 +5472,17 @@ class GitWorktreeSandbox:
                         cache_overrides=cache_overrides,
                         verify_context=verify_context,
                     )
+                    effective_idle_timeout: float | None = (
+                        float(self.verify_idle_timeout_sec)
+                        if self.verify_idle_timeout_sec > 0
+                        else None
+                    )
                     request = VerifyExecutionRequest(
                         checkout_path=worktree_path,
                         verify_cmd=verify_cmd,
                         env=MappingProxyType(dict(env)),
                         timeout_sec=attempt_timeout,
+                        idle_timeout_sec=effective_idle_timeout,
                         stop_event=stop_event,
                         verify_context=verify_context,
                         cache_dir=cache_dir,
@@ -5466,6 +5509,7 @@ class GitWorktreeSandbox:
                     attempts=attempt,
                     max_attempts=max_attempts,
                     timed_out=res.timed_out,
+                    timeout_reason=res.timeout_reason,
                     cancelled=res.cancelled,
                 )
             if git_snapshot is not None:
@@ -5483,6 +5527,7 @@ class GitWorktreeSandbox:
                         attempts=attempt,
                         max_attempts=max_attempts,
                         timed_out=res.timed_out,
+                        timeout_reason=res.timeout_reason,
                         cancelled=res.cancelled,
                     )
             if res.cancelled:
@@ -5500,11 +5545,19 @@ class GitWorktreeSandbox:
                     cancelled=True,
                 )
             if res.timed_out:
-                timeout_msg = (
-                    f"Verification timed out after total budget ({self.verify_total_budget_sec}s)"
-                    if budget_capped
-                    else f"Verification timed out after {effective_timeout_sec}s"
-                )
+                reason: Literal["idle", "ceiling"] = res.timeout_reason or "ceiling"
+                if reason == "idle":
+                    timeout_msg = (
+                        f"Verification timed out after {self.verify_idle_timeout_sec}s "
+                        "of inactivity (idle watchdog)"
+                    )
+                elif budget_capped:
+                    timeout_msg = (
+                        f"Verification timed out after total budget "
+                        f"({self.verify_total_budget_sec}s)"
+                    )
+                else:
+                    timeout_msg = f"Verification timed out after {effective_timeout_sec}s"
                 if res.stderr.strip():
                     timeout_msg = f"{timeout_msg}\n{res.stderr.strip()}"
                 return _VerifyExecutionResult.create(
@@ -5516,6 +5569,7 @@ class GitWorktreeSandbox:
                     attempts=attempt,
                     max_attempts=max_attempts,
                     timed_out=True,
+                    timeout_reason=reason,
                 )
             if res.returncode == 0:
                 return _VerifyExecutionResult.create(

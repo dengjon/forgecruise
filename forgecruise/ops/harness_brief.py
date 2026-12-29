@@ -61,6 +61,7 @@ _TRANSIENT_OUTCOME_CODES: frozenset[str] = frozenset(
         StepOutcomeCode.CODING_INTERRUPTED.value,
         StepOutcomeCode.REVIEW_TIMEOUT.value,
         StepOutcomeCode.REVIEW_INTERRUPTED.value,
+        StepOutcomeCode.VERIFY_TIMEOUT.value,
         StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
         StepOutcomeCode.MERGE_CANCELLED.value,
         StepOutcomeCode.INTERRUPTED_RECOVERY.value,

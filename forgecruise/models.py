@@ -405,6 +405,7 @@ class StepOutcomeCode(StrEnum):
     REVIEW_RUNNER_ERROR = "review_runner_error"
     REVIEW_INTERRUPTED = "review_interrupted"
     VERIFY_FAILED = "verify_failed"
+    VERIFY_TIMEOUT = "verify_timeout"
     VERIFY_TRANSIENT_INFRA = "verify_transient_infra"
     MERGE_CANCELLED = "merge_cancelled"
     MERGE_ERROR = "merge_error"
@@ -500,8 +501,8 @@ class SpecFrontmatter(BaseModel):
     owner: str | None = Field(default=None)
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
-    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
-    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    coding_timeout_sec: int | None = Field(default=None, ge=30, le=86400)
+    review_timeout_sec: int | None = Field(default=None, ge=30, le=86400)
     max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
     coding_model: str | None = Field(default=None)
     coding_effort: ReasoningEffort | None = Field(default=None)
@@ -1410,7 +1411,7 @@ class CodingRequest(BaseModel):
     fast_verify_cmd: str | None = Field(default=None)
     verify_log_path: Path | None = Field(default=None)
     session_ref: str | None = None
-    timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    timeout_sec: int | None = Field(default=None, ge=30, le=86400)
     continuation_attempt: int = Field(default=0, ge=0)
     continuation_context: str = Field(default="")
     model: str | None = Field(default=None)
@@ -1550,7 +1551,7 @@ class ReviewRequest(BaseModel):
     delta_changed_files: list[str] = Field(default_factory=list)
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     omitted_tier1_files: list[str] = Field(default_factory=list)
-    timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    timeout_sec: int | None = Field(default=None, ge=30, le=86400)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
     boundary_check: PathBoundaryCheck | None = Field(default=None)

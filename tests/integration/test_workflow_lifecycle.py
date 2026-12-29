@@ -3589,3 +3589,399 @@ def test_planner_phase1_enforces_gate1_spec_review_while_preserving_external_mer
         pr_cache={(branch_name, pr_open.number): merged_pr},
     )
     assert plan_ext_merge is not None and plan_ext_merge.action == "record_external_merge"
+
+
+def test_feat_073_single_stage_coding_deadline_idle_continuation_and_semaphore_recheck(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-073: single monotonic stage deadline, idle continuation reduces budget, <30s refuses."""
+    import threading
+
+    from forgecruise.models import StepOutcomeCode
+    from forgecruise.runners._protocol import RunnerTimeoutError
+
+    _create_branch(temp_repo, "feat/stage-deadline")
+    cfg = load_config(temp_repo).model_copy(
+        update={"coding_timeout_sec": 300, "max_coding_continuations": 2}
+    )
+
+    # 1. Idle timeout with progress passes strictly reduced remaining stage budget to attempt 1
+    class _IdleThenPassRunner(MockRunner):
+        def run_coding(self, request, lessons):  # type: ignore[override]
+            self.coding_calls.append((request, list(lessons)))
+            target = request.worktree_path / "app" / "idle_prog.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if request.continuation_attempt == 0:
+                target.write_text("STEP = 1\n", encoding="utf-8")
+                raise RunnerTimeoutError(
+                    "idle watchdog fired",
+                    timeout_sec=120,
+                    elapsed_ms=120_000,
+                    partial_output="partial work before idle",
+                    timeout_reason="idle",
+                )
+            target.write_text("STEP = 2\n", encoding="utf-8")
+            return CodingResult(summary="finished after idle continuation", duration_ms=10)
+
+    runner1 = _IdleThenPassRunner()
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine1 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner1,
+        host=host,
+    )
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="idle-cont-budget",
+        title="Idle timeout continues with reduced stage budget",
+        target_branch="feat/stage-deadline",
+        allowed_paths=["app/"],
+        coding_timeout_sec=300,
+    )
+    spec_store.mark_ready(spec1.id)
+    runs1 = engine1.tick(spec_id=spec1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.MERGED
+    assert len(runner1.coding_calls) == 2
+    assert runner1.coding_calls[0][0].timeout_sec == 300
+    assert runner1.coding_calls[1][0].timeout_sec <= 180
+    assert runner1.coding_calls[1][0].timeout_sec >= 175
+    assert "idle timeout" in runner1.coding_calls[1][0].continuation_context
+
+    # 2. Hard ceiling exhaustion with progress NEVER continues (never renews ceiling)
+    class _HardCeilingRunner(MockRunner):
+        def run_coding(self, request, lessons):  # type: ignore[override]
+            self.coding_calls.append((request, list(lessons)))
+            target = request.worktree_path / "app" / "ceil_prog.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("CEIL = 1\n", encoding="utf-8")
+            raise RunnerTimeoutError(
+                "hit stage ceiling",
+                timeout_sec=300,
+                elapsed_ms=300_000,
+                partial_output="partial work at ceiling",
+                timeout_reason="ceiling",
+            )
+
+    runner2 = _HardCeilingRunner()
+    engine2 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner2,
+        host=host,
+    )
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="ceiling-no-cont",
+        title="Hard ceiling timeout never continues",
+        target_branch="feat/stage-deadline",
+        allowed_paths=["app/"],
+        coding_timeout_sec=300,
+    )
+    spec_store.mark_ready(spec2.id)
+    runs2 = engine2.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs2[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "ceiling" in runs2[0].status_reason.lower()
+    assert len(runner2.coding_calls) == 1
+
+    # 3. Semaphore admission recheck: remaining < 30s refuses launch & records CODING_TIMEOUT
+    fake_now = {"t": 1000.0}
+
+    def _fake_acq(
+        sem: threading.Semaphore | None,
+        *,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> str:
+        _ = (stop_event, deadline)
+        assert sem is not None
+        sem.acquire()
+        fake_now["t"] += 280.0  # 20s left < 30s minimum
+        return "acquired"
+
+    monkeypatch.setattr("forgecruise.engine._coding.time.monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr("forgecruise.engine._coding._acquire_semaphore_cancellable", _fake_acq)
+
+    runner3 = MockRunner()
+    engine3 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner3,
+        host=host,
+        agent_call_semaphore=threading.Semaphore(1),
+    )
+    spec3 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sem-recheck-refuse",
+        title="Refuse launch when <30s remain after semaphore wait",
+        target_branch="feat/stage-deadline",
+        allowed_paths=["app/"],
+        coding_timeout_sec=300,
+    )
+    spec_store.mark_ready(spec3.id)
+    runs3 = engine3.tick(spec_id=spec3.id)
+    assert len(runs3) == 1
+    assert runs3[0].phase == RunPhase.NEEDS_HUMAN
+    assert len(runner3.coding_calls) == 0
+    steps3 = runtime_store.list_steps(runs3[0].id)
+    coding_steps3 = [s for s in steps3 if s.kind == StepKind.CODING]
+    assert len(coding_steps3) == 1
+    assert coding_steps3[0].outcome_code == StepOutcomeCode.CODING_TIMEOUT.value
+
+
+def test_feat_073_verify_timeout_skips_autofix_full_fast_trial_and_preserves_raw_124(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """FEAT-073: VERIFY_TIMEOUT skips Auto-Fix across full/fast/trial; raw exit 124 stays fail."""
+    from typing import Any
+
+    from forgecruise.models import CommandExecutionResult, StepOutcomeCode
+    from forgecruise.workspace import _VerifyExecutionResult
+
+    _create_branch(temp_repo, "feat/verify-timeout")
+    base_cfg = load_config(temp_repo).model_copy(update={"max_autofix_rounds": 2})
+
+    # 1. Full verify_cmd idle timeout -> VERIFY_TIMEOUT, pauses via Needs You, 0 Auto-Fix calls
+    class _FullTimeoutSandbox(GitWorktreeSandbox):
+        def run_verify(  # type: ignore[override]
+            self, worktree_path: Path, verify_cmd: str, **_kwargs: Any
+        ):
+            return _VerifyExecutionResult.create(
+                command=verify_cmd,
+                exit_code=124,
+                stderr="Verification timed out after 1800s of inactivity (idle watchdog)",
+                duration_ms=1500,
+                timed_out=True,
+                timeout_reason="idle",
+            )
+
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, base_cfg), repo_root=temp_repo)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner_full = MockRunner()
+    engine_full = WorkflowEngine(
+        repo_root=temp_repo,
+        config=base_cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=_FullTimeoutSandbox(temp_repo, protected_paths=base_cfg.protected_paths),
+        runner=runner_full,
+        host=host,
+    )
+    spec_full = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="full-verify-timeout",
+        title="Full verify timeout skips Auto-Fix",
+        target_branch="feat/verify-timeout",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_full.id)
+    run_full = engine_full.tick(spec_id=spec_full.id)[0]
+    assert run_full.phase == RunPhase.NEEDS_HUMAN
+    assert run_full.autofix_round == 0
+    assert len(runner_full.coding_calls) == 1
+    assert "idle timeout" in run_full.status_reason.lower()
+    verify_steps_full = [
+        s for s in runtime_store.list_steps(run_full.id) if s.kind == StepKind.VERIFY
+    ]
+    assert verify_steps_full[-1].outcome_code == StepOutcomeCode.VERIFY_TIMEOUT.value
+
+    # 2. Fast pre-review verify timeout -> VERIFY_TIMEOUT, pauses via Needs You, 0 Auto-Fix calls
+    cfg_fast = base_cfg.model_copy(update={"fast_verify_cmd": "pytest -q -k smoke"})
+    runner_fast = MockRunner()
+    engine_fast = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg_fast,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=_FullTimeoutSandbox(temp_repo, protected_paths=cfg_fast.protected_paths),
+        runner=runner_fast,
+        host=host,
+    )
+    spec_fast = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="fast-verify-timeout",
+        title="Fast verify timeout skips Auto-Fix",
+        target_branch="feat/verify-timeout",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_fast.id)
+    run_fast = engine_fast.tick(spec_id=spec_fast.id)[0]
+    assert run_fast.phase == RunPhase.NEEDS_HUMAN
+    assert run_fast.autofix_round == 0
+    assert len(runner_fast.coding_calls) == 1
+    assert len(runner_fast.review_calls) == 0
+    verify_steps_fast = [
+        s for s in runtime_store.list_steps(run_fast.id) if s.kind == StepKind.VERIFY
+    ]
+    assert verify_steps_fast[-1].outcome_code == StepOutcomeCode.VERIFY_TIMEOUT.value
+
+    # 3. Plain CommandExecutionResult(exit_code=124) without timed_out=True stays VERIFY_FAILED
+    class _Raw124Sandbox(GitWorktreeSandbox):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
+        def run_verify(  # type: ignore[override]
+            self, worktree_path: Path, verify_cmd: str, **_kwargs: Any
+        ):
+            self.calls += 1
+            if self.calls == 1:
+                return CommandExecutionResult(
+                    command=verify_cmd, exit_code=124, stderr="tool returned 124", duration_ms=10
+                )
+            return CommandExecutionResult(
+                command=verify_cmd, exit_code=0, stdout="ok", duration_ms=10
+            )
+
+    runner_124 = MockRunner()
+    engine_124 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=base_cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=_Raw124Sandbox(temp_repo, protected_paths=base_cfg.protected_paths),
+        runner=runner_124,
+        host=host,
+    )
+    spec_124 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="raw-exit-124",
+        title="Raw exit code 124 without timed_out enters Auto-Fix",
+        target_branch="feat/verify-timeout",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_124.id)
+    run_124 = engine_124.tick(spec_id=spec_124.id)[0]
+    assert run_124.phase == RunPhase.MERGED
+    assert run_124.autofix_round == 1
+    assert len(runner_124.coding_calls) == 2
+    verify_steps_124 = [
+        s for s in runtime_store.list_steps(run_124.id) if s.kind == StepKind.VERIFY
+    ]
+    assert verify_steps_124[0].outcome_code == StepOutcomeCode.VERIFY_FAILED.value
+
+    # 4. Trial-merge verify timeout in MergeQueue.land(allow_drift_autofix=True) skips Auto-Fix
+    _create_branch(temp_repo, "feat/trial-vto")
+    drift_applied = {"done": False}
+
+    class _TrialTimeoutSandbox(GitWorktreeSandbox):
+        def run_verify(  # type: ignore[override]
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            verify_context: Any = None,
+            **_kwargs: Any,
+        ):
+            if verify_context is not None and verify_context.verify_stage == "merge_trial":
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=124,
+                    stderr="Verification timed out after 7200s",
+                    duration_ms=2000,
+                    timed_out=True,
+                    timeout_reason="ceiling",
+                )
+            if not drift_applied["done"]:
+                drift_applied["done"] = True
+                # Advance target branch after local verify so MergeQueue runs trial-merge verify
+                drift_wt = temp_repo.parent / "drift-checkout-trial-vto"
+                subprocess.run(
+                    ["git", "worktree", "add", str(drift_wt), "feat/trial-vto"],
+                    cwd=temp_repo,
+                    check=True,
+                    capture_output=True,
+                )
+                try:
+                    (drift_wt / "app" / "unrelated_drift.py").write_text(
+                        "D = 1\n", encoding="utf-8"
+                    )
+                    subprocess.run(
+                        ["git", "add", "app/unrelated_drift.py"], cwd=drift_wt, check=True
+                    )
+                    subprocess.run(
+                        ["git", "commit", "-m", "chore: advance feat/trial-vto"],
+                        cwd=drift_wt,
+                        check=True,
+                        capture_output=True,
+                    )
+                finally:
+                    subprocess.run(
+                        ["git", "worktree", "remove", "--force", str(drift_wt)],
+                        cwd=temp_repo,
+                        check=False,
+                        capture_output=True,
+                    )
+            return CommandExecutionResult(
+                command=verify_cmd, exit_code=0, stdout="ok", duration_ms=10
+            )
+
+        def run_verify_with_trial_merge(  # type: ignore[override]
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **_kwargs: Any
+        ):
+            return _VerifyExecutionResult.create(
+                command=verify_cmd,
+                exit_code=124,
+                stderr="Verification timed out after 7200s",
+                duration_ms=2000,
+                timed_out=True,
+                timeout_reason="ceiling",
+            )
+
+        def run_detached_trial_merge_verify(  # type: ignore[override]
+            self,
+            head_sha: str,
+            target_sha: str,
+            target_branch: str,
+            verify_cmd: str,
+            **_kwargs: Any,
+        ):
+            return _VerifyExecutionResult.create(
+                command=verify_cmd,
+                exit_code=124,
+                stderr="Verification timed out after 7200s",
+                duration_ms=2000,
+                timed_out=True,
+                timeout_reason="ceiling",
+            )
+
+    sb_trial = _TrialTimeoutSandbox(temp_repo, protected_paths=base_cfg.protected_paths)
+    runner_trial = MockRunner()
+    engine_trial = WorkflowEngine(
+        repo_root=temp_repo,
+        config=base_cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sb_trial,
+        runner=runner_trial,
+        host=host,
+    )
+    spec_trial = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="trial-verify-timeout",
+        title="Trial merge verify timeout skips drift Auto-Fix",
+        target_branch="feat/trial-vto",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_trial.id)
+    run_t = engine_trial.tick(spec_id=spec_trial.id)[0]
+    assert run_t.phase == RunPhase.NEEDS_HUMAN
+    assert run_t.autofix_round == 0
+    assert len(runner_trial.coding_calls) == 1
+    assert "auto-fix skipped" in run_t.status_reason.lower()
+    trial_steps = [s for s in runtime_store.list_steps(run_t.id) if s.kind == StepKind.VERIFY]
+    assert trial_steps[-1].outcome_code == StepOutcomeCode.VERIFY_TIMEOUT.value

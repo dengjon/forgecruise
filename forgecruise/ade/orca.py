@@ -16,7 +16,13 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from forgecruise.config import BoundaryPolicyConfig, ConfigError, OrcaConfig
+from forgecruise.config import (
+    DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
+    DEFAULT_VERIFY_TIMEOUT_SEC,
+    BoundaryPolicyConfig,
+    ConfigError,
+    OrcaConfig,
+)
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -1513,7 +1519,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         include_engine_python: bool = True,
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
-        verify_timeout_sec: int = 300,
+        verify_timeout_sec: int = DEFAULT_VERIFY_TIMEOUT_SEC,
+        verify_idle_timeout_sec: int = DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
         verify_env_allowlist: Sequence[str] | None = None,
         verify_env_passthrough: Sequence[str] | None = None,
         verify_env_forbidden_keys: Sequence[str] | None = None,
@@ -1538,6 +1545,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             prepend_worktree_pythonpath=prepend_worktree_pythonpath,
             git_bin=git_bin,
             verify_timeout_sec=verify_timeout_sec,
+            verify_idle_timeout_sec=verify_idle_timeout_sec,
             verify_env_allowlist=verify_env_allowlist,
             verify_env_passthrough=verify_env_passthrough,
             verify_env_forbidden_keys=verify_env_forbidden_keys,

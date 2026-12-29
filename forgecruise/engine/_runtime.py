@@ -648,6 +648,7 @@ class EngineRuntime:
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
+                        agent_idle_timeout_sec=self.config.agent_idle_timeout_sec,
                     )
                     peer_cache[member.runner_kind] = runner
                 elif member.runner_kind == RunnerKind.ANTIGRAVITY.value:
@@ -655,6 +656,7 @@ class EngineRuntime:
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
+                        agent_idle_timeout_sec=self.config.agent_idle_timeout_sec,
                     )
                     peer_cache[member.runner_kind] = runner
                 else:

@@ -1201,6 +1201,26 @@ def generate_suggestions(
                     cli_command=f"forgecruise run status{safe_flag}",
                     resolved=all_resolved,
                 )
+            elif outcome_key == StepOutcomeCode.VERIFY_TIMEOUT.value:
+                _add(
+                    category="verify_timeout",
+                    severity=(
+                        SuggestionSeverity.LOW
+                        if all_resolved
+                        else (SuggestionSeverity.HIGH if occ >= 2 else SuggestionSeverity.MEDIUM)
+                    ),
+                    title=(
+                        "Investigate verification timeouts or adjust verify timeout / idle limits"
+                    ),
+                    evidence=step_evidence,
+                    action_hint=(
+                        "Inspect whether the timed-out verification step hung silently (idle "
+                        "watchdog) or hit the wall-clock ceiling; fix deadlocked tests or adjust "
+                        "`verify_idle_timeout_sec` / `verify_timeout_sec`."
+                    ),
+                    cli_command=spec_show_cmd,
+                    resolved=all_resolved,
+                )
             elif outcome_key == StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value:
                 _add(
                     category="verification",
