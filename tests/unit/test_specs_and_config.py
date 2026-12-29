@@ -3615,3 +3615,94 @@ def test_save_config_and_workspace_strip_worktree_root_and_local_verify_executor
     assert "user" not in raw_proj["verify_executor"]
     assert "docker_bin" not in raw_proj["verify_executor"]
     assert "extra_ro_mounts" not in raw_proj["verify_executor"]
+
+
+def test_lesson_policy_config_defaults_layering_null_strip_and_validation(tmp_path: Path) -> None:
+    """FEAT-069: LessonPolicyConfig layers across workspace -> project -> local with null-strip."""
+    import yaml
+    from forgecruise.config import (
+        ConfigError,
+        LessonPolicyConfig,
+        ProjectConfig,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        local_overrides_path,
+        save_workspace_config,
+    )
+
+    default_lp = LessonPolicyConfig()
+    assert default_lp.max_injected_lessons == 8
+    assert default_lp.max_injected_bytes == 6144
+    assert default_lp.dormant_min_runs == 15
+    assert default_lp.candidate_stale_days == 30
+    assert default_lp.high_churn_commits == 20
+    assert default_lp.churn_window_days == 90
+    assert default_lp.ineffective_min_injections == 3
+    assert default_lp.ineffective_recurrence_rate == 0.5
+    assert default_lp.graduation_min_injections == 6
+    assert default_lp.deprecation_observation_runs == 5
+
+    # Null-strip normalization falls back to field defaults.
+    stripped = LessonPolicyConfig.model_validate(
+        {"max_injected_lessons": None, "max_injected_bytes": 4096}
+    )
+    assert stripped.max_injected_lessons == 8
+    assert stripped.max_injected_bytes == 4096
+
+    # Reject unknown keys and out-of-range values.
+    with pytest.raises(ValueError):
+        LessonPolicyConfig.model_validate({"unknown_key": 1})
+    with pytest.raises(ValueError):
+        LessonPolicyConfig(max_injected_bytes=128)
+    with pytest.raises(ValueError):
+        LessonPolicyConfig(ineffective_recurrence_rate=0.0)
+
+    # Workspace -> Project -> Local layering + null clearing.
+    ws = tmp_path / "lp-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            defaults={
+                "lesson_policy": {
+                    "max_injected_lessons": 6,
+                    "max_injected_bytes": 8192,
+                    "dormant_min_runs": 20,
+                }
+            }
+        ),
+    )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    proj_dir = ws / "projects" / "alpha"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "alpha",
+                "repo_path": str(repo_dir),
+                "lesson_policy": {"max_injected_lessons": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"dormant_min_runs": 12, "max_injected_bytes": None}}),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws, "alpha")
+    assert ctx.config.lesson_policy.max_injected_lessons == 4
+    assert ctx.config.lesson_policy.max_injected_bytes == 6144  # cleared to default via null-strip
+    assert ctx.config.lesson_policy.dormant_min_runs == 12
+
+    # Unknown nested key in local.yaml raises ConfigError cleanly.
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"bogus_threshold": 9}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus_threshold"):
+        load_workspace_project_context(ws, "alpha")
+
+    # ProjectConfig(lesson_policy=None) resets cleanly to default LessonPolicyConfig.
+    reset_cfg = ProjectConfig.model_validate({"project_name": "demo", "lesson_policy": None})
+    assert reset_cfg.lesson_policy == LessonPolicyConfig()

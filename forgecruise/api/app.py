@@ -41,6 +41,7 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
 from forgecruise.engine._helpers import resolve_effective_runner_identity
 from forgecruise.harness.diagnostics import build_harness_snapshot, merge_failure_clusters
+from forgecruise.harness.lesson_health import compute_lesson_health
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
@@ -49,6 +50,7 @@ from forgecruise.models import (
     HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
+    LessonHealthSummary,
     LessonStatus,
     OverviewResponse,
     ProjectSummary,
@@ -80,6 +82,7 @@ from forgecruise.projections import (
     redact_run_record,
     redact_runtime_event,
     redact_text,
+    resolve_lesson_evidence_scope,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
 from forgecruise.store import SSE_QUEUE_MAXSIZE, RuntimeStore
@@ -1459,6 +1462,7 @@ def _build_unified_app(
                 store=store_res.store,
                 owner=target_owner,
                 redact=True,
+                runtime_status=store_res.status,
             )
 
         all_runs: list[RunRecord] = []
@@ -1467,6 +1471,7 @@ def _build_unified_app(
         per_project_clusters: list[FailureCluster] = []
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
+        all_lesson_health: list[LessonHealthSummary] = []
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
@@ -1478,6 +1483,7 @@ def _build_unified_app(
                 project_id_override=proj_id,
                 include_steps=True,
                 include_lessons=True,
+                runtime_status=store_res.status,
             )
             all_lessons.extend(data.lessons)
             all_runs.extend(data.runs)
@@ -1503,6 +1509,23 @@ def _build_unified_app(
             hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
             per_project_clusters.extend(hydrated_clusters)
 
+            evidence_scope = resolve_lesson_evidence_scope(
+                runtime_status=data.runtime_status,
+                owner=target_owner,
+            )
+            all_lesson_health.extend(
+                compute_lesson_health(
+                    lessons=data.lessons,
+                    runs=data.runs,
+                    steps=data.steps,
+                    findings=data.findings,
+                    specs_by_id=data.specs_by_id,
+                    policy=ctx.config.lesson_policy,
+                    project_id=proj_id,
+                    evidence_scope=evidence_scope,
+                )
+            )
+
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1
                 merged_suggestions.append(
@@ -1522,6 +1545,7 @@ def _build_unified_app(
                 clusters=clusters,
                 suggestions=merged_suggestions,
                 lessons=all_lessons,
+                lesson_health=all_lesson_health,
             )
         )
 

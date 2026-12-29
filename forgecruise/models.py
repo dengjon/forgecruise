@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
+LESSON_ID_PATTERN = re.compile(r"^LES-\d{3,}$")
 
 
 def utc_now_iso() -> str:
@@ -433,7 +434,31 @@ class LessonStatus(StrEnum):
 
     CANDIDATE = "candidate"
     ACTIVE = "active"
+    DEPRECATED = "deprecated"
     ARCHIVED = "archived"
+
+
+class LessonPriority(StrEnum):
+    """Injection priority tier for a Git-persisted engineering lesson."""
+
+    CORE = "core"
+    NORMAL = "normal"
+    LOW = "low"
+
+
+class LessonHealthFlag(StrEnum):
+    """Read-only diagnostic health flags computed for engineering lessons."""
+
+    GLOB_ZERO_MATCH = "glob_zero_match"
+    GLOB_PARTIAL_MISS = "glob_partial_miss"
+    HIGH_CODE_CHURN = "high_code_churn"
+    DORMANT = "dormant"
+    INEFFECTIVE = "ineffective"
+    CANDIDATE_STALE = "candidate_stale"
+    REVIEW_DUE = "review_due"
+    GRADUATION_READY = "graduation_ready"
+    DEPRECATED_REBOUND = "deprecated_rebound"
+    DEPRECATED_SAFE_TO_ARCHIVE = "deprecated_safe_to_archive"
 
 
 class SuggestionSeverity(StrEnum):
@@ -1198,6 +1223,10 @@ class PullRequestInfo(BaseModel):
     mergeable: bool = True
 
 
+def _default_lesson_priority() -> LessonPriority:
+    return LessonPriority.NORMAL
+
+
 class Lesson(BaseModel):
     """Git-persisted engineering lesson stored in `specs/lessons/<LES-ID>.yaml`."""
 
@@ -1221,6 +1250,136 @@ class Lesson(BaseModel):
     counterexample: str = Field(default="")
     source_run_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
+    priority: LessonPriority = Field(default_factory=_default_lesson_priority)
+    target_categories: list[str] = Field(default_factory=list)
+    target_cluster_keys: list[str] = Field(default_factory=list)
+    proposed_replaces: list[str] = Field(default_factory=list)
+    superseded_by: str | None = None
+    promotion_target: str | None = None
+    updated_at: str | None = None
+    deprecated_at: str | None = None
+    last_validated_at: str | None = None
+    review_after_days: int | None = Field(default=None, ge=1, le=3650)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_optional_lesson_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if "priority" in copied:
+            raw_priority = copied["priority"]
+            if raw_priority is None:
+                copied["priority"] = LessonPriority.NORMAL
+            elif isinstance(raw_priority, str):
+                copied["priority"] = raw_priority.strip().lower()
+        for list_field in ("target_categories", "target_cluster_keys", "proposed_replaces"):
+            if list_field in copied and copied[list_field] is None:
+                copied[list_field] = []
+        return copied
+
+    @field_validator("target_categories")
+    @classmethod
+    def _normalize_target_categories(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().lower()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            normalized.append(cleaned)
+        return normalized
+
+    @field_validator("target_cluster_keys")
+    @classmethod
+    def _normalize_target_cluster_keys(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            normalized.append(cleaned)
+        return normalized
+
+    @field_validator("proposed_replaces")
+    @classmethod
+    def _validate_proposed_replaces(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().upper()
+            if not LESSON_ID_PATTERN.match(cleaned):
+                raise ValueError(f"Invalid Lesson ID in proposed_replaces: {item!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("superseded_by")
+    @classmethod
+    def _validate_superseded_by(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if not LESSON_ID_PATTERN.match(cleaned):
+            raise ValueError(f"Invalid Lesson ID in superseded_by: {value!r}")
+        return cleaned
+
+    @field_validator("promotion_target")
+    @classmethod
+    def _validate_promotion_target(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("promotion_target cannot be empty or whitespace-only")
+        return cleaned
+
+    @field_validator("updated_at", "deprecated_at", "last_validated_at")
+    @classmethod
+    def _strip_optional_timestamps(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_no_self_lineage(self) -> Lesson:
+        if self.id in self.proposed_replaces:
+            raise ValueError(f"Lesson {self.id} cannot include itself in proposed_replaces")
+        if self.superseded_by is not None and self.superseded_by == self.id:
+            raise ValueError(f"Lesson {self.id} cannot set superseded_by to itself")
+        return self
+
+
+class LessonHealthSummary(BaseModel):
+    """Pure read-only lifecycle and effectiveness health summary for a single Lesson."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lesson_id: str
+    project_id: str | None = None
+    status: LessonStatus
+    attribution_mode: Literal["anchored", "unanchored"]
+    evidence_scope: Literal["project", "owner_filtered", "unavailable"]
+    inject_runs_count: int = 0
+    reviewed_inject_runs_count: int = 0
+    reviewed_without_recurrence_count: int | None = None
+    recurrence_runs_count: int | None = None
+    recurrence_rate: float | None = None
+    post_deprecate_runs_count: int = 0
+    post_deprecate_recurrences: int | None = None
+    last_injected_at: str | None = None
+    prompt_bytes: int = 0
+    matched_files_count: int | None = None
+    unmatched_globs: list[str] = Field(default_factory=list)
+    churn_commits: int | None = None
+    flags: list[LessonHealthFlag] = Field(default_factory=list)
 
 
 class CodingRequest(BaseModel):
@@ -1539,6 +1698,7 @@ class HarnessSnapshot(BaseModel):
     clusters: list[FailureCluster] = Field(default_factory=list)
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
+    lesson_health: list[LessonHealthSummary] = Field(default_factory=list)
 
 
 class ProjectSummary(BaseModel):

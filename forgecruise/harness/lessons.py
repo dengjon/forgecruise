@@ -1,34 +1,83 @@
-"""Git-persisted engineering lessons store, candidate distiller, and Reviewer-isolated injector."""
+"""Git-persisted engineering lessons store, budgeted injector, and crash-safe lifecycle engine."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
+import json
 import logging
 import os
 import re
 import secrets
 import threading
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
+from forgecruise._safe_files import (
+    atomic_write_bytes_nofollow,
+    fsync_dir,
+    read_bytes_nofollow,
+    read_json_nofollow,
+    validate_state_file_target,
+)
+from forgecruise.config import LessonPolicyConfig
 from forgecruise.models import (
+    LESSON_ID_PATTERN,
+    FindingDisposition,
     Lesson,
+    LessonPriority,
     LessonStatus,
+    NeedsHumanGate,
     RunDetail,
     SpecContract,
     StepKind,
     StepStatus,
     utc_now_iso,
 )
-from forgecruise.projections import redact_text
+from forgecruise.projections import parse_iso_utc, redact_text
 from forgecruise.workspace import match_repo_path_rule, paths_may_overlap
 
 logger = logging.getLogger(__name__)
 
 LES_ID_RE = re.compile(r"^LES-(\d+)$")
 LES_FILENAME_RE = re.compile(r"^LES-(\d+)\.yaml$", re.IGNORECASE)
+LESSONS_PROMPT_SECTION_HEADER = "## Active Engineering Lessons"
+SUPERSEDE_JOURNAL_FILENAME = ".supersede-tx.json"
+
+_PRIORITY_RANK: dict[LessonPriority, int] = {
+    LessonPriority.CORE: 0,
+    LessonPriority.NORMAL: 1,
+    LessonPriority.LOW: 2,
+}
+
+_OPTIONAL_NEW_LESSON_DEFAULTS: dict[str, Any] = {
+    "priority": LessonPriority.NORMAL.value,
+    "target_categories": [],
+    "target_cluster_keys": [],
+    "proposed_replaces": [],
+    "superseded_by": None,
+    "promotion_target": None,
+    "updated_at": None,
+    "deprecated_at": None,
+    "last_validated_at": None,
+    "review_after_days": None,
+}
+
+_STEP_KIND_CIRCUIT_BREAKER_KEY: dict[StepKind, str] = {
+    StepKind.VERIFY: "gate:circuit_breaker:verify",
+    StepKind.REVIEW: "gate:circuit_breaker:review",
+    StepKind.MERGE: "gate:circuit_breaker:merge",
+    StepKind.CODING: "gate:circuit_breaker:coding",
+    StepKind.AUTOFIX: "gate:circuit_breaker:autofix",
+    StepKind.PATH_CHECK: "gate:circuit_breaker:path_check",
+    StepKind.PR_SYNC: "gate:circuit_breaker:pr_sync",
+    StepKind.RECOVERY: "gate:circuit_breaker:recovery",
+}
 
 
 class LessonNotFoundError(KeyError):
@@ -36,26 +85,77 @@ class LessonNotFoundError(KeyError):
 
 
 class LessonValidationError(ValueError):
-    """Raised when a lesson YAML file fails schema validation."""
+    """Raised when a lesson YAML file, ID, path, or lifecycle transition fails validation."""
 
 
-def _atomic_write_text(dest: Path, content: str) -> None:
-    """Atomically write UTF-8 text via a sibling temp file + `os.replace`."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest.parent / f".{dest.name}.{secrets.token_hex(6)}.tmp"
-    try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, dest)
-    except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+def validate_lesson_id(lesson_id: str) -> str:
+    """Validate and normalize a canonical Lesson ID (`^LES-\\d{3,}$`)."""
+    cleaned = lesson_id.strip().upper()
+    if not LESSON_ID_PATTERN.fullmatch(cleaned):
+        raise LessonValidationError(
+            f"Invalid Lesson ID {lesson_id!r}; expected format 'LES-NNN' (e.g. 'LES-001')."
+        )
+    return cleaned
+
+
+def render_lesson_prompt_block(lesson: Lesson) -> str:
+    """Render one Lesson in the single canonical Coding / Auto-Fix prompt format."""
+    lines = [
+        f"### {lesson.id}: {lesson.title}",
+        f"- Cue: {lesson.cue}",
+        f"- Guidance: {lesson.guidance}",
+    ]
+    if lesson.counterexample:
+        lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
+    return "\n".join(lines)
+
+
+def render_lessons_prompt_section(lessons: Sequence[Lesson]) -> str:
+    """Render the full `## Active Engineering Lessons` prompt section verbatim."""
+    if not lessons:
+        return ""
+    blocks = [render_lesson_prompt_block(lesson) for lesson in lessons]
+    return "\n".join([LESSONS_PROMPT_SECTION_HEADER, *blocks])
+
+
+def select_lessons_within_budget(
+    lessons: Sequence[Lesson],
+    *,
+    max_lessons: int,
+    max_bytes: int,
+) -> list[Lesson]:
+    """Pack ranked lessons greedily within exact UTF-8 byte & count budgets.
+
+    Measures the exact UTF-8 byte length of `render_lessons_prompt_section(candidate)`,
+    including the `## Active Engineering Lessons` header, separators, newlines, and any
+    optional counterexample. Skips any single oversize block and continues packing smaller
+    matching blocks (returning `[]` if none fit).
+    """
+    if max_lessons <= 0 or max_bytes <= 0 or not lessons:
+        return []
+    selected: list[Lesson] = []
+    seen_ids: set[str] = set()
+    for lesson in lessons:
+        if len(selected) >= max_lessons:
+            break
+        if lesson.id in seen_ids:
+            continue
+        candidate = [*selected, lesson]
+        rendered = render_lessons_prompt_section(candidate)
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            selected.append(lesson)
+            seen_ids.add(lesson.id)
+    return selected
+
+
+def _serialize_lesson_yaml(lesson: Lesson) -> str:
+    """Serialize a Lesson to deterministic YAML, omitting only unset new metadata fields."""
+    # Never persist response-layer `project_id` into Git-tracked YAML files.
+    payload = lesson.model_dump(mode="json", exclude={"project_id"})
+    for field_name, default_val in _OPTIONAL_NEW_LESSON_DEFAULTS.items():
+        if payload.get(field_name) == default_val:
+            payload.pop(field_name, None)
+    return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
 
 
 def _parent_dir_glob(rel_path: str) -> str:
@@ -72,45 +172,390 @@ def _parent_dir_glob(rel_path: str) -> str:
     return clean
 
 
-class FilesystemLessonStore:
-    """Manage Git-tracked `<LES-ID>.yaml` records under `specs/lessons/`."""
+def _glob_specificity_key(raw_glob: str) -> tuple[int, int, int, int]:
+    """Deterministic specificity key where smaller tuple = more specific.
 
-    def __init__(self, lessons_dir: Path) -> None:
+    Ordering: exact file (0) < deeper static prefix (1) < pattern glob (2) < catch-all `**` (3).
+    """
+    cleaned = raw_glob.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    is_dir_prefix = cleaned.endswith("/")
+    trimmed = cleaned.rstrip("/")
+    if not trimmed or trimmed in {"**", "*", "**/*"}:
+        return (3, 0, 0, 0)
+
+    has_wildcard = any(ch in trimmed for ch in "*?[")
+    parts = [part for part in trimmed.split("/") if part]
+    if not has_wildcard and not is_dir_prefix:
+        return (0, -len(parts), 0, -len(trimmed))
+
+    static_parts: list[str] = []
+    for part in parts:
+        if any(ch in part for ch in "*?["):
+            break
+        static_parts.append(part)
+
+    if static_parts:
+        recursive_penalty = 1 if "**" in trimmed else 0
+        return (1, -len(static_parts), recursive_penalty, -len(trimmed))
+
+    return (2, 0, 0, -len(trimmed))
+
+
+def _lesson_recency_key(lesson: Lesson) -> tuple[int, float]:
+    """Sort key for recency (`last_validated_at or updated_at or created_at`, missing oldest)."""
+    for raw_ts in (lesson.last_validated_at, lesson.updated_at, lesson.created_at):
+        parsed = parse_iso_utc(raw_ts)
+        if parsed is not None:
+            return (0, -parsed.timestamp())
+    return (1, 0.0)
+
+
+def _apply_lesson_transition(
+    lesson: Lesson,
+    *,
+    target_status: LessonStatus | None = None,
+    promotion_target: str | None = None,
+    superseded_by: str | None = None,
+    validate: bool = False,
+    now: str | None = None,
+) -> Lesson:
+    """Pure validated state-machine engine for all Lesson lifecycle transitions."""
+    ts = (now or utc_now_iso()).strip()
+    updates: dict[str, Any] = {}
+
+    if validate:
+        if lesson.status not in {LessonStatus.ACTIVE, LessonStatus.DEPRECATED}:
+            raise LessonValidationError(
+                f"Cannot validate lesson {lesson.id} in status {lesson.status.value!r}; "
+                "only 'active' or 'deprecated' lessons can be validated."
+            )
+        if target_status is not None and target_status != lesson.status:
+            raise LessonValidationError(
+                f"Cannot combine validate=True with status change "
+                f"{lesson.status.value!r} -> {target_status.value!r}."
+            )
+        return lesson.model_copy(update={"last_validated_at": ts, "updated_at": ts})
+
+    if promotion_target is not None:
+        clean_target = promotion_target.strip()
+        if not clean_target:
+            raise LessonValidationError(
+                f"Cannot promote lesson {lesson.id}: promotion_target must be non-empty."
+            )
+        if lesson.status not in {LessonStatus.ACTIVE, LessonStatus.DEPRECATED}:
+            raise LessonValidationError(
+                f"Cannot promote lesson {lesson.id} from status {lesson.status.value!r}; "
+                "only 'active' or 'deprecated' lessons can be promoted."
+            )
+        if target_status is not None and target_status != LessonStatus.ARCHIVED:
+            raise LessonValidationError(
+                f"Promoting lesson {lesson.id} must transition to 'archived', "
+                f"got {target_status.value!r}."
+            )
+        return lesson.model_copy(
+            update={
+                "status": LessonStatus.ARCHIVED,
+                "promotion_target": clean_target,
+                "updated_at": ts,
+            }
+        )
+
+    if superseded_by is not None:
+        norm_sup = validate_lesson_id(superseded_by)
+        if norm_sup == lesson.id:
+            raise LessonValidationError(f"Lesson {lesson.id} cannot supersede itself.")
+        if lesson.status == LessonStatus.ARCHIVED:
+            raise LessonValidationError(
+                f"Cannot supersede already-archived lesson {lesson.id} (terminal state)."
+            )
+        if lesson.superseded_by is not None:
+            raise LessonValidationError(
+                f"Lesson {lesson.id} is already superseded by {lesson.superseded_by}."
+            )
+        if target_status is not None and target_status != LessonStatus.ARCHIVED:
+            raise LessonValidationError(
+                f"Superseding lesson {lesson.id} must transition to 'archived', "
+                f"got {target_status.value!r}."
+            )
+        return lesson.model_copy(
+            update={
+                "status": LessonStatus.ARCHIVED,
+                "superseded_by": norm_sup,
+                "updated_at": ts,
+            }
+        )
+
+    if target_status is None:
+        raise LessonValidationError(
+            f"Transition for {lesson.id} requires target_status, validate, "
+            "promotion_target, or superseded_by."
+        )
+
+    cur = lesson.status
+    if cur == LessonStatus.ARCHIVED:
+        raise LessonValidationError(
+            f"Lesson {lesson.id} is archived (terminal) and cannot transition to "
+            f"{target_status.value!r}."
+        )
+
+    if cur == LessonStatus.CANDIDATE:
+        if target_status == LessonStatus.CANDIDATE:
+            return lesson
+        if target_status not in {LessonStatus.ACTIVE, LessonStatus.ARCHIVED}:
+            raise LessonValidationError(
+                f"Invalid lesson transition for {lesson.id}: "
+                f"{cur.value!r} -> {target_status.value!r}."
+            )
+        updates["status"] = target_status
+        updates["updated_at"] = ts
+        return lesson.model_copy(update=updates)
+
+    if cur == LessonStatus.ACTIVE:
+        if target_status == LessonStatus.ACTIVE:
+            return lesson
+        if target_status == LessonStatus.DEPRECATED:
+            updates["status"] = LessonStatus.DEPRECATED
+            updates["deprecated_at"] = lesson.deprecated_at or ts
+            updates["updated_at"] = ts
+            return lesson.model_copy(update=updates)
+        if target_status == LessonStatus.ARCHIVED:
+            updates["status"] = LessonStatus.ARCHIVED
+            updates["updated_at"] = ts
+            return lesson.model_copy(update=updates)
+        raise LessonValidationError(
+            f"Invalid lesson transition for {lesson.id}: {cur.value!r} -> {target_status.value!r}."
+        )
+
+    if cur == LessonStatus.DEPRECATED:
+        if target_status == LessonStatus.DEPRECATED:
+            # Repeating `deprecate` is idempotent and preserves original `deprecated_at`.
+            if lesson.deprecated_at is None:
+                return lesson.model_copy(update={"deprecated_at": ts, "updated_at": ts})
+            return lesson
+        if target_status == LessonStatus.ACTIVE:
+            updates["status"] = LessonStatus.ACTIVE
+            updates["deprecated_at"] = None
+            updates["updated_at"] = ts
+            return lesson.model_copy(update=updates)
+        if target_status == LessonStatus.ARCHIVED:
+            # Preserve `deprecated_at` shadow-retirement history when archiving.
+            updates["status"] = LessonStatus.ARCHIVED
+            updates["updated_at"] = ts
+            return lesson.model_copy(update=updates)
+        raise LessonValidationError(
+            f"Invalid lesson transition for {lesson.id}: {cur.value!r} -> {target_status.value!r}."
+        )
+
+    raise LessonValidationError(f"Unsupported lesson status {cur.value!r} for {lesson.id}.")
+
+
+class FilesystemLessonStore:
+    """Manage Git-tracked `<LES-ID>.yaml` records under `specs/lessons/` with nofollow guards."""
+
+    def __init__(self, lessons_dir: Path, *, tx_dir: Path | None = None) -> None:
         self.lessons_dir = lessons_dir
+        self._tx_dir = tx_dir
         self._lock = threading.RLock()
 
-    def ensure_dir(self) -> None:
-        """Ensure `specs/lessons/` directory exists."""
-        self.lessons_dir.mkdir(parents=True, exist_ok=True)
+    def _validate_dir_safe(self, directory: Path, *, label: str = "lessons_dir") -> None:
+        """Reject symlinked store or immediate parent directories."""
+        if directory.is_symlink():
+            raise LessonValidationError(f"Refusing to access symlinked {label}: {directory}")
+        parent = directory.parent
+        if (
+            parent != directory
+            and parent.is_symlink()
+            and parent.as_posix() not in {"/tmp", "/var", "/private/tmp", "/private/var"}
+        ):
+            raise LessonValidationError(
+                f"Refusing to traverse symlinked parent directory for {label}: {parent}"
+            )
+        if directory.exists() and not directory.is_dir():
+            raise LessonValidationError(f"Expected directory for {label}, found file: {directory}")
 
-    @staticmethod
-    def _load_lesson_file(path: Path) -> Lesson:
+    def ensure_dir(self) -> None:
+        """Ensure `specs/lessons/` directory exists and is not a symlink."""
+        self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+        self.lessons_dir.mkdir(parents=True, exist_ok=True)
+        self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+
+    def _resolve_lesson_path(self, lesson_id: str) -> Path:
+        norm_id = validate_lesson_id(lesson_id)
+        self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+        candidate = self.lessons_dir / f"{norm_id}.yaml"
         try:
-            raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
+            return validate_state_file_target(candidate, state_dir=self.lessons_dir)
+        except ValueError as exc:
+            raise LessonValidationError(str(exc)) from exc
+
+    def _load_lesson_file_checked(self, path: Path) -> Lesson:
+        """Load and validate a single lesson YAML file using O_NOFOLLOW containment checks."""
+        self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
+        try:
+            safe_path = validate_state_file_target(path, state_dir=self.lessons_dir)
+        except ValueError as exc:
+            raise LessonValidationError(str(exc)) from exc
+
+        raw_bytes, exists, err = read_bytes_nofollow(safe_path)
+        if err is not None:
+            raise LessonValidationError(f"Unsafe or unreadable lesson file {path}: {err}")
+        if not exists or raw_bytes is None:
+            raise LessonNotFoundError(f"Lesson file {path} does not exist")
+        try:
+            text = raw_bytes.decode("utf-8")
+            raw: Any = yaml.safe_load(text)
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
             raise LessonValidationError(f"Invalid YAML in {path}: {exc}") from exc
         if not isinstance(raw, dict):
             raise LessonValidationError(f"Expected YAML mapping in {path}")
         try:
-            return Lesson.model_validate(raw)
+            lesson = Lesson.model_validate(raw)
         except ValidationError as exc:
             raise LessonValidationError(f"Invalid Lesson schema in {path}: {exc}") from exc
+        if safe_path.stem != lesson.id:
+            raise LessonValidationError(
+                f"Lesson filename {safe_path.name!r} does not match lesson ID {lesson.id!r}"
+            )
+        return lesson
+
+    @contextlib.contextmanager
+    def _locked_writer(self, *, tx_dir: Path | None = None) -> Iterator[Path]:
+        """Acquire thread + cross-process `flock` on `lessons_dir` and recover pending journals."""
+        with self._lock:
+            self.ensure_dir()
+            effective_tx_dir = tx_dir if tx_dir is not None else (self._tx_dir or self.lessons_dir)
+            self._validate_dir_safe(effective_tx_dir, label="tx_dir")
+            if effective_tx_dir != self.lessons_dir:
+                effective_tx_dir.mkdir(parents=True, exist_ok=True)
+                self._validate_dir_safe(effective_tx_dir, label="tx_dir")
+
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                dir_fd = os.open(self.lessons_dir, open_flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise LessonValidationError(
+                        f"Refusing to open symlinked lessons_dir: {self.lessons_dir}"
+                    ) from exc
+                raise LessonValidationError(
+                    f"Cannot lock lessons_dir {self.lessons_dir}: {exc}"
+                ) from exc
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                # Deterministically replay any interrupted supersede journal before mutating.
+                checked_dirs: list[Path] = []
+                for candidate_dir in (effective_tx_dir, self._tx_dir, self.lessons_dir):
+                    if candidate_dir is not None and candidate_dir not in checked_dirs:
+                        checked_dirs.append(candidate_dir)
+                        self._recover_interrupted_journal_locked(candidate_dir)
+                yield effective_tx_dir
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+
+    def _write_lesson_bytes_locked(self, target_path: Path, data: bytes) -> None:
+        """Write one lesson YAML file safely via O_NOFOLLOW atomic replace (hookable for tests)."""
+        try:
+            atomic_write_bytes_nofollow(
+                target_path,
+                data,
+                state_dir=self.lessons_dir,
+                file_mode=0o644,
+                sync_dir=False,
+            )
+        except ValueError as exc:
+            raise LessonValidationError(str(exc)) from exc
+
+    def _recover_interrupted_journal_locked(self, tx_dir: Path) -> bool:
+        """Replay an interrupted `supersede` journal atomically under writer lock."""
+        journal_path = tx_dir / SUPERSEDE_JOURNAL_FILENAME
+        if not os.path.lexists(journal_path):
+            return False
+        try:
+            safe_journal = validate_state_file_target(journal_path, state_dir=tx_dir)
+        except ValueError as exc:
+            raise LessonValidationError(f"Unsafe supersede journal {journal_path}: {exc}") from exc
+
+        payload, exists, err = read_json_nofollow(safe_journal)
+        if err is not None:
+            raise LessonValidationError(
+                f"Corrupt or unsafe supersede journal {safe_journal}: {err}"
+            )
+        if not exists or payload is None:
+            return False
+
+        if payload.get("op") != "supersede" or not isinstance(payload.get("files"), list):
+            raise LessonValidationError(f"Malformed supersede journal at {safe_journal}")
+
+        entries: list[tuple[Path, str, str]] = []
+        for raw_entry in payload["files"]:
+            if not isinstance(raw_entry, dict):
+                raise LessonValidationError(f"Malformed journal entry in {safe_journal}")
+            raw_id = raw_entry.get("lesson_id")
+            raw_fname = raw_entry.get("filename")
+            before_text = raw_entry.get("before")
+            after_text = raw_entry.get("after")
+            if (
+                not isinstance(raw_id, str)
+                or not isinstance(raw_fname, str)
+                or not isinstance(before_text, str)
+                or not isinstance(after_text, str)
+            ):
+                raise LessonValidationError(f"Incomplete journal entry in {safe_journal}")
+            norm_id = validate_lesson_id(raw_id)
+            if raw_fname != f"{norm_id}.yaml":
+                raise LessonValidationError(
+                    f"Journal filename mismatch for {norm_id}: {raw_fname!r}"
+                )
+            target_path = self._resolve_lesson_path(norm_id)
+            # Verify file matches either `before` or `after` so external edits aren't clobbered.
+            cur_bytes, cur_exists, cur_err = read_bytes_nofollow(target_path)
+            if cur_err is not None:
+                raise LessonValidationError(
+                    f"Cannot recover {target_path} from supersede journal: {cur_err}"
+                )
+            if cur_exists and cur_bytes is not None:
+                cur_text = cur_bytes.decode("utf-8", errors="replace")
+                if cur_text not in {before_text, after_text}:
+                    raise LessonValidationError(
+                        f"Refusing to replay supersede journal onto externally modified {norm_id}"
+                    )
+            entries.append((target_path, before_text, after_text))
+
+        # Deterministically replay `after` for every file in the committed journal.
+        for target_path, _before_text, after_text in entries:
+            self._write_lesson_bytes_locked(target_path, after_text.encode("utf-8"))
+        fsync_dir(self.lessons_dir)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(safe_journal)
+        fsync_dir(tx_dir)
+        return True
 
     def list_lessons_with_errors(
         self,
         *,
         status: LessonStatus | None = None,
     ) -> tuple[list[Lesson], list[str]]:
-        """Load valid `*.yaml` lessons sorted by ID while isolating corrupt files."""
+        """Read-only: load valid `*.yaml` lessons sorted by ID while isolating corrupt files."""
         with self._lock:
+            self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
             if not self.lessons_dir.is_dir():
                 return [], []
             lessons: list[Lesson] = []
             errors: list[str] = []
             for path in sorted(self.lessons_dir.glob("*.yaml"), key=lambda p: p.name):
                 try:
-                    lesson = self._load_lesson_file(path)
-                except LessonValidationError as exc:
+                    lesson = self._load_lesson_file_checked(path)
+                except (LessonValidationError, LessonNotFoundError) as exc:
                     msg = str(exc)
                     logger.warning("Skipping invalid lesson file %s: %s", path, msg)
                     errors.append(msg)
@@ -125,24 +570,20 @@ class FilesystemLessonStore:
         status: LessonStatus | None = None,
         strict: bool = False,
     ) -> list[Lesson]:
-        """Load valid `*.yaml` lessons sorted by ID (isolating corrupt files unless `strict`)."""
+        """Read-only: load valid `*.yaml` lessons sorted by ID (never mutates files)."""
         lessons, errors = self.list_lessons_with_errors(status=status)
         if strict and errors:
             raise LessonValidationError("; ".join(errors))
         return lessons
 
     def get_lesson(self, lesson_id: str) -> Lesson:
-        """Fetch a single `Lesson` by ID or raise `LessonNotFoundError`/`LessonValidationError`."""
-        target = lesson_id.strip().upper()
+        """Read-only: fetch a single `Lesson` by validated ID without mutating files."""
+        target = validate_lesson_id(lesson_id)
         with self._lock:
+            self._validate_dir_safe(self.lessons_dir, label="lessons_dir")
             direct_path = self.lessons_dir / f"{target}.yaml"
-            if direct_path.is_file():
-                lesson = self._load_lesson_file(direct_path)
-                if lesson.id == target:
-                    return lesson
-            for lesson in self.list_lessons(strict=False):
-                if lesson.id == target:
-                    return lesson
+            if os.path.lexists(direct_path):
+                return self._load_lesson_file_checked(direct_path)
         raise LessonNotFoundError(f"Lesson {target!r} not found in {self.lessons_dir}")
 
     def _next_lesson_id_locked(self) -> str:
@@ -165,25 +606,224 @@ class FilesystemLessonStore:
             return self._next_lesson_id_locked()
 
     def _save_lesson_locked(self, lesson: Lesson) -> Lesson:
-        self.ensure_dir()
-        path = self.lessons_dir / f"{lesson.id}.yaml"
-        # Never persist response-layer `project_id` into Git-tracked YAML files.
-        payload = lesson.model_dump(mode="json", exclude={"project_id"})
-        rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
-        _atomic_write_text(path, rendered)
+        target_path = self._resolve_lesson_path(lesson.id)
+        rendered = _serialize_lesson_yaml(lesson)
+        self._write_lesson_bytes_locked(target_path, rendered.encode("utf-8"))
+        fsync_dir(self.lessons_dir)
         return lesson.model_copy(update={"project_id": None})
 
     def save_lesson(self, lesson: Lesson) -> Lesson:
-        """Atomically write `lesson` as clean deterministic YAML under `specs/lessons/<ID>.yaml`."""
-        with self._lock:
+        """Atomically write `lesson` as deterministic YAML under `specs/lessons/<ID>.yaml`."""
+        with self._locked_writer():
             return self._save_lesson_locked(lesson)
 
-    def set_status(self, lesson_id: str, status: LessonStatus) -> Lesson:
-        """Transition `lesson_id` to `active`, `archived`, or `candidate` atomically."""
-        with self._lock:
-            lesson = self.get_lesson(lesson_id)
-            updated = lesson.model_copy(update={"status": status})
+    def transition_lesson(
+        self,
+        lesson_id: str,
+        *,
+        target_status: LessonStatus | None = None,
+        promotion_target: str | None = None,
+        superseded_by: str | None = None,
+        validate: bool = False,
+        now: str | None = None,
+    ) -> Lesson:
+        """Execute a validated single-lesson lifecycle transition atomically under lock."""
+        norm_id = validate_lesson_id(lesson_id)
+        with self._locked_writer():
+            lesson = self.get_lesson(norm_id)
+            updated = _apply_lesson_transition(
+                lesson,
+                target_status=target_status,
+                promotion_target=promotion_target,
+                superseded_by=superseded_by,
+                validate=validate,
+                now=now,
+            )
+            if updated == lesson:
+                return lesson.model_copy(update={"project_id": None})
             return self._save_lesson_locked(updated)
+
+    def set_status(self, lesson_id: str, status: LessonStatus) -> Lesson:
+        """Transition `lesson_id` through the validated lifecycle state machine."""
+        return self.transition_lesson(lesson_id, target_status=status)
+
+    def deprecate_lesson(self, lesson_id: str, *, now: str | None = None) -> Lesson:
+        """Transition an `active` lesson into `deprecated` (idempotent on `deprecated`)."""
+        return self.transition_lesson(
+            lesson_id,
+            target_status=LessonStatus.DEPRECATED,
+            now=now,
+        )
+
+    def validate_lesson(self, lesson_id: str, *, now: str | None = None) -> Lesson:
+        """Stamp `last_validated_at` and `updated_at` on an `active` or `deprecated` lesson."""
+        return self.transition_lesson(lesson_id, validate=True, now=now)
+
+    def promote_lesson(
+        self,
+        lesson_id: str,
+        promotion_target: str,
+        *,
+        now: str | None = None,
+    ) -> Lesson:
+        """Archive an `active`/`deprecated` lesson after graduating it to a durable guardrail."""
+        return self.transition_lesson(
+            lesson_id,
+            target_status=LessonStatus.ARCHIVED,
+            promotion_target=promotion_target,
+            now=now,
+        )
+
+    def supersede_lessons(
+        self,
+        old_ids: Sequence[str],
+        new_id: str,
+        *,
+        activate_new: bool = True,
+        tx_dir: Path | None = None,
+        now: str | None = None,
+    ) -> tuple[Lesson, list[Lesson]]:
+        """Atomically supersede `old_ids` with `new_id` using a crash-safe durable journal."""
+        norm_new_id = validate_lesson_id(new_id)
+        norm_old_ids: list[str] = []
+        seen_old: set[str] = set()
+        for raw_old in old_ids:
+            cleaned_old = validate_lesson_id(raw_old)
+            if cleaned_old not in seen_old:
+                seen_old.add(cleaned_old)
+                norm_old_ids.append(cleaned_old)
+        if not norm_old_ids:
+            raise LessonValidationError("supersede_lessons requires at least one old lesson ID.")
+        if norm_new_id in seen_old:
+            raise LessonValidationError(f"Lesson {norm_new_id} cannot supersede itself.")
+
+        ts = (now or utc_now_iso()).strip()
+        with self._locked_writer(tx_dir=tx_dir) as effective_tx_dir:
+            new_lesson = self.get_lesson(norm_new_id)
+            old_lessons = [self.get_lesson(oid) for oid in norm_old_ids]
+
+            if new_lesson.status in {LessonStatus.ARCHIVED, LessonStatus.DEPRECATED}:
+                raise LessonValidationError(
+                    f"Successor lesson {norm_new_id} is already retired "
+                    f"(status={new_lesson.status.value!r})."
+                )
+            if new_lesson.superseded_by is not None:
+                raise LessonValidationError(
+                    f"Successor lesson {norm_new_id} is already superseded by "
+                    f"{new_lesson.superseded_by}."
+                )
+            if not activate_new and new_lesson.status != LessonStatus.ACTIVE:
+                raise LessonValidationError(
+                    f"Successor lesson {norm_new_id} must already be 'active' when "
+                    f"activate_new=False (current status={new_lesson.status.value!r})."
+                )
+
+            for old_lesson in old_lessons:
+                if old_lesson.status == LessonStatus.ARCHIVED:
+                    raise LessonValidationError(
+                        f"Cannot supersede already-archived lesson {old_lesson.id}."
+                    )
+                if old_lesson.superseded_by is not None:
+                    raise LessonValidationError(
+                        f"Lesson {old_lesson.id} is already superseded by "
+                        f"{old_lesson.superseded_by}."
+                    )
+
+            # Reject any lineage cycle across existing store lessons + proposed supersede edges.
+            all_lessons = self.list_lessons(strict=False)
+            lineage_map: dict[str, str | None] = {
+                item.id: item.superseded_by for item in all_lessons
+            }
+            for oid in norm_old_ids:
+                lineage_map[oid] = norm_new_id
+            for start_id in (norm_new_id, *norm_old_ids):
+                visited: set[str] = {start_id}
+                cur = lineage_map.get(start_id)
+                while cur is not None:
+                    if cur in visited:
+                        raise LessonValidationError(
+                            f"Supersede lineage cycle detected involving {cur}."
+                        )
+                    visited.add(cur)
+                    cur = lineage_map.get(cur)
+
+            # Compute validated post-transition models via the single state machine.
+            updated_new = (
+                _apply_lesson_transition(new_lesson, target_status=LessonStatus.ACTIVE, now=ts)
+                if (activate_new and new_lesson.status == LessonStatus.CANDIDATE)
+                else new_lesson
+            )
+            updated_olds = [
+                _apply_lesson_transition(
+                    old_lesson,
+                    target_status=LessonStatus.ARCHIVED,
+                    superseded_by=norm_new_id,
+                    now=ts,
+                )
+                for old_lesson in old_lessons
+            ]
+
+            # Build durable journal with exact `before` and `after` YAML payloads.
+            tx_files: list[dict[str, str]] = []
+            ordered_updates: list[tuple[Lesson, Lesson]] = []
+            if updated_new != new_lesson:
+                ordered_updates.append((new_lesson, updated_new))
+            ordered_updates.extend(zip(old_lessons, updated_olds, strict=True))
+
+            for _before_model, after_model in ordered_updates:
+                target_path = self._resolve_lesson_path(after_model.id)
+                before_bytes, exists, err = read_bytes_nofollow(target_path)
+                if err is not None or not exists or before_bytes is None:
+                    raise LessonValidationError(
+                        f"Cannot read {target_path} before supersede transaction: {err}"
+                    )
+                before_text = before_bytes.decode("utf-8")
+                after_text = _serialize_lesson_yaml(after_model)
+                tx_files.append(
+                    {
+                        "lesson_id": after_model.id,
+                        "filename": f"{after_model.id}.yaml",
+                        "before": before_text,
+                        "after": after_text,
+                    }
+                )
+
+            journal_path = effective_tx_dir / SUPERSEDE_JOURNAL_FILENAME
+            journal_payload = {
+                "schema_version": 1,
+                "tx_id": secrets.token_hex(8),
+                "op": "supersede",
+                "lessons_dir": str(self.lessons_dir.resolve()),
+                "files": tx_files,
+            }
+            journal_bytes = (
+                json.dumps(journal_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            try:
+                atomic_write_bytes_nofollow(
+                    journal_path,
+                    journal_bytes,
+                    state_dir=effective_tx_dir,
+                    file_mode=0o600,
+                    sync_dir=True,
+                )
+            except ValueError as exc:
+                raise LessonValidationError(str(exc)) from exc
+
+            for entry in tx_files:
+                target_path = self._resolve_lesson_path(entry["lesson_id"])
+                self._write_lesson_bytes_locked(target_path, entry["after"].encode("utf-8"))
+
+            fsync_dir(self.lessons_dir)
+            safe_journal = validate_state_file_target(journal_path, state_dir=effective_tx_dir)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(safe_journal)
+            fsync_dir(effective_tx_dir)
+
+            return (
+                updated_new.model_copy(update={"project_id": None}),
+                [item.model_copy(update={"project_id": None}) for item in updated_olds],
+            )
 
     def distill_from_run(self, run_detail: RunDetail, spec: SpecContract) -> Lesson:
         """Deterministically distill a `candidate` Lesson from an Auto-Fix or failed Run.
@@ -191,12 +831,16 @@ class FilesystemLessonStore:
         Holds the store lock across idempotency lookup, `next_lesson_id()`, and atomic save so
         concurrent distills never collide on IDs.
         """
-        with self._lock:
+        with self._locked_writer():
             for existing in self.list_lessons(strict=False):
                 if existing.source_run_id == run_detail.id:
                     return existing
 
-            blocking = [f for f in run_detail.findings if f.severity.blocks_merge]
+            blocking = [
+                f
+                for f in run_detail.findings
+                if f.severity.blocks_merge and f.disposition == FindingDisposition.ACTIVE
+            ]
             failed_verify = [
                 step
                 for step in run_detail.steps
@@ -218,8 +862,15 @@ class FilesystemLessonStore:
             else:
                 path_globs = ["**"]
 
+            target_categories: list[str] = []
+            target_cluster_keys: list[str] = []
+
             if blocking:
                 primary = blocking[0]
+                cat = primary.category.strip().lower()
+                if cat:
+                    target_categories = [cat]
+                    target_cluster_keys = [f"review:{cat}"]
                 title = f"Prevent {primary.category} regression: {primary.title}"
                 cue = f"Modifying {', '.join(path_globs)} for {spec.kind.value} tasks"
                 guidance = (
@@ -232,6 +883,10 @@ class FilesystemLessonStore:
                 )
             elif failed_verify:
                 vstep = failed_verify[0]
+                outcome = (vstep.outcome_code or "").strip().lower() or "unknown"
+                target_cluster_keys = [f"step:{vstep.kind.value}:{outcome}"]
+                if run_detail.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
+                    target_cluster_keys.append("gate:circuit_breaker:verify")
                 title = f"Verify contract command passes before submission ({spec.kind.value})"
                 cue = f"Editing {', '.join(path_globs)}"
                 guidance = (
@@ -244,6 +899,19 @@ class FilesystemLessonStore:
                 )
                 counterexample = f"Run {run_detail.id} failed verification: {excerpt_line}"
             else:
+                if run_detail.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
+                    target_cluster_keys = ["gate:path_boundary_violation"]
+                elif run_detail.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
+                    failed_steps = [s for s in run_detail.steps if s.status == StepStatus.FAILED]
+                    if failed_steps:
+                        last_failed = failed_steps[-1]
+                        cb_key = _STEP_KIND_CIRCUIT_BREAKER_KEY.get(
+                            last_failed.kind, "gate:circuit_breaker:unknown"
+                        )
+                        outcome = (last_failed.outcome_code or "").strip().lower() or "unknown"
+                        target_cluster_keys = [cb_key, f"step:{last_failed.kind.value}:{outcome}"]
+                    else:
+                        target_cluster_keys = ["gate:circuit_breaker:unknown"]
                 title = f"Preserve path and contract discipline on {spec.kind.value} changes"
                 cue = f"Working within {', '.join(path_globs)}"
                 guidance = run_detail.status_reason or f"Follow {spec.id} boundaries strictly."
@@ -260,6 +928,8 @@ class FilesystemLessonStore:
                 counterexample=redact_text(counterexample),
                 source_run_id=run_detail.id,
                 created_at=utc_now_iso(),
+                target_categories=target_categories,
+                target_cluster_keys=target_cluster_keys,
             )
             return self._save_lesson_locked(lesson)
 
@@ -269,46 +939,62 @@ def _matches_path_rule(rel_path: str, rule: str) -> bool:
     return match_repo_path_rule(rel_path, rule)
 
 
+def _matching_globs_for_scope(
+    allowed_paths: list[str],
+    lesson_globs: list[str],
+    *,
+    changed_files: list[str] | None = None,
+) -> list[str]:
+    """Return lesson globs matching `changed_files` (if given) or `allowed_paths`."""
+    clean_globs = [g.strip() for g in lesson_globs if g.strip()]
+    if not clean_globs:
+        return []
+    if changed_files:
+        clean_files = [f.strip() for f in changed_files if f.strip()]
+        if clean_files:
+            return [
+                glob
+                for glob in clean_globs
+                if glob == "**"
+                or any(_matches_path_rule(rel_path, glob) for rel_path in clean_files)
+            ]
+    if not allowed_paths:
+        return clean_globs
+    return [
+        glob for glob in clean_globs if glob == "**" or paths_may_overlap(allowed_paths, [glob])
+    ]
+
+
 def _path_scope_matches(
     allowed_paths: list[str],
     lesson_globs: list[str],
     *,
     changed_files: list[str] | None = None,
 ) -> bool:
-    """Match a lesson's `path_globs` against concrete `changed_files` or `allowed_paths`.
+    """Match a lesson's `path_globs` against concrete `changed_files` or `allowed_paths`."""
+    return bool(
+        _matching_globs_for_scope(
+            allowed_paths,
+            lesson_globs,
+            changed_files=changed_files,
+        )
+    )
 
-    - When concrete `changed_files` are supplied, performs exact per-file matching via
-      `_matches_path_rule(file_path, glob)`.
-    - When only Spec-level `allowed_paths` (directories/globs) are available, delegates to
-      conservative `paths_may_overlap(allowed_paths, lesson_globs)`.
-      Note: `paths_may_overlap()` intentionally treats recursive `**` globs conservatively
-      (for instance, `**/*.ts` conservatively overlaps any directory prefix such as `web/src/`
-      that could contain `.ts` files, while disjoint directory roots such as `forgecruise/` vs
-      `web/**/*.ts` return False).
-    """
-    clean_globs = [g.strip() for g in lesson_globs if g.strip()]
-    if not clean_globs:
-        return False
-    if "**" in clean_globs:
-        return True
-    if changed_files:
-        clean_files = [f.strip() for f in changed_files if f.strip()]
-        if clean_files:
-            return any(
-                _matches_path_rule(rel_path, glob)
-                for rel_path in clean_files
-                for glob in clean_globs
-            )
-    if not allowed_paths:
-        return True
-    return paths_may_overlap(allowed_paths, clean_globs)
+
+_LessonRankKey = tuple[int, tuple[int, int, int, int], tuple[int, float], str]
 
 
 class LessonInjector:
-    """Selects scoped `active` lessons exclusively for Coding and Auto-Fix runs."""
+    """Selects ranked, budgeted `active` lessons exclusively for Coding and Auto-Fix runs."""
 
-    def __init__(self, lesson_store: FilesystemLessonStore) -> None:
+    def __init__(
+        self,
+        lesson_store: FilesystemLessonStore,
+        *,
+        policy: LessonPolicyConfig | None = None,
+    ) -> None:
         self.lesson_store = lesson_store
+        self.policy = policy or LessonPolicyConfig()
 
     def select_for_coding(
         self,
@@ -316,17 +1002,32 @@ class LessonInjector:
         *,
         changed_files: list[str] | None = None,
     ) -> list[Lesson]:
-        """Return matching `active` lessons for `spec` (skips `candidate`, `archived`, corrupt)."""
+        """Return deterministically ranked & budgeted `active` lessons for `spec`."""
         active_lessons = self.lesson_store.list_lessons(status=LessonStatus.ACTIVE, strict=False)
-        selected: list[Lesson] = []
+        candidates: list[tuple[_LessonRankKey, Lesson]] = []
         for lesson in active_lessons:
             if spec.kind not in lesson.applies_to_kinds:
                 continue
-            if not _path_scope_matches(
+            matched_globs = _matching_globs_for_scope(
                 spec.allowed_paths,
                 lesson.path_globs,
                 changed_files=changed_files,
-            ):
+            )
+            if not matched_globs:
                 continue
-            selected.append(lesson)
-        return selected
+            specificity = min(_glob_specificity_key(g) for g in matched_globs)
+            rank_key = (
+                _PRIORITY_RANK.get(lesson.priority, 1),
+                specificity,
+                _lesson_recency_key(lesson),
+                lesson.id,
+            )
+            candidates.append((rank_key, lesson))
+
+        candidates.sort(key=lambda pair: pair[0])
+        ranked = [lesson for _, lesson in candidates]
+        return select_lessons_within_budget(
+            ranked,
+            max_lessons=self.policy.max_injected_lessons,
+            max_bytes=self.policy.max_injected_bytes,
+        )

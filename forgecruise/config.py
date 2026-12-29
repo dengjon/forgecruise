@@ -86,6 +86,7 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "pr_report",
         "boundary_policy",
         "approval_policy",
+        "lesson_policy",
         "notifications",
         "webhook_trigger",
         "verify_executor",
@@ -1118,6 +1119,30 @@ class BoundaryPolicyConfig(BaseModel):
     @classmethod
     def _validate_policy_paths(cls, values: list[str]) -> list[str]:
         return [_normalize_rel_prefix(item) for item in values]
+
+
+class LessonPolicyConfig(BaseModel):
+    """Declarative lesson injection budget and read-only health threshold policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_injected_lessons: int = Field(default=8, ge=1, le=50)
+    max_injected_bytes: int = Field(default=6144, ge=512, le=32768)
+    dormant_min_runs: int = Field(default=15, ge=1, le=500)
+    candidate_stale_days: int = Field(default=30, ge=1, le=365)
+    high_churn_commits: int = Field(default=20, ge=1, le=1000)
+    churn_window_days: int = Field(default=90, ge=1, le=3650)
+    ineffective_min_injections: int = Field(default=3, ge=1, le=100)
+    ineffective_recurrence_rate: float = Field(default=0.5, gt=0.0, le=1.0)
+    graduation_min_injections: int = Field(default=6, ge=1, le=200)
+    deprecation_observation_runs: int = Field(default=5, ge=1, le=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
+        return data
 
 
 def compute_boundary_policy_digest(
@@ -2593,6 +2618,7 @@ class ProjectConfig(BaseModel):
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
     approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
+    lesson_policy: LessonPolicyConfig = Field(default_factory=LessonPolicyConfig)
     notifications: NotificationConfig | None = None
     webhook_trigger: WebhookTriggerConfig | None = None
 
@@ -2611,6 +2637,8 @@ class ProjectConfig(BaseModel):
             copied.pop("boundary_policy")
         if "approval_policy" in copied and copied["approval_policy"] is None:
             copied.pop("approval_policy")
+        if "lesson_policy" in copied and copied["lesson_policy"] is None:
+            copied.pop("lesson_policy")
         if "verify_executor" in copied and copied["verify_executor"] is None:
             copied.pop("verify_executor")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
@@ -3102,6 +3130,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "pr_report": PrReportConfig,
     "boundary_policy": BoundaryPolicyConfig,
     "approval_policy": ApprovalPolicyConfig,
+    "lesson_policy": LessonPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,
     "notifications": NotificationConfig,

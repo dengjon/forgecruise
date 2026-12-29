@@ -2109,13 +2109,11 @@ def execute_autofix_round(
     zero_change_excerpt: str = "",
 ) -> tuple[RunRecord, bool]:
     """Run one Auto-Fix round with optional before/after worktree snapshot stagnation guard."""
-    lesson_ids = list(dict.fromkeys([*run.lessons_used, *(item.id for item in active_lessons)]))
     run = runtime.store.update_run(
         run.model_copy(
             update={
                 "phase": RunPhase.AUTO_FIXING,
                 "autofix_round": round_num,
-                "lessons_used": lesson_ids,
             }
         )
     )

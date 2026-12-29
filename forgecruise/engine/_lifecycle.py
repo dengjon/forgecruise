@@ -11,6 +11,7 @@ from forgecruise.engine._helpers import render_pr_body
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine._spec_drift import format_drift_context_for_coding, probe_spec_drift
 from forgecruise.handoff import ClaimConflictError
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -183,8 +184,16 @@ def prepare_coding_execution(
             raise
 
     guard = SpecImmutabilityGuard(runtime.spec_store, spec)
-    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
-    lesson_ids = [item.id for item in lessons]
+    raw_lessons = (
+        list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    )
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        raw_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
+    planned_lesson_ids = [item.id for item in lessons]
 
     if claimed_run is not None:
         run = claimed_run
@@ -203,7 +212,7 @@ def prepare_coding_execution(
                 else runtime.config.max_autofix_rounds
             ),
             executor_host=executor_host,
-            lessons_used=lesson_ids,
+            lessons_used=[],
         )
         runtime.store.create_run(run)
         runtime.store.append_event(
@@ -214,7 +223,7 @@ def prepare_coding_execution(
             payload={
                 "stage": run_stage.value,
                 "branch": branch_name,
-                "lessons": lesson_ids,
+                "planned_lessons": planned_lesson_ids,
                 "executor_host": executor_host,
             },
         )
@@ -385,9 +394,13 @@ def init_converge_run(
     imported_ms = handoff.coding_ms if handoff is not None else 0
     imported_lessons = list(
         dict.fromkeys(
-            [*(handoff.lessons_used if handoff else []), *(item.id for item in resolved_lessons)]
+            [
+                *(claimed_run.lessons_used if claimed_run else []),
+                *(handoff.lessons_used if handoff else []),
+            ]
         )
     )
+    planned_lesson_ids = [item.id for item in resolved_lessons]
     pr_number = pr.number if pr is not None else (handoff.pr_number if handoff else None)
     pr_url = pr.url if pr is not None else (handoff.pr_url if handoff else None)
     head_sha = pr.head_sha if pr is not None else (handoff.head_sha if handoff else None)
@@ -444,6 +457,7 @@ def init_converge_run(
             "executor_host": executor_host,
             "imported_coding_ms": imported_ms,
             "lessons": imported_lessons,
+            "planned_lessons": planned_lesson_ids,
         },
     )
     return run

@@ -25,6 +25,7 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop, ConvergenceOutcome
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
+from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
     FinalAuditStatus,
     HandoffStage,
@@ -1471,7 +1472,15 @@ def run_boundary_resumed_spec(
     wt = Path(run.worktree_path)
     base_sha = run.base_sha
     guard = SpecImmutabilityGuard(runtime.spec_store, live_spec)
-    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    raw_lessons = (
+        list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    )
+    lp = runtime.config.lesson_policy
+    lessons = select_lessons_within_budget(
+        raw_lessons,
+        max_lessons=lp.max_injected_lessons,
+        max_bytes=lp.max_injected_bytes,
+    )
     # A fetched tracking ref is not evidence that the owner approved that revision.
     # Check live PR metadata and the actual remote separately, then push fast-forward only.
     events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
