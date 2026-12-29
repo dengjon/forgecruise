@@ -1,0 +1,387 @@
+"""Unit tests for `forgecruise.doctor` including FEAT-067 `docker_run` diagnostics."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from forgecruise.ade.orca import OrcaCLIClient
+from forgecruise.config import (
+    HostKind,
+    ProjectConfig,
+    RunnerKind,
+    SandboxKind,
+    VerifyCacheMount,
+    VerifyExecutorConfig,
+    VerifyExecutorMode,
+    local_overrides_path,
+    save_config,
+)
+from forgecruise.doctor import render_doctor_table, run_doctor
+from rich.console import Console
+
+PINNED_ID = "sha256:" + "a" * 64
+PINNED_IMAGE = f"ghcr.io/example/ci-base@{PINNED_ID}"
+FLOATING_IMAGE = "python:3.12-slim"
+
+
+def _init_git_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+def _write_fake_docker(
+    path: Path,
+    *,
+    version_out: str = "27.5.1",
+    version_rc: int = 0,
+    version_err: str = "",
+    inspect_map: dict[str, tuple[int, str, str]] | None = None,
+) -> Path:
+    script = path / "fake-docker"
+    mapping = inspect_map or {}
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"VERSION_RC = {version_rc!r}\n"
+        f"VERSION_OUT = {version_out!r}\n"
+        f"VERSION_ERR = {version_err!r}\n"
+        f"INSPECT_MAP = {json.dumps(mapping)}\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['version']:\n"
+        "    if VERSION_OUT:\n"
+        "        sys.stdout.write(VERSION_OUT + '\\n')\n"
+        "    if VERSION_ERR:\n"
+        "        sys.stderr.write(VERSION_ERR + '\\n')\n"
+        "    sys.exit(VERSION_RC)\n"
+        "if args[:2] == ['image', 'inspect']:\n"
+        "    img = args[-1]\n"
+        "    rc, out, err = INSPECT_MAP.get(img, (1, '', f'Error: No such image: {img}'))\n"
+        "    if out:\n"
+        "        sys.stdout.write(out + '\\n')\n"
+        "    if err:\n"
+        "        sys.stderr.write(err + '\\n')\n"
+        "    sys.exit(rc)\n"
+        "sys.stderr.write(f'unexpected docker subcommand: {args}\\n')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_doctor_host_mode_is_zero_overhead_and_never_probes_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mode: host` must never require Docker or probe the Docker daemon."""
+    repo = _init_git_repo(tmp_path / "host-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="host-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    def _forbid_docker(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Docker must never be probed when verify_executor.mode == 'host'")
+
+    monkeypatch.setattr("forgecruise.doctor.resolve_docker_bin", _forbid_docker)
+    monkeypatch.setattr("forgecruise.doctor.probe_docker_daemon_version", _forbid_docker)
+    monkeypatch.setattr("forgecruise.doctor.inspect_docker_image_id", _forbid_docker)
+
+    result = run_doctor(repo)
+    assert result.exit_code == 0
+    assert result.report["ok"] is True
+    assert result.report["verify_executor_ok"] is True
+    ve = result.report["verify_executor"]
+    assert ve["mode"] == "host"
+    assert ve["ok"] is True
+    assert ve["docker_checked"] is False
+
+    buf = io.StringIO()
+    render_doctor_table(result, Console(file=buf, width=140, force_terminal=False))
+    rendered = buf.getvalue()
+    assert "Verify Executor" in rendered
+    assert "OK (host)" in rendered
+
+
+def test_doctor_docker_run_healthy_pinned_floating_mounts_and_read_only(tmp_path: Path) -> None:
+    """`doctor` verifies Docker daemon, image ID, pin status, worktree_root, and mounts."""
+    repo = _init_git_repo(tmp_path / "docker-ok-repo")
+    wt_root = tmp_path / "wt-root"
+    wt_root.mkdir()
+    ro_dir = tmp_path / "ro-certs"
+    ro_dir.mkdir()
+    cache_root = tmp_path / "not-yet-created-cache"
+
+    fake_docker = _write_fake_docker(
+        tmp_path,
+        version_out="28.1.0",
+        inspect_map={
+            PINNED_IMAGE: (0, PINNED_ID, ""),
+            FLOATING_IMAGE: (0, "sha256:" + "b" * 64, ""),
+        },
+    )
+
+    # 1. Pinned image + valid worktree_root + valid extra_ro_mounts + read-only cache_mounts
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="docker-pinned",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                cache_mounts=[VerifyCacheMount(name="pip", target="/cache/pip")],
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_cache_dir": str(cache_root),
+                "verify_executor": {
+                    "docker_bin": str(fake_docker),
+                    "extra_ro_mounts": [{"host_path": str(ro_dir), "container_path": "/ro/certs"}],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    res_pinned = run_doctor(repo)
+    assert res_pinned.exit_code == 0, res_pinned.report
+    assert res_pinned.report["ok"] is True
+    assert res_pinned.report["verify_executor_ok"] is True
+    ve_p = res_pinned.report["verify_executor"]
+    assert ve_p["mode"] == "docker_run"
+    assert ve_p["docker_available"] is True
+    assert ve_p["daemon_reachable"] is True
+    assert ve_p["docker_server_version"] == "28.1.0"
+    assert ve_p["image_present"] is True
+    assert ve_p["image_id"] == PINNED_ID
+    assert ve_p["image_digest_pinned"] is True
+    assert ve_p["image_pin_status"] == "digest-pinned"
+    assert ve_p["worktree_root_ok"] is True
+    assert ve_p["extra_ro_mounts_ok"] is True
+    assert ve_p["cache_mounts_ok"] is True
+    assert ve_p["warnings"] == []
+    # Doctor MUST be strictly read-only and never create missing cache dirs!
+    assert not cache_root.exists()
+
+    buf = io.StringIO()
+    render_doctor_table(res_pinned, Console(file=buf, width=160, force_terminal=False))
+    rendered = buf.getvalue()
+    assert "Verify Executor" in rendered
+    assert "Docker Verify Image" in rendered
+    assert "digest-pinned" in rendered
+    assert "Verify Worktree Root" in rendered
+    assert "Extra RO Mounts" in rendered
+    assert "Verify Cache Mounts" in rendered
+
+    # 2. Floating image succeeds with resolved image_id and floating-tag warning
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="docker-float",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=FLOATING_IMAGE,
+            ),
+        ),
+    )
+    res_float = run_doctor(repo)
+    assert res_float.exit_code == 0
+    ve_f = res_float.report["verify_executor"]
+    assert ve_f["image_present"] is True
+    assert ve_f["image_digest_pinned"] is False
+    assert ve_f["image_pin_status"] == "floating"
+    assert ve_f["image_id"] == "sha256:" + "b" * 64
+    assert any("floating" in w.lower() for w in ve_f["warnings"])
+
+
+def test_doctor_docker_run_failure_modes_and_orca_worktree_root_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detect missing binary, unreachable daemon, missing image, bad mounts, and Orca note."""
+    repo = _init_git_repo(tmp_path / "docker-fail-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="docker-fail",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=FLOATING_IMAGE,
+            ),
+        ),
+    )
+
+    # 1. Missing docker_bin
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {"verify_executor": {"docker_bin": str(tmp_path / "no-such-docker")}},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_missing_bin = run_doctor(repo)
+    assert res_missing_bin.exit_code == 1
+    assert res_missing_bin.report["verify_executor_ok"] is False
+    assert res_missing_bin.report["verify_executor"]["docker_available"] is False
+
+    # 2. Daemon unreachable
+    (tmp_path / "dead").mkdir()
+    dead_docker = _write_fake_docker(
+        tmp_path / "dead",
+        version_rc=1,
+        version_out="",
+        version_err="Cannot connect to the Docker daemon",
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump({"verify_executor": {"docker_bin": str(dead_docker)}}, sort_keys=False),
+        encoding="utf-8",
+    )
+    res_dead = run_doctor(repo)
+    assert res_dead.exit_code == 1
+    assert res_dead.report["verify_executor"]["docker_available"] is True
+    assert res_dead.report["verify_executor"]["daemon_reachable"] is False
+
+    # 3. Image missing locally + missing worktree_root + missing extra_ro_mounts
+    (tmp_path / "noimg").mkdir()
+    noimg_docker = _write_fake_docker(tmp_path / "noimg", version_out="28.0.0", inspect_map={})
+    missing_wt = tmp_path / "missing-wt-root"
+    missing_ro = tmp_path / "missing-ro-dir"
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(missing_wt),
+                "verify_executor": {
+                    "docker_bin": str(noimg_docker),
+                    "extra_ro_mounts": [
+                        {"host_path": str(missing_ro), "container_path": "/ro/missing"}
+                    ],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_noimg = run_doctor(repo)
+    assert res_noimg.exit_code == 1
+    ve_noimg = res_noimg.report["verify_executor"]
+    assert ve_noimg["daemon_reachable"] is True
+    assert ve_noimg["image_present"] is False
+    assert ve_noimg["worktree_root_ok"] is False
+    assert ve_noimg["extra_ro_mounts_ok"] is False
+    assert not missing_wt.exists()
+
+    # 4. sandbox == orca + worktree_root explicitly notes Orca ownership vs verify checkouts
+    (tmp_path / "orcaok").mkdir()
+    ok_docker = _write_fake_docker(
+        tmp_path / "orcaok",
+        version_out="28.1.0",
+        inspect_map={PINNED_IMAGE: (0, PINNED_ID, "")},
+    )
+    wt_root = tmp_path / "orca-wt-root"
+    wt_root.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="orca-docker",
+            default_branch="main",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {"docker_bin": str(ok_docker)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeOrcaClient(OrcaCLIClient):
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def status(self) -> dict[str, Any]:
+            return {"ok": True, "result": {"app": {"running": True}, "runtime": {"state": "ready"}}}
+
+    fake_orca_bin = tmp_path / "orca-ide"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+    monkeypatch.setattr("forgecruise.doctor.resolve_orca_cli_bin", lambda _v: str(fake_orca_bin))
+
+    res_orca = run_doctor(repo, orca_client_cls=_FakeOrcaClient)
+    assert res_orca.exit_code == 0, res_orca.report
+    note = res_orca.report["verify_executor"]["orca_worktree_root_note"]
+    assert note is not None
+    assert "Orca owns task worktrees" in note
+    assert "verification checkouts" in note
+
+    buf = io.StringIO()
+    render_doctor_table(res_orca, Console(file=buf, width=160, force_terminal=False))
+    rendered = buf.getvalue()
+    assert "Worktree Root Scope" in rendered
+    assert "Orca owns task worktrees" in rendered
+
+    # 5. docker_exec fails closed in doctor without calling Docker
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_executor": {
+                    "mode": "docker_exec",
+                    "container": "dev-box",
+                    "mount_mappings": [{"host_prefix": "/opt/wt", "container_prefix": "/ws"}],
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_exec = run_doctor(repo, orca_client_cls=_FakeOrcaClient)
+    assert res_exec.exit_code == 1
+    assert res_exec.report["verify_executor_ok"] is False
+    assert res_exec.report["verify_executor"]["mode"] == "docker_exec"
+    assert res_exec.report["verify_executor"]["docker_checked"] is False

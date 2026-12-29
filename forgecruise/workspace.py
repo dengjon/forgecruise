@@ -1518,6 +1518,54 @@ def evaluate_path_boundaries(
     )
 
 
+def _make_scratch_tree_writable(root: Path) -> None:
+    """Safely add owner write/traverse bits inside an ephemeral scratch dir without following links.
+
+    Ensures container-created read-only files/directories (e.g. `0444`/`0555`) never break
+    retry `git clean -ffdx` or disposable `_verification_checkout` teardown.
+    """
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return
+
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            desired = stat.S_IMODE(st.st_mode) | 0o700
+            if desired != stat.S_IMODE(st.st_mode):
+                with suppress(OSError):
+                    os.chmod(current, desired)
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            entry_path = Path(entry.path)
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry_path)
+                            elif entry.is_file(follow_symlinks=False):
+                                file_st = entry.stat(follow_symlinks=False)
+                                file_desired = stat.S_IMODE(file_st.st_mode) | 0o600
+                                if file_desired != stat.S_IMODE(file_st.st_mode):
+                                    with suppress(OSError):
+                                        os.chmod(entry_path, file_desired)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+
 class GitWorktreeSandbox:
     """Control-plane isolated Git worktree sandbox enforcing hook disabling & clean env."""
 
@@ -4725,6 +4773,8 @@ class GitWorktreeSandbox:
         for attempt in range(1, max_attempts + 1):
             if attempt > 1 and (worktree_path / ".git").exists():
                 if reset_checkout_sha is not None:
+                    if self._is_ephemeral_verification_checkout(worktree_path):
+                        _make_scratch_tree_writable(worktree_path)
                     self._run_git(
                         ["checkout", "--detach", "--force", reset_checkout_sha],
                         cwd=worktree_path,
@@ -4846,6 +4896,8 @@ class GitWorktreeSandbox:
                         repo_root=self.repo_root,
                         state_dir=self.state_dir,
                         project_id=self.project_id,
+                        verify_cache_dir=self.verify_cache_dir,
+                        prepend_worktree_pythonpath=self.prepend_worktree_pythonpath,
                     )
                     res = self.verify_executor.execute(request)
             finally:
@@ -4854,11 +4906,14 @@ class GitWorktreeSandbox:
 
             total_duration_ms += res.duration_ms
             if res.cancelled:
+                cancel_msg = "Verification cancelled by stop signal"
+                if res.stderr.strip():
+                    cancel_msg = f"{cancel_msg}\n{res.stderr.strip()}"
                 return _VerifyExecutionResult.create(
                     command=verify_cmd,
                     exit_code=res.returncode,
                     stdout=res.stdout,
-                    stderr="Verification cancelled by stop signal",
+                    stderr=cancel_msg,
                     duration_ms=total_duration_ms,
                     attempts=attempt,
                     max_attempts=max_attempts,
@@ -4870,6 +4925,8 @@ class GitWorktreeSandbox:
                     if budget_capped
                     else f"Verification timed out after {effective_timeout_sec}s"
                 )
+                if res.stderr.strip():
+                    timeout_msg = f"{timeout_msg}\n{res.stderr.strip()}"
                 return _VerifyExecutionResult.create(
                     command=verify_cmd,
                     exit_code=124,
@@ -5175,12 +5232,14 @@ class GitWorktreeSandbox:
             yield scratch_dir
         finally:
             with self.repo_locks.git_admin():
-                if scratch_dir.exists():
+                if scratch_dir.exists() and not scratch_dir.is_symlink():
+                    _make_scratch_tree_writable(scratch_dir)
                     proc_rm = self._run_git(
                         ["worktree", "remove", "--force", str(scratch_dir)],
                         check=False,
                     )
                     if proc_rm.returncode != 0 and scratch_dir.exists():
+                        _make_scratch_tree_writable(scratch_dir)
                         shutil.rmtree(scratch_dir, ignore_errors=True)
                 self._run_git(["worktree", "prune"], check=False)
 
