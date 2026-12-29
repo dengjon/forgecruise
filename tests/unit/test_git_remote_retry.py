@@ -1288,3 +1288,238 @@ def test_fetch_promotion_refs_does_not_retry_missing_remote_ref(tmp_path: Path) 
     with pytest.raises(PromotionRefMissing, match="feat/missing"):
         ops.fetch_promotion_refs("feat/missing", "main", stop_event=None, timeout_sec=5.0)
     assert calls == 1
+
+
+def test_publish_candidate_force_false_ignores_stale_or_head_expected_remote_sha(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: `force=False` pins pre-push `ls-remote` tip rather than `expected_remote_sha`."""
+    # Case 1: Post-conflict convergence passes force=False, expected_remote_sha=H2 while origin=H1.
+    branch = "fc/FIX-039-force-false-post-conflict"
+    repo, origin, wt, h1, h2 = _setup_repo_with_origin_and_worktree(
+        tmp_path, branch, push_initial_branch=True
+    )
+    repo_locks = GitRepoLocks()
+    sandbox = _make_sandbox(repo, repo_locks)
+
+    pushes = 0
+
+    def flaky_push(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal pushes
+        if _subcommand_of(cmd) == "push":
+            pushes += 1
+            if pushes == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    128,
+                    "",
+                    "fatal: unable to access 'https://github.com/o/r.git/': "
+                    "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+                )
+        return _real_runner(cmd, **kwargs)
+
+    ops = TargetGitOps(
+        repo_root=repo,
+        sandbox=sandbox,
+        host=GitHubCLIAdapter(repo, runner_fn=flaky_push, repo_locks=repo_locks),
+        repo_locks=repo_locks,
+        remote_retry_base_delay_sec=0.0,
+    )
+    ops.publish_candidate(
+        wt,
+        branch,
+        h2,
+        force=False,
+        handoff=False,
+        expected_remote_sha=h2,
+    )
+    assert pushes == 2
+    assert _git(origin, "rev-parse", f"refs/heads/{branch}") == h2
+
+    # Case 2: Autofix round 2 passes force=False with stale expected_remote_sha=H1 while origin=H2.
+    (wt / "app" / "service.py").write_text("v = 3\n", encoding="utf-8")
+    _git(wt, "add", "app/service.py")
+    _git(wt, "commit", "-m", "fix: autofix round 2")
+    h3 = _git(wt, "rev-parse", "HEAD")
+
+    pushes = 0
+    ops.publish_candidate(
+        wt,
+        branch,
+        h3,
+        force=False,
+        handoff=False,
+        expected_remote_sha=h1,
+    )
+    assert pushes == 2
+    assert _git(origin, "rev-parse", f"refs/heads/{branch}") == h3
+
+    # Case 3: force=False with already-diverged remote tip MUST fail closed (no replay).
+    branch_div = "fc/FIX-039-force-false-diverged"
+    wt_div = tmp_path / "wt-div"
+    _git(repo, "worktree", "add", "-b", branch_div, str(wt_div), "main")
+    (wt_div / "app" / "service.py").write_text("local = 1\n", encoding="utf-8")
+    _git(wt_div, "add", "app/service.py")
+    _git(wt_div, "commit", "-m", "fix: local commit")
+    local_head = _git(wt_div, "rev-parse", "HEAD")
+
+    collab = tmp_path / "collab-div"
+    _git(tmp_path, "clone", str(origin), str(collab))
+    _git(collab, "config", "user.name", "Human")
+    _git(collab, "config", "user.email", "human@example.com")
+    _git(collab, "checkout", "-b", branch_div, "origin/main")
+    (collab / "remote.txt").write_text("diverged\n", encoding="utf-8")
+    _git(collab, "add", "remote.txt")
+    _git(collab, "commit", "-m", "chore: diverged remote")
+    _git(collab, "push", "origin", f"HEAD:refs/heads/{branch_div}")
+
+    div_pushes = 0
+
+    def always_tls_drop(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal div_pushes
+        if _subcommand_of(cmd) == "push":
+            div_pushes += 1
+            return subprocess.CompletedProcess(
+                cmd, 128, "", "fatal: gnutls_handshake() failed: TLS drop"
+            )
+        return _real_runner(cmd, **kwargs)
+
+    ops_div = TargetGitOps(
+        repo_root=repo,
+        sandbox=sandbox,
+        host=GitHubCLIAdapter(repo, runner_fn=always_tls_drop, repo_locks=repo_locks),
+        repo_locks=repo_locks,
+        remote_retry_base_delay_sec=0.0,
+    )
+    with pytest.raises(WorkspaceError, match="not an ancestor"):
+        ops_div.publish_candidate(
+            wt_div,
+            branch_div,
+            local_head,
+            force=False,
+            handoff=False,
+            expected_remote_sha=local_head,
+        )
+    assert div_pushes == 1
+
+
+@pytest.mark.parametrize(
+    "branch_slug",
+    [
+        "fc/FIX-101-handle-forbidden-response",
+        "fc/FIX-102-unauthorized-webhook",
+        "fc/FIX-103-corrupt-index-recovery",
+        "fc/FIX-104-gh006-handling",
+        "fc/FIX-105-non-fast-forward-check",
+    ],
+)
+def test_publish_candidate_retries_transient_tls_for_branches_with_permanent_keyword_slugs(
+    tmp_path: Path, branch_slug: str
+) -> None:
+    """Finding 2: command-argv wrapper containing keyword branch slugs must not block retries."""
+    repo, origin, wt, base_sha, head_sha = _setup_repo_with_origin_and_worktree(
+        tmp_path, branch_slug, push_initial_branch=True
+    )
+    repo_locks = GitRepoLocks()
+    sandbox = _make_sandbox(repo, repo_locks)
+
+    push_attempts = 0
+
+    def flaky_tls_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal push_attempts
+        if _subcommand_of(cmd) == "push":
+            push_attempts += 1
+            if push_attempts == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    128,
+                    "",
+                    "fatal: unable to access 'https://github.com/o/r.git/': "
+                    "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+                )
+        return _real_runner(cmd, **kwargs)
+
+    ops = TargetGitOps(
+        repo_root=repo,
+        sandbox=sandbox,
+        host=GitHubCLIAdapter(repo, runner_fn=flaky_tls_runner, repo_locks=repo_locks),
+        repo_locks=repo_locks,
+        remote_retry_base_delay_sec=0.0,
+    )
+    ops.publish_candidate(
+        wt,
+        branch_slug,
+        head_sha,
+        force=True,
+        handoff=False,
+        expected_remote_sha=base_sha,
+    )
+    assert push_attempts == 2
+    assert _git(origin, "rev-parse", f"refs/heads/{branch_slug}") == head_sha
+
+
+def test_verify_remote_target_retries_transient_tls_for_keyword_branch_and_still_blocks_permanent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 2: `Target Git command failed (...)` wrapper & standalone tokens stay accurate."""
+    branch = "fc/FIX-101-handle-forbidden-response"
+    repo, _origin, _wt, base_sha, _head_sha = _setup_repo_with_origin_and_worktree(
+        tmp_path, branch, push_initial_branch=True
+    )
+    repo_locks = GitRepoLocks()
+    sandbox = _make_sandbox(repo, repo_locks)
+
+    # Exercise TargetGitOps.run_git wrapper (`Target Git command failed (fetch origin +refs/...)`).
+    fetch_attempts = 0
+    orig_run = subprocess.run
+
+    def flaky_subproc(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fetch_attempts
+        if isinstance(cmd, list) and _subcommand_of(cmd) == "fetch":
+            fetch_attempts += 1
+            if fetch_attempts == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    128,
+                    "",
+                    "fatal: unable to access 'https://github.com/o/r.git/': "
+                    "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+                )
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("forgecruise.engine._git_ops.subprocess.run", flaky_subproc)
+
+    class _NoTransportHost:
+        pass
+
+    ops = TargetGitOps(
+        repo_root=repo,
+        sandbox=sandbox,
+        host=_NoTransportHost(),  # type: ignore[arg-type]
+        repo_locks=repo_locks,
+        remote_retry_base_delay_sec=0.0,
+    )
+    ops.verify_remote_target(branch, base_sha)
+    assert fetch_attempts == 2
+
+    # Standalone permanent tokens in Git stderr must still classify as permanent (non-retryable).
+    for perm_stderr in (
+        "remote: Forbidden. (gnutls_handshake() failed)",
+        "fatal: Unauthorized (Connection reset by peer)",
+        "error: packfile is corrupt (early EOF)",
+        "remote: error: GH006: Protected branch update failed (503 Service Unavailable)",
+        "! [rejected] a -> b (non-fast-forward)\nearly EOF",
+        "fatal: Unable to create '/repo/.git/index.lock': File exists.\ntimed out",
+    ):
+        assert is_transient_git_transport_error(perm_stderr) is False
+
+    # Keyword branch/repo paths inside stderr must NOT poison genuine transient transport errors.
+    for transient_with_slug in (
+        "To https://github.com/o/r.git\nrefs/heads/fc/FIX-101-handle-forbidden-response: "
+        "gnutls_handshake() failed",
+        "refs/heads/fc/FIX-102-unauthorized-webhook: Connection reset by peer",
+        "refs/heads/fc/FIX-103-corrupt-index-recovery: early EOF",
+        "refs/heads/fc/FIX-104-gh006-handling: RPC failed; curl 56",
+        "refs/heads/fc/FIX-105-non-fast-forward-check: timed out",
+    ):
+        assert is_transient_git_transport_error(transient_with_slug) is True

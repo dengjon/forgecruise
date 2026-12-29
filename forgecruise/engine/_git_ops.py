@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import copy
 from pathlib import Path
 
@@ -28,8 +28,16 @@ REMOTE_GIT_RETRY_BASE_DELAY_SEC = 0.5
 WaitFn = Callable[[float, threading.Event | None], bool]
 
 # Permanent failures ALWAYS override transient substrings (fail closed).
-_PERMANENT_HTTP_CODE_RE = re.compile(
-    r"(?<![0-9a-zA-Z_/-])(?:401|403|404)(?![0-9a-zA-Z_/-])",
+_PERMANENT_STANDALONE_TOKEN_RE = re.compile(
+    r"(?<![0-9a-zA-Z_/-])"
+    r"(?:401|403|404|unauthorized|forbidden|corrupt|corrupted|gh006|non-fast-forward)"
+    r"(?![0-9a-zA-Z_/-])",
+)
+_PERMANENT_INDEX_LOCK_RE = re.compile(
+    r"(?<![0-9a-zA-Z_-])index\.lock(?![0-9a-zA-Z_/-])",
+)
+_COMMAND_WRAPPER_PREFIX_RE = re.compile(
+    r"^(?:Git operation failed|Target Git command failed) \([^)]*\): ",
 )
 _PERMANENT_GIT_ERROR_MARKERS: tuple[str, ...] = (
     # Auth / authorization
@@ -42,15 +50,12 @@ _PERMANENT_GIT_ERROR_MARKERS: tuple[str, ...] = (
     "invalid username or password",
     "invalid username or token",
     "bad credentials",
-    "unauthorized",
-    "forbidden",
     "access denied",
     "host key verification failed",
     "(publickey)",
     # Ref rejection / non-fast-forward / hooks / protected branches
     "[rejected]",
     "[remote rejected]",
-    "non-fast-forward",
     "fetch first",
     "stale info",
     "remote rejected",
@@ -63,7 +68,6 @@ _PERMANENT_GIT_ERROR_MARKERS: tuple[str, ...] = (
     "failed to update ref",
     "src refspec",
     "dst refspec",
-    "gh006",
     # Invalid ref / repository not found
     "repository not found",
     "does not appear to be a git repository",
@@ -77,9 +81,7 @@ _PERMANENT_GIT_ERROR_MARKERS: tuple[str, ...] = (
     # Local Git / control-plane errors
     "not a git repository",
     "unknown revision",
-    "index.lock",
     "bad object",
-    "corrupt",
     "unknown option",
     "usage: git",
     "bad config",
@@ -135,7 +137,9 @@ def is_transient_git_transport_error(detail: str) -> bool:
     if not detail:
         return False
     lowered = detail.lower()
-    if _PERMANENT_HTTP_CODE_RE.search(lowered):
+    if _PERMANENT_STANDALONE_TOKEN_RE.search(lowered):
+        return False
+    if _PERMANENT_INDEX_LOCK_RE.search(lowered):
         return False
     if any(marker in lowered for marker in _PERMANENT_GIT_ERROR_MARKERS):
         return False
@@ -144,7 +148,27 @@ def is_transient_git_transport_error(detail: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_GIT_ERROR_MARKERS)
 
 
-def _is_transient_git_exception(exc: BaseException) -> bool:
+def _extract_git_error_detail(
+    exc: BaseException,
+    args: Sequence[str] | None = None,
+) -> str:
+    """Strip command-argv wrapper prefixes so branch slugs in argv cannot poison classification."""
+    text = str(exc)
+    if args:
+        for prefix in (
+            f"Git operation failed ({' '.join(args[:2])}): ",
+            f"Target Git command failed ({' '.join(args[:3])}): ",
+        ):
+            if text.startswith(prefix):
+                return text[len(prefix) :]
+    return _COMMAND_WRAPPER_PREFIX_RE.sub("", text, count=1)
+
+
+def _is_transient_git_exception(
+    exc: BaseException,
+    *,
+    args: Sequence[str] | None = None,
+) -> bool:
     if isinstance(exc, subprocess.TimeoutExpired):
         return True
     if isinstance(
@@ -152,7 +176,7 @@ def _is_transient_git_exception(exc: BaseException) -> bool:
         (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError),
     ):
         return True
-    return is_transient_git_transport_error(str(exc))
+    return is_transient_git_transport_error(_extract_git_error_detail(exc, args=args))
 
 
 def _default_interruptible_wait(
@@ -420,8 +444,10 @@ class TargetGitOps:
                     raise PromotionRefMissing(missing)
 
             is_transient = (
-                exc is not None and _is_transient_git_exception(exc)
-            ) or is_transient_git_transport_error(stderr)
+                _is_transient_git_exception(exc, args=fetch_args)
+                if exc is not None
+                else is_transient_git_transport_error(stderr)
+            )
             if attempt < self._remote_retry_max_attempts and is_transient:
                 if self._wait_for_retry(attempt, stop_event=stop_event, deadline=deadline):
                     continue
@@ -454,15 +480,16 @@ class TargetGitOps:
     ) -> tuple[bool, str | None]:
         """Query `origin` for `refs/heads/<branch_name>` using authenticated host transport."""
         ref = f"refs/heads/{branch_name}"
+        ls_args = ["ls-remote", "--refs", "origin", ref]
         for attempt in range(1, self._remote_retry_max_attempts + 1):
             if stop_event is not None and stop_event.is_set():
                 return False, None
             try:
-                proc = self._remote_git(["ls-remote", "--refs", "origin", ref], check=False)
+                proc = self._remote_git(ls_args, check=False)
             except (GitHostError, WorkspaceError, subprocess.TimeoutExpired, OSError) as exc:
                 if (
                     attempt < self._remote_retry_max_attempts
-                    and _is_transient_git_exception(exc)
+                    and _is_transient_git_exception(exc, args=ls_args)
                     and self._wait_for_retry(attempt, stop_event=stop_event)
                 ):
                     continue
@@ -581,10 +608,12 @@ class TargetGitOps:
                     return base_host
             return_host = base_host
 
-        # Track the pinned remote tip expectation for fail-closed retry reconciliation.
-        # expected_remote_sha == "" explicitly requires remote ref absence (create-only lease).
-        has_pinned_expectation = expected_remote_sha is not None
-        pinned_remote_sha: str | None = expected_remote_sha or None
+        # Only pin `expected_remote_sha` when an explicit `--force-with-lease` is active.
+        # When `force=False` (fast-forward only), callers may pass a non-matching or stale
+        # `expected_remote_sha`; pin instead from the live pre-push `ls-remote` observation.
+        use_explicit_lease = force and expected_remote_sha is not None
+        has_pinned_expectation = use_explicit_lease
+        pinned_remote_sha: str | None = expected_remote_sha or None if use_explicit_lease else None
 
         if is_remote_adapter and not force:
             if stop_event is not None and stop_event.is_set():
@@ -596,7 +625,7 @@ class TargetGitOps:
             )
             if pre_ls_ok and pre_remote_sha == head_sha:
                 return return_host
-            if pre_ls_ok and not has_pinned_expectation:
+            if pre_ls_ok:
                 has_pinned_expectation = True
                 pinned_remote_sha = pre_remote_sha
 
@@ -605,25 +634,26 @@ class TargetGitOps:
                 raise WorkspaceError("Candidate publication cancelled")
 
             push_exc: BaseException | None = None
+            push_args: list[str] = []
             with self.repo_locks.git_admin():
                 self._validate_candidate_local_state(worktree, branch_name, ref, head_sha)
                 if not is_remote_adapter and not self.has_origin():
                     return return_host
-                args = self._build_candidate_push_args(
+                push_args = self._build_candidate_push_args(
                     ref,
                     head_sha,
                     force=force,
                     expected_remote_sha=expected_remote_sha,
                 )
                 try:
-                    self._remote_git(args, check=True)
+                    self._remote_git(push_args, check=True)
                 except (GitHostError, WorkspaceError, subprocess.TimeoutExpired, OSError) as exc:
                     push_exc = exc
 
             if push_exc is None:
                 return return_host
 
-            if not _is_transient_git_exception(push_exc):
+            if not _is_transient_git_exception(push_exc, args=push_args):
                 raise push_exc
 
             # Ambiguous transient push failure: ALWAYS reconcile exact remote ref outside
@@ -642,22 +672,23 @@ class TargetGitOps:
                     f"(refusing replay): {push_exc}"
                 ) from push_exc
 
-            if has_pinned_expectation:
-                if remote_sha != pinned_remote_sha:
-                    raise WorkspaceError(
-                        f"Remote tip for {ref} changed unexpectedly "
-                        f"(expected {pinned_remote_sha or '<absent>'}, observed "
-                        f"{remote_sha or '<absent>'}) after transient push failure "
-                        f"(refusing replay): {push_exc}"
-                    ) from push_exc
-            else:
+            if has_pinned_expectation and remote_sha != pinned_remote_sha:
+                raise WorkspaceError(
+                    f"Remote tip for {ref} changed unexpectedly "
+                    f"(expected {pinned_remote_sha or '<absent>'}, observed "
+                    f"{remote_sha or '<absent>'}) after transient push failure "
+                    f"(refusing replay): {push_exc}"
+                ) from push_exc
+
+            if not use_explicit_lease:
                 if remote_sha is not None and not self._is_commit_ancestor(remote_sha, head_sha):
                     raise WorkspaceError(
                         f"Remote tip {remote_sha} for {ref} is not an ancestor of {head_sha} "
                         f"after transient push failure (refusing replay): {push_exc}"
                     ) from push_exc
-                has_pinned_expectation = True
-                pinned_remote_sha = remote_sha
+                if not has_pinned_expectation:
+                    has_pinned_expectation = True
+                    pinned_remote_sha = remote_sha
 
             if attempt >= self._remote_retry_max_attempts:
                 raise push_exc
@@ -681,6 +712,7 @@ class TargetGitOps:
         *,
         stop_event: threading.Event | None = None,
     ) -> None:
+        full_args = ["fetch", *args]
         for attempt in range(1, self._remote_retry_max_attempts + 1):
             if stop_event is not None and stop_event.is_set():
                 raise WorkspaceError("Remote fetch cancelled")
@@ -692,7 +724,9 @@ class TargetGitOps:
                     fetch_exc = exc
             if fetch_exc is None:
                 return
-            if attempt < self._remote_retry_max_attempts and _is_transient_git_exception(fetch_exc):
+            if attempt < self._remote_retry_max_attempts and _is_transient_git_exception(
+                fetch_exc, args=full_args
+            ):
                 if not self._wait_for_retry(attempt, stop_event=stop_event):
                     raise WorkspaceError(f"Remote fetch cancelled: {fetch_exc}") from fetch_exc
                 continue
@@ -767,6 +801,7 @@ class TargetGitOps:
             return
         ref = f"refs/remotes/origin/{target_branch}"
         fetch_args = ["origin", f"+refs/heads/{target_branch}:{ref}"]
+        full_fetch_args = ["fetch", *fetch_args]
         for attempt in range(1, self._remote_retry_max_attempts + 1):
             if stop_event is not None and stop_event.is_set():
                 raise WorkspaceError("Remote target verification cancelled")
@@ -784,7 +819,9 @@ class TargetGitOps:
                         raise WorkspaceError("Remote target changed during merge verification")
                     return
             assert fetch_exc is not None
-            if attempt < self._remote_retry_max_attempts and _is_transient_git_exception(fetch_exc):
+            if attempt < self._remote_retry_max_attempts and _is_transient_git_exception(
+                fetch_exc, args=full_fetch_args
+            ):
                 if not self._wait_for_retry(attempt, stop_event=stop_event):
                     raise WorkspaceError(
                         f"Remote target verification cancelled: {fetch_exc}"
