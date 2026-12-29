@@ -505,7 +505,11 @@ def run_single_cycle(
 
         if garden_enabled and garden_state is not None:
             try:
-                garden_brief = build_lesson_garden_brief(ctx, git_runner=garden_git_runner)
+                garden_brief = build_lesson_garden_brief(
+                    ctx,
+                    watch_branch=args.watch_branch,
+                    git_runner=garden_git_runner,
+                )
                 proj_garden = garden_state.projects.get(proj_key)
                 garden_res = garden_lessons_and_materialize(
                     ctx,

@@ -103,6 +103,7 @@ from forgecruise.handoff import ClaimConflictError, GitStateChannel, HandoffErro
 from forgecruise.harness.lesson_health import (
     collect_lesson_git_audit,
     compute_lesson_health,
+    resolve_lesson_audit_ref,
 )
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -5068,6 +5069,16 @@ def cmd_lesson_audit(
         str | None,
         typer.Option("--owner", help="Filter runs by Spec owner handle (or 'me')."),
     ] = None,
+    ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            help=(
+                "Optional Git branch or ref to audit against "
+                "(defaults to target remote default branch, falling back to HEAD)."
+            ),
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
@@ -5075,6 +5086,26 @@ def cmd_lesson_audit(
     """Audit lesson health with Git glob/churn checks, overlapping globs, and budget simulation."""
     ctx, spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode) if owner else None
+    pinned_audit_ref: str | None = None
+    if ref is not None and ref.strip():
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            watch_branch=ref,
+            default_branch=None,
+            allow_direct_ref=True,
+        )
+        if pinned_audit_ref is None:
+            _fail(
+                f"Cannot resolve Git ref {ref!r} in target repository {ctx.target_repo}.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+    else:
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            default_branch=ctx.config.default_branch,
+        )
     store_res = open_readonly_runtime_store(ctx.runtime_db)
     try:
         data = load_project_harness_data(
@@ -5094,6 +5125,7 @@ def cmd_lesson_audit(
             ctx.target_repo,
             data.lessons,
             policy=ctx.config.lesson_policy,
+            pinned_ref=pinned_audit_ref,
         )
         summaries = [
             redact_lesson_health_summary(item)

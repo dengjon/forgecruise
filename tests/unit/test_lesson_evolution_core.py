@@ -1979,3 +1979,242 @@ def test_supersede_journal_rejects_foreign_store_and_missing_target_files(
         store_c.save_lesson(_make_lesson("LES-003", status=LessonStatus.CANDIDATE, title="Trigger"))
     assert not (dir_c / "LES-001.yaml").exists()
     assert (tx_c / SUPERSEDE_JOURNAL_FILENAME).is_file()
+
+
+def test_collect_lesson_git_audit_pinned_ref_both_churn_paths_fallback_and_clean_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-038: pinned watch ref ls-tree + both churn paths, absent-ref fallback, and GIT_* env."""
+    import json
+
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.harness.lesson_health import (
+        _default_git_runner,
+        resolve_lesson_audit_ref,
+    )
+    from typer.testing import CliRunner
+
+    git_base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    watch_branch = "test/basic_func_v0.0.2"
+
+    # 1. Real Git repo with stale local HEAD and leading origin/<watch_branch>.
+    bare = tmp_path / "origin.git"
+    bare.mkdir()
+    subprocess.run([*git_base, "init", "--bare", "-b", watch_branch], cwd=bare, check=True)
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    subprocess.run([*git_base, "init", "-b", watch_branch], cwd=repo, check=True)
+    subprocess.run([*git_base, "config", "user.name", "Test Bot"], cwd=repo, check=True)
+    subprocess.run([*git_base, "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "app").mkdir()
+    (repo / "app" / "main.py").write_text("V = 1\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_base, "commit", "-m", "initial"], cwd=repo, check=True)
+    subprocess.run([*git_base, "remote", "add", "origin", str(bare)], cwd=repo, check=True)
+    subprocess.run([*git_base, "push", "-u", "origin", watch_branch], cwd=repo, check=True)
+    base_sha = subprocess.run(
+        [*git_base, "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    pusher = tmp_path / "pusher"
+    subprocess.run(
+        [*git_base, "clone", "-b", watch_branch, str(bare), str(pusher)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([*git_base, "config", "user.name", "Test Bot"], cwd=pusher, check=True)
+    subprocess.run([*git_base, "config", "user.email", "test@example.com"], cwd=pusher, check=True)
+    (pusher / "app" / "watch_only.py").write_text("W = 1\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=pusher, check=True)
+    subprocess.run([*git_base, "commit", "-m", "add watch_only"], cwd=pusher, check=True)
+    (pusher / "app" / "watch_only.py").write_text("W = 2\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=pusher, check=True)
+    subprocess.run([*git_base, "commit", "-m", "update watch_only"], cwd=pusher, check=True)
+    subprocess.run([*git_base, "push", "origin", watch_branch], cwd=pusher, check=True)
+    watch_sha = subprocess.run(
+        [*git_base, "rev-parse", "HEAD"], cwd=pusher, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run([*git_base, "fetch", "origin", watch_branch], cwd=repo, check=True)
+
+    assert not (repo / "app" / "watch_only.py").exists()
+    resolved = resolve_lesson_audit_ref(repo, watch_branch=watch_branch, default_branch="main")
+    assert resolved == watch_sha
+    assert resolved != base_sha
+
+    # Local-only repo with no remote (created before poisoning raw ambient GIT_*).
+    local_only = tmp_path / "local-only"
+    local_only.mkdir()
+    subprocess.run([*git_base, "init", "-b", "main"], cwd=local_only, check=True)
+    subprocess.run([*git_base, "config", "user.name", "Test Bot"], cwd=local_only, check=True)
+    subprocess.run(
+        [*git_base, "config", "user.email", "test@example.com"], cwd=local_only, check=True
+    )
+    (local_only / "readme.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=local_only, check=True)
+    subprocess.run([*git_base, "commit", "-m", "init"], cwd=local_only, check=True)
+
+    # 2. Poison ambient GIT_* env vars: _default_git_runner must strip them and still succeed.
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "nonexistent-wt"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(tmp_path / "nonexistent-common"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "nonexistent-index"))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(tmp_path / "nonexistent-obj"))
+    monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(tmp_path / "nonexistent-alt"))
+    monkeypatch.setenv("GIT_NAMESPACE", "poison-ns")
+    monkeypatch.setenv("GIT_SUPER_PREFIX", "poison/")
+    monkeypatch.setenv("GIT_PREFIX", "poison/")
+    monkeypatch.setenv("GIT_CONFIG", str(tmp_path / "nonexistent-cfg"))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/evil'")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+
+    env_probe = _default_git_runner(
+        [
+            "python3",
+            "-c",
+            (
+                "import json, os; "
+                "print(json.dumps({k: v for k, v in os.environ.items() if k.startswith('GIT_')}))"
+            ),
+        ],
+        repo,
+        5.0,
+    )
+    assert env_probe.returncode == 0
+    seen_git_env = json.loads(env_probe.stdout.decode("utf-8"))
+    for stripped_key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ):
+        assert stripped_key not in seen_git_env
+    assert seen_git_env.get("GIT_TERMINAL_PROMPT") == "0"
+
+    l_all = _make_lesson("LES-001", path_globs=["**"])
+    l_explicit = _make_lesson("LES-002", path_globs=["app/main.py", "app/watch_only.py"])
+    live_audit = collect_lesson_git_audit(
+        repo,
+        [l_all, l_explicit],
+        policy=LessonPolicyConfig(churn_window_days=90),
+        pinned_ref=resolved,
+    )
+    assert live_audit["LES-001"] == LessonGitAuditResult(
+        matched_files_count=2, unmatched_globs=[], churn_commits=3
+    )
+    assert live_audit["LES-002"] == LessonGitAuditResult(
+        matched_files_count=2, unmatched_globs=[], churn_commits=3
+    )
+
+    # 3. Verify exact commands for pinned_ref (ls-tree + both rev-list paths) and absent fallback.
+    pinned_calls: list[list[str]] = []
+
+    def _pinned_fake_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        pinned_calls.append(list(argv))
+        if "ls-tree" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b"app/main.py\x00app/watch_only.py\x00", stderr=b""
+            )
+        if "rev-list" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"7\n", stderr=b"")
+        raise AssertionError(f"Unexpected git command: {argv}")
+
+    mock_audit = collect_lesson_git_audit(
+        tmp_path,
+        [l_all, l_explicit],
+        policy=LessonPolicyConfig(churn_window_days=30),
+        git_runner=_pinned_fake_git,
+        pinned_ref=watch_sha,
+    )
+    assert mock_audit["LES-001"].churn_commits == 7
+    assert mock_audit["LES-002"].churn_commits == 7
+    assert any(
+        cmd[-5:] == ["ls-tree", "-r", "-z", "--name-only", watch_sha] for cmd in pinned_calls
+    )
+    assert not any("ls-files" in cmd for cmd in pinned_calls)
+    # Both `**` and explicit matched pathspecs must pass `watch_sha` (never `HEAD`) to rev-list.
+    rev_calls = [cmd for cmd in pinned_calls if "rev-list" in cmd]
+    assert len(rev_calls) == 2
+    assert any(
+        cmd[-4:] == ["rev-list", "--count", "--since=30.days.ago", watch_sha] for cmd in rev_calls
+    )
+    assert any(watch_sha in cmd and "--" in cmd and "app/watch_only.py" in cmd for cmd in rev_calls)
+    assert all("HEAD" not in cmd for cmd in rev_calls)
+
+    # Absent ref falls back cleanly to `ls-files -z` and `rev-list ... HEAD`.
+    fallback_calls: list[list[str]] = []
+
+    def _fallback_fake_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        fallback_calls.append(list(argv))
+        if "ls-tree" in argv:
+            return subprocess.CompletedProcess(argv, 128, stdout=b"", stderr=b"Not a valid object")
+        if "ls-files" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"app/main.py\x00", stderr=b"")
+        if "rev-list" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"4\n", stderr=b"")
+        raise AssertionError(f"Unexpected git command: {argv}")
+
+    fb_audit = collect_lesson_git_audit(
+        tmp_path,
+        [l_all, l_explicit],
+        policy=LessonPolicyConfig(churn_window_days=30),
+        git_runner=_fallback_fake_git,
+        pinned_ref="refs/remotes/origin/missing-branch",
+    )
+    assert fb_audit["LES-001"] == LessonGitAuditResult(
+        matched_files_count=1, unmatched_globs=[], churn_commits=4
+    )
+    assert fb_audit["LES-002"] == LessonGitAuditResult(
+        matched_files_count=1, unmatched_globs=["app/watch_only.py"], churn_commits=4
+    )
+    assert any("ls-files" in cmd for cmd in fallback_calls)
+    fb_rev_calls = [cmd for cmd in fallback_calls if "rev-list" in cmd]
+    assert len(fb_rev_calls) == 2
+    assert all("HEAD" in cmd for cmd in fb_rev_calls)
+
+    # Local-only repo with no remote returns None from resolve_lesson_audit_ref even under poison.
+    assert (
+        resolve_lesson_audit_ref(local_only, watch_branch=watch_branch, default_branch="main")
+        is None
+    )
+
+    # 4. CLI `forgecruise lesson audit` wires pinned ref resolution (`--ref` and default branch).
+    cli_cfg = ProjectConfig(project_name="target", default_branch=watch_branch)
+    save_config(repo, cli_cfg)
+    cli_lesson_store = FilesystemLessonStore(specs_root_path(repo, cli_cfg) / "lessons")
+    cli_lesson_store.save_lesson(l_explicit)
+    cli_runner = CliRunner()
+
+    res_default = cli_runner.invoke(cli_app, ["lesson", "audit", "--path", str(repo), "--json"])
+    assert res_default.exit_code == 0, res_default.stdout
+    default_lessons = {
+        item["lesson_id"]: item for item in json.loads(res_default.stdout)["lessons"]
+    }
+    assert default_lessons["LES-002"]["matched_files_count"] == 2
+    assert default_lessons["LES-002"]["unmatched_globs"] == []
+    assert "glob_partial_miss" not in default_lessons["LES-002"]["flags"]
+
+    res_ref = cli_runner.invoke(
+        cli_app, ["lesson", "audit", "--path", str(repo), "--ref", watch_branch, "--json"]
+    )
+    assert res_ref.exit_code == 0, res_ref.stdout
+    ref_lessons = {item["lesson_id"]: item for item in json.loads(res_ref.stdout)["lessons"]}
+    assert ref_lessons["LES-002"]["matched_files_count"] == 2
+    assert ref_lessons["LES-002"]["churn_commits"] == 3
+
+    res_bad_ref = cli_runner.invoke(
+        cli_app, ["lesson", "audit", "--path", str(repo), "--ref", "nonexistent-ref", "--json"]
+    )
+    assert res_bad_ref.exit_code == 2
