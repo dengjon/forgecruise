@@ -232,6 +232,7 @@ host: local           # local | github
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `pr_report` | `PrReportConfig()` | Structured autonomous PR report rendering, diff summary limits, post-convergence body refresh, and optional coding-notes enrichment (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `boundary_policy` | `BoundaryPolicyConfig()` | Decoupled 4-layer semantic boundary governance (`allowed_paths_mode`, `test_integrity_mode`, `test_paths`, `verification_control_paths`, `max_files_warning`, `max_lines_warning`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `lesson_policy` | `LessonPolicyConfig()` | Declarative Lesson injection budget (`max_injected_lessons`, `max_injected_bytes`) and read-only health thresholds (`dormant_min_runs`, `candidate_stale_days`, `high_churn_commits`, `churn_window_days`, `ineffective_min_injections`, `ineffective_recurrence_rate`, `graduation_min_injections`, `deprecation_observation_runs`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 
 ### Semantic Boundary Governance (`boundary_policy`) & Opt-In Migration
 
@@ -333,6 +334,24 @@ pr_report:
 | `max_body_bytes` | `49152` | Maximum UTF-8 byte size for rendered PR bodies (`4096`–`61440`) while keeping all required sections valid. |
 | `refresh_after_convergence` | `true` | Refresh the open PR description right after Review + Verify pass using `force_push=False` (never pauses a passed run on transient refresh failure). |
 | `enable_coding_notes` | `true` | Allow optional stdout `forgecruise-pr-notes` JSON blocks to enrich narrative prose (strictly scrubbed and never passed to Independent Review). |
+
+### Lesson Injection Budget & Health Policy (`lesson_policy`)
+
+Configure `lesson_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+lesson_policy:
+  max_injected_lessons: 8             # 1..50 active lessons packed into Coding/Auto-Fix prompts
+  max_injected_bytes: 6144            # 512..32768 exact UTF-8 byte ceiling for rendered section
+  dormant_min_runs: 15                # 1..500 runs without injection before flagging dormant
+  candidate_stale_days: 30            # 1..365 days before flagging unreviewed candidate stale
+  high_churn_commits: 20              # 1..1000 commits in churn_window_days for high_code_churn
+  churn_window_days: 90               # 1..3650 day lookback window for opt-in Git churn audit
+  ineffective_min_injections: 3       # 1..100 reviewed injections before evaluating recurrence
+  ineffective_recurrence_rate: 0.5    # (0.0..1.0] recurrence threshold for ineffective flag
+  graduation_min_injections: 6        # 1..200 clean reviewed injections for graduation_ready
+  deprecation_observation_runs: 5     # 1..100 clean shadow-retirement runs before safe_to_archive
+```
 
 ### Container Verification Executors (`verify_executor`) & `worktree_root`
 
@@ -570,15 +589,28 @@ forgecruise harness eval --suite <path> [--runner mock|codex|antigravity] [--mod
   [--effort <level>] [--policy-profile <label>] [--case <case-id>]... \
   [--out <report.json>] [--baseline <report.json>] [--path .] [--project <id>] [--json]
 
-forgecruise lesson list [--status active|candidate|archived] [--path .] [--json]
-forgecruise lesson distill [--run run-001] [--path .] [--json]
-forgecruise lesson activate <LES-ID> [--path .] [--json]
-forgecruise lesson archive <LES-ID> [--path .] [--json]
+forgecruise lesson list [--status active|candidate|deprecated|archived] [--path .] [--json]
+forgecruise lesson stats [--owner <handle|me>] [--path .] [--project <id>] [--json]
+forgecruise lesson audit [--owner <handle|me>] [--path .] [--project <id>] [--json]
+forgecruise lesson distill [--run run-001] [--path .] [--project <id>] [--json]
+forgecruise lesson activate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson deprecate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson validate <LES-ID> [--path .] [--project <id>] [--json]
+forgecruise lesson promote <LES-ID> --to "<guardrail-ref>" [--path .] [--project <id>] [--json]
+forgecruise lesson supersede <OLD-ID...> --by <NEW-ID> [--activate-new/--no-activate-new] [--path .] [--project <id>] [--json]
+forgecruise lesson archive <LES-ID> [--path .] [--project <id>] [--json]
+
+# Opt-in decoupled read-only LessonCurator gardening pass inside the ops self-evolve loop
+python scripts/self_evolve_loop.py --workspace-path . --engine-repo /path/to/forgecruise \
+  --garden-lessons [--garden-interval 86400] [--min-merges-for-garden 5] [--force-garden] \
+  [--no-auto-propose] [--dry-run] [--json]
 ```
+
+`forgecruise lesson distill` filters out `refuted_by_verifier` and `downgraded_out_of_scope` findings before selecting the primary blocker and attaches a bounded, hook/ext-diff/textconv-disabled local-commit `--stat` summary strictly from resolved commit SHAs (never reading the working tree and never labeling aggregate diffs as verified fixes). `scripts/self_evolve_loop.py --garden-lessons` runs the read-only `LessonCurator` with an independent bounded checkpoint (`.forgecruise/state/self_evolve/garden_state.json`, <= 32 KiB) while keeping `SubprocessHarnessEvaluator` and `AgentRunner.run_review` 100% 0-Lessons isolated.
 
 `forgecruise harness eval` runs blinded, 0-Lessons reviews in temporary repositories pinned to the suite’s Git refs. Standalone runs default to `mock`. In a workspace, same-backend verifiers inherit `--model` and `--effort` unless explicitly configured. Invalid configuration, ambiguous project selection, and `orca` exit with code `2`. Empty suites, blank `--case` values, and metric regressions against `--baseline` exit with code `1`. Top-level `forgecruise review <ID> --worktree <dir>` remains dedicated to live worktree review.
 
-> **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, and `lessons`. Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
+> **`harness diagnose --json` & `GET /api/harness` parity**: Both surfaces emit the same read-only `HarnessSnapshot` schema containing `telemetry`, `clusters`, `suggestions`, `lessons`, and `lesson_health` (`LessonHealthSummary` badges in the Web Console's `Harness` view). Each `FailureCluster` carries local structured step outcome counts (`occurrence_count`, `affected_attempts`), delivery recovery counts (`affected_deliveries` vs. `merged_deliveries`—explicitly distinct from underlying defect resolution, with percentages omitted whenever denominators are absent or zero), honest measured effort (`measured_ms` over `measured_count` steps with `duration_measured: true`, displayed as `Unmeasured` when `measured_count == 0`), and bounded redacted `latest_evidence` items (`run_id`, `spec_id`, `project_id`, `step_kind`, `outcome_code`, `summary`, `excerpt`) powering direct failing-attempt drill-down into `Runs` in the read-only Web Console.
 
 ### Read-Only Web Engineering Console Server
 

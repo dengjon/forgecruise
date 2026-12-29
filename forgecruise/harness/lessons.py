@@ -48,6 +48,7 @@ LES_ID_RE = re.compile(r"^LES-(\d+)$")
 LES_FILENAME_RE = re.compile(r"^LES-(\d+)\.yaml$", re.IGNORECASE)
 LESSONS_PROMPT_SECTION_HEADER = "## Active Engineering Lessons"
 SUPERSEDE_JOURNAL_FILENAME = ".supersede-tx.json"
+MAX_DISTILL_CHANGE_CONTEXT_CHARS = 600
 
 _PRIORITY_RANK: dict[LessonPriority, int] = {
     LessonPriority.CORE: 0,
@@ -854,21 +855,37 @@ class FilesystemLessonStore:
                 [item.model_copy(update={"project_id": None}) for item in updated_olds],
             )
 
-    def distill_from_run(self, run_detail: RunDetail, spec: SpecContract) -> Lesson:
+    def distill_from_run(
+        self,
+        run_detail: RunDetail,
+        spec: SpecContract,
+        *,
+        change_context: str | None = None,
+        change_context_verified: bool = False,
+    ) -> Lesson:
         """Deterministically distill a `candidate` Lesson from an Auto-Fix or failed Run.
 
         Holds the store lock across idempotency lookup, `next_lesson_id()`, and atomic save so
-        concurrent distills never collide on IDs.
+        concurrent distills never collide on IDs. Filters out refuted and out-of-scope findings,
+        redacts complete raw text payloads before splitting or clipping (`LES-012`), and labels
+        optional committed change-stat context honestly without claiming unverified diffs as
+        proven fixes.
         """
         with self._locked_writer():
             for existing in self.list_lessons(strict=False):
                 if existing.source_run_id == run_detail.id:
                     return existing
 
+            excluded_dispositions = {
+                FindingDisposition.REFUTED_BY_VERIFIER,
+                FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+            }
             blocking = [
                 f
                 for f in run_detail.findings
-                if f.severity.blocks_merge and f.disposition == FindingDisposition.ACTIVE
+                if f.severity.blocks_merge
+                and f.disposition == FindingDisposition.ACTIVE
+                and f.disposition not in excluded_dispositions
             ]
             failed_verify = [
                 step
@@ -900,15 +917,17 @@ class FilesystemLessonStore:
                 if cat:
                     target_categories = [cat]
                     target_cluster_keys = [f"review:{cat}"]
-                title = f"Prevent {primary.category} regression: {primary.title}"
+                safe_primary_title = redact_text(primary.title)
+                safe_primary_detail = redact_text(primary.detail)
+                title = f"Prevent {primary.category} regression: {safe_primary_title}"
                 cue = f"Modifying {', '.join(path_globs)} for {spec.kind.value} tasks"
                 guidance = (
-                    primary.detail
-                    or f"Address '{primary.title}' upfront before opening the Pull Request."
+                    safe_primary_detail
+                    or f"Address '{safe_primary_title}' upfront before opening the Pull Request."
                 )
                 counterexample = (
                     f"Run {run_detail.id} ({spec.id}) triggered {primary.severity.value} "
-                    f"review finding: {primary.title}."
+                    f"review finding: {safe_primary_title}."
                 )
             elif failed_verify:
                 vstep = failed_verify[0]
@@ -916,16 +935,17 @@ class FilesystemLessonStore:
                 target_cluster_keys = [f"step:{vstep.kind.value}:{outcome}"]
                 if run_detail.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
                     target_cluster_keys.append("gate:circuit_breaker:verify")
+                safe_summary = redact_text(vstep.summary)
                 title = f"Verify contract command passes before submission ({spec.kind.value})"
                 cue = f"Editing {', '.join(path_globs)}"
                 guidance = (
-                    f"Ensure local changes satisfy verification ({vstep.summary}) on initial pass."
+                    f"Ensure local changes satisfy verification ({safe_summary}) on initial pass."
                 )
-                excerpt_line = (
-                    redact_text(vstep.output_excerpt).splitlines()[0][:140]
-                    if vstep.output_excerpt
-                    else vstep.summary
-                )
+                redacted_excerpt = redact_text(vstep.output_excerpt) if vstep.output_excerpt else ""
+                non_empty_lines = [
+                    line.strip() for line in redacted_excerpt.splitlines() if line.strip()
+                ]
+                excerpt_line = (non_empty_lines[0] if non_empty_lines else safe_summary)[:140]
                 counterexample = f"Run {run_detail.id} failed verification: {excerpt_line}"
             else:
                 if run_detail.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
@@ -943,8 +963,29 @@ class FilesystemLessonStore:
                         target_cluster_keys = ["gate:circuit_breaker:unknown"]
                 title = f"Preserve path and contract discipline on {spec.kind.value} changes"
                 cue = f"Working within {', '.join(path_globs)}"
-                guidance = run_detail.status_reason or f"Follow {spec.id} boundaries strictly."
+                guidance = (
+                    redact_text(run_detail.status_reason)
+                    or f"Follow {spec.id} boundaries strictly."
+                )
                 counterexample = f"Run {run_detail.id} required intervention on {spec.id}."
+
+            # Redact complete raw change_context BEFORE splitting or truncating (LES-012).
+            if change_context:
+                redacted_ctx = redact_text(change_context).strip()
+                if redacted_ctx:
+                    if len(redacted_ctx) > MAX_DISTILL_CHANGE_CONTEXT_CHARS:
+                        bounded_ctx = (
+                            redacted_ctx[: MAX_DISTILL_CHANGE_CONTEXT_CHARS - 3].rstrip() + "..."
+                        )
+                    else:
+                        bounded_ctx = redacted_ctx
+                    if change_context_verified:
+                        guidance = f"{guidance}\nVerified fix change summary:\n{bounded_ctx}"
+                    else:
+                        guidance = (
+                            f"{guidance}\n"
+                            f"Aggregate committed change context (unverified):\n{bounded_ctx}"
+                        )
 
             lesson = Lesson(
                 id=self._next_lesson_id_locked(),
