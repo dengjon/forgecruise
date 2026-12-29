@@ -112,6 +112,19 @@ def _normalize_gitlab_api_base(raw_base: str) -> str:
     return f"{stripped}/api/v4"
 
 
+def _normalize_gitlab_user_id(raw: Any) -> int | str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        return int(cleaned) if cleaned.isdigit() else cleaned
+    return None
+
+
 def _is_gitlab_mr_approved(
     approvals_data: Mapping[str, Any] | None,
     mr_data: Mapping[str, Any] | None = None,
@@ -119,6 +132,8 @@ def _is_gitlab_mr_approved(
     approval_policy: ApprovalPolicyConfig | None = None,
     bot_identities: Iterable[str] = (),
 ) -> bool:
+    author_id: int | str | None = None
+    author_username: str | None = None
     if isinstance(mr_data, Mapping):
         detailed = str(mr_data.get("detailed_merge_status") or "").strip().lower()
         if detailed == "requested_changes":
@@ -132,6 +147,16 @@ def _is_gitlab_mr_approved(
                     r_state = str(reviewer.get(state_key) or "").strip().lower()
                     if r_state == "requested_changes":
                         return False
+        raw_author = mr_data.get("author")
+        if raw_author is not None:
+            if not isinstance(raw_author, Mapping):
+                return False
+            author_id = _normalize_gitlab_user_id(raw_author.get("id"))
+            raw_author_username = raw_author.get("username")
+            if raw_author_username is not None and not isinstance(raw_author_username, str):
+                return False
+            if isinstance(raw_author_username, str) and raw_author_username.strip():
+                author_username = raw_author_username.strip().lower()
 
     if not isinstance(approvals_data, Mapping):
         return False
@@ -173,12 +198,18 @@ def _is_gitlab_mr_approved(
         else:
             ambiguous = False
             username = raw_username.strip() if isinstance(raw_username, str) else ""
+        approver_id = _normalize_gitlab_user_id(user.get("id"))
+        is_self_approval = (
+            author_id is not None and approver_id is not None and approver_id == author_id
+        ) or (
+            author_username is not None and bool(username) and username.lower() == author_username
+        )
         is_bot = user.get("bot") is True or username.lower().endswith("[bot]")
         actors = (username,) if username else ()
         verdicts.append(
             NormalizedReviewerVerdict(
                 actors=actors,
-                approved=True,
+                approved=not is_self_approval,
                 blocking_veto=False,
                 is_bot=is_bot,
                 ambiguous_actor=ambiguous,

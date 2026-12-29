@@ -283,6 +283,14 @@ def _is_server_pr_approved(
     approval_policy: ApprovalPolicyConfig | None = None,
     bot_identities: Iterable[str] = (),
 ) -> bool:
+    from_ref = pr_data.get("fromRef")
+    if not isinstance(from_ref, Mapping):
+        return False
+    raw_head_commit = from_ref.get("latestCommit")
+    if not isinstance(raw_head_commit, str) or not raw_head_commit.strip():
+        return False
+    head_commit_lower = raw_head_commit.strip().lower()
+
     entries: list[Mapping[str, Any]] = []
     for list_key in ("reviewers", "participants"):
         raw = pr_data.get(list_key)
@@ -299,7 +307,17 @@ def _is_server_pr_approved(
     for entry in entries:
         status = str(entry.get("status") or "").strip().upper()
         blocking_veto = status == "NEEDS_WORK"
-        is_approved = (entry.get("approved") is True or status == "APPROVED") and not blocking_veto
+        raw_reviewed_commit = entry.get("lastReviewedCommit")
+        reviewed_commit_matches = (
+            isinstance(raw_reviewed_commit, str)
+            and bool(raw_reviewed_commit.strip())
+            and raw_reviewed_commit.strip().lower() == head_commit_lower
+        )
+        is_approved = (
+            (entry.get("approved") is True or status == "APPROVED")
+            and not blocking_veto
+            and reviewed_commit_matches
+        )
 
         user = entry.get("user")
         actors_list: list[str] = []

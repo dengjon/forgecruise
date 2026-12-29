@@ -1313,6 +1313,12 @@ def cmd_spec_retarget(
         return
 
     with (
+        _resource_lock(
+            ctx.state_dir / "orchestrator.lock",
+            mode="spec_retarget",
+            scope=f"project:{ctx.project_id or ctx.config.project_name}",
+            json_mode=json_mode,
+        ),
         _spec_lock(ctx, mode="spec_retarget", json_mode=json_mode),
         RuntimeStore(ctx.runtime_db) as store,
     ):

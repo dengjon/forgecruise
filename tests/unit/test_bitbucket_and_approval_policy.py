@@ -400,7 +400,9 @@ def test_evaluate_pr_approval_enforces_identity_bots_ambiguity_and_unconditional
 
 
 def test_bitbucket_server_approval_policy_and_native_vetoes() -> None:
+    head_sha = "1111aaaa2222bbbb"
     alice_pr = {
+        "fromRef": {"displayId": "fc/FEAT-062", "latestCommit": head_sha},
         "reviewers": [
             {
                 "user": {
@@ -411,6 +413,7 @@ def test_bitbucket_server_approval_policy_and_native_vetoes() -> None:
                 },
                 "approved": True,
                 "status": "APPROVED",
+                "lastReviewedCommit": head_sha,
             }
         ],
         "participants": [],
@@ -438,21 +441,40 @@ def test_bitbucket_server_approval_policy_and_native_vetoes() -> None:
     # Display-name-only / missing user fails closed
     assert (
         _is_server_pr_approved(
-            {"reviewers": [{"user": {"displayName": "Alice Display"}, "approved": True}]}
+            {
+                "fromRef": {"latestCommit": head_sha},
+                "reviewers": [
+                    {
+                        "user": {"displayName": "Alice Display"},
+                        "approved": True,
+                        "lastReviewedCommit": head_sha,
+                    }
+                ],
+            }
         )
         is False
     )
-    assert _is_server_pr_approved({"reviewers": [{"approved": True}]}) is False
+    assert (
+        _is_server_pr_approved(
+            {
+                "fromRef": {"latestCommit": head_sha},
+                "reviewers": [{"approved": True, "lastReviewedCommit": head_sha}],
+            }
+        )
+        is False
+    )
 
     # SERVICE account excluded by default; allowed when ignore_bot_approvers=False
     service_pr = {
+        "fromRef": {"displayId": "fc/FEAT-062", "latestCommit": head_sha},
         "reviewers": [
             {
                 "user": {"name": "svc-ci", "slug": "svc-ci", "type": "SERVICE"},
                 "approved": True,
                 "status": "APPROVED",
+                "lastReviewedCommit": head_sha,
             }
-        ]
+        ],
     }
     assert _is_server_pr_approved(service_pr) is False
     assert (
@@ -482,6 +504,7 @@ def test_bitbucket_server_approval_policy_and_native_vetoes() -> None:
 
     # NEEDS_WORK veto in EITHER reviewers OR participants blocks unconditionally
     veto_in_reviewers = {
+        "fromRef": {"displayId": "fc/FEAT-062", "latestCommit": head_sha},
         "reviewers": [
             *alice_pr["reviewers"],
             {"user": {"name": "bob", "type": "SERVICE"}, "approved": False, "status": "NEEDS_WORK"},
@@ -489,6 +512,7 @@ def test_bitbucket_server_approval_policy_and_native_vetoes() -> None:
         "participants": [],
     }
     veto_in_participants = {
+        "fromRef": {"displayId": "fc/FEAT-062", "latestCommit": head_sha},
         "reviewers": list(alice_pr["reviewers"]),
         "participants": [
             {"user": {"name": "carol", "type": "NORMAL"}, "approved": False, "status": "NEEDS_WORK"}
@@ -649,6 +673,7 @@ def test_github_approval_policy_bot_types_truncation_and_native_gates(tmp_path: 
         "latestReviews": [
             {
                 "state": "APPROVED",
+                "commit": {"oid": "abcd1234"},
                 "author": {"login": "alice", "name": "Alice Display", "__typename": "User"},
             }
         ],
@@ -674,20 +699,34 @@ def test_github_approval_policy_bot_types_truncation_and_native_gates(tmp_path: 
             **base,
             "reviewDecision": "APPROVED",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "dependabot", "__typename": "Bot"}}
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "abcd1234"},
+                    "author": {"login": "dependabot", "__typename": "Bot"},
+                }
             ],
         },
         {
             **base,
             "reviewDecision": "APPROVED",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "ci-bot[bot]", "type": "Bot"}}
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "abcd1234"},
+                    "author": {"login": "ci-bot[bot]", "type": "Bot"},
+                }
             ],
         },
         {
             **base,
             "reviewDecision": "APPROVED",
-            "latestReviews": [{"state": "APPROVED", "author": {"login": "app/release-bot"}}],
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "abcd1234"},
+                    "author": {"login": "app/release-bot"},
+                }
+            ],
         },
     ]
     for bot_p in bot_payloads:
@@ -703,7 +742,13 @@ def test_github_approval_policy_bot_types_truncation_and_native_gates(tmp_path: 
     bare_app_bot = {
         **base,
         "reviewDecision": "APPROVED",
-        "latestReviews": [{"state": "APPROVED", "author": {"login": "forgecruise-bot"}}],
+        "latestReviews": [
+            {
+                "state": "APPROVED",
+                "commit": {"oid": "abcd1234"},
+                "author": {"login": "forgecruise-bot"},
+            }
+        ],
     }
     assert (
         _parse_gh_pr_payload(bare_app_bot, bot_identities=("forgecruise-bot[bot]",)).approved
@@ -912,7 +957,13 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
     # 1. Direct _parse_gh_pr_payload fails closed when author lacks type under ignore_bot_approvers
     untyped_bot_payload = {
         **base,
-        "latestReviews": [{"state": "APPROVED", "author": {"login": "dependabot"}}],
+        "latestReviews": [
+            {
+                "state": "APPROVED",
+                "commit": {"oid": "abcd1234"},
+                "author": {"login": "dependabot"},
+            }
+        ],
     }
     assert _parse_gh_pr_payload(untyped_bot_payload).approved is False
     assert (
@@ -926,7 +977,13 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
     # 2. get_pull_request() hydrates untyped gh pr view via GraphQL for Bot, User, and pagination
     graphql_reviews_state: dict[str, Any] = {
         "hasNextPage": False,
-        "nodes": [{"state": "APPROVED", "author": {"__typename": "Bot", "login": "dependabot"}}],
+        "nodes": [
+            {
+                "state": "APPROVED",
+                "commit": {"oid": "abcd1234"},
+                "author": {"__typename": "Bot", "login": "dependabot"},
+            }
+        ],
     }
     recorded_cmds: list[list[str]] = []
 
@@ -1008,7 +1065,11 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
 
     # 2c. Human User (__typename="User") approved when pageInfo.hasNextPage=False
     graphql_reviews_state["nodes"] = [
-        {"state": "APPROVED", "author": {"__typename": "User", "login": "alice"}}
+        {
+            "state": "APPROVED",
+            "commit": {"oid": "abcd1234"},
+            "author": {"__typename": "User", "login": "alice"},
+        }
     ]
     graphql_reviews_state["hasNextPage"] = False
     pr_human = adapter_default.get_pull_request(branch_name="fc/FEAT-062")
@@ -1026,7 +1087,7 @@ def test_github_hydrates_untyped_gh_reviews_for_get_and_small_list(tmp_path: Pat
     # A comment cannot replace a reviewer's last approval or veto on either CLI path.
     alice = {"login": "alice", "__typename": "User"}
     bob = {"login": "bob", "__typename": "User"}
-    approval = {"state": "APPROVED", "author": alice}
+    approval = {"state": "APPROVED", "commit": {"oid": "abcd1234"}, "author": alice}
     graphql_reviews_state["hasNextPage"] = False
     for veto in (False, True):
         comment = {"state": "COMMENTED", "author": bob if veto else alice}
@@ -1343,6 +1404,7 @@ def test_bitbucket_server_reviewer_reconciliation_and_no_approval_restoration(
     # 2. Unchanged update matches by user.slug without duplicating; does not send verdict fields
     state["reviewers"][0]["approved"] = True
     state["reviewers"][0]["status"] = "APPROVED"
+    state["reviewers"][0]["lastReviewedCommit"] = "aaa1111"
     spec_by_slug = _sample_spec(reviewers=["alice_slug", "bob"])
     pr2 = adapter.ensure_pull_request(
         spec=spec_by_slug,

@@ -675,6 +675,48 @@ def _default_probe_health(
     )
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True iff `pid` refers to a live, non-zombie OS process."""
+    if pid <= 0:
+        return False
+    if Path("/proc").is_dir():
+        try:
+            status_text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        for line in status_text.splitlines():
+            if line.startswith("State:"):
+                state_code = line.split(":", 1)[1].strip()[:1]
+                return state_code not in {"Z", "X", "x"}
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _validate_backup_project_id(proj_id: str) -> str:
+    """Reject path traversal, separators, or control characters in DB backup filenames."""
+    if not isinstance(proj_id, str) or not proj_id.strip():
+        raise ValueError(f"Invalid backup project identifier: {proj_id!r}")
+    if (
+        "/" in proj_id
+        or "\\" in proj_id
+        or ".." in proj_id
+        or proj_id in {".", ".."}
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in proj_id)
+        or Path(proj_id).name != proj_id
+    ):
+        raise ValueError(
+            f"Unsafe backup project identifier {proj_id!r}: path separators, traversal, and "
+            "control characters are forbidden"
+        )
+    return proj_id
+
+
 def _terminate_pid(pid: int | None, *, grace_sec: float = 5.0) -> None:
     if pid is None or pid <= 0:
         return
@@ -1003,6 +1045,8 @@ class SelfHostUpgradeController:
         self.extra_smoke_cmd = list(extra_smoke_cmd) if extra_smoke_cmd else None
 
         self._custom_run_cmd = run_cmd is not None
+        self._custom_start_daemon = start_daemon is not None
+        self._custom_start_serve = start_serve is not None
         self._run_cmd: CommandRunnerFn = run_cmd or _default_run_cmd
         self._drain_daemon: DrainFn = drain_daemon or self._default_drain_daemon
         self._start_daemon: StartProcessFn = start_daemon or self._default_start_daemon
@@ -1026,6 +1070,7 @@ class SelfHostUpgradeController:
         self._sleep: SleepFn = sleep_fn
 
         self._managed_children: dict[int, tuple[ProcessRole, subprocess.Popen[Any]]] = {}
+        self._exited_children: dict[int, int | None] = {}
         self._active_python_executable: str = sys.executable
         self._pending_target_sha: str | None = None
         self._pending_lkg_python: str | None = None
@@ -1123,16 +1168,40 @@ class SelfHostUpgradeController:
         with suppress(Exception):
             proc.wait(timeout=0)
         self._managed_children.pop(pid, None)
+        self._exited_children[pid] = rc
         return True, rc
 
     def _check_spawned_child_alive(
         self,
         pid: int | None,
         role: ProcessRole,
+        *,
+        require_pid: bool = False,
     ) -> tuple[bool, str]:
-        exited, rc = self._reap_child_if_exited(pid)
-        if exited:
+        if pid is None:
+            if require_pid:
+                return False, f"Spawned {role} process did not return a PID"
+            return True, "ok"
+        if isinstance(pid, bool) or pid <= 0:
+            return False, f"Spawned {role} process returned invalid pid={pid!r}"
+        if pid in self._exited_children:
+            rc = self._exited_children[pid]
             return False, f"Spawned {role} process (pid={pid}) exited immediately (code={rc})"
+        tracked = self._managed_children.get(pid)
+        if tracked is not None:
+            tracked_role, _proc = tracked
+            if tracked_role != role:
+                return (
+                    False,
+                    f"Spawned {role} process (pid={pid}) role mismatch ({tracked_role!r})",
+                )
+            exited, rc = self._reap_child_if_exited(pid)
+            if exited:
+                return False, f"Spawned {role} process (pid={pid}) exited immediately (code={rc})"
+            return True, "ok"
+        is_custom = self._custom_start_daemon if role == "daemon" else self._custom_start_serve
+        if not is_custom and not _is_pid_alive(pid):
+            return False, f"Spawned {role} process (pid={pid}) is not alive"
         return True, "ok"
 
     def _stop_owned_process(self, pid: int | None, role: ProcessRole) -> None:
@@ -1286,6 +1355,7 @@ class SelfHostUpgradeController:
             )
         finally:
             os.close(log_fd)
+        self._exited_children.pop(proc.pid, None)
         self._managed_children[proc.pid] = (role, proc)
         return StartedProcess(pid=proc.pid, detail=f"spawned {role}")
 
@@ -1650,11 +1720,17 @@ class SelfHostUpgradeController:
         return True, probe, "ok", False
 
     def _verify_serve_health_window(
-        self, prev_epoch: str | None, *, candidate_pid: int | None = None
+        self,
+        prev_epoch: str | None,
+        *,
+        candidate_pid: int | None = None,
+        require_pid: bool = False,
     ) -> tuple[bool, HealthProbeResult]:
         last_probe = HealthProbeResult(healthy=False, detail="no health probes run")
         for idx in range(self.verify_probes):
-            alive, alive_detail = self._check_spawned_child_alive(candidate_pid, "serve")
+            alive, alive_detail = self._check_spawned_child_alive(
+                candidate_pid, "serve", require_pid=require_pid
+            )
             if not alive:
                 return False, HealthProbeResult(healthy=False, detail=alive_detail)
             ok, probe, _detail, missing_epoch = self._probe_serve_with_epoch(prev_epoch)
@@ -1675,6 +1751,8 @@ class SelfHostUpgradeController:
         prev_serve_epoch: str | None,
         candidate_daemon_pid: int | None = None,
         candidate_serve_pid: int | None = None,
+        require_pids: bool = False,
+        require_daemon_pid_match: bool = False,
     ) -> tuple[bool, dict[str, Any], HealthProbeResult, str]:
         last_daemon: dict[str, Any] = {}
         last_probe = HealthProbeResult(healthy=False, detail="no health probes run")
@@ -1685,7 +1763,7 @@ class SelfHostUpgradeController:
             if manage_serve:
                 checks.append((candidate_serve_pid, "serve"))
             for pid, role in checks:
-                alive, detail = self._check_spawned_child_alive(pid, role)
+                alive, detail = self._check_spawned_child_alive(pid, role, require_pid=require_pids)
                 if not alive:
                     return (
                         False,
@@ -1697,9 +1775,18 @@ class SelfHostUpgradeController:
                     )
 
             daemon_info = last_daemon = self._inspect_daemon()
+            inspected_pid = daemon_info.get("pid")
+            pid_matches = not require_daemon_pid_match or (
+                isinstance(inspected_pid, int)
+                and not isinstance(inspected_pid, bool)
+                and inspected_pid > 0
+                and candidate_daemon_pid is not None
+                and inspected_pid == candidate_daemon_pid
+            )
             daemon_ok = (
                 bool(daemon_info.get("alive"))
                 and daemon_info.get("error") is None
+                and pid_matches
                 and str(daemon_info.get("engine_commit") or "").strip() == target_sha
             )
             if manage_serve:
@@ -1724,6 +1811,7 @@ class SelfHostUpgradeController:
             if not daemon_ok:
                 reasons.append(
                     f"daemon unhealthy (alive={daemon_info.get('alive')}, "
+                    f"pid={inspected_pid!r}, expected_pid={candidate_daemon_pid!r}, "
                     f"commit={daemon_info.get('engine_commit')!r}, expected={target_sha!r})"
                 )
             if manage_serve and not serve_ok:
@@ -1734,16 +1822,39 @@ class SelfHostUpgradeController:
 
     def _backup_all_project_dbs(self, lkg_commit: str) -> list[ProjectDbBackup]:
         backups: list[ProjectDbBackup] = []
-        dest_root = self.backups_dir / lkg_commit
+        clean_commit = _validate_backup_project_id(lkg_commit)
+        validated_pairs = [
+            (ctx, _validate_backup_project_id(ctx.project_id or ctx.config.project_name))
+            for ctx in sorted(
+                self.project_contexts,
+                key=lambda c: c.project_id or c.config.project_name,
+            )
+        ]
+        if self.state_dir.is_symlink():
+            raise ValueError(
+                f"Refusing to back up inside symlinked state directory: {self.state_dir}"
+            )
+        if self.backups_dir.is_symlink():
+            raise ValueError(
+                f"Refusing to back up inside symlinked backups directory: {self.backups_dir}"
+            )
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        resolved_backups = self.backups_dir.resolve()
+        dest_root = self.backups_dir / clean_commit
+        if os.path.lexists(dest_root) and dest_root.is_symlink():
+            raise ValueError(
+                f"Refusing to back up inside symlinked commit backup directory: {dest_root}"
+            )
         dest_root.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        for ctx in sorted(
-            self.project_contexts,
-            key=lambda c: c.project_id or c.config.project_name,
+        resolved_dest_root = dest_root.resolve()
+        if resolved_dest_root.parent != resolved_backups or not resolved_dest_root.is_relative_to(
+            resolved_backups
         ):
+            raise ValueError(f"Refusing backup directory escaping {resolved_backups}: {dest_root}")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        for ctx, proj_id in validated_pairs:
             if not ctx.runtime_db.is_file():
                 continue
-            proj_id = ctx.project_id or ctx.config.project_name
             watermark = _read_db_watermark_readonly(ctx.runtime_db)
             run_count, latest_run_id = watermark if watermark is not None else (0, None)
             backup_file = dest_root / f"{proj_id}-runtime-{stamp}.db"
@@ -1751,13 +1862,22 @@ class SelfHostUpgradeController:
             while backup_file.exists() or backup_file.is_symlink():
                 backup_file = dest_root / f"{proj_id}-runtime-{stamp}-{suffix}.db"
                 suffix += 1
+            resolved_backup = backup_file.resolve()
+            if (
+                backup_file.is_symlink()
+                or resolved_backup.parent != resolved_dest_root
+                or not resolved_backup.is_relative_to(resolved_dest_root)
+            ):
+                raise ValueError(
+                    f"Refusing backup target escaping {resolved_dest_root}: {backup_file}"
+                )
             backup_runtime_db(ctx.runtime_db, backup_file, overwrite=False)
             backups.append(
                 ProjectDbBackup(
                     project_id=proj_id,
                     db_path=str(ctx.runtime_db),
                     backup_path=str(backup_file),
-                    lkg_commit=lkg_commit,
+                    lkg_commit=clean_commit,
                     run_count=run_count,
                     latest_run_id=latest_run_id,
                 )
@@ -1957,9 +2077,20 @@ class SelfHostUpgradeController:
                 if prev_serve_stopped:
                     self._active_python_executable = lkg_serve_python
                     lkg_started = self._start_serve()
-                    lkg_probe = self._probe_health(self.serve_url)
+                    lkg_ok, lkg_probe = self._verify_serve_health_window(
+                        prev_epoch,
+                        candidate_pid=lkg_started.pid,
+                        require_pid=True,
+                    )
+                    if not lkg_ok:
+                        if lkg_started.pid is not None:
+                            with suppress(Exception):
+                                self._stop_serve(lkg_started.pid)
+                        raise RuntimeError(
+                            f"LKG serve rollback health verification failed: {lkg_probe.detail}"
+                        )
                     restored_pid = lkg_started.pid
-                    restored_epoch = lkg_probe.event_epoch or prev_epoch
+                    restored_epoch = lkg_probe.event_epoch
                 else:
                     restored_pid = state.serve_release.pid
                     restored_epoch = prev_epoch
@@ -2042,30 +2173,52 @@ class SelfHostUpgradeController:
     ) -> None:
         self._active_python_executable = lkg_daemon_python
         lkg_daemon = self._start_daemon()
-        lkg_daemon_info = self._inspect_daemon()
+        if lkg_daemon.pid is None or isinstance(lkg_daemon.pid, bool) or lkg_daemon.pid <= 0:
+            raise RuntimeError(f"LKG daemon restart did not return a valid PID: {lkg_daemon.pid!r}")
         lkg_serve: StartedProcess | None = None
-        lkg_probe: HealthProbeResult | None = None
         if manage_serve:
             self._active_python_executable = lkg_serve_python
             lkg_serve = self._start_serve()
-            lkg_probe = self._probe_health(self.serve_url)
+            if lkg_serve.pid is None or isinstance(lkg_serve.pid, bool) or lkg_serve.pid <= 0:
+                with suppress(Exception):
+                    self._stop_daemon(lkg_daemon.pid)
+                raise RuntimeError(
+                    f"LKG serve restart did not return a valid PID: {lkg_serve.pid!r}"
+                )
+
+        ok, lkg_daemon_info, lkg_probe, verify_detail = self._verify_full_restart_window(
+            target_sha=lkg_commit,
+            prev_serve_epoch=prev_serve_epoch,
+            candidate_daemon_pid=lkg_daemon.pid,
+            candidate_serve_pid=lkg_serve.pid if lkg_serve is not None else None,
+            require_pids=True,
+            require_daemon_pid_match=True,
+        )
+        if not ok:
+            self._stop_candidate_processes(
+                candidate_daemon_pid=lkg_daemon.pid,
+                candidate_serve_pid=lkg_serve.pid if lkg_serve is not None else None,
+                manage_serve=manage_serve,
+            )
+            raise RuntimeError(f"LKG service restart verification failed: {verify_detail}")
+
         now_iso = utc_now_iso()
         state.daemon_release = DaemonReleaseState(
             commit=lkg_commit,
             lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
-            pid=lkg_daemon_info.get("pid") or lkg_daemon.pid,
+            pid=lkg_daemon_info["pid"],
             daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
             python_executable=lkg_daemon_python,
             updated_at=now_iso,
         )
-        if manage_serve and lkg_serve is not None and lkg_probe is not None:
+        if manage_serve and lkg_serve is not None:
             state.serve_release = ServeReleaseState(
                 commit=(state.serve_release.commit or lkg_commit)
                 if preserve_serve_commit
                 else lkg_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
                 pid=lkg_serve.pid,
-                event_epoch=lkg_probe.event_epoch or prev_serve_epoch,
+                event_epoch=lkg_probe.event_epoch,
                 python_executable=lkg_serve_python,
                 updated_at=now_iso,
             )
@@ -2143,15 +2296,27 @@ class SelfHostUpgradeController:
                 reason = _bound_diagnostic_text(
                     f"Writer fence contended prior to staging/backup; aborting upgrade: {exc}"
                 )
-                self._restart_lkg_services(
-                    state,
-                    lkg_commit=lkg_commit,
-                    lkg_daemon_python=lkg_daemon_python,
-                    lkg_serve_python=lkg_serve_python,
-                    manage_serve=manage_serve,
-                    prev_serve_epoch=prev_serve_epoch,
-                    preserve_serve_commit=True,
-                )
+                try:
+                    self._restart_lkg_services(
+                        state,
+                        lkg_commit=lkg_commit,
+                        lkg_daemon_python=lkg_daemon_python,
+                        lkg_serve_python=lkg_serve_python,
+                        manage_serve=manage_serve,
+                        prev_serve_epoch=prev_serve_epoch,
+                        preserve_serve_commit=True,
+                    )
+                except Exception as rollback_exc:
+                    return self._escalate_upgrade(
+                        state,
+                        scope=RestartScope.FULL_RESTART,
+                        lkg_commit=lkg_commit,
+                        target_sha=target_sha,
+                        reason=_compose_diagnostic_reason(
+                            reason,
+                            f"LKG restart failed after fence contention: {rollback_exc}",
+                        ),
+                    )
                 return self._record_abort(
                     state, lkg_commit=lkg_commit, target_sha=target_sha, reason=reason
                 )

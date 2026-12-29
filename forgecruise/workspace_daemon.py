@@ -44,6 +44,7 @@ from forgecruise.ports import EventNotifier, NotificationEvent
 from forgecruise.repos import RepoManager
 from forgecruise.scheduler import (
     ConcurrentScheduler,
+    ProcessFileLock,
     ProcessFileLockSet,
     ScheduledProject,
     SchedulerSummary,
@@ -334,20 +335,34 @@ class WorkspaceDaemon:
         for ctx in contexts:
             proj_id = ctx.project_id or ctx.config.project_name
             try:
-                spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-                with RuntimeStore(ctx.runtime_db) as store:
-                    engine = _invoke_engine_factory(
-                        self._engine_factory,
-                        ctx,
-                        spec_store,
-                        lesson_store,
-                        store,
-                        ensure_repo=False,
-                    )
-                    recovered = engine.reconcile_interrupted_runs()
-                    for run in recovered:
-                        recovered_all.append(run.model_copy(update={"project_id": proj_id}))
+                lock = ProcessFileLock(
+                    ctx.state_dir / "orchestrator.lock",
+                    mode="reconcile",
+                    skip_if_locked=True,
+                    scope=f"project:{proj_id}",
+                )
+                with lock:
+                    if lock.skipped:
+                        detail_suffix = f" ({lock.holder_details})" if lock.holder_details else ""
+                        errors[proj_id] = (
+                            f"Another ForgeCruise orchestrator is already running for "
+                            f"project:{proj_id} (lock: {lock.lock_path}{detail_suffix})."
+                        )
+                        continue
+                    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+                    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                    with RuntimeStore(ctx.runtime_db) as store:
+                        engine = _invoke_engine_factory(
+                            self._engine_factory,
+                            ctx,
+                            spec_store,
+                            lesson_store,
+                            store,
+                            ensure_repo=False,
+                        )
+                        recovered = engine.reconcile_interrupted_runs()
+                        for run in recovered:
+                            recovered_all.append(run.model_copy(update={"project_id": proj_id}))
             except Exception as exc:
                 errors[proj_id] = str(exc)
         return recovered_all, errors

@@ -104,6 +104,7 @@ def test_bitbucket_server_lifecycle_version_concurrency_and_human_approval(
                     "user": {"name": "alice"},
                     "approved": state["approved"],
                     "status": "APPROVED" if state["approved"] else "UNAPPROVED",
+                    **({"lastReviewedCommit": "1234abcd5678"} if state["approved"] else {}),
                 }
             ],
             "links": {
@@ -764,3 +765,131 @@ def test_repo_manager_bitbucket_host_auth_not_overridden_by_github_token_provide
     )
     res = mgr.ensure_ready(ctx, fetch=True, run_setup=False)
     assert res.action == "cloned"
+
+
+def test_bitbucket_server_approval_commit_sha_binding_and_veto_preservation(
+    tmp_path: Path,
+) -> None:
+    """Bitbucket Server approvals must match fromRef.latestCommit while NEEDS_WORK still vetoes."""
+    from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter, _is_server_pr_approved
+
+    head_sha = "AbCd1234567890ef"
+    base_pr: dict[str, Any] = {
+        "fromRef": {"displayId": "fc/FIX-035", "latestCommit": head_sha},
+        "participants": [],
+    }
+
+    # Matching lastReviewedCommit (case-insensitive) -> approved=True
+    assert (
+        _is_server_pr_approved(
+            {
+                **base_pr,
+                "reviewers": [
+                    {
+                        "user": {"name": "alice", "type": "NORMAL"},
+                        "approved": True,
+                        "status": "APPROVED",
+                        "lastReviewedCommit": head_sha.lower(),
+                    }
+                ],
+            }
+        )
+        is True
+    )
+
+    # Stale, missing, empty, or malformed lastReviewedCommit -> approved=False
+    for bad_review_commit in ("0000000000000000", "", "   ", None, 12345, ["abc"]):
+        reviewer: dict[str, Any] = {
+            "user": {"name": "alice", "type": "NORMAL"},
+            "approved": True,
+            "status": "APPROVED",
+        }
+        if bad_review_commit is not None:
+            reviewer["lastReviewedCommit"] = bad_review_commit
+        assert _is_server_pr_approved({**base_pr, "reviewers": [reviewer]}) is False
+
+    # Missing, empty, or malformed fromRef / latestCommit -> fail closed
+    matching_reviewers = [
+        {
+            "user": {"name": "alice", "type": "NORMAL"},
+            "approved": True,
+            "status": "APPROVED",
+            "lastReviewedCommit": head_sha,
+        }
+    ]
+    for bad_pr in (
+        {"reviewers": matching_reviewers},
+        {"fromRef": None, "reviewers": matching_reviewers},
+        {"fromRef": "not-a-dict", "reviewers": matching_reviewers},
+        {"fromRef": {}, "reviewers": matching_reviewers},
+        {"fromRef": {"latestCommit": ""}, "reviewers": matching_reviewers},
+        {"fromRef": {"latestCommit": "   "}, "reviewers": matching_reviewers},
+        {"fromRef": {"latestCommit": 999}, "reviewers": matching_reviewers},
+    ):
+        assert _is_server_pr_approved(bad_pr) is False
+
+    # NEEDS_WORK veto blocks even when its lastReviewedCommit is stale or absent
+    assert (
+        _is_server_pr_approved(
+            {
+                **base_pr,
+                "reviewers": [
+                    *matching_reviewers,
+                    {
+                        "user": {"name": "bob", "type": "NORMAL"},
+                        "approved": False,
+                        "status": "NEEDS_WORK",
+                        "lastReviewedCommit": "old0000000000000",
+                    },
+                ],
+            }
+        )
+        is False
+    )
+
+    # End-to-end BitbucketServerAdapter rejects stale approval via get_pull_request
+    host_auth = HostAuthConfig(
+        provider="bitbucket",
+        flavor="server",
+        api_base_url="https://bitbucket.corp.internal",
+        project_key="ENG",
+        repo_slug="core",
+        token_env="BB_BOT",
+    )
+
+    def fake_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        if url.endswith("/pull-requests/99") and method == "GET":
+            return _json_resp(
+                {
+                    "id": 99,
+                    "state": "OPEN",
+                    "fromRef": {"displayId": "fc/FIX-035", "latestCommit": head_sha},
+                    "toRef": {"displayId": "main"},
+                    "reviewers": [
+                        {
+                            "user": {"name": "alice", "type": "NORMAL"},
+                            "approved": True,
+                            "status": "APPROVED",
+                            "lastReviewedCommit": "stale1111111111",
+                        }
+                    ],
+                }
+            )
+        if url.endswith("/pull-requests/99/merge"):
+            return _json_resp({"conflicted": False, "outcome": "CLEAN"})
+        if "/rest/build-status/1.0/commits/" in url:
+            return _json_resp({"values": []})
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    adapter = BitbucketServerAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        push_branch=False,
+        http_fn=fake_http,
+        env={"BB_BOT": "BBDC-token"},
+    )
+    pr = adapter.get_pull_request(branch_name="fc/FIX-035", pr_number=99)
+    assert pr is not None
+    assert pr.approved is False

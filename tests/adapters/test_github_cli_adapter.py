@@ -99,7 +99,13 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
                 "state": "OPEN",
                 "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",
                 "latestReviews": (
-                    [{"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}]
+                    [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "deadbeef1234"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ]
                     if approved
                     else []
                 ),
@@ -288,7 +294,11 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
                 "latestReviews": [
-                    {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "deadbeef"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
                 ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
@@ -518,7 +528,11 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
                 "state": "OPEN",
                 "reviewDecision": "APPROVED",
                 "latestReviews": [
-                    {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": remote_sha},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
                 ],
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [],
@@ -611,13 +625,17 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         "statusCheckRollup": [],
     }
 
-    # 1. Empty reviewDecision + APPROVED by canonical human actor -> approved=True
+    # 1. Empty reviewDecision + APPROVED by canonical human actor on head SHA -> approved=True
     pr_approved = _parse_gh_pr_payload(
         {
             **base_payload,
             "reviewDecision": "",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
             ],
         }
     )
@@ -628,7 +646,7 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
         {
             **base_payload,
             "reviewDecision": "",
-            "latestReviews": [{"state": "APPROVED"}],
+            "latestReviews": [{"state": "APPROVED", "commit": {"oid": "cafebabe1234"}}],
         }
     )
     assert pr_anonymous.approved is False
@@ -649,7 +667,11 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
             **base_payload,
             "reviewDecision": "",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                },
                 {"state": "CHANGES_REQUESTED", "author": {"login": "bob", "__typename": "User"}},
             ],
         }
@@ -676,7 +698,11 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
             **base_payload,
             "reviewDecision": "REVIEW_REQUIRED",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
             ],
         }
     )
@@ -688,7 +714,11 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
             **base_payload,
             "reviewDecision": "CHANGES_REQUESTED",
             "latestReviews": [
-                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
             ],
         }
     )
@@ -704,7 +734,11 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
             "reviewDecision": "",
             "latestReviews": [
                 {"state": "COMMENTED", "author": {"login": "bob", "__typename": "User"}},
-                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "cafebabe1234"},
+                    "author": {"login": "alice", "__typename": "User"},
+                },
             ],
         }
         if argv[1:3] == ["api", "graphql"]:
@@ -755,7 +789,11 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
                     "latestReviews": [
-                        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "cccc3333"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
                     ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
@@ -769,7 +807,11 @@ def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) 
                     "state": "OPEN",
                     "reviewDecision": "APPROVED",
                     "latestReviews": [
-                        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": "aaaa1111"},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
                     ],
                     "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [],
@@ -1415,3 +1457,190 @@ def test_github_app_default_http_post_fails_closed_without_replay(
     assert connect_calls == expected_connects
     assert post_headers_sent == expected_posts
     assert sleeps == []
+
+
+def test_github_approval_commit_sha_binding_and_graphql_hydration(tmp_path: Path) -> None:
+    """Gate #4 approvals must bind to current headRefOid and hydrate commit OIDs via GraphQL."""
+    from forgecruise.hosts.github import (
+        _OPEN_PRS_GRAPHQL_QUERY,
+        _PR_BY_NUMBER_GRAPHQL_QUERY,
+        _needs_typed_review_hydration,
+    )
+
+    assert "commit {\n              oid\n            }" in _PR_BY_NUMBER_GRAPHQL_QUERY
+    assert "commit {\n              oid\n            }" in _OPEN_PRS_GRAPHQL_QUERY
+
+    base: dict[str, Any] = {
+        "number": 51,
+        "url": "https://github.com/example/repo/pull/51",
+        "headRefName": "fc/FIX-035-sha-binding",
+        "baseRefName": "main",
+        "headRefOid": "AbCdEf1234567890",
+        "state": "OPEN",
+        "reviewDecision": "APPROVED",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [],
+    }
+
+    # 1. Matching commit OID (case-insensitive) via commit.oid or commit_id -> approved=True
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "abcdef1234567890"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
+            }
+        ).approved
+        is True
+    )
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit_id": "abcdef1234567890",
+                        "author": {"login": "alice", "__typename": "User"},
+                    }
+                ],
+            }
+        ).approved
+        is True
+    )
+
+    # 2. Stale SHA, missing commit OID, or malformed headRefOid -> fail closed (approved=False)
+    for bad_review in (
+        {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}},
+        {
+            "state": "APPROVED",
+            "commit": {"oid": "0000000000000000"},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+        {
+            "state": "APPROVED",
+            "commit": {"oid": ""},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+        {
+            "state": "APPROVED",
+            "commit": {"oid": 12345},
+            "author": {"login": "alice", "__typename": "User"},
+        },
+    ):
+        assert _parse_gh_pr_payload({**base, "latestReviews": [bad_review]}).approved is False
+
+    for bad_head in (None, "", "   ", 12345):
+        payload_bad_head = {
+            **base,
+            "headRefOid": bad_head,
+            "latestReviews": [
+                {
+                    "state": "APPROVED",
+                    "commit": {"oid": "abcdef1234567890"},
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ],
+        }
+        assert _needs_typed_review_hydration(payload_bad_head) is True
+        assert _parse_gh_pr_payload(payload_bad_head).approved is False
+
+    # 3. CHANGES_REQUESTED veto still blocks even with stale or missing commit OID
+    assert (
+        _parse_gh_pr_payload(
+            {
+                **base,
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": "abcdef1234567890"},
+                        "author": {"login": "alice", "__typename": "User"},
+                    },
+                    {
+                        "state": "CHANGES_REQUESTED",
+                        "commit": {"oid": "old0000000000000"},
+                        "author": {"login": "bob", "__typename": "User"},
+                    },
+                ],
+            }
+        ).approved
+        is False
+    )
+
+    # 4. End-to-end single-PR and list_open_pull_requests hydrate missing commit OID via GraphQL
+    graphql_review_oid = "0000stale0000000"
+    seen_cmds: list[list[str]] = []
+
+    def fake_gh(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(argv))
+        cli_item = {
+            **base,
+            "latestReviews": [
+                {"state": "APPROVED", "author": {"login": "alice", "__typename": "User"}}
+            ],
+        }
+        if argv[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(cli_item), "")
+        if argv[1:3] == ["pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps([cli_item]), "")
+        if argv[1:3] == ["api", "graphql"]:
+            node = {
+                **base,
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [
+                        {
+                            "state": "APPROVED",
+                            "commit": {"oid": graphql_review_oid},
+                            "author": {"login": "alice", "__typename": "User"},
+                        }
+                    ],
+                },
+                "commits": {"nodes": []},
+            }
+            query_arg = next((arg for arg in argv if arg.startswith("query=")), "")
+            if "pullRequest(number:" in query_arg:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"data": {"repository": {"pullRequest": node}}}), ""
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequests": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [node],
+                                }
+                            }
+                        }
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected gh command: {argv}")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_gh)
+
+    # Stale commit OID from GraphQL -> rejected on BOTH get_pull_request and list_open_pull_requests
+    pr_stale = adapter.get_pull_request(branch_name="fc/FIX-035-sha-binding")
+    assert pr_stale is not None and pr_stale.approved is False
+    listed_stale = adapter.list_open_pull_requests("fc/")
+    assert len(listed_stale) == 1 and listed_stale[0].approved is False
+    assert sum(cmd[1:3] == ["api", "graphql"] for cmd in seen_cmds) == 2
+
+    # Matching commit OID from GraphQL -> approved on BOTH paths
+    graphql_review_oid = "abcdef1234567890"
+    seen_cmds.clear()
+    pr_fresh = adapter.get_pull_request(branch_name="fc/FIX-035-sha-binding")
+    assert pr_fresh is not None and pr_fresh.approved is True
+    listed_fresh = adapter.list_open_pull_requests("fc/")
+    assert len(listed_fresh) == 1 and listed_fresh[0].approved is True
+    assert sum(cmd[1:3] == ["api", "graphql"] for cmd in seen_cmds) == 2

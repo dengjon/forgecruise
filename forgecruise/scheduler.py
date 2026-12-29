@@ -357,6 +357,82 @@ class ProcessFileLock:
             parts.append(f"started_at={parsed['started_at']}")
         return ", ".join(parts) if parts else raw
 
+    def _open_lock_fd_nofollow(self) -> int:
+        raw_path = self.lock_path
+        leaf = raw_path.name
+        if not leaf or leaf in {".", ".."}:
+            raise OrchestratorLockError(f"Invalid lock file path: {self.lock_path}")
+
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if raw_path.is_absolute():
+            anchor = raw_path.anchor or "/"
+            parent_parts = raw_path.parts[1:-1]
+            dir_fd = os.open(anchor, dir_flags)
+        else:
+            parent_parts = raw_path.parts[:-1]
+            dir_fd = os.open(".", dir_flags)
+
+        try:
+            for part in parent_parts:
+                if not part or part == ".":
+                    continue
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o755, dir_fd=dir_fd)
+                    try:
+                        next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise OrchestratorLockError(
+                                f"Refusing to traverse unsafe parent directory component {part!r} "
+                                f"for lock {self.lock_path}: {exc.strerror or exc}"
+                            ) from exc
+                        raise
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise OrchestratorLockError(
+                            f"Refusing to traverse unsafe parent directory component {part!r} "
+                            f"for lock {self.lock_path}: {exc.strerror or exc}"
+                        ) from exc
+                    raise
+                os.close(dir_fd)
+                dir_fd = next_fd
+
+            leaf_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                fd = os.open(leaf, leaf_flags, 0o644, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+                    raise OrchestratorLockError(
+                        f"Refusing to open unsafe lock file {self.lock_path}: {exc.strerror or exc}"
+                    ) from exc
+                raise
+
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OrchestratorLockError(
+                        f"Lock path is not a regular file: {self.lock_path}"
+                    )
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+        finally:
+            os.close(dir_fd)
+
     def acquire(self) -> ProcessFileLock:
         """Acquire an exclusive non-blocking lock, writing JSON holder metadata."""
         with self._thread_lock:
@@ -366,9 +442,7 @@ class ProcessFileLock:
 
             self.skipped = False
             self.holder_details = ""
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(self.lock_path, flags, 0o644)
+            fd = self._open_lock_fd_nofollow()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:

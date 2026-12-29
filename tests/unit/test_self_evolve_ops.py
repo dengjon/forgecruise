@@ -1575,6 +1575,13 @@ def test_lifecycle_serve_only_rollback_on_stale_epoch_restores_web_and_quarantin
         nonlocal restored_web
         restored_web = (lkg_dir / "marker.txt").is_file()
 
+    serve_starts = 0
+
+    def _start_serve_epoch() -> StartedProcess:
+        nonlocal serve_starts
+        serve_starts += 1
+        return StartedProcess(pid=5550 + serve_starts)
+
     controller = SelfHostUpgradeController(
         workspace_root=ctx.workspace_root,
         project_contexts=[ctx],
@@ -1582,11 +1589,15 @@ def test_lifecycle_serve_only_rollback_on_stale_epoch_restores_web_and_quarantin
         watch_branch=branch,
         verify_probes=1,
         verify_interval_sec=0.0,
-        start_serve=lambda: StartedProcess(pid=5555),
+        start_serve=_start_serve_epoch,
         stop_serve=lambda _pid: None,
-        # Returns unchanged event_epoch -> must fail verification and roll back!
+        # First start (candidate) returns unchanged epoch -> fails verification & rolls back;
+        # Second start (restored LKG serve) returns a fresh epoch -> rollback verified!
         probe_health=lambda _url: HealthProbeResult(
-            healthy=True, status="ok", event_epoch="epoch-unchanged", projects_ok=True
+            healthy=True,
+            status="ok",
+            event_epoch="epoch-unchanged" if serve_starts <= 1 else "epoch-lkg-restored",
+            projects_ok=True,
         ),
         build_web_assets=_build_web,
         restore_web_assets=_restore_web,
@@ -1704,8 +1715,9 @@ def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(tmp_path:
         verify_interval_sec=0.0,
         drain_daemon=lambda _t: DrainResult(drained=True),
         inspect_daemon=lambda: {
-            "alive": False,
-            "lock_held": False,
+            "alive": "daemon" in start_calls,
+            "lock_held": "daemon" in start_calls,
+            "pid": 7001 if "daemon" in start_calls else None,
             "engine_commit": base_sha,
             "error": None,
         },
@@ -2356,10 +2368,10 @@ def test_lifecycle_full_restart_contended_fence_aborts_without_quarantine(
         watch_branch=branch,
         drain_daemon=lambda _t: (events.append("drain"), DrainResult(drained=True))[1],
         inspect_daemon=lambda: {
-            "alive": False,
-            "lock_held": False,
+            "alive": "start_daemon" in events,
+            "lock_held": "start_daemon" in events,
             "engine_commit": base_sha,
-            "pid": 7001,
+            "pid": 7001 if "start_daemon" in events else None,
             "daemon_nonce": "nonce-lkg",
             "error": None,
         },
@@ -3569,8 +3581,9 @@ def test_lifecycle_full_diff_build_flags_and_reversible_candidate_venv(tmp_path:
         run_cmd=_run_cmd_offline,
         drain_daemon=lambda _t: DrainResult(drained=True),
         inspect_daemon=lambda: {
-            "alive": False,
-            "lock_held": False,
+            "alive": bool(started_pythons),
+            "lock_held": bool(started_pythons),
+            "pid": 3100 if started_pythons else None,
             "engine_commit": base_sha,
             "error": None,
         },
@@ -3612,6 +3625,13 @@ def test_lifecycle_full_diff_build_flags_and_reversible_candidate_venv(tmp_path:
         proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
         return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
+    pre_sync_daemon_started = False
+
+    def _start_pre_sync_daemon() -> StartedProcess:
+        nonlocal pre_sync_daemon_started
+        pre_sync_daemon_started = True
+        return StartedProcess(pid=3101)
+
     ctrl_pre_sync = SelfHostUpgradeController(
         workspace_root=ctx.workspace_root,
         project_contexts=[ctx],
@@ -3621,12 +3641,13 @@ def test_lifecycle_full_diff_build_flags_and_reversible_candidate_venv(tmp_path:
         run_cmd=_fail_checkout,
         drain_daemon=lambda _t: DrainResult(drained=True),
         inspect_daemon=lambda: {
-            "alive": False,
-            "lock_held": False,
+            "alive": pre_sync_daemon_started,
+            "lock_held": pre_sync_daemon_started,
+            "pid": 3101 if pre_sync_daemon_started else None,
             "engine_commit": base_sha,
             "error": None,
         },
-        start_daemon=lambda: StartedProcess(pid=3101),
+        start_daemon=_start_pre_sync_daemon,
         stop_daemon=lambda _pid: None,
         restore_python_env=lambda _r, _b: (_ for _ in ()).throw(
             AssertionError("restore_python_env must not run when python_env_sync_attempted=False")
@@ -4324,3 +4345,258 @@ def test_evaluator_delegates_to_shared_proposal_writer_and_keeps_zero_lessons_co
     # SelfEvolveState keeps extra="forbid" with zero gardening keys added
     with pytest.raises(Exception, match="Extra inputs are not permitted"):
         SelfEvolveState.model_validate({"garden_state": {}})
+
+
+def test_backup_all_project_dbs_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
+    """`_backup_all_project_dbs()` rejects traversal project names and symlink targets."""
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="r-1", spec_id="FIX-001", phase=RunPhase.MERGED)
+
+    for bad_name in ("../../escape", "a/b", "a\\b", "bad\x00name", ".."):
+        bad_ctx = ctx.model_copy(
+            update={
+                "project_id": None,
+                "config": ctx.config.model_copy(update={"project_name": bad_name}),
+            }
+        )
+        ctrl = SelfHostUpgradeController(
+            workspace_root=ctx.workspace_root,
+            project_contexts=[bad_ctx],
+            engine_repo=engine_repo,
+            watch_branch=branch,
+        )
+        with pytest.raises(ValueError, match="Unsafe backup project identifier"):
+            ctrl._backup_all_project_dbs(base_sha)
+        assert not list(tmp_path.glob("*escape*"))
+
+    # Symlinked commit backup directory is also rejected fail-closed
+    ctrl_sym = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+    )
+    outside = tmp_path / "outside_backups"
+    outside.mkdir()
+    ctrl_sym.backups_dir.mkdir(parents=True, exist_ok=True)
+    (ctrl_sym.backups_dir / base_sha).symlink_to(outside)
+    with pytest.raises(ValueError, match="symlinked commit backup directory"):
+        ctrl_sym._backup_all_project_dbs(base_sha)
+    assert list(outside.iterdir()) == []
+
+
+def test_lifecycle_lkg_rollback_and_fence_contention_escalate_on_unverified_services(
+    tmp_path: Path,
+) -> None:
+    """Serve-only rollback, full-restart rollback, and fence contention escalate on bad LKG."""
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    web_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"web/dist/index.html": "<html>v2</html>\n"},
+        message="web v2",
+    )
+
+    # 1. _apply_serve_only(): restored LKG serve returns stale unchanged epoch -> escalates!
+    ctrl_serve = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        start_serve=lambda: StartedProcess(pid=6601),
+        stop_serve=lambda _pid: None,
+        probe_health=lambda _url: HealthProbeResult(
+            healthy=True, status="ok", event_epoch="epoch-stale", projects_ok=True
+        ),
+        build_web_assets=lambda _r, _b: None,
+        restore_web_assets=lambda _r, _b: None,
+        verify_pid_owned=lambda pid, _role: pid == 6600,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    save_self_evolve_state(
+        ctrl_serve.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha),
+            serve_release=ServeReleaseState(
+                commit=base_sha, lkg_commit=base_sha, pid=6600, event_epoch="epoch-stale"
+            ),
+        ),
+        state_dir=ctrl_serve.state_dir,
+    )
+    res_serve = ctrl_serve.apply_upgrade(
+        EngineDriftStatus(
+            watch_branch=branch,
+            remote_ref=f"origin/{branch}",
+            remote_head_sha=web_sha,
+            daemon_commit=base_sha,
+            serve_commit=base_sha,
+            changed_files=["web/dist/index.html"],
+            restart_scope=RestartScope.SERVE_ONLY,
+        )
+    )
+    assert res_serve.outcome == "escalated"
+    assert res_serve.escalated is True
+    assert load_self_evolve_state(ctrl_serve.state_path).auto_upgrade_halted is True
+
+    # 2. _apply_full_restart() pre-fence rollback: wrong LKG daemon PID -> escalates
+    core_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 42\n"},
+        message="core v2",
+    )
+    clear_quarantine(ctrl_serve.state_path, web_sha, state_dir=ctrl_serve.state_dir)
+    save_self_evolve_state(
+        ctrl_serve.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=7000),
+            serve_release=ServeReleaseState(
+                commit=base_sha, lkg_commit=base_sha, pid=7001, event_epoch="epoch-prev"
+            ),
+        ),
+        state_dir=ctrl_serve.state_dir,
+    )
+
+    daemon_restarted = False
+
+    def _start_lkg_daemon_wrong_pid() -> StartedProcess:
+        nonlocal daemon_restarted
+        daemon_restarted = True
+        return StartedProcess(pid=7100)
+
+    ctrl_wrong_pid = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": daemon_restarted,
+            "lock_held": daemon_restarted,
+            "pid": 9999 if daemon_restarted else None,  # Mismatched PID!
+            "engine_commit": base_sha,
+            "error": None,
+        },
+        start_daemon=_start_lkg_daemon_wrong_pid,
+        stop_daemon=lambda _pid: None,
+        start_serve=lambda: StartedProcess(pid=7101),
+        stop_serve=lambda _pid: None,
+        probe_health=lambda _url: HealthProbeResult(
+            healthy=True, status="ok", event_epoch="epoch-fresh", projects_ok=True
+        ),
+        run_smoke_check=lambda _repo: SmokeCheckResult(passed=False, detail="smoke boom"),
+        build_web_assets=lambda _r, _b: None,
+        restore_web_assets=lambda _r, _b: None,
+        verify_pid_owned=lambda pid, _role: pid == 7001,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    res_wrong_pid = ctrl_wrong_pid.apply_upgrade(
+        EngineDriftStatus(
+            watch_branch=branch,
+            remote_ref=f"origin/{branch}",
+            remote_head_sha=core_sha,
+            daemon_commit=base_sha,
+            changed_files=["forgecruise/core.py"],
+            restart_scope=RestartScope.FULL_RESTART,
+        )
+    )
+    assert res_wrong_pid.outcome == "escalated"
+    assert res_wrong_pid.escalated is True
+    assert "LKG service restart verification failed" in res_wrong_pid.reason
+    assert load_self_evolve_state(ctrl_wrong_pid.state_path).auto_upgrade_halted is True
+
+    # 3. _apply_full_restart() fence-contention abort: LKG restart fails -> escalates BEFORE abort!
+    clear_quarantine(ctrl_wrong_pid.state_path, core_sha, state_dir=ctrl_wrong_pid.state_dir)
+    save_self_evolve_state(
+        ctrl_wrong_pid.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=7000),
+            serve_release=ServeReleaseState(
+                commit=base_sha, lkg_commit=base_sha, pid=7001, event_epoch="epoch-prev"
+            ),
+        ),
+        state_dir=ctrl_wrong_pid.state_dir,
+    )
+
+    class _CrashingChild:
+        pid = 7200
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+    ctrl_fence_fail = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "pid": None,
+            "engine_commit": base_sha,
+            "error": None,
+        },
+        start_daemon=lambda: (
+            ctrl_fence_fail._managed_children.__setitem__(7200, ("daemon", _CrashingChild())),  # type: ignore[arg-type]
+            StartedProcess(pid=7200),
+        )[1],
+        stop_daemon=lambda _pid: None,
+        start_serve=lambda: StartedProcess(pid=7201),
+        stop_serve=lambda _pid: None,
+        probe_health=lambda _url: HealthProbeResult(
+            healthy=True, status="ok", event_epoch="epoch-fresh", projects_ok=True
+        ),
+        build_web_assets=lambda _r, _b: None,
+        restore_web_assets=lambda _r, _b: None,
+        verify_pid_owned=lambda pid, _role: pid == 7001,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
+        res_fence = ctrl_fence_fail.apply_upgrade(
+            EngineDriftStatus(
+                watch_branch=branch,
+                remote_ref=f"origin/{branch}",
+                remote_head_sha=core_sha,
+                daemon_commit=base_sha,
+                changed_files=["forgecruise/core.py"],
+                restart_scope=RestartScope.FULL_RESTART,
+            )
+        )
+    assert res_fence.outcome == "escalated"
+    assert res_fence.escalated is True
+    assert "LKG restart failed after fence contention" in res_fence.reason
+    st_fence = load_self_evolve_state(ctrl_fence_fail.state_path)
+    assert st_fence.auto_upgrade_halted is True
+    assert core_sha in st_fence.quarantined_commits
+    # Also verify _check_spawned_child_alive fails closed on untracked/dead PID (default spawner)
+    ctrl_default = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+    )
+    alive_dead, dead_detail = ctrl_default._check_spawned_child_alive(99999999, "daemon")
+    assert alive_dead is False
+    assert "not alive" in dead_detail
