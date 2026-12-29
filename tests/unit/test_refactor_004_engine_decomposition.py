@@ -501,6 +501,15 @@ def test_second_promotion_excludes_historical_members_and_passes_envelope_spec_t
     spec_store.mark_ready(s2.id)
     assert engine.tick(spec_id=s2.id)[0].phase == RunPhase.MERGED
 
+    from forgecruise.workspace import WorkspaceError
+
+    with pytest.raises(WorkspaceError, match="FIX-002"):
+        engine.promotion.select_unpromoted_members(
+            p2,
+            spec_store.list_specs(include_archived=True),
+            source_sha=engine.runtime.resolve_target_branch_sha("main"),
+        )
+
     runner.review_calls.clear()
     r_p2 = engine.tick(spec_id=p2.id)
     assert len(r_p2) == 1
@@ -1786,6 +1795,9 @@ def test_conversion_without_local_history_requires_fresh_approval(
         payload={**payload, "converted_from_spike_sha": spec.converted_from_spike_sha},
     )
     assert not engine.runtime.has_stale_spike_approval(spec, run)
+    assert engine.runtime.has_stale_spike_approval(
+        spec, run, fresh.model_copy(update={"head_sha": "b" * 40})
+    )
 
 
 def test_promotion_rechecks_pending_members_at_approval(
@@ -4009,8 +4021,19 @@ def test_fix_027_guarded_snapshot_blocks_tamper_poll_races_across_all_vectors(
     assert eng_spec_store.get_spec(primary.id).verify_cmd == "pytest -q"
 
 
-@pytest.mark.parametrize("unconfirmed", [False, True, "timeout", "timeout_without_violation"])
+@pytest.mark.parametrize(
+    "unconfirmed",
+    [
+        False,
+        True,
+        "timeout",
+        "timeout_without_violation",
+        "validate_and_stage_conflict_resolution",
+        "commit_conflict_merge",
+    ],
+)
 def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
+    monkeypatch: pytest.MonkeyPatch,
     unconfirmed: bool | str,
     temp_repo: Path,
     runtime_store: RuntimeStore,
@@ -4069,6 +4092,41 @@ def test_fix_027_conflict_resolve_guard_protects_store_reads_during_tamper(
 
     tampered_evt = threading.Event()
     release_evt = threading.Event()
+
+    if unconfirmed in ("validate_and_stage_conflict_resolution", "commit_conflict_merge"):
+        from forgecruise.workspace import WorkspaceError
+
+        def fail(*a: Any, **kw: Any) -> None:
+            raise WorkspaceError("injected failure")
+
+        class Resolver(MockRunner):
+            def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:
+                (wt_path / "app/shared.py").write_text("VAL = 0")
+                return CodingResult(summary="resolved")
+
+        monkeypatch.setattr(sandbox, str(unconfirmed), fail)
+        result = resolve_merge_conflict(
+            engine.runtime,
+            spec=live_spec,
+            eval_spec=live_spec,
+            run=run,
+            worktree_path=wt_path,
+            target_sha=target_sha,
+            head_sha=head_sha,
+            round_num=1,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=Resolver(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert not result.resolved and "injected failure" in result.run.status_reason
+        assert not _git(wt_path, "ls-files", "-u")
+        assert not Path(_git(wt_path, "rev-parse", "--git-path", "MERGE_HEAD")).exists()
+        assert all(
+            s.status != fc_models.StepStatus.RUNNING for s in runtime_store.list_steps(run.id)
+        )
+        return
 
     class _ConflictTamperRunner(MockRunner):
         def run_coding(self, request: CodingRequest, lessons: list[Any]) -> CodingResult:

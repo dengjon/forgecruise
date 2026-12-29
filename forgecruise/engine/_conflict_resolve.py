@@ -758,7 +758,30 @@ def resolve_merge_conflict(
         return _fail_outcome(msg, lease_lost=True)
 
     # 10. Controller-only validation, staging, `write-tree`, and `T -> W` boundary check.
-    stage_res = runtime.sandbox.validate_and_stage_conflict_resolution(active_merge, eval_spec)
+    def _merge_exception(exc: Exception) -> ConflictResolutionOutcome:
+        msg = f"Conflict resolution failed: {redact_text(str(exc)) or type(exc).__name__}"
+        try:
+            aborted = runtime.sandbox.abort_conflict_merge(active_merge)
+        except Exception as abort_exc:
+            aborted = False
+            msg += f" Abort failed: {redact_text(str(abort_exc))}"
+        if not aborted:
+            msg += " Merge rollback unconfirmed. Inspect worktree before retry."
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            msg,
+            duration_ms=elapsed_ms_since(cr_started_mono),
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_FAILED.value,
+            duration_measured=True,
+        )
+        _emit_result("failed", reason=msg)
+        return _fail_outcome(msg)
+
+    try:
+        stage_res = runtime.sandbox.validate_and_stage_conflict_resolution(active_merge, eval_spec)
+    except Exception as exc:
+        return _merge_exception(exc)
     if not stage_res.ok or not stage_res.tree_oid:
         runtime.sandbox.abort_conflict_merge(active_merge)
         runtime.finish_step(
@@ -830,11 +853,14 @@ def resolve_merge_conflict(
     commit_msg = (
         f"merge: resolve conflicts with {spec.target_branch} ({target_sha[:8]}) for {spec.id}"
     )
-    commit_res = runtime.sandbox.commit_conflict_merge(
-        active_merge,
-        expected_tree_oid=candidate_tree_oid,
-        message=commit_msg,
-    )
+    try:
+        commit_res = runtime.sandbox.commit_conflict_merge(
+            active_merge,
+            expected_tree_oid=candidate_tree_oid,
+            message=commit_msg,
+        )
+    except Exception as exc:
+        return _merge_exception(exc)
     if not commit_res.ok or not commit_res.head_sha:
         if not commit_res.post_commit_invariant_failed:
             runtime.sandbox.abort_conflict_merge(active_merge)

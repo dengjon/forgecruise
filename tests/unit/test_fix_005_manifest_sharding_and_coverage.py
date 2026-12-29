@@ -590,6 +590,27 @@ def test_cli_cmd_review_dirty_worktree_inspects_uncommitted_and_untracked_files(
         prompt = build_review_prompt(req, allow_shell_inspection=True)
         assert "Dirty working-tree review" in prompt
         assert "app/untracked_draft.py" in prompt
+
+        spec_store.save_spec(spec.model_copy(update={"allowed_paths": ["app/", "specs/lessons/"]}))
+        lesson_dir = wt / "specs/lessons"
+        lesson_dir.mkdir(parents=True, exist_ok=True)
+        (lesson_dir / "LES-001.yaml").write_text("guidance: hidden")
+        blocked = CliRunner().invoke(
+            cli_mod.app,
+            [
+                "review",
+                spec.id,
+                "--worktree",
+                str(wt),
+                "--path",
+                str(temp_repo),
+                "--runner",
+                "mock",
+                "--json",
+            ],
+        )
+        assert blocked.exit_code != 0 and "specs/lessons" in blocked.output
+        assert len(captured) == 1
     finally:
         sandbox.cleanup_worktree(wt)
 

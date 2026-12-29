@@ -78,6 +78,7 @@ from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.projections import (
     LEGACY_RETRY_SUPERSEDED_REASON,
     RETRY_SUPERSEDED_SUFFIX,
+    parse_iso_utc,
     redact_text,
 )
 from forgecruise.specs import FilesystemSpecStore
@@ -1326,6 +1327,26 @@ def run_approve_pr(
     pr = runtime.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
     if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
         return runtime.pause_cb(spec, run, reason)
+    if spec.converted_from_spike_sha:
+        converted_at = parse_iso_utc(spec.spike_converted_at)
+        # The local adapter directly records this approval. Remote adapters return an
+        # aggregate verdict which can still be backed solely by a pre-conversion review.
+        if (
+            not pr.approved
+            or pr.state != PullRequestState.OPEN
+            or pr.number != run.pr_number
+            or not run.head_sha
+            or pr.head_sha != run.head_sha
+            or (
+                not isinstance(runtime.host, LocalGitAdapter)
+                and (
+                    not converted_at
+                    or not pr.approval_time_floor
+                    or pr.approval_time_floor <= converted_at
+                )
+            )
+        ):
+            raise ValueError("Missing qualifying post-conversion approval on reviewed PR head")
     if (
         spec.converted_from_spike_sha
         and pr.approved

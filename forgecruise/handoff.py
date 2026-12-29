@@ -387,6 +387,8 @@ def _can_publish_over(
 
 def _render_envelope_json(envelope: HandoffEnvelope) -> str:
     payload = envelope.model_dump(mode="json")
+    if envelope.conversion_approval is None:
+        payload.pop("conversion_approval", None)
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 

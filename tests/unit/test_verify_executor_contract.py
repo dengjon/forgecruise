@@ -638,6 +638,14 @@ def test_verify_scratch_root_placement_and_orca_separation(temp_repo: Path, tmp_
         head = git_sb.get_head_sha(wt)
         with git_sb._verification_checkout(head) as checkout:
             assert checkout.parent == scratch_root
+            pointer = checkout / ".git"
+            stash = tmp_path / "stashed-pointer"
+            pointer.rename(stash)
+            try:
+                _git(temp_repo, "worktree", "prune", "--expire", "now")
+            finally:
+                stash.rename(pointer)
+            assert _git(checkout, "rev-parse", "HEAD") == head
             assert git_sb._is_ephemeral_verification_checkout(checkout) is True
             assert git_sb._is_ephemeral_verification_checkout(wt) is False
     finally:

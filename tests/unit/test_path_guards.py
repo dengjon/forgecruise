@@ -654,6 +654,22 @@ def test_adversarial_git_mv_non_ascii_rewind_gitignore_and_symlink_guards(
         assert allowed_gi.passed is True
         assert ".gitignore" in allowed_gi.changed_files
 
+        (cache_dir / "evil.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+        poisoned_cache_check = sandbox.check_path_boundaries(wt_gi, base_gi, spec_gi)
+        assert poisoned_cache_check.passed is False
+        assert ".pytest_cache/.gitignore" in poisoned_cache_check.outside_allowed
+        assert "untrusted_ignored_input" in poisoned_cache_check.nonwaivable_reasons
+        (cache_dir / "evil.py").unlink()
+
+        allowed_rules = gi_file.read_text(encoding="utf-8")
+        gi_file.write_text(allowed_rules + "tests/conftest.py\n", encoding="utf-8")
+        (wt_gi / "tests" / "conftest.py").write_text("assert False\n", encoding="utf-8")
+        gi_check = sandbox.check_path_boundaries(wt_gi, base_gi, spec_gi)
+        assert gi_check.passed is False
+        assert "tests/conftest.py" in gi_check.unauthorized_protected
+        (wt_gi / "tests" / "conftest.py").unlink()
+        gi_file.write_text(allowed_rules, encoding="utf-8")
+
         # Self-ignoring untracked `tests/.gitignore` (`*` or `.gitignore\nconftest.py\n`)
         # MUST NOT bypass `check_path_boundaries`
         (wt_gi / "tests" / ".gitignore").write_text("*\n", encoding="utf-8")

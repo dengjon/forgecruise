@@ -8,7 +8,9 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import tomllib
 from collections.abc import Iterator, Mapping
@@ -110,6 +112,7 @@ class DetectedSoloEnvironment(BaseModel):
     git_common_dir: Path | None = None
     base_branch: str | None = None
     base_sha: str | None = None
+    discovery_sha: str | None = None
     is_dirty: bool = False
     precondition_error: str | None = None
     explicit_config_keys: list[str] = Field(default_factory=list)
@@ -943,6 +946,66 @@ def _resolve_git_branch_state(
     return base_branch, base_sha, None
 
 
+def _materialize_discovery_inputs(git_bin: str, repo: Path, sha: str, root: Path) -> None:
+    """Read pinned manifest blobs without checking out a branch or running Git filters."""
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            [
+                git_bin,
+                "--no-optional-locks",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                *args,
+            ],
+            cwd=repo,
+            env=build_probe_env(),
+            check=True,
+            capture_output=True,
+            timeout=PROBE_TIMEOUT_SEC,
+        ).stdout
+
+    manifests = {
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "package.json",
+        "Cargo.toml",
+        "go.mod",
+        "Makefile",
+        "GNUmakefile",
+        "makefile",
+    }
+    locks = {name for name, _ in (*_PYTHON_LOCKFILES, *_NODE_LOCKFILES)}
+    for record in git("ls-tree", "-rltz", sha).split(b"\0"):
+        if not record:
+            continue
+        meta, raw = record.split(b"\t", 1)
+        mode, kind, oid, size = meta.split()
+        path = Path(os.fsdecode(raw))
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("Unsafe Solo discovery path")
+        if raw == b".forgecruise" and kind != b"tree":
+            raise ValueError("Cannot inspect pinned .forgecruise directory")
+        if len(path.parts) > 5 or "tests" in path.parts[:-1]:
+            continue
+        target = root / path
+        if kind == b"tree" and path.name == "tests":
+            target.mkdir(parents=True, exist_ok=True)
+        if kind != b"blob":
+            continue
+        if path.name in manifests or raw == b".forgecruise/config.yaml":
+            if mode == b"120000" or int(size) > _MAX_STATIC_READ_BYTES:
+                raise ValueError(f"Unsafe Solo discovery input: {path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git("cat-file", "blob", oid.decode("ascii")))
+        elif path.name in locks or path.match("test_*.py") or path.match(".venv/bin/pytest"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+
+
 def detect_solo_environment(
     start_dir: Path, *, explicit_branch: str | None = None
 ) -> DetectedSoloEnvironment:
@@ -1032,9 +1095,23 @@ def detect_solo_environment(
             f"`refs/heads/{base_branch}` ({base_sha[:12]}) without including dirty edits."
         )
 
-    cfg_keys, exp_runner, exp_review, exp_verify, exp_protected = _inspect_explicit_config(
-        repo_root, warnings
-    )
+    discovery_sha = base_sha if explicit_branch else None
+    try:
+        with tempfile.TemporaryDirectory(prefix="fc-solo-detect-") as tmp:
+            discovery_root = repo_root
+            if discovery_sha:
+                discovery_root = Path(tmp)
+                _materialize_discovery_inputs(git_bin, repo_root, discovery_sha, discovery_root)
+            cfg_keys, exp_runner, exp_review, exp_verify, exp_protected = _inspect_explicit_config(
+                discovery_root, warnings
+            )
+            verify_cands, ambig_cands, rec_verify = _discover_verify_candidates(
+                discovery_root, warnings
+            )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _fail_env(
+            f"Unable to inspect pinned Solo base: {exc}", git_common_dir=git_common_dir
+        )
     if RunnerKind.MOCK.value in {exp_runner, exp_review}:
         runner_caps[RunnerKind.MOCK.value] = probe_runner_capabilities(RunnerKind.MOCK)
     rec_runner, rec_review = _select_safe_default_runners(
@@ -1054,7 +1131,6 @@ def detect_solo_environment(
             if w not in py_warnings
         )
 
-    verify_cands, ambig_cands, rec_verify = _discover_verify_candidates(repo_root, warnings)
     if py_warnings:
         for cand in verify_cands:
             if "pytest" in cand.command:
@@ -1065,6 +1141,7 @@ def detect_solo_environment(
         git_common_dir=git_common_dir,
         base_branch=base_branch,
         base_sha=base_sha,
+        discovery_sha=discovery_sha,
         is_dirty=is_dirty,
         precondition_error=precondition_error,
         explicit_config_keys=cfg_keys,

@@ -917,3 +917,24 @@ def test_fast_verify_autofix_preserves_forced_full_review_round_on_resume(
         assert all(req.scoped_followup is True for req in round5_reviews)
     finally:
         store.close()
+
+
+def test_executor_exceptions_pause_without_autofix(tmp_path: Path) -> None:
+    from forgecruise.workspace import WorkspaceError
+
+    for stage in ("fast", "full"):
+        engine, spec, store, runner, host, sandbox = _build_engine_harness(
+            tmp_path / stage,
+            fast_verify_cmd="fast" if stage == "fast" else None,
+            default_verify_cmd="full",
+        )
+        try:
+            with patch.object(sandbox, "run_verify", side_effect=WorkspaceError("executor down")):
+                run = engine.execute_spec(spec)
+            assert run and run.phase == RunPhase.NEEDS_HUMAN and not run.autofix_round
+            (step,) = [s for s in store.list_steps(run.id) if s.kind == StepKind.VERIFY]
+            assert step.status == StepStatus.FAILED
+            assert step.outcome_code == StepOutcomeCode.VERIFY_TRANSIENT_INFRA
+            assert "executor down" in step.output_excerpt
+        finally:
+            store.close()

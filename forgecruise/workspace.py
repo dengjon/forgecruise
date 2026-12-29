@@ -329,6 +329,18 @@ class _VerifyExecutionResult(CommandExecutionResult):
         return self._cancelled
 
 
+def verify_infra_error(command: str, detail: str, duration_ms: int) -> CommandExecutionResult:
+    """Route executor exceptions through the infrastructure pause path without retrying."""
+    return _VerifyExecutionResult.create(
+        command=command,
+        exit_code=1,
+        stderr=detail,
+        duration_ms=duration_ms,
+        transient_reason_code="verify_executor_error",
+        transient_exhausted=True,
+    )
+
+
 def extract_transient_verify_failure(
     result: CommandExecutionResult,
 ) -> TransientVerifyFailure | None:
@@ -5796,7 +5808,7 @@ class GitWorktreeSandbox:
         try:
             with self.repo_locks.git_admin():
                 self._run_git(
-                    ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
+                    ["worktree", "add", "--detach", "--lock", "--", str(scratch_dir), head_sha],
                     check=True,
                 )
             scratch_st = os.lstat(scratch_dir)
@@ -5811,6 +5823,7 @@ class GitWorktreeSandbox:
             yield scratch_dir
         finally:
             with self.repo_locks.git_admin():
+                self._run_git(["worktree", "unlock", "--", str(scratch_dir)], check=False)
                 fin_st: os.stat_result | None = None
                 try:
                     fin_st = os.lstat(scratch_dir)

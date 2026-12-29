@@ -329,16 +329,16 @@ class EngineRuntime:
         if not self.requires_human_approval(spec.target_branch) or not run.head_sha:
             return False
         number = pr.number if pr is not None else run.pr_number
-        if (
-            spec.converted_from_spike_sha
-            and pr
-            and pr.approved
-            and pr.head_sha == run.head_sha
-            and number == run.pr_number
-        ):
+        if spec.converted_from_spike_sha and pr:
+            if not pr.approved or pr.head_sha != run.head_sha or number != run.pr_number:
+                return True
             converted_at = parse_iso_utc(spec.spike_converted_at)
             if converted_at and pr.approval_time_floor and pr.approval_time_floor > converted_at:
                 return False
+            from forgecruise.hosts.local import LocalGitAdapter
+
+            if not isinstance(self.host, LocalGitAdapter):
+                return True
             if self.handoff_enabled():
                 env = self.read_handoff_envelopes(pull_first=True).get(spec.id)
                 if (

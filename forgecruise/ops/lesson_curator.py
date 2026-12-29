@@ -1001,12 +1001,10 @@ def scrub_lesson_guidance_text(text: str, forbidden_snippets: Sequence[str]) -> 
     for snippet in forbidden_snippets:
         if not snippet:
             continue
-        if snippet in cleaned:
-            cleaned = cleaned.replace(snippet, "[omitted lesson guidance]")
         tokens = snippet.split()
-        if len(tokens) >= 2:
-            ws_pattern = re.compile(r"\s+".join(re.escape(tok) for tok in tokens))
-            cleaned = ws_pattern.sub("[omitted lesson guidance]", cleaned)
+        if tokens:
+            pattern = re.compile(r"\s+".join(map(re.escape, tokens)), re.IGNORECASE)
+            cleaned = pattern.sub("[omitted lesson guidance]", cleaned)
     return cleaned
 
 
@@ -1282,6 +1280,7 @@ def garden_lessons_and_materialize(
         for grad_prop in decision.graduation_spec_proposals:
             clean_title = scrub_lesson_guidance_text(grad_prop.title, forbidden_snippets).strip()
             if contains_lesson_text(
+                clean_title,
                 grad_prop.slug,
                 grad_prop.target_branch,
                 grad_prop.base_branch,

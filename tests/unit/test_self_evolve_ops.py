@@ -4962,3 +4962,112 @@ def test_lifecycle_post_serve_only_fence_contention_and_pre_checkout_verify_chec
     assert st_post.auto_upgrade_halted is False
     assert st_post.daemon_release.commit == base_sha
     assert st_post.serve_release.commit == base_sha
+
+
+def test_managed_restart_scope_secret_and_missing_distribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.config import ConfigError, WebhookTriggerConfig
+
+    repo, _, _ = _init_git_repo_with_remote(tmp_path)
+    ctx = _make_workspace_context(tmp_path, target_repo=repo)
+    ctx.config.webhook_trigger = WebhookTriggerConfig(
+        enabled=True, provider="github", secret_env="TEST_HOOK_KEY"
+    )
+    status = {"lock_held": True, "alive": True, "heartbeat": {}}
+    ctrl = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=repo,
+        watch_branch="test/basic_func_v0.0.1",
+        inspect_daemon=lambda: status,
+        run_cmd=lambda *args: CommandOutcome(returncode=0),
+    )
+    with pytest.raises(ConfigError):
+        ctrl._resolve_daemon_scope_args()
+    status["heartbeat"] = {
+        "scheduling_scope": {ctx.config.project_name: {"role": "dispatch", "owner": "alice"}}
+    }
+    ctrl._daemon_scope_args = ctrl._resolve_daemon_scope_args()
+    monkeypatch.delenv("TEST_HOOK_KEY", raising=False)
+    with pytest.raises(ConfigError):
+        ctrl._daemon_secret_env()
+    monkeypatch.setenv("TEST_HOOK_KEY", "dummy")
+    calls = []
+
+    class Child:
+        pid = 2345
+
+        def __init__(self, argv: list[str], **kwargs: Any):
+            calls.append((argv, kwargs["env"]))
+
+    monkeypatch.setattr(subprocess, "Popen", Child)
+    ctrl._default_start_daemon()
+    ctrl._default_start_serve()
+    argv, env = calls[0]
+    assert argv[argv.index("--role") + 1] == "dispatch"
+    assert argv[argv.index("--owner") + 1] == "alice"
+    assert env["TEST_HOOK_KEY"] == "dummy" and "TEST_HOOK_KEY" not in calls[1][1]
+    assert not lifecycle_mod._is_forgecruise_process_argv(
+        ["forgecruise", "serve"], role="serve", workspace_root=ctx.workspace_root
+    )
+    assert lifecycle_mod._is_forgecruise_process_argv(
+        calls[1][0], role="serve", workspace_root=ctx.workspace_root
+    )
+    backup = tmp_path / "lkg"
+    dist = repo / "web/dist"
+    backup.mkdir()
+    dist.rename(backup / "web_dist")
+    ctrl._default_build_web(repo, backup)
+    dist.mkdir()
+    (dist / "index.html").write_text("candidate")
+    ctrl._default_restore_web(repo, backup)
+    assert not dist.exists()
+
+
+def test_runtime_rename_and_upgrade_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from forgecruise.ops.harness_brief import (
+        _git_diff_against_remote,
+        _run_git_cmd,
+        classify_restart_scope,
+    )
+
+    repo, _, base = _init_git_repo_with_remote(tmp_path)
+    _git(repo, "mv", "forgecruise/core.py", "docs/renamed.py")
+    _git(repo, "commit", "-m", "move module")
+    _, files = _git_diff_against_remote(
+        repo, base, _git(repo, "rev-parse", "HEAD"), git_runner=_run_git_cmd, timeout_sec=10
+    )
+    assert files == ["docs/renamed.py", "forgecruise/core.py"]
+    assert classify_restart_scope(files) == RestartScope.FULL_RESTART
+    ctx = _make_workspace_context(tmp_path, target_repo=repo)
+    loop = _load_loop_script_module()
+    monkeypatch.setattr(
+        SelfHostUpgradeController,
+        "apply_upgrade",
+        lambda *a, **kw: lifecycle_mod.UpgradeResult(
+            outcome="escalated",
+            escalated=True,
+            scope=RestartScope.FULL_RESTART,
+            reason="health failed",
+        ),
+    )
+    rc = loop.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--dry-run",
+            "--json",
+            "--mode",
+            "once",
+        ],
+        evaluator=_StaticEvaluator(EvaluationDecision(summary="ok")),
+    )
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert rc == loop.EXIT_ERROR and not result["ok"] and not result["cycles"][0]["ok"]
+    assert "upgrade escalated" in captured.err

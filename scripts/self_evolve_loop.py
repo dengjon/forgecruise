@@ -551,7 +551,7 @@ def run_single_cycle(
         )
 
     payload: dict[str, Any] = {
-        "ok": True,
+        "ok": upgrade_result is None or not upgrade_result.escalated,
         "dry_run": bool(args.dry_run),
         "workspace_root": str(workspace_root),
         "projects": [c.project_id or c.config.project_name for c in contexts],
@@ -732,6 +732,7 @@ def main(
         mode: Literal["once", "loop"] = args.mode
         max_cycles = 1 if mode == "once" else args.max_cycles
         cycles_output: deque[dict[str, Any]] = deque(maxlen=max(1, max_cycle_history))
+        escalated = False
         cycle_num = 0
         try:
             while True:
@@ -756,6 +757,14 @@ def main(
                         git_runner=git_runner,
                     )
                     cycles_output.append(cycle_res)
+                    if not cycle_res["ok"]:
+                        escalated = True
+                        reason = cycle_res["upgrade"]["reason"]
+                        print(
+                            f"[cycle {cycle_num}] upgrade escalated: {reason}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     for project, error in cycle_res.get("garden_errors", {}).items():
                         sys.stderr.write(
                             f"[cycle {cycle_num}] gardening failed for {project}: {error}\n"
@@ -800,10 +809,10 @@ def main(
             return EXIT_ERROR
 
         _emit_output(
-            {"ok": True, "dry_run": bool(args.dry_run), "cycles": list(cycles_output)},
+            {"ok": not escalated, "dry_run": bool(args.dry_run), "cycles": list(cycles_output)},
             json_mode=bool(args.json_mode),
         )
-        return EXIT_OK
+        return EXIT_ERROR if escalated else EXIT_OK
 
     if args.dry_run:
         # Strictly zero lock metadata writes in --dry-run!

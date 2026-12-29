@@ -1087,6 +1087,17 @@ class ConcurrentScheduler:
             "in_flight_count": len(self._in_flight),
             "in_flight_specs": in_flight_specs,
             "projects": projects,
+            "scheduling_scope": {
+                proj.project_id: {
+                    "role": _normalize_worker_role(
+                        proj.worker_role or self._worker_role, proj.engine.config.worker_role
+                    ).value,
+                    "owner": proj.owner_filter
+                    if proj.owner_filter is not None
+                    else self._owner_filter,
+                }
+                for proj in self._projects
+            },
         }
 
     def _write_heartbeat(

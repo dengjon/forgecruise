@@ -185,8 +185,12 @@ class PromotionEnvelope:
                     self._is_commit_ancestor(merge_sha, p_head) for p_head in prior_heads
                 ):
                     continue
-                if self._is_commit_ancestor(merge_sha, source_sha):
-                    unpromoted.append(member)
+                if not self._is_commit_ancestor(merge_sha, source_sha):
+                    raise WorkspaceError(
+                        f"Merged member {member.id} ({merge_sha}) missing from pinned "
+                        f"promotion history for {source_branch} ({source_sha})"
+                    )
+                unpromoted.append(member)
                 continue
             if any(
                 line.startswith(f"{member.kind.value}: ") and line.endswith(f" ({member.id})")

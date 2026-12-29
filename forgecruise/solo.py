@@ -405,6 +405,7 @@ def compute_verify_config_fingerprint(
     *,
     verify_cmd_source: str,
     verify_cmd: str | None,
+    discovery_sha: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for repo-sourced verification config files."""
     cleaned_source = verify_cmd_source.strip() or "none"
@@ -412,6 +413,10 @@ def compute_verify_config_fingerprint(
     if cleaned_cmd is None or cleaned_source in UNTRUSTED_FREE_VERIFY_SOURCES:
         return ""
 
+    if discovery_sha:
+        return hashlib.sha256(
+            f"commit:{discovery_sha}\0{cleaned_source}\0{cleaned_cmd}".encode()
+        ).hexdigest()
     resolved_root = repo_root.expanduser().resolve()
     candidate_rel_paths: set[str] = {".forgecruise/config.yaml"}
     if cleaned_source not in {"config", "auto"}:
@@ -1383,7 +1388,7 @@ class SoloTaskRunner:
             return st.finish(
                 status=SoloTaskStatus.NO_CHANGES,
                 no_changes=True,
-                head_sha=st.base_sha,
+                head_sha=new_head_sha,
                 path_guard_status=SoloGateStatus.SKIPPED,
                 existing_test_guard_status=SoloGateStatus.SKIPPED,
                 review_status=SoloGateStatus.SKIPPED,
@@ -1852,7 +1857,10 @@ class SoloTaskRunner:
             env=env,
         )
         verify_fp = compute_verify_config_fingerprint(
-            repo_root, verify_cmd_source=verify_cmd_source, verify_cmd=verify_cmd
+            repo_root,
+            verify_cmd_source=verify_cmd_source,
+            verify_cmd=verify_cmd,
+            discovery_sha=env.discovery_sha,
         )
         explicit_consent = self._enforce_trust_gates(
             options=options,
@@ -1901,6 +1909,10 @@ class SoloTaskRunner:
         try:
             with self.store.repo_lock(mode="solo_init"):
                 base_sha = sandbox.resolve_local_branch_sha(base_branch)
+                if base_sha != env.base_sha:
+                    raise SoloPreconditionError(
+                        "Solo base changed after discovery. Retry with fresh consent."
+                    )
                 task_id = (
                     normalize_solo_task_id(options.task_id)
                     if options.task_id is not None

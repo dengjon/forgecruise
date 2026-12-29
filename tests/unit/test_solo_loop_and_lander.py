@@ -1798,3 +1798,54 @@ def test_solo_fingerprint_descriptor_nofollow_bounded_and_blocks_symlink_trust(
     assert fp_venv_dir_sym.startswith("unsafe:")
     assert fp_venv_dir_sym != fp_venv_leaf_sym
     (repo / ".venv").unlink()
+
+
+def test_solo_discovery_and_consent_pin_selected_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "switch", "-c", "strict")
+    (repo / ".forgecruise").mkdir(exist_ok=True)
+    (repo / ".forgecruise/config.yaml").write_text(
+        "protected_paths: [app/]\ndefault_verify_cmd: make test\n"
+    )
+    (repo / "go.mod").write_text("module test\n")
+    _git(repo, "add", "-f", ".forgecruise/config.yaml", "go.mod")
+    _git(repo, "commit", "-m", "strict policy")
+    _git(repo, "switch", "main")
+    env = detect_solo_environment(repo, explicit_branch="strict")
+    assert env.explicit_protected_paths == ["app/"]
+    assert env.explicit_verify_cmd == "make test"
+    assert any(c.command == "go test ./..." for c in env.verify_candidates)
+    assert env.discovery_sha == _git(repo, "rev-parse", "strict")
+    _git(repo, "branch", "-f", "strict", "main")
+    runner = _FakeRunner()
+    task = SoloTaskRunner(
+        _make_store(tmp_path, repo),
+        coding_runner=runner,
+        review_runner=runner,
+        detect_env_fn=lambda *a, **kw: env,
+    )
+    with pytest.raises(SoloPreconditionError, match="base changed"):
+        task.run(SoloRunOptions(goal="test", branch="strict", skip_verify=True))
+    assert not runner.coding_calls
+
+
+def test_empty_commit_no_changes_is_droppable(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def empty_commit(
+        req: CodingRequest, lessons: list[Lesson], stop: threading.Event | None
+    ) -> CodingResult:
+        _git(req.worktree_path, "commit", "--allow-empty", "-m", "empty")
+        return CodingResult(summary="empty commit")
+
+    runner = _FakeRunner(coding_fn=empty_commit)
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(goal="empty", skip_verify=True, heartbeat_interval_sec=None)
+    )
+    assert rec.status == SoloTaskStatus.NO_CHANGES
+    assert rec.head_sha != base and rec.head_sha == _git(repo, "rev-parse", rec.branch_name)
+    SoloLander(store).drop(rec.task_id)
+    assert not _git(repo, "branch", "--list", rec.branch_name)

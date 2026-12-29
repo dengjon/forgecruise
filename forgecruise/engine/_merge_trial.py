@@ -44,6 +44,7 @@ from forgecruise.workspace import (
     VerifyContext,
     WorkspaceError,
     extract_transient_verify_failure,
+    verify_infra_error,
 )
 
 
@@ -283,13 +284,7 @@ def run_trial_merge_verify(
                 stop_event=stop_event,
             )
     except (WorkspaceError, OSError, ValueError) as exc:
-        res = CommandExecutionResult(
-            command=verify_cmd,
-            exit_code=1,
-            stdout="",
-            stderr=redact_text(str(exc)),
-            duration_ms=elapsed_ms_since(trial_t0),
-        )
+        res = verify_infra_error(verify_cmd, redact_text(str(exc)), elapsed_ms_since(trial_t0))
     step_duration_ms = res.duration_ms if res.duration_ms > 0 else elapsed_ms_since(trial_t0)
     transient = extract_transient_verify_failure(res)
     if res.succeeded:

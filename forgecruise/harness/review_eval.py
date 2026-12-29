@@ -849,9 +849,11 @@ def _apply_file_overlay(repo_dir: Path, files: Mapping[str, str | None]) -> None
     repo_resolved = repo_dir.resolve()
     for raw_rel, content in sorted(files.items()):
         rel = _validate_eval_repo_path(raw_rel)
-        target = (repo_dir / rel).resolve()
-        if not target.is_relative_to(repo_resolved):
-            raise ReviewEvalError(f"Fixture file path escapes temp repository: {raw_rel!r}")
+        target = repo_resolved
+        for part in Path(rel).parts:
+            target /= part
+            if target.is_symlink() or part.casefold() == ".git":
+                raise ReviewEvalError(f"Unsafe fixture file path: {raw_rel!r}")
         if content is None:
             if target.exists() or target.is_symlink():
                 target.unlink()

@@ -329,7 +329,10 @@ self_pgid="${self_rest%%:*}"
 marker_status=0
 marker_msg=""
 
-if [ -f "$marker_dir/pgid" ]; then
+if [ -L "$marker_dir" ] || [ -L "$marker_dir/pgid" ] || [ ! -f "$marker_dir/pgid" ]; then
+    marker_status=5
+    marker_msg="FC_CLEANUP_UNCONFIRMED: missing or unsafe PGID marker"
+else
     marker_valid=0
     if ! marker=$(cat "$marker_dir/pgid" 2>/dev/null); then
         marker_status=5
@@ -2452,6 +2455,9 @@ class DockerExecVerifyExecutor:
                 f"Configured docker_exec container {self._config.container!r} could not be "
                 f"inspected: {inspect_err}"
             )
+        container_id = container_info.container_id
+        if not container_id or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise WorkspaceError("docker_exec requires a full inspected container ID")
         state_err = validate_live_container_state(container_info)
         if state_err is not None:
             raise WorkspaceError(state_err)
@@ -2548,7 +2554,7 @@ class DockerExecVerifyExecutor:
                 effective_user,
                 "--env-file",
                 str(env_file),
-                self._config.container,
+                container_id,
                 "/bin/sh",
                 "-c",
                 _DOCKER_EXEC_OUTER_SCRIPT,
@@ -2579,7 +2585,7 @@ class DockerExecVerifyExecutor:
             if exec_launched:
                 cleanup_err = self._confirm_in_container_cleanup(
                     docker_bin,
-                    container=self._config.container,
+                    container=container_id,
                     effective_user=effective_user,
                     nonce=nonce,
                     marker_dir=marker_dir,

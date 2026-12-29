@@ -30,9 +30,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from forgecruise._safe_files import atomic_write_json_checked
 from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import (
+    ConfigError,
+    WorkerRole,
     WorkspaceContext,
     WorkspaceMode,
     list_workspace_projects,
+    load_local_overrides,
     state_dir_path,
 )
 from forgecruise.hosts._common import GitHostError, validate_commit_sha
@@ -92,6 +95,7 @@ class ServeReleaseState(BaseModel):
     commit: str | None = None
     lkg_commit: str | None = None
     pid: int | None = None
+    process_identity: str | None = None
     event_epoch: str | None = None
     python_executable: str | None = None
     updated_at: str | None = None
@@ -745,6 +749,19 @@ def _terminate_pid(pid: int | None, *, grace_sec: float = 5.0) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
+def _process_identity(pid: int | None) -> str | None:
+    """Bind persisted PIDs to their boot and Linux process start time."""
+    if not pid:
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # starttime is field 22. The parenthesized command can itself contain spaces.
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        return f"{boot}:{int(start)}"
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def _read_process_argv(pid: int) -> list[str] | None:
     """Return live argv tokens for `pid`, or `None` if dead, zombie, or unreadable."""
     if pid <= 0:
@@ -805,28 +822,26 @@ def _is_forgecruise_process_argv(
     """Verify `argv` matches an expected ForgeCruise `daemon` or `serve` command."""
     if not argv:
         return False
-    is_fc = any(tok == "forgecruise.cli.main" or Path(tok).name == "forgecruise" for tok in argv)
-    if not is_fc:
-        return False
-
-    if role == "serve":
-        if "serve" not in argv:
-            return False
+    if list(argv[1:3]) == ["-m", "forgecruise.cli.main"]:
+        args = argv[3:]
+    elif Path(argv[0]).name == "forgecruise":
+        args = argv[1:]
+    elif len(argv) > 1 and Path(argv[1]).name == "forgecruise":
+        args = argv[2:]
     else:
-        if "run" not in argv or "daemon" not in argv:
-            return False
-
-    for idx, tok in enumerate(argv):
-        path_val: str | None = None
-        if tok == "--path" and idx + 1 < len(argv):
-            path_val = argv[idx + 1]
+        return False
+    expected = ["serve"] if role == "serve" else ["run", "daemon"]
+    if list(args[: len(expected)]) != expected:
+        return False
+    paths = []
+    for idx, tok in enumerate(args):
+        if tok == "--path":
+            if idx + 1 >= len(args):
+                return False
+            paths.append(args[idx + 1])
         elif tok.startswith("--path="):
-            path_val = tok.split("=", 1)[1]
-        if path_val is not None:
-            with suppress(OSError):
-                if Path(path_val).expanduser().resolve() != workspace_root:
-                    return False
-    return True
+            paths.append(tok.split("=", 1)[1])
+    return len(paths) == 1 and Path(paths[0]).is_absolute() and Path(paths[0]) == workspace_root
 
 
 def _default_is_port_occupied(host: str, port: int) -> bool:
@@ -1039,6 +1054,8 @@ class SelfHostUpgradeController:
         )
         self.serve_host = clean_host
         self.daemon_interval = daemon_interval
+        self._daemon_scope_args: list[str] = []
+        self._web_dist_present: bool | None = None
         self.all_projects = all_projects
         self.state_dir = (
             state_dir.expanduser().resolve()
@@ -1154,6 +1171,14 @@ class SelfHostUpgradeController:
                 self._managed_children.pop(pid, None)
                 return False
             return True
+        if role == "serve":
+            release = load_self_evolve_state(self.state_path).serve_release
+            if (
+                pid != release.pid
+                or not release.process_identity
+                or _process_identity(pid) != release.process_identity
+            ):
+                return False
         argv = _read_process_argv(pid)
         if argv is None:
             return False
@@ -1349,10 +1374,66 @@ class SelfHostUpgradeController:
             detail="drained",
         )
 
+    def _daemon_secret_env(self) -> dict[str, str]:
+        trigger = (
+            load_local_overrides(self.workspace_root).resolve_webhook_trigger()
+            if self.all_projects
+            else self.project_contexts[0].config.webhook_trigger
+            if self.project_contexts
+            else None
+        )
+        if not trigger or not trigger.enabled:
+            return {}
+        secret = trigger.resolve_secret()
+        assert trigger.secret_env
+        return {trigger.secret_env: secret}
+
+    def _resolve_daemon_scope_args(self) -> list[str]:
+        status = self._inspect_daemon()
+        if (
+            not status.get("lock_held")
+            and not status.get("alive")
+            and not status.get("holder_mode")
+        ):
+            return []
+        heartbeat = status.get("heartbeat") or {}
+        scope = heartbeat.get("scheduling_scope")
+        expected = {ctx.project_id or ctx.config.project_name for ctx in self.project_contexts}
+        if not isinstance(scope, dict) or not scope or set(scope) != expected:
+            raise ConfigError("Cannot confirm active daemon scheduling scope before drain")
+        roles, owners = set(), set()
+        for item in scope.values():
+            if not isinstance(item, dict) or "owner" not in item:
+                raise ConfigError("Incomplete daemon scheduling scope")
+            roles.add(WorkerRole(str(item.get("role"))))
+            owner = item["owner"]
+            if owner is not None and (
+                not isinstance(owner, str) or not owner.strip() or owner.strip().lower() == "me"
+            ):
+                raise ConfigError("Cannot preserve active daemon owner filter")
+            owners.add(owner)
+        args = []
+        if len(roles) == 1:
+            args.extend(["--role", roles.pop().value])
+        elif any(
+            scope[c.project_id]["role"] != c.config.worker_role for c in self.project_contexts
+        ):
+            raise ConfigError("Cannot preserve per-project daemon roles")
+        if len(owners) == 1 and None not in owners:
+            args.extend(["--owner", str(owners.pop())])
+        elif any(
+            scope[c.project_id or c.config.project_name]["owner"] != c.config.owner_filter
+            for c in self.project_contexts
+        ):
+            raise ConfigError("Cannot preserve per-project daemon owner filters")
+        return args
+
     def _spawn_managed_process(
         self, role: Literal["daemon", "serve"], argv: list[str], log_name: str
     ) -> StartedProcess:
         env = _build_child_env(self._active_python_executable)
+        if role == "daemon":
+            env.update(self._daemon_secret_env())
         if role == "daemon" and self.all_projects and self._pending_target_sha is not None:
             env["FORGECRUISE_EXPECTED_PROJECTS"] = json.dumps(
                 sorted(ctx.project_id for ctx in self.project_contexts if ctx.project_id)
@@ -1380,6 +1461,7 @@ class SelfHostUpgradeController:
             argv.append("--all-projects")
         elif self.project_contexts and self.project_contexts[0].project_id:
             argv.extend(["--project", self.project_contexts[0].project_id])
+        argv.extend(self._daemon_scope_args)
         if self.daemon_interval is not None:
             argv.extend(["--interval", str(self.daemon_interval)])
         return self._spawn_managed_process("daemon", argv, "daemon.log")
@@ -1439,10 +1521,14 @@ class SelfHostUpgradeController:
         return SmokeCheckResult(passed=True, detail="ok")
 
     def _default_build_web(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
+        self._web_dist_present = None
         web_dir = engine_repo / "web"
         if not web_dir.is_dir():
             return
-        _snapshot_directory(web_dir / "dist", lkg_backup_dir / "web_dist")
+        dist = web_dir / "dist"
+        if dist.is_symlink() or (dist.exists() and not dist.is_dir()):
+            raise ValueError(f"Unsafe web build directory: {dist}")
+        self._web_dist_present = _snapshot_directory(dist, lkg_backup_dir / "web_dist")
         npm_bin = shutil.which("npm")
         if not npm_bin:
             raise RuntimeError("`npm` binary not found to build changed web/ assets")
@@ -1451,7 +1537,11 @@ class SelfHostUpgradeController:
             raise RuntimeError(f"web build failed: {_outcome_detail(res)}")
 
     def _default_restore_web(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
-        _restore_directory(lkg_backup_dir / "web_dist", engine_repo / "web" / "dist")
+        dist = engine_repo / "web" / "dist"
+        if self._web_dist_present:
+            _restore_directory(lkg_backup_dir / "web_dist", dist)
+        elif self._web_dist_present is False and dist.exists():
+            shutil.rmtree(dist)
 
     def _default_sync_python_env(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
         """Stage an isolated reversible candidate venv retaining the LKG venv untouched on disk."""
@@ -1516,11 +1606,13 @@ class SelfHostUpgradeController:
         drift: EngineDriftStatus,
     ) -> tuple[bool, bool]:
         """Compute `(web_changed, pyproject_changed)` from full pinned diff with drift fallback."""
-        diff_res = self._run_git_readonly("diff", "--name-only", f"{lkg_commit}..{target_sha}")
+        diff_res = self._run_git_readonly(
+            "diff", "--name-only", "--no-renames", "-z", f"{lkg_commit}..{target_sha}"
+        )
         if diff_res.returncode == 0:
             diff_files = [
                 line.strip().replace("\\", "/").lstrip("/")
-                for line in diff_res.stdout.splitlines()
+                for line in diff_res.stdout.split("\0")
                 if line.strip()
             ]
             if diff_files:
@@ -2086,6 +2178,7 @@ class SelfHostUpgradeController:
                 commit=target_sha,
                 lkg_commit=lkg_commit,
                 pid=new_serve_pid,
+                process_identity=_process_identity(new_serve_pid),
                 event_epoch=probe.event_epoch,
                 python_executable=self._active_python_executable,
                 updated_at=utc_now_iso(),
@@ -2146,6 +2239,7 @@ class SelfHostUpgradeController:
                 commit=lkg_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
                 pid=restored_pid,
+                process_identity=_process_identity(restored_pid),
                 event_epoch=restored_epoch,
                 python_executable=lkg_serve_python,
                 updated_at=utc_now_iso(),
@@ -2260,6 +2354,7 @@ class SelfHostUpgradeController:
                 else daemon_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
                 pid=lkg_serve.pid,
+                process_identity=_process_identity(lkg_serve.pid),
                 event_epoch=lkg_probe.event_epoch,
                 python_executable=lkg_serve_python,
                 updated_at=now_iso,
@@ -2327,6 +2422,14 @@ class SelfHostUpgradeController:
                 return self._record_abort(
                     state, lkg_commit=lkg_commit, target_sha=target_sha, reason=str(exc)
                 )
+            if not self._custom_start_daemon:
+                try:
+                    self._daemon_secret_env()
+                    self._daemon_scope_args = self._resolve_daemon_scope_args()
+                except (ConfigError, ValueError, OSError) as exc:
+                    return self._record_abort(
+                        state, lkg_commit=lkg_commit, target_sha=target_sha, reason=str(exc)
+                    )
             # 1. Quiesce via FEAT-055 graceful drain.
             drain_res = self._drain_daemon(self.drain_timeout_sec)
             if not drain_res.drained:
@@ -2464,6 +2567,7 @@ class SelfHostUpgradeController:
                         commit=target_sha,
                         lkg_commit=lkg_commit,
                         pid=candidate_serve_pid,
+                        process_identity=_process_identity(candidate_serve_pid),
                         event_epoch=probe.event_epoch,
                         python_executable=candidate_python,
                         updated_at=now_iso,

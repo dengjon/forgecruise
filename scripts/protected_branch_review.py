@@ -83,6 +83,7 @@ from forgecruise.models import (  # noqa: E402
     ReviewRequest,
     ReviewResult,
     SpecContract,
+    validate_git_branch_name,
 )
 from forgecruise.pr_report import PrBodyValidationResult, validate_pr_body  # noqa: E402
 from forgecruise.projections import redact_text  # noqa: E402
@@ -90,6 +91,7 @@ from forgecruise.review import (  # noqa: E402
     ReadOnlyReviewViolationError,
     assert_readonly_worktree_unchanged,
     enforce_evidence_requirement,
+    includes_lesson_store,
     merge_and_dedupe_shard_findings,
 )
 from forgecruise.runners.antigravity import AntigravityRunner  # noqa: E402
@@ -115,7 +117,9 @@ PR_VIEW_FIELDS = (
     "number,title,body,baseRefName,headRefName,baseRefOid,headRefOid,"
     "isCrossRepository,url,state,statusCheckRollup"
 )
-PR_FRESH_CHECK_FIELDS = "baseRefName,headRefName,headRefOid,isCrossRepository,statusCheckRollup"
+PR_FRESH_CHECK_FIELDS = (
+    "baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,statusCheckRollup"
+)
 
 _GH_EXTRA_ENV_ALLOW: frozenset[str] = frozenset(
     {
@@ -171,6 +175,7 @@ class FreshPrState:
     """Fresh pre-publish PR metadata re-queried immediately before verdict/publish."""
 
     head_ref_oid: str
+    base_ref_oid: str
     status_check_rollup: list[dict[str, Any]] = field(default_factory=list)
     base_ref_name: str | None = None
     head_ref_name: str | None = None
@@ -465,6 +470,10 @@ def fetch_pr_metadata(
         raise ReviewToolError(f"PR #{pr_number} metadata missing baseRefName")
 
     head_ref_oid = _validate_sha_or_error(payload.get("headRefOid"), field_name="headRefOid")
+    try:
+        validate_git_branch_name(base_ref_name, field_name="baseRefName")
+    except ValueError as exc:
+        raise ReviewToolError(str(exc)) from exc
     raw_base_oid = str(payload.get("baseRefOid") or "").strip()
     base_ref_oid = (
         _validate_sha_or_error(raw_base_oid, field_name="baseRefOid") if raw_base_oid else ""
@@ -535,6 +544,7 @@ def fetch_fresh_pr_state(
         else None
     )
     return FreshPrState(
+        base_ref_oid=_validate_sha_or_error(payload.get("baseRefOid"), field_name="baseRefOid"),
         head_ref_oid=head_ref_oid,
         status_check_rollup=checks,
         base_ref_name=base_ref_name,
@@ -1479,7 +1489,7 @@ def _fetch_pinned_refs(
         )
         if base_fetch.returncode != 0:
             run_git(
-                ["fetch", "--no-tags", "origin", pr.base_ref_name],
+                ["fetch", "--no-tags", "--", "origin", f"refs/heads/{pr.base_ref_name}"],
                 cwd=repo_root,
                 git_bin=git_bin,
                 run_fn=run_fn,
@@ -1502,7 +1512,7 @@ def _fetch_pinned_refs(
         return fallback.stdout.strip()
 
     run_git(
-        ["fetch", "--no-tags", "origin", pr.base_ref_name],
+        ["fetch", "--no-tags", "--", "origin", f"refs/heads/{pr.base_ref_name}"],
         cwd=repo_root,
         git_bin=git_bin,
         run_fn=run_fn,
@@ -1715,14 +1725,17 @@ def run_protected_branch_review(
             changed_files = [entry.path for entry in diff_manifest]
         else:
             names_stdout = run_git(
-                ["-c", "core.quotepath=false", "diff", "--name-only", diff_range],
+                ["diff", "--name-only", "--no-renames", "-z", diff_range],
                 cwd=worktree_path,
                 git_bin=git_bin,
                 run_fn=run_fn,
             ).stdout
             changed_files = [
-                normalize_repo_path(line) for line in names_stdout.splitlines() if line.strip()
+                normalize_repo_path(line) for line in names_stdout.split("\0") if line.strip()
             ]
+
+        if includes_lesson_store(changed_files):
+            raise ReviewToolError("Independent review cannot include specs/lessons")
 
         status_before = run_git(
             ["status", "--porcelain"],
@@ -1847,6 +1860,10 @@ def run_protected_branch_review(
             f"PR #{pr.number} base branch changed during review "
             f"(`{pr.base_ref_name}` -> `{fresh.base_ref_name}`). "
             "Refusing to publish review evidence after base retarget."
+        )
+    if fresh.base_ref_oid != base_sha:
+        raise StaleHeadError(
+            f"PR #{pr.number} target tip changed ({base_sha} -> {fresh.base_ref_oid})."
         )
     if fresh.head_ref_name is not None and fresh.head_ref_name != pr.head_ref_name:
         raise StaleHeadError(

@@ -366,7 +366,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
                 SpecProposal(
                     kind=SpecKind.FIX,
                     slug="add-ruff-guardrail",
-                    title=f"Enforce core check ({sentinel_cue})",
+                    title=f"Enforce core check ({sentinel_cue} {sentinel_guidance.lower()})",
                     allowed_paths=["forgecruise/core.py"],
                     goal=f"Add a lint rule without leaking {sentinel_guidance} {short_cue}",
                     in_scope=[f"Add lint check avoiding {sentinel_counter}"],
@@ -390,6 +390,7 @@ def test_zero_guidance_body_sentinel_isolation(tmp_path: Path) -> None:
     assert len(garden_res.created_spec_ids) == 1
     grad_spec = spec_store.get_spec(garden_res.created_spec_ids[0])
     assert grad_spec.slug == "add-ruff-guardrail"
+    assert sentinel_guidance.lower() not in grad_spec.title
     grad_raw = spec_store._canonical_spec_file_for(grad_spec).read_text(encoding="utf-8")
     all_sentinels = (sentinel_cue, sentinel_guidance, sentinel_counter, cand_guidance, short_cue)
     for sentinel in all_sentinels:
@@ -1382,3 +1383,11 @@ def test_garden_self_evolve_loop_live_cooldown_and_no_auto_propose(
     assert merged_cand.proposed_replaces == ["LES-001", "LES-002"]
     assert lesson_store.get_lesson("LES-001").status == LessonStatus.ACTIVE
     assert lesson_store.get_lesson("LES-002").status == LessonStatus.ACTIVE
+
+
+def test_scrub_lesson_case_and_whitespace() -> None:
+    from forgecruise.ops.lesson_curator import scrub_lesson_guidance_text
+
+    assert (
+        scrub_lesson_guidance_text("SECRET\n body", ["Secret Body"]) == "[omitted lesson guidance]"
+    )

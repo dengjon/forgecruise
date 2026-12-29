@@ -547,7 +547,7 @@ def _git_diff_against_remote(
         return 0, []
 
     diff_proc = git_runner(
-        ["diff", "--name-only", f"{base_commit}..{remote_sha}"],
+        ["diff", "--name-only", "--no-renames", "-z", f"{base_commit}..{remote_sha}"],
         engine_repo,
         timeout_sec,
     )
@@ -561,7 +561,7 @@ def _git_diff_against_remote(
     changed_files = sorted(
         {
             _normalize_changed_path(line)
-            for line in diff_proc.stdout.splitlines()
+            for line in diff_proc.stdout.split("\0")
             if _normalize_changed_path(line)
         }
     )

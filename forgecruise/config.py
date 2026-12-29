@@ -16,6 +16,7 @@ import urllib.parse
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -873,7 +874,39 @@ def _clean_git_env() -> dict[str, str]:
     return cleaned
 
 
+def _git_metadata_key(repo: Path, *, include_index: bool) -> tuple[object, ...]:
+    """Invalidate Git probes on repository, linked-worktree or index changes."""
+
+    def stamp(path: Path) -> tuple[object, ...]:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return (path, None)
+        return path, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+
+    for root in (repo, *repo.parents):
+        entry = root / ".git"
+        if not entry.exists():
+            continue
+        gitdir = entry
+        if entry.is_file():
+            with entry.open("rb") as pointer:
+                raw = pointer.readline(65536)
+            gitdir = root / os.fsdecode(raw.removeprefix(b"gitdir: ").rstrip(b"\r\n"))
+        return (
+            stamp(entry),
+            stamp(gitdir / "commondir"),
+            stamp(gitdir / "index") if include_index else None,
+        )
+    return ()
+
+
 def _resolve_git_common_dir(target_repo: Path) -> Path:
+    return _probe_common_dir(target_repo, _git_metadata_key(target_repo, include_index=False))
+
+
+@lru_cache(maxsize=256)
+def _probe_common_dir(target_repo: Path, metadata: tuple[object, ...]) -> Path:
     """Resolve `git --git-common-dir` with hooks/fsmonitor disabled and clean `GIT_*` env."""
     git_bin = shutil.which("git")
     if git_bin and target_repo.is_dir():
@@ -900,6 +933,11 @@ def _resolve_git_common_dir(target_repo: Path) -> Path:
 
 
 def _is_git_tracked_file(repo_dir: Path, rel_path: str) -> bool:
+    return _probe_tracked_file(repo_dir, rel_path, _git_metadata_key(repo_dir, include_index=True))
+
+
+@lru_cache(maxsize=256)
+def _probe_tracked_file(repo_dir: Path, rel_path: str, metadata: tuple[object, ...]) -> bool:
     """Return True iff `rel_path` is tracked in Git under `repo_dir` (clean env, no hooks)."""
     git_bin = shutil.which("git")
     if not git_bin or not repo_dir.is_dir():
@@ -924,8 +962,10 @@ def _is_git_tracked_file(repo_dir: Path, rel_path: str) -> bool:
             check=False,
             timeout=10,
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError("Cannot check machine-local file tracking") from exc
+    if metadata and proc.returncode not in (0, 1):
+        raise ConfigError("Cannot check machine-local file tracking")
     return proc.returncode == 0
 
 

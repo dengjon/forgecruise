@@ -912,6 +912,7 @@ def _parse_gh_pr_payload(
         elif isinstance(merge_commit, str) and merge_commit.strip():
             merge_sha = merge_commit.strip()
 
+    bot_identities = tuple(bot_identities)
     reviews = data.get("latestReviews")
     if isinstance(reviews, Mapping):
         reviews = reviews.get("nodes")
@@ -923,14 +924,19 @@ def _parse_gh_pr_payload(
         head_sha=str(data.get("headRefOid") or ""),
         merge_sha=merge_sha,
         state=state,
-        approval_time_floor=approval_time_floor(
-            data.get("createdAt"),
+        approval_time_floor=max(
             (
-                item.get("submittedAt")
+                stamp
                 for item in (reviews if isinstance(reviews, list) else [])
                 if isinstance(item, Mapping)
-                and str(item.get("state")).strip().upper() == "APPROVED"
+                and _is_pr_approved(
+                    {**data, "latestReviews": [item]},
+                    approval_policy=approval_policy,
+                    bot_identities=bot_identities,
+                )
+                and (stamp := approval_time_floor(None, [item.get("submittedAt")])) is not None
             ),
+            default=approval_time_floor(data.get("createdAt")),
         ),
         approved=_is_pr_approved(
             data,

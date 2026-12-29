@@ -3940,3 +3940,25 @@ def test_resolve_git_common_dir_and_worktree_overlap_ignore_ambient_git_env(
             check=False,
             capture_output=True,
         )
+
+
+def test_idle_config_git_probes_invalidate_on_index_change(temp_repo: Path) -> None:
+    import subprocess
+    from unittest.mock import patch
+
+    from forgecruise.config import _resolve_git_common_dir, load_local_overrides
+
+    local = temp_repo / ".forgecruise/local.yaml"
+    local.write_text("{}\n")
+    with patch("forgecruise.config.subprocess.run", wraps=subprocess.run) as probe:
+        for _ in range(3):
+            load_local_overrides(temp_repo)
+            _resolve_git_common_dir(temp_repo)
+        assert probe.call_count == 2
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "add", "-f", str(local)],
+        cwd=temp_repo,
+        check=True,
+    )
+    with pytest.raises(ConfigError, match="tracked"):
+        load_local_overrides(temp_repo)

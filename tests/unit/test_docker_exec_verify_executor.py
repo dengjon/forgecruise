@@ -133,6 +133,9 @@ def test_docker_exec_live_inspect_longest_prefix_env_file_argv_and_cleanup(
                 "dev-box",
             ]
             return BoundedSubprocessResult(0, inspect_json + "\n", "", 4)
+        if cmd[1] == "exec":
+            assert "0123456789abcdef" * 4 in cmd
+            assert "dev-box" not in cmd
         if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
             return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
         if cmd[1] == "exec":
@@ -1659,8 +1662,9 @@ def test_docker_exec_cleanup_nonce_sweep_across_all_marker_branches(
             timeout=15,
             check=False,
         )
-        assert res_absent.returncode == 0, f"stdout={res_absent.stdout}\nstderr={res_absent.stderr}"
-        assert "FC_CLEANUP_OK" in res_absent.stdout
+        assert res_absent.returncode == 5, f"stdout={res_absent.stdout}\nstderr={res_absent.stderr}"
+        assert "FC_CLEANUP_UNCONFIRMED" in res_absent.stdout
+        assert "FC_CLEANUP_OK" not in res_absent.stdout
         # Matching-nonce stray is dead; innocent sibling in the SAME PGID is still alive!
         str_after = _read_proc_stat(stray_pid)
         assert str_after is None or str_after[0] == "Z"

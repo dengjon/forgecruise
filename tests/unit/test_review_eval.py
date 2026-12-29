@@ -1138,3 +1138,17 @@ def test_outcome_separation_distinguishes_zero_finding_pass_from_failed_skipped_
         encoding="utf-8",
     )
     assert load_eval_report(envelope_path) == report
+
+
+def test_overlay_rejects_symlink_components(tmp_path: Path) -> None:
+    from forgecruise.harness.review_eval import _apply_file_overlay
+
+    metadata = tmp_path / ".git"
+    metadata.mkdir()
+    (metadata / "config").write_text("original")
+    (tmp_path / "link").symlink_to(metadata)
+    (tmp_path / "leaf").symlink_to(metadata / "config")
+    for path in ("link/config", "leaf"):
+        with pytest.raises(ReviewEvalError, match="Unsafe"):
+            _apply_file_overlay(tmp_path, {path: "replacement"})
+    assert (metadata / "config").read_text() == "original"

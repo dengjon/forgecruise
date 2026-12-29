@@ -340,6 +340,15 @@ def _normalize_rel_path(path: str | None) -> str | None:
     return cleaned or None
 
 
+def includes_lesson_store(paths: Sequence[str]) -> bool:
+    """Reject Lesson inputs before building any independent reviewer request."""
+    return any(
+        (_normalize_rel_path(path) or "").casefold().rstrip("/").split("/")[:2]
+        == ["specs", "lessons"]
+        for path in paths
+    )
+
+
 def _extract_path_from_diff_chunk(chunk_lines: list[str]) -> str:
     rename_to: str | None = None
     plus_path: str | None = None
@@ -3510,6 +3519,15 @@ class ReviewOrchestrator:
             from_sha=manifest_from,
             to_sha=manifest_to,
         )
+        if includes_lesson_store(
+            [
+                *changed_files,
+                *untracked_files,
+                *delta_changed_files,
+                *(entry.path for entry in pinned_manifest),
+            ]
+        ):
+            raise ReadOnlyReviewViolationError("Independent review cannot include specs/lessons")
         effective_delta_files = sorted(
             {
                 norm

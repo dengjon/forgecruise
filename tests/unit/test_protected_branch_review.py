@@ -157,6 +157,7 @@ class FakeSubprocessRouter:
             if fresh_checks is None
             else list(fresh_checks)
         )
+        self.fresh_base_oid = pr_payload.get("baseRefOid") or BASE_SHA
         self.fresh_base_ref = (
             str(pr_payload["baseRefName"]) if fresh_base_ref is None else fresh_base_ref
         )
@@ -275,6 +276,7 @@ class FakeSubprocessRouter:
                     stdout=json.dumps(
                         {
                             "baseRefName": self.fresh_base_ref,
+                            "baseRefOid": self.fresh_base_oid,
                             "headRefName": self.fresh_head_ref,
                             "headRefOid": self.fresh_head_oid,
                             "isCrossRepository": self.fresh_is_cross_repository,
@@ -1392,6 +1394,21 @@ def test_fresh_base_retarget_refusal_and_clean_head_switch_detection(tmp_path: P
         for cmd, _ in router_retarget.gh_calls
     )
 
+    router_retarget.fresh_base_ref = "main"
+    router_retarget.fresh_base_oid = "9" * 40
+    with pytest.raises(pbr.StaleHeadError, match="target tip"):
+        pbr.run_protected_branch_review(
+            pr_number=92,
+            seats=1,
+            dry_run=False,
+            cwd=tmp_path,
+            project_config=ProjectConfig(),
+            run_fn=router_retarget,
+            which_fn=_fake_which({"git", "gh", "codex"}),
+            runner_factory=_clean_runner_factory(),
+        )
+    assert not any(cmd[1:3] == ["api", "--method"] for cmd, _ in router_retarget.gh_calls)
+
     # 2. Clean worktree status (`""`) with switched HEAD triggers read-only violation!
     router_head_switch = FakeSubprocessRouter(
         repo_root=tmp_path,
@@ -1944,3 +1961,24 @@ def test_local_script_factory_error_not_retried_and_finally_checks_worktree_on_e
             runner_factory=_exploding_factory,
         )
     assert len(router.worktree_removed_paths) == 1
+
+
+@pytest.mark.parametrize("branch,files", [("-bad", ["app/x"]), ("main", ["specs/lessons/a.yaml"])])
+def test_reject_unsafe_review_inputs(tmp_path: Path, branch: str, files: list[str]) -> None:
+    router = FakeSubprocessRouter(
+        repo_root=tmp_path,
+        pr_payload=_make_pr_payload(number=92, base_ref=branch),
+        changed_files=files,
+    )
+    with pytest.raises(pbr.ReviewToolError, match="baseRefName|specs/lessons"):
+        pbr.run_protected_branch_review(
+            pr_number=92,
+            seats=1,
+            dry_run=False,
+            cwd=tmp_path,
+            project_config=ProjectConfig(),
+            run_fn=router,
+            which_fn=_fake_which({"git", "gh", "codex"}),
+            runner_factory=_clean_runner_factory(),
+        )
+    assert not any(cmd[1:3] == ["api", "--method"] for cmd, _ in router.gh_calls)

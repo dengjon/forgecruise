@@ -1496,6 +1496,19 @@ def test_github_approval_commit_sha_binding_and_graphql_hydration(tmp_path: Path
     assert dated.approved and dated.approval_time_floor is not None
     assert dated.approval_time_floor.isoformat() == "2026-12-20T13:00:00+00:00"
 
+    from forgecruise.config import ApprovalPolicyConfig
+
+    other = {
+        **review,
+        "submittedAt": "2026-12-21T12:00:00Z",
+        "author": {"login": "bob", "__typename": "User"},
+    }
+    mixed = _parse_gh_pr_payload(
+        {**base, "latestReviews": [review, other]},
+        approval_policy=ApprovalPolicyConfig(authorized_approvers=["alice"]),
+    )
+    assert mixed.approved and mixed.approval_time_floor == dated.approval_time_floor
+
     # 1. Matching commit OID (case-insensitive) via commit.oid or commit_id -> approved=True
     assert (
         _parse_gh_pr_payload(

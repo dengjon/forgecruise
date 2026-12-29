@@ -963,7 +963,10 @@ def cmd_do(
     )
 
     verify_fp = compute_verify_config_fingerprint(
-        env.repo_root, verify_cmd_source=verify_cmd_source, verify_cmd=verify_cmd
+        env.repo_root,
+        verify_cmd_source=verify_cmd_source,
+        verify_cmd=verify_cmd,
+        discovery_sha=env.discovery_sha,
     )
     try:
         effective_trust, explicit_consent = _enforce_cli_trust_gate(
