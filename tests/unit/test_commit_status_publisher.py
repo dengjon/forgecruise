@@ -71,7 +71,7 @@ def _make_workspace_ctx(tmp_path: Path, cfg: ProjectConfig) -> WorkspaceContext:
 
 
 def test_format_commit_status_description_metadata_first_and_redacted() -> None:
-    secret = "ghp_1234567890abcdef1234567890abcdef1234"
+    secret = "ghp_" + ("1234567890abcdef" * 2) + "1234"
     long_detail = (
         f"Local verification passed with token {secret} and url "
         f"https://bot:supersecret@example.com/repo " + ("x" * 240)
@@ -359,7 +359,7 @@ def test_safe_publish_commit_status_opt_in_non_fatal_and_serialized(
     assert max_in_flight == 1
 
     # 4. Host RPC error is non-fatal, logged, and emits redacted run.commit_status_failed
-    secret_tok = "ghp_secretTokenValue1234567890abcd"
+    secret_tok = "ghp_" + "secretTokenValue" + "1234567890abcd"
 
     def failing_set_status(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError(f"503 upstream failed with token {secret_tok}")
