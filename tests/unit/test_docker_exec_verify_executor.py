@@ -1304,6 +1304,48 @@ def test_docker_exec_git_isolation_mount_exclusion_exdev_pin_cleanup_and_tamper(
             )
         )
     assert (standalone / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+
+    # EXDEV partial unlink failure after verified staging MUST preserve the intact stash backup
+    # instead of deleting ephemeral_dir in finally: (run-206-dispatch-r0-f2).
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.verify_executors.os.rename", _exdev_rename)
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", _standalone_run)
+
+    partial_standalone = mapped_root / "standalone-partial-unlink"
+    partial_standalone.mkdir()
+    (partial_standalone / ".git").mkdir()
+    (partial_standalone / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (partial_standalone / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+    def _partial_remove(path: Path) -> None:
+        head = path / "HEAD"
+        if head.exists():
+            head.unlink()
+        raise OSError("simulated partial unlink failure")
+
+    monkeypatch.setattr("forgecruise.verify_executors._remove_entry_nofollow", _partial_remove)
+    with pytest.raises(WorkspaceError, match="staging verified .git backup at ") as partial_exc:
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=partial_standalone, verify_cmd="true", env={}, timeout_sec=15.0
+            )
+        )
+    # Original .git was partially deleted, so the preserved stash backup MUST still exist intact!
+    assert not (partial_standalone / ".git" / "HEAD").exists()
+    err_msg = str(partial_exc.value)
+    marker = "staging verified .git backup at "
+    preserved_git = Path(err_msg.split(marker, 1)[1].split(": ", 1)[0])
+    try:
+        assert preserved_git.is_dir()
+        assert (preserved_git / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+        assert (preserved_git / "config").read_text(encoding="utf-8") == "[core]\n"
+        assert not (preserved_git.parent.parent / "verify.env").exists()
+    finally:
+        shutil.rmtree(preserved_git.parent.parent, ignore_errors=True)
+
     monkeypatch.undo()
     monkeypatch.setattr(
         "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"

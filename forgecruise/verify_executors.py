@@ -2139,6 +2139,10 @@ def _copy_dir_nofollow_verified(src: Path, dst: Path) -> None:
     fsync_dir(dst.parent)
 
 
+class _GitStashUnlinkError(RuntimeError):
+    """Raised when unlinking original `.git` fails after verified `EXDEV` staging into `dst`."""
+
+
 def _stash_git_entry(src: Path, dst: Path, *, is_dir: bool) -> None:
     """Move `src` -> `dst` atomically, with `EXDEV`-safe verified nofollow copy+fsync fallback."""
     from forgecruise.workspace import WorkspaceError
@@ -2163,7 +2167,12 @@ def _stash_git_entry(src: Path, dst: Path, *, is_dir: bool) -> None:
                 _remove_entry_nofollow(dst)
         raise
 
-    _remove_entry_nofollow(src)
+    try:
+        _remove_entry_nofollow(src)
+    except BaseException as exc:
+        raise _GitStashUnlinkError(
+            f"Failed to remove original {src} after staging verified .git backup at {dst}: {exc}"
+        ) from exc
 
 
 def _restore_git_entry(stash_src: Path, checkout_dst: Path, *, is_dir: bool) -> None:
@@ -2513,7 +2522,18 @@ class DockerExecVerifyExecutor:
                 os.close(env_fd)
             os.chmod(env_file, 0o600)
 
-            _stash_git_entry(git_entry, stash_path, is_dir=git_is_dir)
+            try:
+                _stash_git_entry(git_entry, stash_path, is_dir=git_is_dir)
+            except _GitStashUnlinkError as exc:
+                preserve_stash = True
+                logger.warning(
+                    "Preserving verified host .git backup at %s after partial unlink failure "
+                    "on %s: %s",
+                    stash_path,
+                    git_entry,
+                    exc,
+                )
+                raise WorkspaceError(str(exc)) from exc
             git_stashed = True
             if os.path.lexists(git_entry):
                 raise WorkspaceError(

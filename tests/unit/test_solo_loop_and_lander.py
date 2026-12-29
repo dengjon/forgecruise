@@ -1679,3 +1679,87 @@ def test_solo_fingerprint_descriptor_nofollow_bounded_and_blocks_symlink_trust(
         repo, verify_cmd_source="../outside-secret.yaml", verify_cmd="pytest -q"
     )
     assert fp_escape.startswith("unsafe:")
+
+    # 7. Real `.venv` and `<subdir>/.venv` source tokens fingerprint `<venv>/bin/pytest` safely
+    #    while symlinked `.venv` dirs or leaves still fail closed (run-206-dispatch-r0-f1).
+    venv_pytest = repo / ".venv" / "bin" / "pytest"
+    venv_pytest.parent.mkdir(parents=True)
+    venv_pytest.write_text('#!/bin/sh\nexec pytest "$@"\n', encoding="utf-8")
+    venv_pytest.chmod(0o755)
+    fp_venv = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml + .venv", verify_cmd=".venv/bin/pytest -q"
+    )
+    assert fp_venv and not fp_venv.startswith("unsafe:")
+
+    venv_trust = SoloTrustRecord(
+        repo_common_dir=str(store.repo_common_dir),
+        verify_cmd_source="pyproject.toml + .venv",
+        verify_cmd=".venv/bin/pytest -q",
+        verify_config_fingerprint=fp_venv,
+        coding_runner="codex",
+        review_runner="codex",
+    )
+    assessment = evaluate_solo_trust_requirement(
+        repo_common_dir=store.repo_common_dir,
+        trust_record=venv_trust,
+        capabilities={},
+        coding_runner="codex",
+        review_runner="codex",
+        verify_cmd=".venv/bin/pytest -q",
+        verify_cmd_source="pyproject.toml + .venv",
+        verify_config_fingerprint=fp_venv,
+    )
+    assert assessment.trust_matched is True
+
+    # Mutating `.venv/bin/pytest` invalidates the fingerprint
+    venv_pytest.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
+    fp_venv_mut = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml + .venv", verify_cmd=".venv/bin/pytest -q"
+    )
+    assert fp_venv_mut and not fp_venv_mut.startswith("unsafe:")
+    assert fp_venv_mut != fp_venv
+
+    # Nested `<subdir>/.venv` directory token also fingerprints `<subdir>/.venv/bin/pytest` safely
+    sub_py = repo / "backend" / "pyproject.toml"
+    sub_py.parent.mkdir(parents=True)
+    sub_py.write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    sub_pytest = repo / "backend" / ".venv" / "bin" / "pytest"
+    sub_pytest.parent.mkdir(parents=True)
+    sub_pytest.write_text('#!/bin/sh\nexec pytest "$@"\n', encoding="utf-8")
+    fp_sub_venv = compute_verify_config_fingerprint(
+        repo,
+        verify_cmd_source="backend/pyproject.toml + backend/.venv",
+        verify_cmd="cd backend && .venv/bin/pytest -q",
+    )
+    assert fp_sub_venv and not fp_sub_venv.startswith("unsafe:")
+
+    # Symlinked `.venv/bin/pytest` leaf -> unsafe & raises SoloTrustError
+    venv_pytest.unlink()
+    venv_pytest.symlink_to(outside_secret)
+    fp_venv_leaf_sym = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml + .venv", verify_cmd=".venv/bin/pytest -q"
+    )
+    assert fp_venv_leaf_sym.startswith("unsafe:")
+    with pytest.raises(SoloTrustError, match="unsafe or symlinked"):
+        evaluate_solo_trust_requirement(
+            repo_common_dir=store.repo_common_dir,
+            trust_record=venv_trust,
+            capabilities={},
+            coding_runner="codex",
+            review_runner="codex",
+            verify_cmd=".venv/bin/pytest -q",
+            verify_cmd_source="pyproject.toml + .venv",
+            verify_config_fingerprint=fp_venv_leaf_sym,
+        )
+
+    # Symlinked `.venv` directory -> unsafe & distinct from leaf symlink
+    venv_pytest.unlink()
+    (repo / ".venv" / "bin").rmdir()
+    (repo / ".venv").rmdir()
+    (repo / ".venv").symlink_to(outside_dir)
+    fp_venv_dir_sym = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml + .venv", verify_cmd=".venv/bin/pytest -q"
+    )
+    assert fp_venv_dir_sym.startswith("unsafe:")
+    assert fp_venv_dir_sym != fp_venv_leaf_sym
+    (repo / ".venv").unlink()

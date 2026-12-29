@@ -422,7 +422,10 @@ def compute_verify_config_fingerprint(
                 continue
             rel = _normalize_rel_path(raw_token)
             if rel and rel != ".":
-                candidate_rel_paths.add(rel)
+                if rel == ".venv" or rel.endswith("/.venv"):
+                    candidate_rel_paths.add(f"{rel}/bin/pytest")
+                else:
+                    candidate_rel_paths.add(rel)
 
     hasher = hashlib.sha256()
     hasher.update(f"source:{cleaned_source}\0cmd:{cleaned_cmd}\0".encode())
