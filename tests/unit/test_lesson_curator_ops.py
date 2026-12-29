@@ -1391,3 +1391,100 @@ def test_scrub_lesson_case_and_whitespace() -> None:
     assert (
         scrub_lesson_guidance_text("SECRET\n body", ["Secret Body"]) == "[omitted lesson guidance]"
     )
+
+
+def test_garden_brief_and_loop_audit_against_pinned_watch_ref_over_stale_checkout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """FIX-038: LessonCurator & self_evolve_loop audit lessons against target pinned watch SHA."""
+    from forgecruise.models import LessonHealthFlag
+
+    watch_branch = "test/basic_func_v0.0.2"
+    repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=watch_branch)
+    ctx = _make_context(tmp_path, target_repo=repo)
+
+    # Push a new file to origin/<watch_branch> via an isolated clone and fetch into `repo`
+    # WITHOUT advancing `repo`'s working-tree HEAD.
+    pusher = tmp_path / "pusher-watch"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "clone",
+            "-b",
+            watch_branch,
+            str(bare),
+            str(pusher),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    _git(pusher, "config", "user.name", "Test Bot")
+    _git(pusher, "config", "user.email", "test@example.com")
+    (pusher / "forgecruise" / "watch_only.py").write_text("WATCH = 1\n", encoding="utf-8")
+    _git(pusher, "add", ".")
+    _git(pusher, "commit", "-m", "add watch_only module")
+    _git(pusher, "push", "origin", watch_branch)
+    _git(repo, "fetch", "origin", watch_branch)
+
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+    assert not (repo / "forgecruise" / "watch_only.py").exists()
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Watch module rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py", "forgecruise/watch_only.py"],
+            cue="Editing watch module",
+            guidance="Keep watch module pure.",
+        )
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        for i in range(6):
+            _insert_run(store, run_id=f"run-{i}", spec_id=f"FIX-00{i + 1}", phase=RunPhase.MERGED)
+
+    # 1. Direct build_lesson_garden_brief with watch_branch sees watch_only.py via ls-tree.
+    garden_brief = build_lesson_garden_brief(ctx, watch_branch=watch_branch)
+    health_by_id = {h.lesson_id: h for h in garden_brief.lesson_health}
+    assert health_by_id["LES-001"].matched_files_count == 2
+    assert health_by_id["LES-001"].unmatched_globs == []
+    assert LessonHealthFlag.GLOB_PARTIAL_MISS not in health_by_id["LES-001"].flags
+    assert (health_by_id["LES-001"].churn_commits or 0) >= 2
+
+    # 2. self_evolve_loop.py wires `--watch-branch` through to build_lesson_garden_brief.
+    loop_mod = _load_loop_script_module()
+    fake_eval = _StaticEvaluator(EvaluationDecision(summary="Eval ok"))
+    fake_curator = _StaticCurator(LessonMaintenanceDecision(summary="Garden ok"))
+    rc = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            watch_branch,
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--dry-run",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=fake_eval,
+        curator=fake_curator,
+    )
+    assert rc == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert len(fake_curator.calls) == 1
+    loop_health = {h.lesson_id: h for h in fake_curator.calls[0].lesson_health}
+    assert loop_health["LES-001"].matched_files_count == 2
+    assert loop_health["LES-001"].unmatched_globs == []
+    assert LessonHealthFlag.GLOB_PARTIAL_MISS not in loop_health["LES-001"].flags
