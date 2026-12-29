@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -44,6 +45,7 @@ from forgecruise.engine._helpers import (
     build_verify_context,
     call_with_optional_stop_event,
     fetch_remote_ci_log,
+    format_commit_status_description,
     format_spike_pause,
     is_pr_ready_to_merge,
     match_verify_profile,
@@ -119,6 +121,7 @@ from forgecruise.workspace import (
 )
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,7 @@ class EngineRuntime:
         self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
         self.project_id, self.cli_flag = project_id, cli_flag
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
+        self._commit_status_lock = threading.Lock()
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
@@ -304,6 +308,78 @@ class EngineRuntime:
         safe_post_comment(
             self.host, self.store, pr_number=pr_number, body=body, spec_id=spec_id, run_id=run_id
         )
+
+    def safe_publish_commit_status(
+        self,
+        head_sha: str | None,
+        state: str,
+        *,
+        description: str = "",
+        target_branch: str | None = None,
+        target_sha: str | None = None,
+        profile_name: str | None = None,
+        spec_id: str | None = None,
+        run_id: str | None = None,
+        target_url: str | None = None,
+    ) -> bool:
+        """Publish an opt-in, non-fatal commit status guarded by a per-runtime lock."""
+        if not self.config.publish_commit_status:
+            return False
+        clean_sha = (head_sha or "").strip()
+        if not clean_sha:
+            return False
+        clean_state = state.strip().lower()
+        if not clean_state:
+            return False
+        if (
+            clean_state in {"pending", "running", "inprogress"}
+            and not self.config.publish_pending_commit_status
+        ):
+            return False
+        setter = getattr(self.host, "set_commit_status", None)
+        if not callable(setter):
+            return False
+        context = self.config.commit_status_context
+        formatted_description = format_commit_status_description(
+            target_branch=target_branch,
+            target_sha=target_sha,
+            profile_name=profile_name,
+            detail=description,
+        )
+        with self._commit_status_lock:
+            try:
+                setter(
+                    clean_sha,
+                    clean_state,
+                    context,
+                    description=formatted_description,
+                    target_url=target_url,
+                )
+                return True
+            except Exception as exc:
+                redacted_err = redact_text(str(exc))
+                _logger.warning(
+                    "Non-fatal error publishing commit status %s=%s for %s: %s",
+                    context,
+                    clean_state,
+                    clean_sha[:12],
+                    redacted_err,
+                )
+                with contextlib.suppress(Exception):
+                    self.store.append_event(
+                        "run.commit_status_failed",
+                        f"Non-fatal error publishing commit status ({context}={clean_state}) "
+                        f"for {clean_sha[:12]}: {redacted_err}",
+                        spec_id=spec_id,
+                        run_id=run_id,
+                        payload={
+                            "head_sha": clean_sha,
+                            "state": clean_state,
+                            "context": context,
+                            "error": redacted_err,
+                        },
+                    )
+                return False
 
     def fetch_remote_ci_log(self, pr: PullRequestInfo, *, fallback_head_sha: str) -> str:
         return fetch_remote_ci_log(self.host, pr, fallback_head_sha=fallback_head_sha)

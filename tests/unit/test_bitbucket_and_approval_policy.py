@@ -1538,3 +1538,51 @@ def test_bitbucket_server_ssh_remote_http_failure_scrubbed_hint_and_base_url_pre
         "http://bitbucket.corp.internal:7990/bitbucket/rest/api/1.0/projects/ENG/repos/app/pull-requests/5/comments"
     ]
     assert "Hint: remote uses ssh://" not in str(exc_with_base.value)
+
+
+def test_bitbucket_rollup_ignores_only_exact_key_inprogress() -> None:
+    from forgecruise.hosts.bitbucket_server import rollup_bitbucket_build_statuses
+    from forgecruise.models import CheckStatus
+
+    # 1. Exact key match in INPROGRESS -> ignored; preserves empty-set PASSED
+    st, summary = rollup_bitbucket_build_statuses(
+        [{"key": "forgecruise/verify", "name": "ForgeCruise Verify", "state": "INPROGRESS"}],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert st == CheckStatus.PASSED
+    assert summary == "No status checks configured"
+
+    # 2. Display name match with different key -> NEVER ignored
+    st_name_only, _ = rollup_bitbucket_build_statuses(
+        [{"key": "external/jenkins", "name": "forgecruise/verify", "state": "INPROGRESS"}],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert st_name_only == CheckStatus.PENDING
+
+    # 3. FAILED, STOPPED, unknown states, status_error, and external INPROGRESS -> NEVER ignored
+    for bad_state, expected in (
+        ("FAILED", CheckStatus.FAILED),
+        ("STOPPED", CheckStatus.FAILED),
+        ("WEIRD_STATE", CheckStatus.PENDING),
+    ):
+        st_bad, _ = rollup_bitbucket_build_statuses(
+            [{"key": "forgecruise/verify", "name": "fc", "state": bad_state}],
+            ignored_pending_status_contexts=("forgecruise/verify",),
+        )
+        assert st_bad == expected
+
+    st_err, _ = rollup_bitbucket_build_statuses(
+        [{"key": "forgecruise/verify", "name": "fc", "state": "INPROGRESS"}],
+        status_error="build status check unavailable (HTTP 503)",
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert st_err == CheckStatus.PENDING
+
+    st_ext, _ = rollup_bitbucket_build_statuses(
+        [
+            {"key": "forgecruise/verify", "name": "fc", "state": "INPROGRESS"},
+            {"key": "ci/unit", "name": "unit", "state": "INPROGRESS"},
+        ],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert st_ext == CheckStatus.PENDING

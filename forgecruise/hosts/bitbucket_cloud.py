@@ -316,7 +316,9 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         )
         statuses, status_error = self._fetch_build_statuses(repo_api, head_sha)
         checks_status, checks_summary = rollup_bitbucket_build_statuses(
-            statuses, status_error=status_error
+            statuses,
+            status_error=status_error,
+            ignored_pending_status_contexts=self.ignored_pending_status_contexts,
         )
         mergeable = self._is_mergeable(repo_api, pr_id, state)
         merge_sha: str | None = None

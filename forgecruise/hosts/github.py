@@ -43,6 +43,7 @@ from forgecruise.hosts._common import (
     ensure_remote_branch,
     evaluate_pr_approval,
     execute_http_with_retry,
+    normalize_ignored_pending_contexts,
     push_remote_branch,
     run_host_git,
     scrub_secrets,
@@ -592,20 +593,45 @@ def _extract_failed_action_run_ids(
     return run_ids
 
 
-def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str]:
+def _rollup_checks(
+    items: list[dict[str, Any]] | None,
+    *,
+    ignored_pending_status_contexts: Iterable[str] = (),
+) -> tuple[CheckStatus, str]:
     if not items:
         return CheckStatus.PASSED, "No status checks configured"
 
+    ignored_contexts = normalize_ignored_pending_contexts(ignored_pending_status_contexts)
     failed_names: list[str] = []
     pending_names: list[str] = []
+    counted = 0
 
     for item in items:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or item.get("context") or "check")
+        typename = str(item.get("__typename") or "").strip()
+        is_status_context = typename == "StatusContext" or (
+            not typename
+            and isinstance(item.get("context"), str)
+            and "name" not in item
+            and "status" not in item
+            and "conclusion" not in item
+        )
         status = str(item.get("status") or "").strip().upper()
         state = str(item.get("state") or "").strip().upper()
         conclusion = str(item.get("conclusion") or "").strip().upper()
+        raw_context = item.get("context")
+        exact_context = raw_context.strip() if isinstance(raw_context, str) else ""
+        if (
+            is_status_context
+            and state == "PENDING"
+            and exact_context
+            and exact_context in ignored_contexts
+        ):
+            continue
+
+        counted += 1
+        name = str(item.get("name") or item.get("context") or "check")
 
         if conclusion in FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES:
             failed_names.append(name)
@@ -618,11 +644,13 @@ def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str
         ):
             pending_names.append(name)
 
+    if counted == 0:
+        return CheckStatus.PASSED, "No status checks configured"
     if failed_names:
         return CheckStatus.FAILED, f"Failed checks: {', '.join(failed_names)}"
     if pending_names:
         return CheckStatus.PENDING, f"Pending checks: {', '.join(pending_names)}"
-    return CheckStatus.PASSED, f"{len(items)} check(s) green"
+    return CheckStatus.PASSED, f"{counted} check(s) green"
 
 
 def _review_author_lacks_type(review: Mapping[str, Any]) -> bool:
@@ -887,6 +915,7 @@ def _parse_gh_pr_payload(
     *,
     approval_policy: ApprovalPolicyConfig | None = None,
     bot_identities: Iterable[str] = (),
+    ignored_pending_status_contexts: Iterable[str] = (),
 ) -> PullRequestInfo:
     raw_state = str(data.get("state") or "OPEN").upper()
     if raw_state == "MERGED":
@@ -900,7 +929,10 @@ def _parse_gh_pr_payload(
     mergeable = merge_state not in {"CONFLICTING", "DIRTY"}
     checks_raw = data.get("statusCheckRollup")
     checks_list = checks_raw if isinstance(checks_raw, list) else None
-    checks_status, checks_summary = _rollup_checks(checks_list)
+    checks_status, checks_summary = _rollup_checks(
+        checks_list,
+        ignored_pending_status_contexts=ignored_pending_status_contexts,
+    )
 
     merge_sha: str | None = None
     if state == PullRequestState.MERGED:
@@ -970,6 +1002,7 @@ class GitHubCLIAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         approval_policy: ApprovalPolicyConfig | None = None,
         bot_identities: Iterable[str] = (),
+        ignored_pending_status_contexts: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = shutil.which(gh_bin) or gh_bin
@@ -988,6 +1021,9 @@ class GitHubCLIAdapter:
             approval_policy if approval_policy is not None else ApprovalPolicyConfig()
         )
         self._extra_bot_identities: tuple[str, ...] = tuple(bot_identities)
+        self.ignored_pending_status_contexts: frozenset[str] = normalize_ignored_pending_contexts(
+            ignored_pending_status_contexts
+        )
 
     def _effective_bot_identities(self) -> tuple[str, ...]:
         names: list[str] = list(self._extra_bot_identities)
@@ -1188,6 +1224,7 @@ class GitHubCLIAdapter:
             payload,
             approval_policy=self.approval_policy,
             bot_identities=self._effective_bot_identities(),
+            ignored_pending_status_contexts=self.ignored_pending_status_contexts,
         )
 
     def _list_open_pull_requests_graphql(self, branch_prefix: str) -> list[PullRequestInfo]:
@@ -1238,6 +1275,7 @@ class GitHubCLIAdapter:
                         _normalize_graphql_pr_node(node),
                         approval_policy=self.approval_policy,
                         bot_identities=self._effective_bot_identities(),
+                        ignored_pending_status_contexts=self.ignored_pending_status_contexts,
                     )
                     if pr.state != PullRequestState.OPEN:
                         continue
@@ -1301,6 +1339,7 @@ class GitHubCLIAdapter:
                 item,
                 approval_policy=self.approval_policy,
                 bot_identities=self._effective_bot_identities(),
+                ignored_pending_status_contexts=self.ignored_pending_status_contexts,
             )
             results.append(pr)
         results.sort(key=lambda item: item.number)

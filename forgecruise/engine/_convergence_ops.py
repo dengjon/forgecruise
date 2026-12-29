@@ -891,6 +891,7 @@ def execute_verify_and_ci(
     spec_sha: str | None = None,
     stop_event: threading.Event | None = None,
     evidence: ConvergenceSkipState | None = None,
+    head_pushed: bool | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check, strictly separated from conflicts."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
@@ -899,6 +900,16 @@ def execute_verify_and_ci(
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
     verify_t0 = time.monotonic()
     local_exit_code: int | None = None
+    is_pushed = (
+        head_pushed
+        if head_pushed is not None
+        else (
+            current_pr is not None and (not current_pr.head_sha or current_pr.head_sha == head_sha)
+        )
+    )
+    matched_profile = runtime.match_verify_profile(spec)
+    verify_profile_name = matched_profile.name if matched_profile is not None else "default"
+    status_target_sha = runtime.resolve_verify_target_sha(spec.target_branch) or base_sha
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
@@ -931,6 +942,7 @@ def execute_verify_and_ci(
             if isinstance(audited, RunRecord):
                 return "paused", audited, current_pr, ""
             trial = audited
+            status_target_sha = trial.target_sha
         verify_step = runtime.record_step(
             run.id,
             round_num,
@@ -940,6 +952,17 @@ def execute_verify_and_ci(
             finished=False,
             duration_measured=False,
         )
+        if is_pushed:
+            runtime.safe_publish_commit_status(
+                head_sha,
+                "pending",
+                description=f"Running local verification ({verify_cmd})",
+                target_branch=spec.target_branch,
+                target_sha=status_target_sha,
+                profile_name=verify_profile_name,
+                spec_id=spec.id,
+                run_id=run.id,
+            )
         verify_t0 = time.monotonic()
         verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
         try:
@@ -1042,6 +1065,17 @@ def execute_verify_and_ci(
         run = runtime.store.update_run(
             run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
         )
+        if is_pushed:
+            runtime.safe_publish_commit_status(
+                head_sha,
+                "failure",
+                description=f"Local verification infra failure ({transient_failure.reason_code})",
+                target_branch=spec.target_branch,
+                target_sha=status_target_sha,
+                profile_name=verify_profile_name,
+                spec_id=spec.id,
+                run_id=run.id,
+            )
         pause_reason = (
             f"Verification paused due to {transient_tag} ({verify_cmd}); Auto-Fix skipped."
         )
@@ -1134,6 +1168,27 @@ def execute_verify_and_ci(
             if current_pr is not None and not current_pr.mergeable:
                 return "conflict", run, current_pr, ""
             return "paused", run, current_pr, ""
+        is_pushed = True
+        if evidence is not None:
+            evidence.pushed_head_sha = head_sha
+
+    if is_pushed:
+        status_state = "success" if cmd_res.succeeded else "failure"
+        status_detail = (
+            f"Local verification passed ({verify_cmd})"
+            if cmd_res.succeeded
+            else f"Local verification failed (exit={cmd_res.exit_code})"
+        )
+        runtime.safe_publish_commit_status(
+            head_sha,
+            status_state,
+            description=status_detail,
+            target_branch=spec.target_branch,
+            target_sha=status_target_sha,
+            profile_name=verify_profile_name,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
 
     refreshed_pr = current_pr
     if cfg.check_remote_ci and current_pr is not None:
@@ -1704,10 +1759,16 @@ class ConvergenceSkipState:
     reused_proof: Any | None = None
     verify_only_proof: Any | None = None
     verified_identity: str | None = None
+    pushed_head_sha: str | None = None
 
     @classmethod
-    def from_initial(cls, skip_initial: bool) -> ConvergenceSkipState:
-        return cls(skip_initial, skip_initial, skip_initial)
+    def from_initial(
+        cls,
+        skip_initial: bool,
+        initial_pr: PullRequestInfo | None = None,
+    ) -> ConvergenceSkipState:
+        pushed = initial_pr.head_sha if (initial_pr is not None and initial_pr.head_sha) else None
+        return cls(skip_initial, skip_initial, skip_initial, pushed_head_sha=pushed)
 
     def clear_all(self) -> None:
         self.skip_fast_verify = False
@@ -1716,6 +1777,10 @@ class ConvergenceSkipState:
         self.reused_proof = None
         self.verify_only_proof = None
         self.verified_identity = None
+
+    def clear_with_push(self) -> None:
+        self.clear_all()
+        self.pushed_head_sha = None
 
     def activate_full(self, proof: Any) -> None:
         self.skip_fast_verify = True
@@ -1855,6 +1920,7 @@ def run_step5_verify_with_revalidation(
     coding_notes: CodingPrNotes | None,
     immutability_guard: Any,
     stop_event: threading.Event | None,
+    head_pushed: bool | None = None,
 ) -> tuple[str, RunRecord, PathBoundaryCheck, str, PullRequestInfo | None, str]:
     """Run mandatory pre-Step-5 `verify_only` revalidation, then execute Step 5 verify + CI."""
     spec, eval_spec, effective_spec_sha = spec_ctx
@@ -1871,7 +1937,12 @@ def run_step5_verify_with_revalidation(
         immutability_guard,
     )
     if v_reval in {"paused", "restart"}:
+        if v_reval == "restart":
+            skips.pushed_head_sha = None
         return v_reval, run, boundary, head_sha, current_pr, ""
+    effective_pushed = (
+        head_pushed if head_pushed is not None else (skips.pushed_head_sha == head_sha)
+    )
     v_status, run, refreshed_pr, failure_log = execute_verify_and_ci(
         runtime,
         evidence=skips,
@@ -1890,7 +1961,12 @@ def run_step5_verify_with_revalidation(
         cfg=cfg,
         coding_notes=coding_notes,
         stop_event=stop_event,
+        head_pushed=effective_pushed,
     )
+    if refreshed_pr is not None and (
+        not refreshed_pr.head_sha or refreshed_pr.head_sha == head_sha
+    ):
+        skips.pushed_head_sha = head_sha
     return v_status, run, boundary, head_sha, refreshed_pr, failure_log
 
 
@@ -2063,6 +2139,7 @@ def sync_pr_pre_review_step(
     cfg: Any,
     coding_notes: CodingPrNotes | None,
     cov_warns: Any,
+    skips: ConvergenceSkipState | None = None,
 ) -> tuple[str, PullRequestInfo | None, RunRecord]:
     """Run pre-review PR sync or metadata refresh; return `('ok'|'conflict'|'failed', pr, run)`."""
     if cfg.sync_pr_after_local_checks:
@@ -2088,9 +2165,13 @@ def sync_pr_pre_review_step(
             if synced_pr is not None and not synced_pr.mergeable:
                 return "conflict", synced_pr, run
             return "failed", synced_pr, run
+        if skips is not None and synced_pr is not None:
+            skips.pushed_head_sha = head_sha
         cov_warns.flush(synced_pr)
         return "ok", synced_pr, run
     if current_pr is not None:
+        if skips is not None and cfg.sync_pr:
+            skips.pushed_head_sha = head_sha
         run = sync_existing_pr_metadata(runtime, run, current_pr, head_sha)
     return "ok", current_pr, run
 

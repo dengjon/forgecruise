@@ -663,6 +663,19 @@ def validate_commit_sha(sha: str) -> str:
     return cleaned
 
 
+def normalize_ignored_pending_contexts(contexts: Iterable[str] | None) -> frozenset[str]:
+    """Normalize exact commit-status context keys whose pending state may be ignored."""
+    if not contexts:
+        return frozenset()
+    normalized: set[str] = set()
+    for item in contexts:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                normalized.add(cleaned)
+    return frozenset(normalized)
+
+
 def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
     """Redact known tokens, credentials, and URL-embedded passwords from diagnostics."""
     cleaned = text

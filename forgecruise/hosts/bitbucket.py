@@ -87,6 +87,7 @@ class BitbucketAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         approval_policy: ApprovalPolicyConfig | None = None,
         bot_identities: Iterable[str] = (),
+        ignored_pending_status_contexts: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -119,6 +120,7 @@ class BitbucketAdapter:
                 sleep_fn=sleep_fn,
                 approval_policy=self.approval_policy,
                 bot_identities=bot_identities,
+                ignored_pending_status_contexts=ignored_pending_status_contexts,
             )
         else:
             self._delegate = BitbucketCloudAdapter(
@@ -138,6 +140,7 @@ class BitbucketAdapter:
                 sleep_fn=sleep_fn,
                 approval_policy=self.approval_policy,
                 bot_identities=bot_identities,
+                ignored_pending_status_contexts=ignored_pending_status_contexts,
             )
 
     @property

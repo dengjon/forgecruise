@@ -959,6 +959,47 @@ def safe_get_pull_request(
         return None
 
 
+COMMIT_STATUS_DESCRIPTION_MAX_CHARS = 140
+
+
+def format_commit_status_description(
+    *,
+    target_branch: str | None = None,
+    target_sha: str | None = None,
+    profile_name: str | None = None,
+    detail: str = "",
+    max_chars: int = COMMIT_STATUS_DESCRIPTION_MAX_CHARS,
+) -> str:
+    """Format a bounded redacted commit-status description with key metadata first.
+
+    Places `target=<branch> base=<target_sha[:12]> profile=<name>` ahead of free-form
+    `detail` so GitHub's 140-char truncation preserves critical verification metadata.
+    """
+    parts: list[str] = []
+    if target_branch and target_branch.strip():
+        parts.append(f"target={target_branch.strip()}")
+    if target_sha and target_sha.strip():
+        parts.append(f"base={target_sha.strip()[:12]}")
+    if profile_name and profile_name.strip():
+        parts.append(f"profile={profile_name.strip()}")
+    prefix = " ".join(parts)
+    clean_detail = re.sub(r"\s+", " ", detail).strip() if detail else ""
+    if prefix and clean_detail:
+        raw = f"{prefix} | {clean_detail}"
+    elif prefix:
+        raw = prefix
+    else:
+        raw = clean_detail
+    redacted = re.sub(r"\s+", " ", redact_text(raw)).strip()
+    if max_chars <= 0:
+        return ""
+    if len(redacted) <= max_chars:
+        return redacted
+    if max_chars <= 3:
+        return redacted[:max_chars]
+    return redacted[: max_chars - 3].rstrip() + "..."
+
+
 def safe_post_comment(
     host: GitHostAdapter,
     store: RuntimeStore,

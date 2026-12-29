@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +19,7 @@ from forgecruise.hosts._common import (
     approval_time_floor,
     check_branch_arg,
     check_refresh_target,
+    normalize_ignored_pending_contexts,
 )
 from forgecruise.models import (
     CheckStatus,
@@ -33,6 +34,65 @@ from forgecruise.workspace import GitRepoLocks, build_sanitized_env
 
 LOCAL_HOST_DB_FILENAME = "local_host.db"
 LOCAL_PR_SCHEMA_VERSION = 1
+
+_LOCAL_FAILED_STATES = frozenset(
+    {"failure", "failed", "fail", "error", "stopped", "canceled", "cancelled"}
+)
+_LOCAL_PENDING_STATES = frozenset({"pending", "running", "inprogress"})
+_LOCAL_PASSED_STATES = frozenset({"success", "successful", "passed", "pass"})
+
+
+def rollup_local_checks(
+    pr: PullRequestInfo,
+    commit_statuses: Sequence[Mapping[str, Any]] | None,
+    *,
+    ignored_pending_status_contexts: Iterable[str] = (),
+) -> tuple[CheckStatus, str]:
+    """Merge `local_prs.checks_status` with `local_commit_statuses` fail-closed."""
+    ignored_contexts = normalize_ignored_pending_contexts(ignored_pending_status_contexts)
+    failed_names: list[str] = []
+    pending_names: list[str] = []
+    passed_count = 0
+
+    for entry in commit_statuses or ():
+        if not isinstance(entry, Mapping):
+            continue
+        state = str(entry.get("state") or "").strip().lower()
+        if not state:
+            continue
+        raw_ctx = entry.get("context")
+        exact_ctx = raw_ctx.strip() if isinstance(raw_ctx, str) else ""
+        if state in _LOCAL_PENDING_STATES and exact_ctx and exact_ctx in ignored_contexts:
+            continue
+        name = exact_ctx or "status"
+        if state in _LOCAL_FAILED_STATES:
+            failed_names.append(name)
+        elif state not in _LOCAL_PASSED_STATES:
+            # Fail-closed: external pending and unknown states block merge as PENDING
+            pending_names.append(name)
+        else:
+            passed_count += 1
+
+    pr_summary = pr.checks_summary.strip()
+    if pr.checks_status == CheckStatus.FAILED or failed_names:
+        parts: list[str] = []
+        if pr.checks_status == CheckStatus.FAILED and pr_summary:
+            parts.append(pr_summary)
+        if failed_names:
+            parts.append(f"Failed commit statuses: {', '.join(failed_names)}")
+        return CheckStatus.FAILED, "; ".join(parts) if parts else "Local checks failed"
+
+    if pr.checks_status == CheckStatus.PENDING or pending_names:
+        parts = []
+        if pr.checks_status == CheckStatus.PENDING and pr_summary:
+            parts.append(pr_summary)
+        if pending_names:
+            parts.append(f"Pending commit statuses: {', '.join(pending_names)}")
+        return CheckStatus.PENDING, "; ".join(parts) if parts else "Local checks pending"
+
+    if passed_count > 0 and (not pr_summary or pr_summary == "Local checks clean"):
+        return CheckStatus.PASSED, f"{passed_count} check(s) green"
+    return CheckStatus.PASSED, pr.checks_summary
 
 
 class LocalGitError(GitHostError):
@@ -549,6 +609,7 @@ class LocalGitAdapter:
         git_bin: str = "git",
         repo_locks: GitRepoLocks | None = None,
         git_timeout_sec: int = DEFAULT_GIT_TIMEOUT_SEC,
+        ignored_pending_status_contexts: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         if isinstance(store, LocalPrStore):
@@ -564,6 +625,9 @@ class LocalGitAdapter:
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.repo_locks = repo_locks or GitRepoLocks()
         self.git_timeout_sec = git_timeout_sec
+        self.ignored_pending_status_contexts: frozenset[str] = normalize_ignored_pending_contexts(
+            ignored_pending_status_contexts
+        )
 
     def close(self) -> None:
         """Close the owned `LocalPrStore` connection if created by this adapter."""
@@ -655,6 +719,22 @@ class LocalGitAdapter:
                 )
             return base_sha
 
+    def _hydrate_open_pr(self, pr: PullRequestInfo) -> PullRequestInfo:
+        mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
+        statuses = self.pr_store.list_local_commit_statuses(sha=pr.head_sha) if pr.head_sha else []
+        checks_status, checks_summary = rollup_local_checks(
+            pr,
+            statuses,
+            ignored_pending_status_contexts=self.ignored_pending_status_contexts,
+        )
+        return pr.model_copy(
+            update={
+                "mergeable": mergeable,
+                "checks_status": checks_status,
+                "checks_summary": checks_summary,
+            }
+        )
+
     def ensure_pull_request(
         self,
         *,
@@ -678,8 +758,7 @@ class LocalGitAdapter:
             head_sha=head_sha,
             refresh_number=refresh_number,
         )
-        mergeable = self._is_mergeable(target_branch, branch_name)
-        return pr.model_copy(update={"mergeable": mergeable})
+        return self._hydrate_open_pr(pr)
 
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None
@@ -690,18 +769,12 @@ class LocalGitAdapter:
             return None
         if pr.state != PullRequestState.OPEN:
             return pr
-        mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
-        return pr.model_copy(update={"mergeable": mergeable})
+        return self._hydrate_open_pr(pr)
 
     def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
         """List open local Pull Requests matching `branch_prefix` with live mergeability."""
         prs = self.pr_store.list_open_local_prs(branch_prefix=branch_prefix)
-        return [
-            pr.model_copy(
-                update={"mergeable": self._is_mergeable(pr.target_branch, pr.branch_name)}
-            )
-            for pr in prs
-        ]
+        return [self._hydrate_open_pr(pr) for pr in prs]
 
     def set_commit_status(
         self,
@@ -727,13 +800,29 @@ class LocalGitAdapter:
         if max_bytes <= 0:
             return ""
         pr = self.pr_store.get_local_pr(pr_number=pr_number)
-        if pr is None or pr.checks_status != CheckStatus.FAILED:
+        if pr is None:
             return ""
-        if head_sha.strip() and pr.head_sha and pr.head_sha != head_sha.strip():
+        wanted_sha = head_sha.strip()
+        if wanted_sha and pr.head_sha and pr.head_sha != wanted_sha:
             return ""
-        summary = pr.checks_summary.strip()
-        if not summary:
+        effective_sha = wanted_sha or pr.head_sha
+        lines: list[str] = []
+        if pr.checks_status == CheckStatus.FAILED and pr.checks_summary.strip():
+            lines.append(pr.checks_summary.strip())
+        if effective_sha:
+            for entry in self.pr_store.list_local_commit_statuses(sha=effective_sha):
+                state = str(entry.get("state") or "").strip().lower()
+                if state not in _LOCAL_FAILED_STATES:
+                    continue
+                ctx = str(entry.get("context") or "status").strip() or "status"
+                desc = str(entry.get("description") or "").strip()
+                line = f"[Local commit status] {ctx} ({state})"
+                if desc:
+                    line += f": {desc}"
+                lines.append(line)
+        if not lines:
             return ""
+        summary = "\n".join(lines)
         encoded = summary.encode("utf-8")
         if len(encoded) <= max_bytes:
             return summary
@@ -748,8 +837,7 @@ class LocalGitAdapter:
     ) -> PullRequestInfo:
         """Mark an open local Pull Request as human-approved."""
         pr = self.pr_store.set_local_pr_approved(pr_number=pr_number, approver=approver)
-        mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
-        return pr.model_copy(update={"mergeable": mergeable})
+        return self._hydrate_open_pr(pr)
 
     def merge_pull_request(
         self,

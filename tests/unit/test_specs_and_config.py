@@ -4182,3 +4182,75 @@ def test_submodules_trust_split_validation_layering_and_writeback(tmp_path: Path
     # Dotfile/dotdir submodule paths are preserved and accepted (LES-004)
     dot_cfg = ProjectConfig(submodule_mirrors={".vendor/libA": str(mirror_a)})
     assert dot_cfg.submodule_mirrors == {".vendor/libA": str(mirror_a)}
+
+
+def test_commit_status_config_defaults_workspace_layering_and_strict_context_validation(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    # 1. Opt-in defaults: zero impact on existing projects
+    default_cfg = ProjectConfig()
+    assert default_cfg.publish_commit_status is False
+    assert default_cfg.commit_status_context == "forgecruise/verify"
+    assert default_cfg.publish_pending_commit_status is False
+
+    # 2. Valid safe context tokens up to 128 chars
+    valid_128 = "a" * 128
+    for valid_ctx in ("forgecruise/verify", "ci:verify_v1.2-beta", valid_128):
+        cfg = ProjectConfig(
+            publish_commit_status=True,
+            commit_status_context=valid_ctx,
+            publish_pending_commit_status=True,
+        )
+        assert cfg.publish_commit_status is True
+        assert cfg.commit_status_context == valid_ctx
+        assert cfg.publish_pending_commit_status is True
+
+    # 3. Strict validation rejects invalid context tokens and >128 chars
+    for bad_ctx in (
+        "",
+        " ",
+        "forgecruise verify",
+        "forgecruise/verify\n",
+        "forgecruise/verify;rm",
+        "forgecruise/$verify",
+        "a" * 129,
+    ):
+        with pytest.raises(ValidationError):
+            ProjectConfig(commit_status_context=bad_ctx)
+
+    # 4. Supported in workspace defaults and overridable per project
+    ws = tmp_path / "ws"
+    (ws / ".forgecruise").mkdir(parents=True)
+    (ws / ".forgecruise" / "workspace.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "publish_commit_status": True,
+                    "commit_status_context": "team/verify",
+                    "publish_pending_commit_status": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj_dir = ws / "projects" / "svc"
+    proj_dir.mkdir(parents=True)
+    target = tmp_path / "svc-repo"
+    target.mkdir()
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(target),
+                "default_verify_cmd": "pytest -q",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws, "svc")
+    assert ctx.config.publish_commit_status is True
+    assert ctx.config.commit_status_context == "team/verify"
+    assert ctx.config.publish_pending_commit_status is True

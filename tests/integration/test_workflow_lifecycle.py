@@ -3589,3 +3589,114 @@ def test_planner_phase1_enforces_gate1_spec_review_while_preserving_external_mer
         pr_cache={(branch_name, pr_open.number): merged_pr},
     )
     assert plan_ext_merge is not None and plan_ext_merge.action == "record_external_merge"
+
+
+def test_workflow_lifecycle_opt_in_commit_status_and_same_sha_retry_clears_failure(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import WorkspaceContext, WorkspaceMode
+    from forgecruise.factory import build_host
+
+    base_cfg = load_config(temp_repo).model_copy(
+        update={"protected_branches": [], "default_verify_cmd": "true"}
+    )
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+
+    # 1. Opt-in default (publish_commit_status=False) writes zero commit statuses
+    spec_off = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="status-off",
+        title="Default off",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_off.id)
+    ctx_off = WorkspaceContext(
+        mode=WorkspaceMode.SINGLE_REPO,
+        workspace_root=temp_repo,
+        control_root=temp_repo,
+        config=base_cfg,
+        specs_root=temp_repo / "specs",
+        lessons_dir=temp_repo / "specs" / "lessons",
+        state_dir=temp_repo / ".forgecruise" / "state",
+        runtime_db=runtime_store.db_path,
+        worktrees_dir=temp_repo / ".forgecruise" / "state" / "worktrees",
+        target_repo=temp_repo,
+    )
+    host_off = build_host(ctx_off, runtime_store)
+    assert isinstance(host_off, LocalGitAdapter)
+    engine_off = WorkflowEngine(
+        repo_root=temp_repo,
+        config=base_cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=base_cfg.protected_paths),
+        runner=MockRunner({spec_off.id: MockScenario(initial_files={"app/off.py": "VAL = 1\n"})}),
+        host=host_off,
+    )
+    runs_off = engine_off.tick(spec_id=spec_off.id)
+    assert len(runs_off) == 1 and runs_off[0].phase == RunPhase.MERGED
+    assert host_off.pr_store.list_local_commit_statuses() == []
+    host_off.close()
+
+    # 2. Opt-in enabled (publish_commit_status=True) publishes success, ignores self pending,
+    #    and clears stale self-authored failure on same-SHA retry before polling PR checks.
+    cfg_on = base_cfg.model_copy(
+        update={
+            "publish_commit_status": True,
+            "commit_status_context": "forgecruise/verify",
+            "publish_pending_commit_status": True,
+            "fast_verify_cmd": "true",
+            "max_autofix_rounds": 0,
+        }
+    )
+    flag_file = temp_repo.parent / "pass_verify.flag"
+    spec_on = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="status-retry",
+        title="Same-SHA retry status",
+        target_branch="main",
+        allowed_paths=["app/"],
+        verify_cmd=f"test -f {flag_file}",
+    )
+    spec_store.mark_ready(spec_on.id)
+    ctx_on = ctx_off.model_copy(update={"config": cfg_on})
+    host_on = build_host(ctx_on, runtime_store)
+    assert isinstance(host_on, LocalGitAdapter)
+    try:
+        engine_on = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg_on,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg_on.protected_paths),
+            runner=MockRunner({spec_on.id: MockScenario(initial_files={"app/on.py": "VAL = 2\n"})}),
+            host=host_on,
+        )
+        # First attempt fails local verify_cmd (max_autofix_rounds=0) -> publishes self failure
+        runs_1 = engine_on.tick(spec_id=spec_on.id)
+        assert len(runs_1) == 1
+        assert runs_1[0].phase == RunPhase.NEEDS_HUMAN
+        failed_sha = runs_1[0].head_sha
+        assert failed_sha is not None
+        st_after_fail = host_on.pr_store.list_local_commit_statuses(sha=failed_sha)
+        assert len(st_after_fail) == 1
+        assert st_after_fail[0]["state"] == "failure"
+        assert st_after_fail[0]["context"] == "forgecruise/verify"
+
+        # Now converge the SAME SHA with a passing verify_cmd -> overwrites stale failure
+        # BEFORE remote PR check polling and lands cleanly!
+        flag_file.write_text("ok\n", encoding="utf-8")
+        pr_info = host_on.get_pull_request(
+            branch_name=runs_1[0].branch_name, pr_number=runs_1[0].pr_number
+        )
+        assert pr_info is not None and pr_info.checks_status == CheckStatus.FAILED
+
+        converged = engine_on.converge_spec(spec_on, pr=pr_info)
+        assert converged.phase == RunPhase.MERGED, converged.status_reason
+        st_after_pass = host_on.pr_store.list_local_commit_statuses(sha=failed_sha)
+        assert len(st_after_pass) == 1
+        assert st_after_pass[0]["state"] == "success"
+        assert "target=main base=" in st_after_pass[0]["description"]
+    finally:
+        host_on.close()
