@@ -3772,4 +3772,181 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       screen.queryByText("Keep FastAPI routes strictly read-only"),
     ).not.toBeInTheDocument();
   });
+
+  it("renders canonical pause_digest with --expected-pause-digest (pre-PR & post-PR), Held callouts, and Verify Profile Escalated badges in SpecsView and SpecDrawer", async () => {
+    const prePrDigest = `sha256:${"a".repeat(64)}`;
+    const postPrDigest = `sha256:${"b".repeat(64)}`;
+    const preSha = "1".repeat(40);
+    const postSha = "2".repeat(40);
+
+    const controlSpecs = [
+      {
+        ...MOCK_SPECS_SUMMARY[0],
+        id: "FEAT-080-PRE",
+        title: "Pre-PR boundary pause with digest",
+        status: "needs_human",
+        active_gate: "path_boundary_violation",
+        needs_you: true,
+        pr_number: null,
+        pr_url: null,
+        gate_reason: "Outside allowed_paths before PR creation.",
+        suggested_cli: `forgecruise run approve-boundary FEAT-080-PRE --run-id run-pre --sha ${preSha}`,
+        boundary_pause: {
+          run_id: "run-pre",
+          head_sha: preSha,
+          executor_host: "local-box",
+          remote_owned: false,
+          waivable: true,
+          nonwaivable_reasons: [],
+          offending_paths: ["extra/pre.py"],
+          offending_count: 1,
+          has_active_approval: false,
+          pause_digest: prePrDigest,
+        },
+        held: false,
+        hold_reason: null,
+        held_by: null,
+        forced_verify_profile: null,
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[0],
+        id: "FEAT-080-POST",
+        project_id: "alpha",
+        title: "Post-PR boundary pause held with escalated profile",
+        status: "needs_human",
+        active_gate: "path_boundary_violation",
+        needs_you: true,
+        pr_number: 42,
+        pr_url: "https://github.com/org/repo/pull/42",
+        gate_reason: "Outside allowed_paths after PR creation.",
+        suggested_cli: `forgecruise run approve-boundary FEAT-080-POST --run-id run-post --sha ${postSha} --project alpha`,
+        boundary_pause: {
+          run_id: "run-post",
+          head_sha: postSha,
+          executor_host: "local-box",
+          remote_owned: false,
+          waivable: true,
+          nonwaivable_reasons: [],
+          offending_paths: ["extra/post.py"],
+          offending_count: 1,
+          has_active_approval: false,
+          pause_digest: postPrDigest,
+        },
+        held: true,
+        hold_reason: "Release freeze window active",
+        held_by: "alice",
+        forced_verify_profile: "full-suite",
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[2],
+        id: "FEAT-080-READY",
+        title: "Ready spec with standalone hold and escalated profile",
+        status: "ready",
+        active_gate: null,
+        needs_you: false,
+        held: true,
+        hold_reason: "Awaiting DB migration sign-off",
+        held_by: "bob",
+        forced_verify_profile: "audit-strict",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), window.location.origin);
+        let payload: unknown = [];
+        if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, needs_you_count: 2 };
+        } else if (url.pathname === "/api/specs") {
+          payload = controlSpecs;
+        } else if (url.pathname.startsWith("/api/specs/")) {
+          const id = decodeURIComponent(url.pathname.slice("/api/specs/".length));
+          const found = controlSpecs.find((s) => s.id === id);
+          payload = found ? { ...found, body_markdown: `## Goal\nSpec ${id}` } : {};
+        } else if (url.pathname === "/api/runs") {
+          payload = [];
+        } else if (url.pathname === "/api/harness") {
+          payload = MOCK_HARNESS;
+        }
+        return { ok: true, status: 200, json: async () => payload } as Response;
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(
+        screen.getAllByText("Pre-PR boundary pause with digest").length,
+      ).toBeGreaterThanOrEqual(1);
+    });
+
+    const needsYouSection = screen.getByRole("region", {
+      name: "Needs You gates",
+    });
+
+    // Both pre-PR and post-PR pause_digest values and --expected-pause-digest CLI callouts appear in SpecsView
+    expect(within(needsYouSection).getByText(prePrDigest)).toBeInTheDocument();
+    expect(within(needsYouSection).getByText(postPrDigest)).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText(
+        `forgecruise run approve-boundary FEAT-080-PRE --run-id run-pre --sha ${preSha} --expected-pause-digest ${prePrDigest}`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText(
+        `forgecruise run approve-boundary FEAT-080-POST --run-id run-post --sha ${postSha} --project alpha --expected-pause-digest ${postPrDigest}`,
+      ),
+    ).toBeInTheDocument();
+
+    // Held badges, reasons, unhold CLIs, and Verify Profile Escalated badges appear in Needs You and standalone controls
+    expect(
+      within(needsYouSection).getByText("Release freeze window active"),
+    ).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText(
+        "forgecruise run unhold FEAT-080-POST --project alpha",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText("Verify Profile Escalated · full-suite"),
+    ).toBeInTheDocument();
+
+    const controlsSection = screen.getByTestId("spec-controls-section");
+    expect(within(controlsSection).getByText("FEAT-080-READY")).toBeInTheDocument();
+    expect(
+      within(controlsSection).getByText("Awaiting DB migration sign-off"),
+    ).toBeInTheDocument();
+    expect(
+      within(controlsSection).getByText("forgecruise run unhold FEAT-080-READY"),
+    ).toBeInTheDocument();
+    expect(
+      within(controlsSection).getByText("Verify Profile Escalated · audit-strict"),
+    ).toBeInTheDocument();
+
+    // Open SpecDrawer for post-PR held + escalated spec and verify pause_digest, CLI, Held callout, and Forced verify profile
+    fireEvent.click(
+      within(needsYouSection).getByRole("button", { name: "FEAT-080-POST" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Spec details FEAT-080-POST",
+    });
+    expect(within(dialog).getByTestId("boundary-pause-digest")).toHaveTextContent(postPrDigest);
+    expect(
+      within(dialog).getByText(
+        `forgecruise run approve-boundary FEAT-080-POST --run-id run-post --sha ${postSha} --project alpha --expected-pause-digest ${postPrDigest}`,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByTestId("spec-hold-callout")).toHaveTextContent(
+      "Release freeze window active",
+    );
+    expect(
+      within(dialog).getByText("forgecruise run unhold FEAT-080-POST --project alpha"),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByTestId("spec-verify-profile-badge")).toHaveTextContent(
+      "Verify Profile Escalated · full-suite",
+    );
+    expect(within(dialog).getByText("Forced verify profile:")).toBeInTheDocument();
+    expect(within(dialog).getByText("full-suite")).toBeInTheDocument();
+  });
 });

@@ -83,6 +83,12 @@ const TERMINAL_RUN_EVENTS = new Set<string>([
   "run.handed_off",
 ]);
 
+const CONTROL_RUN_EVENTS = new Set<string>([
+  "run.held",
+  "run.unheld",
+  "run.verify_profile_escalated",
+]);
+
 function readInitialTheme(): ThemeMode {
   if (typeof window === "undefined") return "light";
   const saved = window.localStorage?.getItem("fc-theme");
@@ -120,6 +126,15 @@ export function scopeForEventType(eventType: string): RefreshScope {
       specs: true,
       runs: true,
       harness: true,
+    };
+  }
+  if (CONTROL_RUN_EVENTS.has(normalized)) {
+    return {
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: false,
     };
   }
   if (normalized.startsWith("run.")) {
