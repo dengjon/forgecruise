@@ -421,7 +421,12 @@ class FilesystemLessonStore:
         return lesson
 
     @contextlib.contextmanager
-    def _locked_writer(self, *, tx_dir: Path | None = None) -> Iterator[Path]:
+    def _locked_writer(
+        self,
+        *,
+        tx_dir: Path | None = None,
+        for_supersede: bool = False,
+    ) -> Iterator[Path]:
         """Acquire thread + cross-process `flock` on `lessons_dir` and recover pending journals."""
         with self._lock:
             self.ensure_dir()
@@ -454,7 +459,10 @@ class FilesystemLessonStore:
                 for candidate_dir in (effective_tx_dir, self._tx_dir, self.lessons_dir):
                     if candidate_dir is not None and candidate_dir not in checked_dirs:
                         checked_dirs.append(candidate_dir)
-                        self._recover_interrupted_journal_locked(candidate_dir)
+                        self._recover_interrupted_journal_locked(
+                            candidate_dir,
+                            allow_foreign=not (for_supersede and candidate_dir == effective_tx_dir),
+                        )
                 yield effective_tx_dir
             finally:
                 with contextlib.suppress(OSError):
@@ -475,7 +483,12 @@ class FilesystemLessonStore:
         except ValueError as exc:
             raise LessonValidationError(str(exc)) from exc
 
-    def _recover_interrupted_journal_locked(self, tx_dir: Path) -> bool:
+    def _recover_interrupted_journal_locked(
+        self,
+        tx_dir: Path,
+        *,
+        allow_foreign: bool = True,
+    ) -> bool:
         """Replay an interrupted `supersede` journal atomically under writer lock."""
         journal_path = tx_dir / SUPERSEDE_JOURNAL_FILENAME
         if not os.path.lexists(journal_path):
@@ -495,6 +508,19 @@ class FilesystemLessonStore:
 
         if payload.get("op") != "supersede" or not isinstance(payload.get("files"), list):
             raise LessonValidationError(f"Malformed supersede journal at {safe_journal}")
+
+        raw_lessons_dir = payload.get("lessons_dir")
+        if not isinstance(raw_lessons_dir, str) or not raw_lessons_dir.strip():
+            raise LessonValidationError(
+                f"Malformed supersede journal at {safe_journal}: missing lessons_dir"
+            )
+        if Path(raw_lessons_dir).resolve() != self.lessons_dir.resolve():
+            if allow_foreign:
+                return False
+            raise LessonValidationError(
+                f"Refusing to overwrite foreign supersede journal at {safe_journal} "
+                f"belonging to {raw_lessons_dir!r}"
+            )
 
         entries: list[tuple[Path, str, str]] = []
         for raw_entry in payload["files"]:
@@ -517,18 +543,21 @@ class FilesystemLessonStore:
                     f"Journal filename mismatch for {norm_id}: {raw_fname!r}"
                 )
             target_path = self._resolve_lesson_path(norm_id)
-            # Verify file matches either `before` or `after` so external edits aren't clobbered.
+            # Verify target exists and matches `before` or `after` (never resurrect or clobber).
             cur_bytes, cur_exists, cur_err = read_bytes_nofollow(target_path)
             if cur_err is not None:
                 raise LessonValidationError(
                     f"Cannot recover {target_path} from supersede journal: {cur_err}"
                 )
-            if cur_exists and cur_bytes is not None:
-                cur_text = cur_bytes.decode("utf-8", errors="replace")
-                if cur_text not in {before_text, after_text}:
-                    raise LessonValidationError(
-                        f"Refusing to replay supersede journal onto externally modified {norm_id}"
-                    )
+            if not cur_exists or cur_bytes is None:
+                raise LessonValidationError(
+                    f"Refusing to replay supersede journal onto missing lesson file {norm_id}"
+                )
+            cur_text = cur_bytes.decode("utf-8", errors="replace")
+            if cur_text not in {before_text, after_text}:
+                raise LessonValidationError(
+                    f"Refusing to replay supersede journal onto externally modified {norm_id}"
+                )
             entries.append((target_path, before_text, after_text))
 
         # Deterministically replay `after` for every file in the committed journal.
@@ -698,7 +727,7 @@ class FilesystemLessonStore:
             raise LessonValidationError(f"Lesson {norm_new_id} cannot supersede itself.")
 
         ts = (now or utc_now_iso()).strip()
-        with self._locked_writer(tx_dir=tx_dir) as effective_tx_dir:
+        with self._locked_writer(tx_dir=tx_dir, for_supersede=True) as effective_tx_dir:
             new_lesson = self.get_lesson(norm_new_id)
             old_lessons = [self.get_lesson(oid) for oid in norm_old_ids]
 

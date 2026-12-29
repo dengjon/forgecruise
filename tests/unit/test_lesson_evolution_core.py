@@ -1712,3 +1712,219 @@ def test_lesson_health_dormant_and_graduation_ready_flags_respect_evidence_scope
     }
     assert LessonHealthFlag.DORMANT not in filtered_health["LES-001"].flags
     assert LessonHealthFlag.GRADUATION_READY not in filtered_health["LES-002"].flags
+
+
+def test_lesson_health_coding_autofix_recovery_anchors_include_injected_step() -> None:
+    """Regression for run-199-dispatch-r0-f1: idx == first_idx is observed and attributed."""
+    from forgecruise.models import NeedsHumanGate
+
+    les_coding = _make_lesson(
+        "LES-001",
+        status=LessonStatus.ACTIVE,
+        target_cluster_keys=["gate:circuit_breaker:coding", "step:coding:coding_timeout"],
+    )
+    les_recovery = _make_lesson(
+        "LES-002",
+        status=LessonStatus.ACTIVE,
+        target_cluster_keys=["step:recovery:conflict_resolve_failed"],
+    )
+
+    # Single-attempt CODING timeout + CIRCUIT_BREAKER_TRIPPED (idx == first_idx == 0).
+    r_fail = RunRecord(
+        id="run-fail",
+        spec_id="FIX-001",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FIX-001",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        lessons_used=["LES-001"],
+        started_at="2026-12-01T10:00:00Z",
+    )
+    # Single-attempt CODING pass (idx == first_idx == 0).
+    r_pass = RunRecord(
+        id="run-pass",
+        spec_id="FIX-002",
+        phase=RunPhase.MERGED,
+        branch_name="fc/FIX-002",
+        target_branch="main",
+        lessons_used=["LES-001"],
+        started_at="2026-12-02T10:00:00Z",
+    )
+    # Multi-attempt continuation: attempt 0 fails coding_timeout, attempt 1 passes -> recurrence!
+    r_multi = RunRecord(
+        id="run-multi",
+        spec_id="FIX-003",
+        phase=RunPhase.MERGED,
+        branch_name="fc/FIX-003",
+        target_branch="main",
+        lessons_used=["LES-001"],
+        started_at="2026-12-03T10:00:00Z",
+    )
+    # Single-attempt RECOVERY failure (idx == first_idx).
+    r_rec = RunRecord(
+        id="run-rec",
+        spec_id="FIX-004",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FIX-004",
+        target_branch="main",
+        lessons_used=["LES-002"],
+        started_at="2026-12-04T10:00:00Z",
+    )
+    steps = [
+        TimelineStep(
+            id="s-fail-0",
+            run_id="run-fail",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            summary="coding timed out",
+            lessons_injected=["LES-001"],
+        ),
+        TimelineStep(
+            id="s-pass-0",
+            run_id="run-pass",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            outcome_code=StepOutcomeCode.PASSED.value,
+            summary="coding passed",
+            lessons_injected=["LES-001"],
+        ),
+        TimelineStep(
+            id="s-multi-0",
+            run_id="run-multi",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.CODING_TIMEOUT.value,
+            summary="attempt 0 timed out",
+            lessons_injected=["LES-001"],
+        ),
+        TimelineStep(
+            id="s-multi-1",
+            run_id="run-multi",
+            seq=2,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            outcome_code=StepOutcomeCode.PASSED.value,
+            summary="attempt 1 passed",
+            lessons_injected=["LES-001"],
+        ),
+        TimelineStep(
+            id="s-rec-0",
+            run_id="run-rec",
+            seq=1,
+            round_num=0,
+            kind=StepKind.RECOVERY,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.CONFLICT_RESOLVE_FAILED.value,
+            summary="conflict resolve failed",
+            lessons_injected=["LES-002"],
+        ),
+    ]
+
+    health = {
+        s.lesson_id: s
+        for s in compute_lesson_health(
+            lessons=[les_coding, les_recovery],
+            runs=[r_fail, r_pass, r_multi, r_rec],
+            steps=steps,
+        )
+    }
+    h1 = health["LES-001"]
+    assert h1.inject_runs_count == 3
+    assert h1.reviewed_inject_runs_count == 3
+    assert h1.recurrence_runs_count == 2  # r_fail + r_multi (attempt 0 timeout)
+    assert h1.reviewed_without_recurrence_count == 1  # r_pass
+    assert h1.recurrence_rate == round(2 / 3, 4)
+
+    h2 = health["LES-002"]
+    assert h2.inject_runs_count == 1
+    assert h2.reviewed_inject_runs_count == 1
+    assert h2.recurrence_runs_count == 1
+    assert h2.recurrence_rate == 1.0
+
+
+def test_supersede_journal_rejects_foreign_store_and_missing_target_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for run-199-dispatch-r0-f2: foreign journals and deleted targets fail closed."""
+    shared_tx_dir = tmp_path / "shared-tx"
+    dir_a = tmp_path / "store_a" / "lessons"
+    dir_b = tmp_path / "store_b" / "lessons"
+    store_a = FilesystemLessonStore(dir_a, tx_dir=shared_tx_dir)
+    store_b = FilesystemLessonStore(dir_b, tx_dir=shared_tx_dir)
+
+    store_a.save_lesson(_make_lesson("LES-001", status=LessonStatus.ACTIVE, title="Store A old"))
+    store_a.save_lesson(_make_lesson("LES-002", status=LessonStatus.CANDIDATE, title="Store A new"))
+    store_b.save_lesson(_make_lesson("LES-010", status=LessonStatus.ACTIVE, title="Store B rule"))
+    store_b.save_lesson(
+        _make_lesson("LES-011", status=LessonStatus.CANDIDATE, title="Store B cand")
+    )
+
+    orig_write = FilesystemLessonStore._write_lesson_bytes_locked
+    writes = 0
+
+    def _crash_second(self: FilesystemLessonStore, target_path: Path, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise RuntimeError("Simulated crash in store A")
+        orig_write(self, target_path, data)
+
+    monkeypatch.setattr(FilesystemLessonStore, "_write_lesson_bytes_locked", _crash_second)
+    with pytest.raises(RuntimeError, match="Simulated crash in store A"):
+        store_a.supersede_lessons(["LES-001"], "LES-002", activate_new=True, tx_dir=shared_tx_dir)
+    monkeypatch.setattr(FilesystemLessonStore, "_write_lesson_bytes_locked", orig_write)
+
+    journal_path = shared_tx_dir / SUPERSEDE_JOURNAL_FILENAME
+    assert journal_path.is_file()
+
+    # 1. Store B single-file write skips store A's foreign journal without replay or unlink.
+    store_b.save_lesson(_make_lesson("LES-012", status=LessonStatus.CANDIDATE, title="Store B 12"))
+    assert journal_path.is_file()
+    assert not (dir_b / "LES-001.yaml").exists()
+    assert not (dir_b / "LES-002.yaml").exists()
+    assert [les.id for les in store_b.list_lessons(strict=True)] == [
+        "LES-010",
+        "LES-011",
+        "LES-012",
+    ]
+
+    # 2. Store B supersede_lessons must refuse to overwrite store A's pending foreign journal.
+    with pytest.raises(LessonValidationError, match="foreign supersede journal"):
+        store_b.supersede_lessons(["LES-010"], "LES-011", activate_new=True, tx_dir=shared_tx_dir)
+    assert journal_path.is_file()
+
+    # 3. Store A recovers its own journal cleanly!
+    store_a.save_lesson(_make_lesson("LES-003", status=LessonStatus.CANDIDATE, title="Trigger A"))
+    assert not journal_path.exists()
+    assert store_a.get_lesson("LES-001").status == LessonStatus.ARCHIVED
+    assert store_a.get_lesson("LES-001").superseded_by == "LES-002"
+    assert store_a.get_lesson("LES-002").status == LessonStatus.ACTIVE
+
+    # 4. Missing target file after crash must fail closed instead of silently resurrecting it.
+    dir_c = tmp_path / "store_c" / "lessons"
+    tx_c = tmp_path / "tx_c"
+    store_c = FilesystemLessonStore(dir_c, tx_dir=tx_c)
+    store_c.save_lesson(_make_lesson("LES-001", status=LessonStatus.ACTIVE, title="Store C old"))
+    store_c.save_lesson(_make_lesson("LES-002", status=LessonStatus.CANDIDATE, title="Store C new"))
+
+    writes = 0
+    monkeypatch.setattr(FilesystemLessonStore, "_write_lesson_bytes_locked", _crash_second)
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        store_c.supersede_lessons(["LES-001"], "LES-002", activate_new=True, tx_dir=tx_c)
+    monkeypatch.setattr(FilesystemLessonStore, "_write_lesson_bytes_locked", orig_write)
+
+    # Externally delete LES-001.yaml before recovery runs.
+    (dir_c / "LES-001.yaml").unlink()
+    with pytest.raises(LessonValidationError, match="missing lesson file LES-001"):
+        store_c.save_lesson(_make_lesson("LES-003", status=LessonStatus.CANDIDATE, title="Trigger"))
+    assert not (dir_c / "LES-001.yaml").exists()
+    assert (tx_c / SUPERSEDE_JOURNAL_FILENAME).is_file()

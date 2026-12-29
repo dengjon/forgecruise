@@ -223,7 +223,7 @@ def _run_gate_matches_anchors(
         return False
     if after_idx is not None:
         failed_indices = [idx for idx, s in enumerate(run_steps) if s.status == StepStatus.FAILED]
-        if failed_indices and failed_indices[-1] <= after_idx:
+        if failed_indices and failed_indices[-1] < after_idx:
             return False
     if run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
         return "gate:path_boundary_violation" in gate_keys
@@ -450,7 +450,7 @@ def compute_lesson_health(
                         post_steps = [
                             (idx, step)
                             for idx, step in enumerate(rsteps)
-                            if idx > first_idx and step.round_num >= r_inject
+                            if idx >= first_idx and step.round_num >= r_inject
                         ]
                         has_vg_obs = has_vg_anchor and (
                             any(
