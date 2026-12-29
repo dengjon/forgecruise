@@ -5419,18 +5419,16 @@ class GitWorktreeSandbox:
             raise WorkspaceError(
                 f"Refusing symlinked .git entry in verification checkout: {root / '.git'}"
             )
-        if not (root / ".git").exists() and any(
-            (parent / ".git").exists() for parent in root.parents
-        ):
-            raise WorkspaceError(
-                "Refusing verification in a Git subdirectory. Use the worktree root."
-            )
         if not (root / ".git").exists():
             if self.verify_executor.requires_clean_detached_checkout:
                 raise WorkspaceError(
                     f"Container verification ({self.verify_executor.mode.value}) requires a "
                     "clean committed Git checkout; refusing to verify non-Git directory "
                     f"{root}."
+                )
+            if any((parent / ".git").exists() for parent in root.parents):
+                raise WorkspaceError(
+                    "Refusing verification in a Git subdirectory. Use the worktree root."
                 )
             return self._run_verify_command(
                 worktree_path,

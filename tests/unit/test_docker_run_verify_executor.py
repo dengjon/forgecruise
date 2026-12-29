@@ -870,3 +870,11 @@ def test_docker_run_detached_verify_has_zero_nested_git_in_exported_submodules(
         assert list(scratch_root.iterdir()) == []
     finally:
         sb.cleanup_worktree(wt)
+
+    # Container verification rejects a non-Git directory consistently even if an ancestor has `.git`
+    enclosing = tmp_path / "enclosing-with-git"
+    (enclosing / ".git").mkdir(parents=True)
+    plain_child = enclosing / "plain-dir"
+    plain_child.mkdir()
+    with pytest.raises(WorkspaceError, match="non-Git directory"):
+        sb.run_verify(plain_child, "true")
