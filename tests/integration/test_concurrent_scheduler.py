@@ -759,3 +759,141 @@ def test_scheduler_targeted_webhook_hints_both_binding_paths_independent_clock_a
     finally:
         store_a.close()
         store_b.close()
+
+
+def test_scheduler_concurrent_wildcard_webhook_and_periodic_full_scan_never_skip_fetch(
+    tmp_path: Path,
+    git_repo_factory,  # type: ignore[no-untyped-def]
+) -> None:
+    """Verify concurrent wildcard webhooks and periodic full_scan_due never drop full fetches."""
+    from forgecruise.scheduler import ScheduledProject
+    from forgecruise.webhook import WebhookWakeupHint
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    store_a = RuntimeStore(repo_a / ".forgecruise" / "state" / "runtime.db")
+    store_b = RuntimeStore(repo_b / ".forgecruise" / "state" / "runtime.db")
+    try:
+        cfg_a = ProjectConfig(
+            project_name="proj-a",
+            repo_url="https://github.com/org/alpha.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        cfg_b = ProjectConfig(
+            project_name="proj-b",
+            repo_url="https://github.com/org/beta.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        engine_a, ss_a = _build_engine(repo_a, store_a, config=cfg_a)
+        engine_b, ss_b = _build_engine(repo_b, store_b, config=cfg_b)
+        ss_a.ensure_dirs()
+        ss_b.ensure_dirs()
+        engine_a.project_id = "proj-a"
+        engine_b.project_id = "proj-b"
+
+        # 1. Regression for concurrent wildcard webhook arriving between hint drain & targeted fetch
+        now_race = [100.0]
+        fetched_race: list[frozenset[str] | None] = []
+        cycle0_done = threading.Event()
+        injected_wildcard = False
+
+        def _fetch_race(project_ids: frozenset[str] | None) -> None:
+            fetched_race.append(project_ids)
+            if len(fetched_race) == 1:
+                cycle0_done.set()
+
+        sched_race = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=10.0,
+            fetch_projects_fn=_fetch_race,
+            clock=lambda: now_race[0],
+        )
+        orig_resolve = sched_race._resolve_hint_project_ids
+
+        def _resolve_with_concurrent_wildcard(
+            hints: frozenset[WebhookWakeupHint],
+        ) -> frozenset[str] | None:
+            nonlocal injected_wildcard
+            resolved = orig_resolve(hints)
+            if not injected_wildcard and resolved == frozenset({"proj-a"}):
+                injected_wildcard = True
+                # Simulate wildcard webhook arriving BEFORE Cycle 1's targeted _maybe_fetch runs
+                sched_race.notify_wakeup_hints(None)
+            return resolved
+
+        sched_race._resolve_hint_project_ids = _resolve_with_concurrent_wildcard  # type: ignore[method-assign]
+
+        def _send_targeted() -> None:
+            assert cycle0_done.wait(timeout=3.0)
+            now_race[0] = 102.0
+            sched_race.notify_wakeup_hints(
+                frozenset(
+                    {
+                        WebhookWakeupHint(
+                            provider="github",
+                            event_name="push",
+                            repo_urls=("github.com/org/alpha",),
+                            repo_slugs=("org/alpha",),
+                        )
+                    }
+                )
+            )
+
+        t_race = threading.Thread(target=_send_targeted, daemon=True)
+        t_race.start()
+        summary_race = sched_race.run_forever(max_cycles=3)
+        t_race.join(timeout=3.0)
+
+        assert summary_race.cycles == 3
+        assert injected_wildcard is True
+        # Cycle 0: full (None), Cycle 1: targeted (proj-a), Cycle 2: concurrent wildcard full (None)
+        assert fetched_race == [None, frozenset({"proj-a"}), None]
+
+        # 2. Regression for periodic full_scan_due after mid-interval wildcard fetch & clock jitter
+        now_phase = [100.0]
+        fetched_phase: list[frozenset[str] | None] = []
+        phase_cycle0 = threading.Event()
+        phase_cycle1 = threading.Event()
+
+        def _fetch_phase(project_ids: frozenset[str] | None) -> None:
+            fetched_phase.append(project_ids)
+            if len(fetched_phase) == 1:
+                phase_cycle0.set()
+            elif len(fetched_phase) == 2:
+                phase_cycle1.set()
+
+        sched_phase = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=10.0,
+            fetch_projects_fn=_fetch_phase,
+            clock=lambda: now_phase[0],
+        )
+
+        def _drive_phase() -> None:
+            assert phase_cycle0.wait(timeout=3.0)
+            # Mid-interval wildcard webhook at t=101 stamps _last_fetch_monotonic=101
+            now_phase[0] = 101.0
+            sched_phase.notify_wakeup_hints(None)
+            assert phase_cycle1.wait(timeout=3.0)
+            # Advance to periodic full_scan_deadline t=110 (110 - 101 = 9 < 10): MUST still fetch!
+            now_phase[0] = 110.0
+
+        t_phase = threading.Thread(target=_drive_phase, daemon=True)
+        t_phase.start()
+        summary_phase = sched_phase.run_forever(max_cycles=3)
+        t_phase.join(timeout=3.0)
+
+        assert summary_phase.cycles == 3
+        assert fetched_phase == [None, None, None]
+        assert sched_phase._last_fetch_monotonic == 110.0
+    finally:
+        store_a.close()
+        store_b.close()

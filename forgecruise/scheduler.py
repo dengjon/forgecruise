@@ -977,7 +977,6 @@ class ConcurrentScheduler:
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
         self._applied_boundary_digests: dict[tuple[str, str, str, str], str | None] = {}
         self._last_fetch_monotonic: float | None = None
-        self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
         self._completed_runs: list[RunRecord] = []
         self._executed_runs = 0
@@ -1073,7 +1072,6 @@ class ConcurrentScheduler:
                         self._pending_wakeup_hints.add(hint)
         pipe = self._wakeup_pipe
         if pipe is not None:
-            self._fetch_requested.set()
             pipe.notify_from_thread()
 
     def _drain_pending_wakeup_hints(self) -> tuple[bool, bool, frozenset[WebhookWakeupHint]]:
@@ -1442,11 +1440,15 @@ class ConcurrentScheduler:
         self._init_event_cursor(project)
         self._write_heartbeat()
 
-    def _maybe_fetch(self, *, target_project_ids: frozenset[str] | None = None) -> None:
+    def _maybe_fetch(
+        self,
+        *,
+        target_project_ids: frozenset[str] | None = None,
+        force_fetch: bool = False,
+    ) -> None:
         if self._fetch_projects_fn is None and self._fetch_fn is None:
             return
         if target_project_ids is not None:
-            self._fetch_requested.clear()
             try:
                 if self._fetch_projects_fn is not None:
                     self._fetch_projects_fn(target_project_ids)
@@ -1458,12 +1460,11 @@ class ConcurrentScheduler:
 
         now = self._clock()
         if (
-            not self._fetch_requested.is_set()
+            not force_fetch
             and self._last_fetch_monotonic is not None
             and (now - self._last_fetch_monotonic) < self.interval
         ):
             return
-        self._fetch_requested.clear()
         self._last_fetch_monotonic = now
         try:
             if self._fetch_projects_fn is not None:
@@ -2979,7 +2980,10 @@ class ConcurrentScheduler:
 
                 try:
                     if not self._is_drain_requested():
-                        self._maybe_fetch(target_project_ids=target_project_ids)
+                        self._maybe_fetch(
+                            target_project_ids=target_project_ids,
+                            force_fetch=(full_scan_due or has_webhook_wakeup),
+                        )
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
 
                     if not self._is_stop_requested() and not self._is_drain_requested():
