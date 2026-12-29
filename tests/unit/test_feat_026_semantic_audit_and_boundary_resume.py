@@ -1014,3 +1014,69 @@ def test_skeptic_receives_incremental_delta_hunk_and_prev_head_sha_on_weakened_r
     assert f"{r0_head} {r1_head}" in prompt
     toolless_prompt = build_review_prompt(sk_req, allow_shell_inspection=False)
     assert '-    assert greet("Strict") == "Hello, Strict!"' in toolless_prompt
+
+
+def test_boundary_pause_summary_surfaces_full_path_pause_digest_over_20_paths() -> None:
+    from forgecruise.models import compute_boundary_pause_digest
+
+    base_sha = "1" * 40
+    head_sha = "a" * 40
+    spec = SpecContract(
+        id="FEAT-920",
+        slug="digest-over-20",
+        title="Digest over 20 offending paths",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        spec_approved=True,
+    )
+    paths_1 = [f"src/mod_{i:02d}.py" for i in range(25)]
+    paths_2 = [*paths_1[:24], "src/mod_99.py"]
+    run_1 = RunRecord(
+        id="run-020",
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FEAT-920-digest-over-20",
+        target_branch="main",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        pr_number=None,  # pre-PR Gate #2 pause
+        executor_host="host-a",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        pause_revision=1,
+        boundary_check=PathBoundaryCheck(
+            passed=False,
+            changed_files=paths_1,
+            outside_allowed=paths_1,
+            reason="Outside allowed paths",
+        ),
+    )
+    run_2 = run_1.model_copy(
+        update={
+            "boundary_check": PathBoundaryCheck(
+                passed=False,
+                changed_files=paths_2,
+                outside_allowed=paths_2,
+                reason="Outside allowed paths",
+            )
+        }
+    )
+
+    v1 = project_spec_views(
+        [spec],
+        latest_runs_by_spec={spec.id: run_1},
+        run_counts_by_spec={spec.id: 1},
+        spec_updated_by_id={},
+    )[0]
+    v2 = project_spec_views(
+        [spec],
+        latest_runs_by_spec={spec.id: run_2},
+        run_counts_by_spec={spec.id: 1},
+        spec_updated_by_id={},
+    )[0]
+    assert v1.boundary_pause is not None and v2.boundary_pause is not None
+    assert len(v1.boundary_pause.offending_paths) == 20
+    assert v1.boundary_pause.offending_paths == v2.boundary_pause.offending_paths
+    assert v1.boundary_pause.pause_digest == compute_boundary_pause_digest(run_1)
+    assert v2.boundary_pause.pause_digest == compute_boundary_pause_digest(run_2)
+    assert v1.boundary_pause.pause_digest is not None
+    assert v1.boundary_pause.pause_digest != v2.boundary_pause.pause_digest

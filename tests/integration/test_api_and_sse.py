@@ -3433,3 +3433,68 @@ def test_harness_multi_project_lesson_health_aggregation_and_redaction_parity(
         assert cli_alpha.exit_code == 0, cli_alpha.stdout
         api_alpha = client.get("/api/harness", params={"project": "alpha"}).json()
         assert json.loads(cli_alpha.stdout) == api_alpha
+
+
+def test_api_exposes_boundary_pause_digest_and_ro_v7_fallback(temp_repo: Path) -> None:
+    """GET /api/specs exposes full-path pause_digest; mode=ro serves v7 DBs cleanly."""
+    from forgecruise.models import (
+        NeedsHumanGate,
+        PathBoundaryCheck,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+        compute_boundary_pause_digest,
+    )
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="api-pause-digest",
+        title="API pause digest test",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    db_path = temp_repo / ".forgecruise" / "state" / "runtime.db"
+    offending = [f"extra/f_{i:02d}.py" for i in range(25)]
+    with RuntimeStore(db_path) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        paused = store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{spec.id}-api-pause-digest",
+                target_branch="main",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                status_reason="Outside allowed paths",
+                pause_revision=1,
+                boundary_check=PathBoundaryCheck(
+                    passed=False,
+                    changed_files=offending,
+                    outside_allowed=offending,
+                    reason="Outside allowed paths",
+                ),
+            )
+        )
+        expected_digest = compute_boundary_pause_digest(paused)
+        assert expected_digest is not None
+
+    from fastapi.testclient import TestClient
+
+    app = create_app(temp_repo)
+    with TestClient(app) as client:
+        resp = client.get("/api/specs")
+        assert resp.status_code == 200
+        items = resp.json()
+        matched = [item for item in items if item["id"] == spec.id]
+        assert len(matched) == 1
+        bp = matched[0]["boundary_pause"]
+        assert bp is not None
+        assert bp["offending_count"] == 25
+        assert len(bp["offending_paths"]) == 20
+        assert bp["pause_digest"] == expected_digest

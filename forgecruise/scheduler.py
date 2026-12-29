@@ -35,7 +35,7 @@ from forgecruise._safe_files import (
     read_json_nofollow,
     validate_state_file_target,
 )
-from forgecruise.config import WorkerRole
+from forgecruise.config import WorkerRole, authorize_control_actor
 from forgecruise.engine._controls import restore_interrupted_boundary_claim
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
@@ -52,6 +52,7 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
+    compute_boundary_pause_digest,
     utc_now_iso,
 )
 from forgecruise.notifications import (
@@ -887,6 +888,7 @@ class ConcurrentScheduler:
         self._admitted_boundary_intents: set[tuple[str, int]] = set()
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
+        self._applied_boundary_digests: dict[tuple[str, str, str, str], str | None] = {}
         self._last_fetch_monotonic: float | None = None
         self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
@@ -1524,6 +1526,13 @@ class ConcurrentScheduler:
         key = self._dedupe_tuple(project_id, intent)
         if key is not None:
             self._applied_dedupe_keys.add(key)
+            if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                raw_digest = intent.payload.get("pause_digest")
+                self._applied_boundary_digests[key] = (
+                    raw_digest.strip().lower()
+                    if isinstance(raw_digest, str) and raw_digest.strip()
+                    else None
+                )
 
     def _fail_intent(self, project: ScheduledProject, intent: ControlIntent, error: str) -> None:
         if project.engine.store.complete_intent(
@@ -1640,6 +1649,32 @@ class ConcurrentScheduler:
     ) -> bool:
         """Return True and mark APPLIED if a previously-applied dedupe key has converged."""
         kind = intent.kind
+        if kind == ControlIntentKind.APPROVE_BOUNDARY:
+            raw_expected_digest = intent.payload.get("expected_pause_digest")
+            if raw_expected_digest is not None:
+                key = self._dedupe_tuple(proj.project_id, intent)
+                expected_norm = (
+                    raw_expected_digest.strip().lower()
+                    if isinstance(raw_expected_digest, str)
+                    else ""
+                )
+                applied_digest = (
+                    self._applied_boundary_digests.get(key) if key is not None else None
+                )
+                live_digest = compute_boundary_pause_digest(latest)
+                reference_digest = live_digest or applied_digest
+                if (
+                    not expected_norm
+                    or reference_digest is None
+                    or reference_digest != expected_norm
+                ):
+                    self._fail_intent(
+                        proj,
+                        intent,
+                        f"Pause digest mismatch for {spec.id} "
+                        f"({latest.id if latest is not None else 'none'}).",
+                    )
+                    return True
         converged = (
             (
                 kind == ControlIntentKind.ABORT
@@ -1663,6 +1698,13 @@ class ConcurrentScheduler:
                 and latest is not None
                 and latest.id == intent.payload.get("run_id")
                 and (latest.boundary_approval is not None or latest.phase != RunPhase.NEEDS_HUMAN)
+            )
+            or (
+                kind == ControlIntentKind.HOLD and proj.engine.store.get_spec_controls(spec.id).held
+            )
+            or (
+                kind == ControlIntentKind.UNHOLD
+                and not proj.engine.store.get_spec_controls(spec.id).held
             )
         )
         if converged:
@@ -1738,6 +1780,13 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
+        try:
+            authorize_control_actor(
+                proj.engine.config, ControlIntentKind.APPROVE_BOUNDARY, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
         if (
             spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
@@ -1770,12 +1819,113 @@ class ConcurrentScheduler:
                 proj, intent, f"Stale or non-waivable approve_boundary intent for {spec.id}."
             )
             return
+        raw_expected_digest = payload.get("expected_pause_digest")
+        if raw_expected_digest is not None:
+            live_digest = compute_boundary_pause_digest(latest)
+            if (
+                not isinstance(raw_expected_digest, str)
+                or live_digest is None
+                or live_digest != raw_expected_digest.strip().lower()
+            ):
+                self._fail_intent(
+                    proj,
+                    intent,
+                    f"Pause digest mismatch for {spec.id} ({latest.id}).",
+                )
+                return
         if in_flight_entry is not None:
             return
         if policy_err := proj.engine.runtime.branch_policy_error(spec):
             self._fail_intent(proj, intent, policy_err)
             return
         self._admitted_boundary_intents.add((proj.project_id, intent.id))
+
+    def _handle_hold_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.HOLD, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        raw_reason = intent.payload.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            self._fail_intent(proj, intent, "Hold intent is missing a non-empty reason.")
+            return
+        if (
+            spec.archived
+            or spec.status == SpecStatus.MERGED
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"already_merged: Cannot hold {spec.id}: Spec is already merged.",
+            )
+            return
+        if spec.status == SpecStatus.CLOSED:
+            self._fail_intent(proj, intent, f"Cannot hold {spec.id}: Spec is closed.")
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Defer while merge RPC is already in flight so this intent settles honestly
+            # as `already_merged` if the merge lands, or applies HOLD if the merge fails.
+            return
+        try:
+            _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
+                spec_id=spec.id,
+                held=True,
+                reason=raw_reason.strip(),
+                actor=authorized_actor,
+                request_id=intent.request_id,
+                intent_id=intent.id,
+                run_id=latest.id if latest is not None else None,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
+
+    def _handle_unhold_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.UNHOLD, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Preserve strict FIFO ordering with HOLD while a merge RPC is in flight.
+            return
+        try:
+            _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
+                spec_id=spec.id,
+                held=False,
+                reason=None,
+                actor=authorized_actor,
+                request_id=intent.request_id,
+                intent_id=intent.id,
+                run_id=latest.id if latest is not None else None,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
 
     def _handle_approve_pr_intent(
         self,
@@ -1896,6 +2046,7 @@ class ConcurrentScheduler:
                         self._fail_intent(proj, intent, str(exc))
 
         # Pass 2: Non-DRAIN intents in FIFO order per project.
+        deferred_hold_specs: set[tuple[str, str]] = set()
         for proj, pending in pending_by_project:
             for intent in pending:
                 if intent.kind == ControlIntentKind.DRAIN:
@@ -1944,6 +2095,24 @@ class ConcurrentScheduler:
                         and intent.kind == ControlIntentKind.ABORT
                         and in_flight_entry is None
                     ):
+                        continue
+
+                    if intent.kind in {
+                        ControlIntentKind.APPROVE_BOUNDARY,
+                        ControlIntentKind.HOLD,
+                        ControlIntentKind.UNHOLD,
+                    }:
+                        try:
+                            authorize_control_actor(proj.engine.config, intent.kind, intent.actor)
+                        except ValueError as exc:
+                            self._fail_intent(proj, intent, str(exc))
+                            continue
+
+                    if intent.kind in {ControlIntentKind.HOLD, ControlIntentKind.UNHOLD} and (
+                        (proj.project_id, spec.id) in deferred_hold_specs
+                        or (latest is not None and latest.phase == RunPhase.MERGING)
+                    ):
+                        deferred_hold_specs.add((proj.project_id, spec.id))
                         continue
 
                     dedupe_key = self._dedupe_tuple(proj.project_id, intent)
@@ -1997,6 +2166,10 @@ class ConcurrentScheduler:
                         dispatched += self._handle_approve_pr_intent(
                             proj, intent, spec, latest, in_flight_entry, executor, notify_done
                         )
+                    elif intent.kind == ControlIntentKind.HOLD:
+                        self._handle_hold_intent(proj, intent, spec, latest)
+                    elif intent.kind == ControlIntentKind.UNHOLD:
+                        self._handle_unhold_intent(proj, intent, spec, latest)
                 except Exception as exc:
                     self._report_error(
                         f"Failed processing intent {intent.id}: {exc}",

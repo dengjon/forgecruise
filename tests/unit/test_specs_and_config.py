@@ -4254,3 +4254,46 @@ def test_commit_status_config_defaults_workspace_layering_and_strict_context_val
     assert ctx.config.publish_commit_status is True
     assert ctx.config.commit_status_context == "team/verify"
     assert ctx.config.publish_pending_commit_status is True
+
+
+def test_control_policy_config_workspace_defaults_and_project_overlay(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-control-policy"
+    (ws / ".forgecruise").mkdir(parents=True)
+    (ws / ".forgecruise" / "workspace.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "projects_dir": "projects",
+                "defaults": {
+                    "control_policy": {
+                        "boundary_approvers": ["ws-approver"],
+                        "hold_operators": ["ws-ops"],
+                        "require_actor": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj_dir = ws / "projects" / "svc"
+    proj_dir.mkdir(parents=True)
+    target = tmp_path / "svc-repo"
+    target.mkdir()
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(target),
+                "default_verify_cmd": "pytest -q",
+                "control_policy": {
+                    "hold_operators": ["svc-oncall"],
+                    "profile_escalators": ["svc-sec"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws, "svc")
+    assert ctx.config.control_policy.boundary_approvers == ["ws-approver"]
+    assert ctx.config.control_policy.hold_operators == ["svc-oncall"]
+    assert ctx.config.control_policy.profile_escalators == ["svc-sec"]
+    assert ctx.config.control_policy.require_actor is True

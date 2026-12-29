@@ -321,24 +321,31 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 ### 节点 2：`path_boundary_violation`（路径越界与完整性拦截）
 - **触发时机**：控制面在提交与创建 PR 前扫描工作区（含未暂存与未跟踪的新文件），发现触碰未授权 `protected_paths`、触发硬性 `allowed_paths`/`test_integrity_mode` 拦截，或检出不可豁免的完整性红线（`spec_tampered`、`spec_restore_failed`、`symlink_escape`、`unsafe_path`、`unsupported_git_entry`、`uncommitted_or_incomplete_tree`、`untrusted_ignored_input`、`missing_boundary_evidence`、`worktree_not_retained`）。
 - **处置方式**：
-  1. **本地可豁免暂停（内容寻址无损续跑，零 `spec.md` 改写）**：当暂停仅由未授权受保护路径或硬性越界引起且无任何不可豁免原因时，在持有保留 worktree 与 SQLite 证据的**本机宿主机**执行控制台 `SpecDrawer` / `SpecsView` 提供的精确命令：
+  1. **本地可豁免暂停（内容寻址无损续跑，零 `spec.md` 改写）**：当暂停仅由未授权受保护路径或硬性越界引起且无任何不可豁免原因时，在持有保留 worktree 与 SQLite 证据的**本机宿主机**执行控制台 `SpecDrawer` / `SpecsView` 提供的精确命令（可附加 `--expected-pause-digest`、`--actor` 与幂等 `--request-id`）：
      ```bash
-     forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>
+     forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA> \
+       [--expected-pause-digest <sha256:...>] [--actor <ACTOR>] [--request-id <ID>]
      ```
-     控制面会将 `BoundaryApprovalGrant` 绑定到完整 40 位 `head_sha`、`base_sha`、`spec_sha`、`policy_digest` 及每个放行文件的字面 Git blob OID 与权限模式，绝不修改 `spec.md`。后续派生提交（如 Auto-Fix）若未改动被放行文件可继续复用该授权，**一旦再次修改被放行路径会立刻 fail-closed 重新暂停**；单 Spec 的边界授权绝不会自动延续到 Promotion Spec，Promotion 需独立校验与重新授权。
+     控制面会校验 `control_policy.boundary_approvers`（始终拒绝 `approval_policy.bot_accounts`，不复用 PR `authorized_approvers`），基于 SQLite 中完整未截断的越界路径计算 `BoundaryPauseSummary.pause_digest`（覆盖 PR 创建前与创建后的 Gate #2 暂停），对重复 `--request-id` 幂等回放已有意图（绝不复活失败意图），并将 `BoundaryApprovalGrant` 绑定到完整 40 位 `head_sha`、`base_sha`、`spec_sha`、`policy_digest` 及每个放行文件的字面 Git blob OID 与权限模式，同时在 `run.boundary_approved` 事件中记录 `actor` 与 `request_id`，绝不修改 `spec.md`。后续派生提交（如 Auto-Fix）若未改动被放行文件可继续复用该授权，**一旦再次修改被放行路径会立刻 fail-closed 重新暂停**；单 Spec 的边界授权绝不会自动延续到 Promotion Spec，Promotion 需独立校验与重新授权。
   2. **远端宿主机暂停或不可豁免失败**：跨机 `fc/state` 传回的远端暂停严禁在非宿主机器上远程豁免（`SpecDrawer` 会显式标注 `Remote host` 与 `Remote-Only Approval`）；对不可豁免完整性失败或确实误改无关文件的情况，请修复/收紧契约后执行 `forgecruise run retry <ID>` 在干净工作区重跑。
 
 ### 节点 3：`circuit_breaker_tripped`（有界自动修复熔断或 Git 冲突）
 - **触发时机**：经过 `max_autofix_rounds`（默认 `2` 轮）自动修复后，独立审查仍报出 `Blocker`/`Major` 问题、`verify_cmd` 仍返回非零退出码，或分支与 `target_branch` 发生真实 Git 合并冲突。
 - **处置方式**：在 Web 控制台 `Runs` 视图查看每一轮审查发现与验证日志（或运行 `forgecruise run status`），定位根因后拆分过大的 Spec 或细化指引，执行 `forgecruise run retry <ID>`（若决定废弃该任务则执行 `forgecruise run abort <ID>`）。
 
-### 节点 4：`awaiting_pr_approval`（受保护分支合入把关）
-- **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`）。
+### 节点 4：`awaiting_pr_approval`（受保护分支合入把关与正交 Spec Hold）
+- **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`），或操作员通过 `forgecruise run hold` 挂起了该 Spec 的合入。
 - **处置方式**：
   - 在 GitHub 模式下可直接前往对应 PR 页面点击 Approve，下次 `run once` 或 `daemon` 轮询将自动完成 Squash Merge 并把契约归档至 `specs/archive/`；
   - 或直接在终端执行：
     ```bash
     forgecruise pr approve <ID>
     ```
+  - **正交合入挂起（`run hold` / `run unhold`）**：如需在不修改 `spec.md` 且不作废已验证证据的前提下暂停合入（包括普通 Spec 与 Promotion Spec），可在宿主机执行：
+    ```bash
+    forgecruise run hold <ID> --reason "release freeze" [--actor <ACTOR>] [--request-id <ID>]
+    forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>]
+    ```
+    控制面在 `control_policy.hold_operators` 授权下将状态原子写入 SQLite v8 `spec_controls` 并发出 `run.held` / `run.unheld` 事件；`MergeQueue.land()` 在目标分支锁内、进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 之前检查持锁状态及待消费的 `HOLD` 意图，命中时保留 worktree 并平滑停留在 `awaiting_pr_approval`（`reason_code="spec_held"`），解除挂起后 `verify -> hold -> unhold -> approve` 无需重跑验证即可直接合入。外部合入仍会如实记录并在 `MERGED` 时自动清除挂起；合入后才消费到的 `HOLD` 意图会被标记为失败（`already_merged`）。
 
 关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。

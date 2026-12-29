@@ -136,10 +136,18 @@ Describe the problem and intended engineering outcome concisely.
 
 When a Gate #2 pause is **waivable** (purely unauthorized `protected_paths` or hard `outside_allowed` paths with zero non-waivable integrity reasons), engineers can approve the exact paused commit in place without discarding worktree progress or editing `spec.md`:
 
-- **Content-Addressed Literal Blob Pinning**: `forgecruise run approve-boundary <ID> [--run-id <RUN_ID>] --sha <FULL_SHA>` records a `BoundaryApprovalGrant` pinned to the exact `run_id`, `base_sha`, 40-character `head_sha`, `spec_sha`, `policy_digest`, and literal per-file Git blob OIDs + modes (`approved_entries`).
+- **Content-Addressed Literal Blob Pinning & Full-Path `pause_digest`**: `forgecruise run approve-boundary <ID> [--run-id <RUN_ID>] --sha <FULL_SHA> [--expected-pause-digest <sha256:...>] [--actor <ACTOR>] [--request-id <ID>]` validates `--actor` against `control_policy.boundary_approvers` (always rejecting `approval_policy.bot_accounts`), optionally pins `BoundaryPauseSummary.pause_digest` (computed over SQLite's full unredacted offending paths for both pre-PR and post-PR pauses), supports idempotent `--request-id` retries without resurrecting failed intents, and records a `BoundaryApprovalGrant` pinned to the exact `run_id`, `base_sha`, 40-character `head_sha`, `spec_sha`, `policy_digest`, and literal per-file Git blob OIDs + modes (`approved_entries`) while emitting `actor` and `request_id` on `run.boundary_approved`.
 - **Owner-Host-Only & Fail-Closed on Same-Path Edits**: Approval must execute on the owner host that retains the paused worktree and SQLite evidence; remote-host pauses from `fc/state` are never waivable remotely. Later descendant commits (such as Auto-Fix rounds) reuse the grant only while waived paths retain their exact approved blob OIDs and modes—any subsequent edit to a waived file fails closed back to Gate #2.
 - **Non-Waivable Failures**: Security and integrity failures (`spec_tampered`, `spec_restore_failed`, `symlink_escape`, `unsafe_path`, `unsupported_git_entry`, `uncommitted_or_incomplete_tree`, `untrusted_ignored_input`, `missing_boundary_evidence`, `worktree_not_retained`) can never be waived and always require remediation plus `forgecruise run retry <ID>`.
 - **Promotion Re-Authorization**: A per-Spec `BoundaryApprovalGrant` is scoped to that Spec's run and never silently carries over to a Promotion Spec; Promotion independently evaluates boundaries and requires explicit re-authorization or Promotion approval.
+
+### Orthogonal Spec Hold (`forgecruise run hold` / `unhold`)
+
+Operators or external SSO gateways can pause landing for any Spec (including Promotion Specs) without mutating `spec.md` or invalidating verified evidence:
+
+- **Durable SQLite v8 `spec_controls`**: `forgecruise run hold <ID> --reason <TEXT> [--actor <ACTOR>] [--request-id <ID>]` and `forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>]` enforce `control_policy.hold_operators` (at both CLI enqueue and daemon execution), apply atomically under `ProcessFileLock` or via FIFO `control_intents` drain, update only `held`/`hold_reason`/`held_by`/`updated_at`, and emit `run.held` / `run.unheld`.
+- **Pre-Merge, Pre-Cleanup Gate**: Inside `MergeQueue.land()` (under the target-branch lock, strictly before `RunPhase.MERGING` and `cleanup_worktrees()`), ForgeCruise checks both `spec_controls.held` and pending `HOLD` intents across auto-poll, manual `pr approve`, `retry`, and Promotion. When held, the worktree is retained and the run pauses cleanly at `awaiting_pr_approval` (`reason_code="spec_held"`), so `verify -> hold -> unhold -> approve` lands directly with zero re-verification.
+- **Honest External Merges & Post-Merge Hygiene**: External merges remain honestly recorded even while held and atomically clear hold at `MERGED`; any `HOLD` intent drained after merge marks cleanly as failed (`already_merged`).
 
 ## Step-by-Step Execution Loop
 

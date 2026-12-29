@@ -281,6 +281,27 @@ boundary_policy:
 
 > **Fail-Closed Rollout & Migration**: Existing projects that do not configure `boundary_policy` keep hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`) so upgrades never weaken enforcement silently. To adopt semantic boundaries on an existing repo, update `protected_paths` to `[".github/", ".forgecruise/"]` and set `boundary_policy.allowed_paths_mode: advisory` + `boundary_policy.test_integrity_mode: audit`. Under `advisory` mode, `path_overlap_policy: defer` remains best-effort coarse-scope concurrency backed by branch-serialized `MergeQueue.land()` `trial_merge_verify`.
 
+### Owner-Host Control Authorization Policy (`control_policy`)
+
+Configure per-action authorization for owner-host control mutations (`run approve-boundary`, `run hold`, `run unhold`, and future verify-profile escalation) strictly decoupled from PR `approval_policy`:
+
+```yaml
+control_policy:
+  boundary_approvers: []                  # allowlist for `run approve-boundary`
+  hold_operators: []                      # allowlist for `run hold` / `run unhold`
+  profile_escalators: []                  # allowlist for verify-profile escalation
+  require_actor: false                    # when true, fail closed if an action's allowlist is empty
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `boundary_approvers` | `[]` | Authorized `--actor` identities for `forgecruise run approve-boundary`. |
+| `hold_operators` | `[]` | Authorized `--actor` identities for `forgecruise run hold` / `unhold`. |
+| `profile_escalators` | `[]` | Authorized `--actor` identities for verify-profile escalation. |
+| `require_actor` | `false` | When `true` and the action's allowlist is empty, fail closed rather than allowing unattributed local operator calls. |
+
+> **Decoupled & Bot-Hardened Authorization**: `authorize_control_actor()` is enforced at both CLI enqueue and daemon execution. Actors matching `approval_policy.bot_accounts` (in bare, `<slug>[bot]`, or `app/<slug>` forms) are always rejected, and `approval_policy.authorized_approvers` is never reused for control actions.
+
 ### Convergent Review Policy (`review_policy`)
 
 Configure `review_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
@@ -628,12 +649,20 @@ forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <han
 forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 forgecruise run status [--path .] [--json]
-forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] [--path .] [--project <id>] [--json]
+forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] \
+  [--expected-pause-digest <sha256:...>] [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run hold <ID> --reason <TEXT> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
 ```
 
-> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` over `/api/events` SSE, and never transfers across Promotion Specs.
+> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), optionally pins `--expected-pause-digest` against `BoundaryPauseSummary.pause_digest` (computed deterministically over SQLite's full unredacted `run.boundary_check` offending paths, covering both pre-PR and post-PR pauses), enforces `control_policy.boundary_approvers` via `--actor`, replays existing `(kind, spec_id, request_id)` intents idempotently when `--request-id` is supplied (never resurrecting failed/expired intents), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` (with `actor` and `request_id`) over `/api/events` SSE, and never transfers across Promotion Specs.
+>
+> **Orthogonal `run hold` / `run unhold`**: Persists hold state solely in SQLite v8 `spec_controls` (`held`, `hold_reason`, `held_by`, `updated_at`), emits `run.held` / `run.unheld`, and gates `MergeQueue.land()` inside the target-branch lock strictly before `RunPhase.MERGING` and `cleanup_worktrees()` (pausing cleanly at `awaiting_pr_approval` with `reason_code="spec_held"`, retaining the worktree, and preserving verified evidence so `verify -> hold -> unhold -> approve` lands directly with zero re-verification). External merges remain honestly recorded and atomically clear hold at `MERGED`; any `HOLD` intent drained after merge marks cleanly as failed (`already_merged`).
 
 ### Pull Request Approval Gate
 

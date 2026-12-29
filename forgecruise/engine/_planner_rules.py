@@ -605,9 +605,13 @@ def plan_awaiting_or_paused_phase1(
         if by_id is not None and spec.merge_after:
             closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
             merge_after_blocked = bool(closed_ma or pending_ma)
+        spec_held = runtime.store.get_spec_controls(
+            spec.id
+        ).held or runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
         if (
             pr.state == PullRequestState.OPEN
             and spec.kind != SpecKind.SPIKE
+            and not spec_held
             and not merge_after_blocked
             and not runtime.has_stale_spike_approval(spec, latest, pr)
             and runtime.is_pr_ready_to_merge(spec.target_branch, pr)

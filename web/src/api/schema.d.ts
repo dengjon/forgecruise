@@ -232,6 +232,8 @@ export interface components {
             offending_count: number;
             /** Offending Paths */
             offending_paths?: string[];
+            /** Pause Digest */
+            pause_digest?: string | null;
             /**
              * Remote Owned
              * @default false
