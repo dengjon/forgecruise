@@ -1435,3 +1435,126 @@ def test_scheduler_hold_defers_during_merging_and_duplicate_dedupe_enforces_poli
     assert (
         runtime_store.has_pending_control_intent(spec_fifo.id, (ControlIntentKind.HOLD,)) is False
     )
+
+
+def test_scheduler_drains_set_verify_profile_intents_with_policy_rank_and_merging_deferral(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Scheduler drains SET_VERIFY_PROFILE FIFO with policy, rank checks, and MERGING deferral."""
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        VerifyProfileRule,
+        save_config,
+        specs_root_path,
+    )
+    from forgecruise.models import NeedsHumanGate
+
+    cfg = ProjectConfig(
+        project_name="sched-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        protected_branches=[],
+        approval_policy=ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+        control_policy=ControlPolicyConfig(profile_escalators=["sec-lead"]),
+        verify_profiles=[
+            VerifyProfileRule(name="dev", branches=["dev/*"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            ),
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sched-esc",
+        title="Scheduler verify profile escalation",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+
+    # 1. Unauthorized actor & bot actor fail closed.
+    bad_actor = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="random-user",
+    )
+    bot_actor = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="fc-bot[bot]",
+    )
+    # 2. Authorized escalation to rank 50 succeeds, then downgrade to rank 10 fails closed!
+    good_esc = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="sec-lead",
+        request_id="req-sched-esc-1",
+    )
+    same_noop = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="sec-lead",
+        request_id="req-sched-esc-2",
+    )
+    bad_down = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "dev"},
+        actor="sec-lead",
+    )
+
+    # Put run in MERGING first -> intents defer without applying!
+    merging_run = runtime_store.create_run(
+        RunRecord(
+            id="run-merging-esc",
+            spec_id=spec.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec.id}-{spec.slug}",
+            target_branch="main",
+            max_autofix_rounds=1,
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_intent(bad_actor.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(bot_actor.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(good_esc.id).status == ControlIntentStatus.PENDING  # type: ignore[union-attr]
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile is None
+
+    # Merge fails back to NEEDS_HUMAN -> next cycle drains FIFO cleanly!
+    runtime_store.update_run(
+        merging_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                "status_reason": "Simulated merge failure",
+            }
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_intent(good_esc.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(same_noop.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    down_row = runtime_store.get_intent(bad_down.id)
+    assert down_row is not None and down_row.status == ControlIntentStatus.FAILED
+    assert "downgrade" in (down_row.error or "").lower()
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "strict"
+    esc_events = runtime_store.list_events_by_types(["run.verify_profile_escalated"])
+    assert len(esc_events) == 1
+    assert esc_events[0].payload["profile"] == "strict"

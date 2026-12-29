@@ -1799,3 +1799,74 @@ def test_changed_files_manifest_fail_closed_incomplete_states_and_cleanup(
             sandbox.run_verify(wt, "true", verify_context=VerifyContext(target_sha="abc\ndef"))
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_escalated_profile_unifies_context_execution_and_invalidates_handoff_reuse(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Unified plan keeps FORGECRUISE_VERIFY_PROFILE synced and invalidates lower-profile reuse."""
+    _create_branch(temp_repo, "feat/escalate-reuse")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "default_verify_cmd": "echo base_cmd",
+            "verify_timeout_sec": 300,
+            "verify_profiles": [
+                VerifyProfileRule(
+                    name="fast-dev",
+                    branches=["feat/*"],
+                    rank=10,
+                    default_verify_cmd="echo fast_cmd",
+                    timeout_sec=360,
+                ),
+                VerifyProfileRule(
+                    name="strict-audit",
+                    branches=["release/*"],
+                    rank=50,
+                    default_verify_cmd=_env_dump_cmd(["FORGECRUISE_VERIFY_PROFILE"]),
+                    timeout_sec=720,
+                ),
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="escalate-reuse",
+        title="Escalated profile reuse invalidation",
+        target_branch="feat/escalate-reuse",
+        allowed_paths=["app/"],
+        verify_cmd=_env_dump_cmd(["FORGECRUISE_VERIFY_PROFILE"]),
+    )
+    spec_store.mark_ready(spec.id)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    low_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    engine.set_verify_profile(spec.id, profile="strict-audit")
+    high_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    assert high_profile_fp != low_profile_fp
+
+    # Both commands in the escalated tuple observe FORGECRUISE_VERIFY_PROFILE=strict-audit
+    # and share the max(spec_timeout=360, profile_timeout=720)=720 budget.
+    plan = engine.runtime.resolve_verify_plan(spec, stage="converge")
+    assert plan.profile_name == "strict-audit"
+    assert plan.timeout_sec == 720
+    wt, _base = sandbox.prepare_worktree(spec.id, f"fc/{spec.id}-ctx", spec.target_branch)
+    try:
+        res = engine.verify_worktree(spec, wt, stage="converge")
+        assert res.succeeded, res.stderr
+        assert '"FORGECRUISE_VERIFY_PROFILE": "strict-audit"' in res.stdout
+    finally:
+        sandbox.cleanup_worktree(wt)

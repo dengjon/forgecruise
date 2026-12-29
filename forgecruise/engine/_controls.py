@@ -22,11 +22,13 @@ from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._git_ops import PromotionRefMissing
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
+    VerifyProfileError,
     _matches_owner,
     _normalize_worker_role,
     build_handoff_envelope,
     check_merge_after_prerequisites,
     format_merge_after_hold_reason,
+    validate_verify_profile_escalation,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
@@ -477,6 +479,25 @@ def run_poll_approved_prs(
                         )
                     )
                 continue
+            pending_profile = runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+            )
+            if pending_profile:
+                continue
+            if controls.forced_verify_profile and latest.head_sha:
+                try:
+                    expected_fp = runtime.verification_fingerprint(
+                        spec, latest.head_sha, boundary_approval=latest.boundary_approval
+                    )
+                except VerifyProfileError as exc:
+                    if latest.status_reason != str(exc):
+                        processed.append(runtime.pause_cb(spec, latest, str(exc)))
+                    continue
+                if (
+                    not runtime.store.verification_matches(latest.id, expected_fp)
+                    and not spec.is_promotion
+                ):
+                    continue
             if (
                 latest.status_reason.startswith("spec_held:")
                 and pr.state == PullRequestState.OPEN
@@ -551,6 +572,24 @@ def _allow_resumable_needs_human(
             live = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
             if live and live != latest.head_sha:
                 return True
+            if latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                controls = runtime.store.get_spec_controls(spec.id)
+                if (
+                    controls.forced_verify_profile
+                    and not controls.held
+                    and not runtime.store.has_pending_control_intent(
+                        spec.id,
+                        (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE),
+                    )
+                ):
+                    try:
+                        expected_fp = runtime.verification_fingerprint(
+                            spec, latest.head_sha, boundary_approval=latest.boundary_approval
+                        )
+                    except VerifyProfileError:
+                        return False
+                    if not runtime.store.verification_matches(latest.id, expected_fp):
+                        return True
     env = runtime.read_handoff_envelopes(pull_first=False).get(spec.id.upper())
     return bool(
         env is not None
@@ -1092,6 +1131,127 @@ def run_unhold_spec_checked(
     controls, intent = run_unhold_spec(runtime, spec_id, actor=actor, request_id=request_id)
     if intent is not None and intent.status == ControlIntentStatus.FAILED:
         raise ValueError(intent.error or f"Unhold intent #{intent.id} failed for {spec_id}.")
+    return controls
+
+
+def run_set_verify_profile(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    profile: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> tuple[SpecControls, ControlIntent | None, bool]:
+    """Validate authorization & monotonic rank, then durably persist `forced_verify_profile`."""
+    authorized_actor = authorize_control_actor(
+        runtime.config, ControlIntentKind.SET_VERIFY_PROFILE, actor
+    )
+    if not isinstance(profile, str) or not profile.strip():
+        raise VerifyProfileError("Verify --profile cannot be empty or whitespace-only.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in profile):
+        raise VerifyProfileError("Verify --profile cannot contain control characters.")
+    clean_profile = profile.strip()
+    normalized_spec_id = spec_id.strip().upper()
+    if not normalized_spec_id:
+        raise ValueError("spec_id cannot be empty")
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent, False
+
+    def _fail_or_raise(exc: Exception) -> tuple[SpecControls, ControlIntent | None, bool]:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id, status=ControlIntentStatus.FAILED, error=str(exc)
+            )
+            return (
+                runtime.store.get_spec_controls(normalized_spec_id),
+                failed or pending_intent,
+                False,
+            )
+        raise exc
+
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return (
+                runtime.store.get_spec_controls(normalized_spec_id),
+                failed or pending_intent,
+                False,
+            )
+        raise
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if (
+        spec.archived
+        or spec.status == SpecStatus.MERGED
+        or (latest is not None and latest.phase == RunPhase.MERGED)
+    ):
+        return _fail_or_raise(
+            ValueError(
+                f"already_merged: Cannot escalate verify profile for {spec.id}: "
+                "Spec is already merged."
+            )
+        )
+    if spec.status == SpecStatus.CLOSED:
+        return _fail_or_raise(
+            ValueError(f"Cannot escalate verify profile for {spec.id}: Spec is closed.")
+        )
+
+    raw_pending_profile = (
+        pending_intent.payload.get("profile") if pending_intent is not None else None
+    )
+    effective_profile = (
+        raw_pending_profile.strip()
+        if isinstance(raw_pending_profile, str) and raw_pending_profile.strip()
+        else clean_profile
+    )
+    try:
+        controls, applied_intent, _event, changed = runtime.store.apply_spec_verify_profile(
+            spec_id=spec.id,
+            profile_name=effective_profile,
+            validator=lambda current_forced: validate_verify_profile_escalation(
+                runtime.config,
+                spec,
+                effective_profile,
+                current_forced_profile=current_forced,
+            ),
+            actor=authorized_actor,
+            request_id=request_id,
+            intent_id=pending_intent.id if pending_intent is not None else None,
+            run_id=latest.id if latest is not None else None,
+            supersede_pending=True,
+        )
+    except (VerifyProfileError, ValueError) as exc:
+        return _fail_or_raise(exc)
+    return controls, applied_intent, changed
+
+
+def run_set_verify_profile_checked(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    profile: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> SpecControls:
+    """Apply `run_set_verify_profile` and raise `ValueError` if a replayed intent failed."""
+    controls, intent, _changed = run_set_verify_profile(
+        runtime, spec_id, profile=profile, actor=actor, request_id=request_id
+    )
+    if intent is not None and intent.status == ControlIntentStatus.FAILED:
+        raise ValueError(
+            intent.error or f"Set-verify-profile intent #{intent.id} failed for {spec_id}."
+        )
     return controls
 
 

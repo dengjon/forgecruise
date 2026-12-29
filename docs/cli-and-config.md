@@ -283,13 +283,13 @@ boundary_policy:
 
 ### Owner-Host Control Authorization Policy (`control_policy`)
 
-Configure per-action authorization for owner-host control mutations (`run approve-boundary`, `run hold`, `run unhold`, and future verify-profile escalation) strictly decoupled from PR `approval_policy`:
+Configure per-action authorization for owner-host control mutations (`run approve-boundary`, `run hold`, `run unhold`, and `run set-verify-profile`) strictly decoupled from PR `approval_policy`:
 
 ```yaml
 control_policy:
   boundary_approvers: []                  # allowlist for `run approve-boundary`
   hold_operators: []                      # allowlist for `run hold` / `run unhold`
-  profile_escalators: []                  # allowlist for verify-profile escalation
+  profile_escalators: []                  # allowlist for `run set-verify-profile`
   require_actor: false                    # when true, fail closed if an action's allowlist is empty
 ```
 
@@ -297,10 +297,36 @@ control_policy:
 | --- | --- | --- |
 | `boundary_approvers` | `[]` | Authorized `--actor` identities for `forgecruise run approve-boundary`. |
 | `hold_operators` | `[]` | Authorized `--actor` identities for `forgecruise run hold` / `unhold`. |
-| `profile_escalators` | `[]` | Authorized `--actor` identities for verify-profile escalation. |
+| `profile_escalators` | `[]` | Authorized `--actor` identities for `forgecruise run set-verify-profile`. |
 | `require_actor` | `false` | When `true` and the action's allowlist is empty, fail closed rather than allowing unattributed local operator calls. |
 
 > **Decoupled & Bot-Hardened Authorization**: `authorize_control_actor()` is enforced at both CLI enqueue and daemon execution. Actors matching `approval_policy.bot_accounts` (in bare, `<slug>[bot]`, or `app/<slug>` forms) are always rejected, and `approval_policy.authorized_approvers` is never reused for control actions.
+
+### Ranked Branch Verification Profiles (`verify_profiles`)
+
+Define declarative branch-aware verification profiles in `config.yaml` with optional `rank` (`0..100`, default `0`) to enable strict monotonic upward escalation via `forgecruise run set-verify-profile`:
+
+```yaml
+verify_profiles:
+  - name: fast-dev
+    branches: ["dev/*"]
+    rank: 10                              # StrictInt 0..100 (default: 0)
+    default_verify_cmd: "pytest -q -m unit"
+    timeout_sec: 300
+  - name: release-strict
+    branches: ["release/*"]
+    rank: 50
+    converge_verify_cmd: "pytest -q && mypy forgecruise"
+    timeout_sec: 900
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `name` | required | Unique profile identifier (also exported via `FORGECRUISE_VERIFY_PROFILE` and commit-status descriptions). |
+| `branches` | required | Non-empty list of `fnmatchcase` target-branch patterns (first match wins). |
+| `rank` | `0` | Optional strict integer (`0..100`) ordering profiles for monotonic escalation (`target.rank > baseline_rank`; unprofiled baseline has rank `-1`). |
+| `default_verify_cmd` / `dispatch_verify_cmd` / `converge_verify_cmd` / `fast_verify_cmd` | `null` | Optional profile-scoped verification commands; escalation targets must define a non-empty `converge_verify_cmd` or `default_verify_cmd`. |
+| `timeout_sec` | `null` | Optional profile timeout (`30..3600`s); escalated two-command runs share a combined deadline of `max(spec_timeout, profile_timeout)`. |
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -656,6 +682,8 @@ forgecruise run hold <ID> --reason <TEXT> [--actor <ACTOR>] [--request-id <ID>] 
   [--wait <SEC>] [--path .] [--project <id>] [--json]
 forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>] \
   [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run set-verify-profile <ID> --profile <NAME> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
 ```
@@ -663,6 +691,8 @@ forgecruise run abort <ID> [--path .] [--json]
 > **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), optionally pins `--expected-pause-digest` against `BoundaryPauseSummary.pause_digest` (computed deterministically over SQLite's full unredacted `run.boundary_check` offending paths, covering both pre-PR and post-PR pauses), enforces `control_policy.boundary_approvers` via `--actor`, replays existing `(kind, spec_id, request_id)` intents idempotently when `--request-id` is supplied (never resurrecting failed/expired intents), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` (with `actor` and `request_id`) over `/api/events` SSE, and never transfers across Promotion Specs.
 >
 > **Orthogonal `run hold` / `run unhold`**: Persists hold state solely in SQLite v8 `spec_controls` (`held`, `hold_reason`, `held_by`, `updated_at`), emits `run.held` / `run.unheld`, and gates `MergeQueue.land()` inside the target-branch lock strictly before `RunPhase.MERGING` and `cleanup_worktrees()` (pausing cleanly at `awaiting_pr_approval` with `reason_code="spec_held"`, retaining the worktree, and preserving verified evidence so `verify -> hold -> unhold -> approve` lands directly with zero re-verification). External merges remain honestly recorded and atomically clear hold at `MERGED`; any `HOLD` intent drained after merge marks cleanly as failed (`already_merged`).
+>
+> **Monotonic `run set-verify-profile`**: Enforces `control_policy.profile_escalators`, validates target profile existence and non-empty `converge_verify_cmd`/`default_verify_cmd`, checks strict upward `VerifyProfileRule.rank` progression (`target.rank > baseline_rank` against the stronger of the branch-matching rule and active `forced_verify_profile`, with same-name idempotent no-op and fail-closed rejection on equal-rank different names, downgrades, or deleted/commandless active profiles), persists `forced_verify_profile` and emits `run.verify_profile_escalated` in one SQLite transaction, and executes distinct `(spec.verify_cmd, escalated_profile_cmd)` as **two independently supervised commands** under a shared `max(spec_timeout, profile_timeout)` deadline (never shell-wrapping in `(...) && (...)`). Active `forced_verify_profile` and the ordered command tuple are hashed directly into `resolve_verify_profile` / `verification_fingerprint` to automatically invalidate stale evidence across reuse, in-flight verification, `hold -> escalate -> unhold`, and pre-cleanup `MergeQueue.land()` checks. Standalone `forgecruise verify` remains strictly DB-free.
 
 ### Pull Request Approval Gate
 

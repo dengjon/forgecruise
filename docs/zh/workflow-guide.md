@@ -347,5 +347,10 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
     forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>]
     ```
     控制面在 `control_policy.hold_operators` 授权下将状态原子写入 SQLite v8 `spec_controls` 并发出 `run.held` / `run.unheld` 事件；`MergeQueue.land()` 在目标分支锁内、进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 之前检查持锁状态及待消费的 `HOLD` 意图，命中时保留 worktree 并平滑停留在 `awaiting_pr_approval`（`reason_code="spec_held"`），解除挂起后 `verify -> hold -> unhold -> approve` 无需重跑验证即可直接合入。外部合入仍会如实记录并在 `MERGED` 时自动清除挂起；合入后才消费到的 `HOLD` 意图会被标记为失败（`already_merged`）。
+  - **单调验证档位升级（`run set-verify-profile`）**：如需在不修改 `spec.md` 的前提下对指定 Spec 强制升级更严格的验证档位，可执行：
+    ```bash
+    forgecruise run set-verify-profile <ID> --profile <NAME> [--actor <ACTOR>] [--request-id <ID>]
+    ```
+    控制面校验 `control_policy.profile_escalators` 及 `VerifyProfileRule.rank`（`0..100`，默认 `0`）：仅允许严格向上升级（`target.rank > baseline_rank`，基线取匹配目标分支的规则与当前 `forced_verify_profile` 中的较强者，未命中规则时基线秩为 `-1`；同名请求幂等无副作用，同秩异名、降级或目标/已激活档位缺失或无命令均 fail-closed 拒绝），并在同一 SQLite 事务内写入 `spec_controls.forced_verify_profile` 与 `run.verify_profile_escalated` 事件。当 Spec 同时声明了与升级档位命令不同的 `spec.verify_cmd` 时，控制面在共享截止预算 `max(spec_timeout, profile_timeout)` 下**独立监督执行两条命令** `(spec.verify_cmd, escalated_profile_cmd)`（严禁拼装为 `(<cmd1>) && (<cmd2>)`，避免破坏 POSIX `set -e` 与尾部 `#` 注释），仅在两条命令均返回 `0` 时放行；同时激活的 `forced_verify_profile` 与有序命令元组直接进入 `resolve_verify_profile` / `verification_fingerprint`，自动作废低档位缓存、拦截在途验证的过时结果、在 `hold -> escalate -> unhold` 后自动触发重验，并在 `MergeQueue.land()` 进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 前拦截待消费的 `SET_VERIFY_PROFILE` 意图。独立的 `forgecruise verify` 仍保持零数据库依赖。
 
 关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。

@@ -4297,3 +4297,47 @@ def test_control_policy_config_workspace_defaults_and_project_overlay(tmp_path: 
     assert ctx.config.control_policy.hold_operators == ["svc-oncall"]
     assert ctx.config.control_policy.profile_escalators == ["svc-sec"]
     assert ctx.config.control_policy.require_actor is True
+
+
+def test_verify_profile_rule_rank_validation_and_yaml_roundtrip(tmp_path: Path) -> None:
+    """VerifyProfileRule.rank defaults to 0, enforces StrictInt 0..100, and round-trips YAML."""
+    from forgecruise.config import VerifyProfileRule
+    from pydantic import ValidationError
+
+    default_rule = VerifyProfileRule(name="default-p", branches=["main"], default_verify_cmd="true")
+    assert default_rule.rank == 0
+
+    min_rule = VerifyProfileRule(
+        name="min-p", branches=["dev/*"], rank=0, default_verify_cmd="true"
+    )
+    max_rule = VerifyProfileRule(
+        name="max-p", branches=["release/*"], rank=100, default_verify_cmd="true"
+    )
+    assert min_rule.rank == 0
+    assert max_rule.rank == 100
+
+    for bad_rank in (-1, 101, True, False, 1.5, "10", None):
+        with pytest.raises(ValidationError):
+            VerifyProfileRule.model_validate(
+                {
+                    "name": "bad-p",
+                    "branches": ["main"],
+                    "rank": bad_rank,
+                    "default_verify_cmd": "true",
+                }
+            )
+
+    repo = tmp_path / "rank-repo"
+    repo.mkdir()
+    cfg = ProjectConfig(
+        project_name="rank-repo",
+        verify_profiles=[
+            VerifyProfileRule(name="dev", branches=["dev/*"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=60, converge_verify_cmd="pytest -q"
+            ),
+        ],
+    )
+    save_config(repo, cfg)
+    loaded = load_config(repo, env={})
+    assert [(r.name, r.rank) for r in loaded.verify_profiles] == [("dev", 10), ("strict", 60)]

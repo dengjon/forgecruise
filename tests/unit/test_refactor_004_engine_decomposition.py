@@ -5658,3 +5658,155 @@ def test_merge_queue_unhold_race_after_freshness_short_circuit_re_evaluates_and_
     assert outcome.merged is True
     assert outcome.run.phase == RunPhase.MERGED
     assert outcome.run.needs_human_gate is None
+
+
+def test_inflight_verify_profile_escalation_rejects_stale_result_before_status_and_verified_runs(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-verify escalation must discard stale pass before commit status or verified_runs."""
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        publish_commit_status=True,
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="inflight-escalate",
+        title="In-flight escalation guard",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    statuses_published: list[tuple[str, str]] = []
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    orig_set_status = host.set_commit_status
+
+    def _recording_status(sha: str, state: str, context: str, **kwargs: Any) -> Any:
+        statuses_published.append((sha, state))
+        return orig_set_status(sha, state, context, **kwargs)
+
+    monkeypatch.setattr(host, "set_commit_status", _recording_status)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    orig_run_verify = sandbox.run_verify
+    escalated_once = False
+
+    def _escalating_run_verify(*args: Any, **kwargs: Any) -> Any:
+        nonlocal escalated_once
+        res = orig_run_verify(*args, **kwargs)
+        if not escalated_once:
+            escalated_once = True
+            runtime_store.apply_spec_verify_profile(
+                spec_id=spec.id,
+                profile_name="strict",
+                validator=lambda cur: (cur, -1, 50, True),
+                actor="ops",
+            )
+        return res
+
+    monkeypatch.setattr(sandbox, "run_verify", _escalating_run_verify)
+    engine, _spec_store, _host, _sandbox = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        host=host,
+        runner=MockRunner(),
+    )
+    engine.sandbox = sandbox
+    engine.runtime.sandbox = sandbox
+    engine.review_orchestrator.sandbox = sandbox
+
+    run = engine.execute_spec(spec)
+    assert escalated_once is True
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert "Stale in-flight verification rejected" in run.status_reason
+    # Commit status must NEVER publish "success" for stale lower-profile verification!
+    assert all(state != "success" for _sha, state in statuses_published)
+    # verified_runs must NOT record the stale verification!
+    assert (
+        runtime_store.verification_matches(
+            run.id, engine.runtime.verification_fingerprint(spec, run.head_sha)
+        )
+        is False
+    )
+
+
+def test_merge_queue_blocks_pending_set_verify_profile_before_merging_and_cleanup(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """MergeQueue.land() blocks pending SET_VERIFY_PROFILE before MERGING and cleanup_worktrees."""
+    from forgecruise.config import VerifyProfileRule
+
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=["main"],
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd="true",
+            )
+        ],
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pending-profile-land",
+        title="Pending profile blocks merge before cleanup",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, _spec_store, _host, _sandbox = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        host=host,
+        runner=MockRunner(),
+    )
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert paused.pr_number is not None
+    assert paused.worktree_path is not None
+    wt_path = Path(paused.worktree_path)
+    assert wt_path.exists()
+
+    host.approve_pull_request(pr_number=paused.pr_number, approver="alice")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    # Enqueue a PENDING SET_VERIFY_PROFILE intent before MergeQueue.land() runs.
+    runtime_store.enqueue_intent(
+        kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="ops",
+    )
+
+    outcome = engine.merge_queue.land(spec, paused, pr, worktree_path=wt_path)
+    assert outcome.merged is False
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "verify_profile_escalation_pending" in outcome.run.status_reason
+    # Worktree must still exist (never cleaned up before pending-intent recheck)!
+    assert wt_path.exists()
+    # Run must never have entered RunPhase.MERGING!
+    phase_events = runtime_store.list_events_by_types(["run.phase_changed"], run_ids=[paused.id])
+    assert all(ev.payload.get("phase") != RunPhase.MERGING.value for ev in phase_events)

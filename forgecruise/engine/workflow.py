@@ -21,6 +21,7 @@ from forgecruise.engine._controls import (
     run_request_boundary_approval,
     run_retry_spec,
     run_review_worktree,
+    run_set_verify_profile_checked,
     run_unhold_spec_checked,
 )
 from forgecruise.engine._helpers import LessonProvider
@@ -411,22 +412,14 @@ class WorkflowEngine:
             request_id=request_id,
         )
 
-    def hold_spec(
-        self,
-        spec_id: str,
-        *,
-        reason: str,
-        actor: str | None = None,
-        request_id: str | None = None,
-    ) -> SpecControls:
-        return run_hold_spec_checked(
-            self.runtime, spec_id, reason=reason, actor=actor, request_id=request_id
-        )
+    def hold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_hold_spec_checked(self.runtime, spec_id, **kwargs)
 
-    def unhold_spec(
-        self, spec_id: str, *, actor: str | None = None, request_id: str | None = None
-    ) -> SpecControls:
-        return run_unhold_spec_checked(self.runtime, spec_id, actor=actor, request_id=request_id)
+    def unhold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_unhold_spec_checked(self.runtime, spec_id, **kwargs)
+
+    def set_verify_profile(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_set_verify_profile_checked(self.runtime, spec_id, **kwargs)
 
     def retry_spec(self, spec_id: str) -> SpecContract:
         self.planner.invalidate_plan(spec_id)

@@ -3875,3 +3875,79 @@ def test_spec_hold_lifecycle_verify_hold_unhold_approve_promotion_retry_and_exte
     promo_landed = engine.poll_approved_prs(spec_id=promo.id)
     assert len(promo_landed) == 1 and promo_landed[0].phase == RunPhase.MERGED
     assert runtime_store.get_spec_controls(promo.id).held is False
+
+
+def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`hold -> escalate -> unhold` invalidates lower proof, runs 2-command verify, and lands."""
+    from forgecruise.config import ProjectConfig, VerifyProfileRule, save_config, specs_root_path
+
+    marker_file = temp_repo.parent / "escalated_verify_order.log"
+    if marker_file.exists():
+        marker_file.unlink()
+    spec_cmd = f'python3 -c \'open("{marker_file}", "a").write("spec\\n")\''
+    strict_cmd = f'python3 -c \'open("{marker_file}", "a").write("strict\\n")\''
+
+    cfg = ProjectConfig(
+        project_name="hold-esc-unhold",
+        default_branch="main",
+        protected_branches=[],
+        default_verify_cmd="true",
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict",
+                branches=["release/*"],
+                rank=50,
+                default_verify_cmd=strict_cmd,
+            )
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="hold-esc-unhold",
+        title="Hold escalate unhold re-verification",
+        target_branch="main",
+        allowed_paths=["app/"],
+        verify_cmd=spec_cmd,
+    )
+    spec_store.mark_ready(spec.id)
+
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    # 1. Hold -> initial tick passes default 1-command verification, then pauses at spec_held.
+    engine.hold_spec(spec.id, reason="await security signoff", actor="ops")
+    runs_1 = engine.tick(spec_id=spec.id)
+    assert len(runs_1) == 1
+    assert runs_1[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs_1[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec_held" in runs_1[0].status_reason
+    assert marker_file.read_text(encoding="utf-8").splitlines() == ["spec"]
+
+    # 2. Escalate to `strict` while held -> lower-profile proof is invalidated; still held.
+    controls_esc = engine.set_verify_profile(spec.id, profile="strict", actor="sec")
+    assert controls_esc.held is True
+    assert controls_esc.forced_verify_profile == "strict"
+    assert engine.runtime.approval_error(spec, runs_1[0]) is not None
+
+    # 3. Unhold -> next tick MUST NOT merge stale proof; it routes to Converge, runs BOTH
+    #    independent commands (`spec` then `strict`), records new fingerprint, and lands!
+    engine.unhold_spec(spec.id, actor="ops")
+    runs_2 = engine.tick(spec_id=spec.id)
+    assert len(runs_2) == 1
+    assert runs_2[0].phase == RunPhase.MERGED
+    assert marker_file.read_text(encoding="utf-8").splitlines() == ["spec", "spec", "strict"]
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "strict"

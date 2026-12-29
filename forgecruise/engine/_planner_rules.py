@@ -21,6 +21,7 @@ from forgecruise.engine._conflict_resolve import (
 from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
 from forgecruise.engine._helpers import (
     DEFAULT_CLAIM_STALE_AFTER_SEC,
+    VerifyProfileError,
     _matches_owner,
     check_merge_after_prerequisites,
 )
@@ -313,11 +314,16 @@ def has_verified_open_pr_for_resume(
         for s in round_steps[last_v + 1 :]
     ):
         return None
+    try:
+        dispatch_vprof = runtime.resolve_verify_profile(spec, stage="dispatch")
+        converge_vprof = runtime.resolve_verify_profile(spec, stage="converge")
+        expected_fp = runtime.verification_fingerprint(spec, live_sha)
+    except VerifyProfileError:
+        return pr, live_sha, False
     profiles_match = (
         runtime.resolve_review_profile(stage="dispatch", spec=spec)
         == runtime.resolve_review_profile(stage="converge", spec=spec)
-        and runtime.resolve_verify_profile(spec, stage="dispatch")
-        == runtime.resolve_verify_profile(spec, stage="converge")
+        and dispatch_vprof == converge_vprof
         and runtime.converge_review_runner is runtime.review_runner
     )
     if latest.stage == RunStage.DISPATCH:
@@ -332,9 +338,11 @@ def has_verified_open_pr_for_resume(
         can_skip_local = True
     if not runtime.verify_executor_allows_reuse(source_host=latest.executor_host):
         can_skip_local = False
+    if runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)):
+        can_skip_local = False
     if handoff is not None and (
         not runtime.verify_executor_allows_reuse(source_host=handoff.executor_host)
-        or handoff.verify_profile != runtime.resolve_verify_profile(spec, stage="converge")
+        or handoff.verify_profile != converge_vprof
         or (
             handoff.review_profile is not None
             and handoff.review_profile
@@ -347,9 +355,7 @@ def has_verified_open_pr_for_resume(
         live_sha,
         can_skip_local
         and not any(step.status == StepStatus.RUNNING for step in round_steps)
-        and runtime.store.verification_matches(
-            latest.id, runtime.verification_fingerprint(spec, live_sha)
-        ),
+        and runtime.store.verification_matches(latest.id, expected_fp),
     )
 
 
@@ -605,9 +611,46 @@ def plan_awaiting_or_paused_phase1(
         if by_id is not None and spec.merge_after:
             closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
             merge_after_blocked = bool(closed_ma or pending_ma)
-        spec_held = runtime.store.get_spec_controls(
-            spec.id
-        ).held or runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
+        controls = runtime.store.get_spec_controls(spec.id)
+        spec_held = controls.held or runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.HOLD,)
+        )
+        pending_profile_escalation = runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        )
+        if pending_profile_escalation:
+            return True, None
+        if (
+            pr.state == PullRequestState.OPEN
+            and spec.kind != SpecKind.SPIKE
+            and not spec_held
+            and controls.forced_verify_profile
+            and latest.head_sha
+        ):
+            try:
+                expected_fp = runtime.verification_fingerprint(
+                    spec, latest.head_sha, boundary_approval=latest.boundary_approval
+                )
+            except VerifyProfileError:
+                return True, None
+            if not runtime.store.verification_matches(latest.id, expected_fp):
+                if spec.is_promotion:
+                    return True, None
+                msg = (
+                    f"Verify profile escalated to {controls.forced_verify_profile!r} for "
+                    f"{spec.id}; routing PR #{pr.number} to Converge for re-verification."
+                )
+                return True, make_plan(
+                    spec,
+                    "converge",
+                    RunStage.CONVERGE,
+                    msg,
+                    pr,
+                    latest,
+                    envelope,
+                    live_sha or latest.head_sha,
+                    allow_resumable_needs_human=True,
+                )
         if (
             pr.state == PullRequestState.OPEN
             and spec.kind != SpecKind.SPIKE

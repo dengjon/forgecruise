@@ -5305,3 +5305,200 @@ def test_cli_run_hold_unhold_and_audited_approve_boundary(temp_repo: Path) -> No
     assert replay_data["intent_id"] == ab_data["intent_id"]
     assert replay_data["status"] == ControlIntentStatus.APPLIED.value
     assert replay_data["completed"] is True
+
+
+def test_cli_run_set_verify_profile_direct_daemon_and_db_free_verify(
+    temp_repo: Path,
+) -> None:
+    """CLI `run set-verify-profile` enforces policy/rank/idempotency and keeps `verify` DB-free."""
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        ProjectConfig,
+        VerifyProfileRule,
+        runtime_db_path,
+        save_config,
+        specs_root_path,
+        state_dir_path,
+    )
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus, SpecKind
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    cli_runner = CliRunner()
+    cfg = ProjectConfig(
+        project_name="cli-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        approval_policy=ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+        control_policy=ControlPolicyConfig(profile_escalators=["sec-lead"]),
+        verify_profiles=[
+            VerifyProfileRule(name="dev", branches=["dev/*"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            ),
+            VerifyProfileRule(
+                name="strict-peer", branches=["audit/*"], rank=50, default_verify_cmd="true"
+            ),
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cli-esc",
+        title="CLI profile escalation",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    p_args = ["--path", str(temp_repo)]
+
+    # 1. Unauthorized actor rejected.
+    unauth = cli_runner.invoke(
+        app,
+        ["run", "set-verify-profile", spec.id, "--profile", "dev", "--actor", "nope", *p_args],
+    )
+    assert unauth.exit_code == 1
+
+    # 2. Authorized escalation to dev (rank 10) succeeds and persists in spec_controls.
+    res_dev = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            "--request-id",
+            "req-cli-dev",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_dev.exit_code == 0, res_dev.stdout
+    dev_data = json.loads(res_dev.stdout)
+    assert dev_data["ok"] is True
+    assert dev_data["forced_verify_profile"] == "dev"
+    assert dev_data["changed"] is True
+
+    # 3. Same-name idempotent no-op succeeds with changed=False.
+    res_noop = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_noop.exit_code == 0, res_noop.stdout
+    assert json.loads(res_noop.stdout)["changed"] is False
+
+    # 4. Escalate to strict (rank 50), then reject equal-rank different-name & downgrade.
+    res_strict = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_strict.exit_code == 0, res_strict.stdout
+    assert json.loads(res_strict.stdout)["forced_verify_profile"] == "strict"
+
+    res_eq = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict-peer",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_eq.exit_code == 1
+
+    res_down = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_down.exit_code == 1
+
+    # 5. Daemon-locked enqueue mode enqueues SET_VERIFY_PROFILE intent cleanly.
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cli-esc-daemon",
+        title="CLI daemon enqueue",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    lock_path = state_dir_path(temp_repo) / "orchestrator.lock"
+    with ProcessFileLock(lock_path, mode="daemon", scope="project:cli-esc"):
+        enq = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "set-verify-profile",
+                spec2.id,
+                "--profile",
+                "strict",
+                "--actor",
+                "sec-lead",
+                "--request-id",
+                "req-cli-daemon-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert enq.exit_code == 0, enq.stdout
+        enq_data = json.loads(enq.stdout)
+        assert enq_data["accepted"] is True
+        assert enq_data["kind"] == ControlIntentKind.SET_VERIFY_PROFILE.value
+        assert enq_data["status"] == ControlIntentStatus.PENDING.value
+
+    # 6. Standalone `forgecruise verify` stays strictly DB-free (never creates runtime.db).
+    db_path = runtime_db_path(temp_repo)
+    if db_path.exists():
+        db_path.unlink()
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, _base = sandbox.prepare_worktree(spec.id, f"fc/{spec.id}-dbfree", "main")
+    try:
+        v_res = cli_runner.invoke(
+            app,
+            ["verify", spec.id, "--worktree", str(wt), *p_args, "--json"],
+        )
+        assert v_res.exit_code == 0, v_res.stdout
+        assert not db_path.exists()
+    finally:
+        sandbox.cleanup_worktree(wt)

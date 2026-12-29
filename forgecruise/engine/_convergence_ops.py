@@ -18,13 +18,16 @@ from forgecruise.engine._conflict_resolve import (
     resolve_merge_conflict,
 )
 from forgecruise.engine._helpers import (
+    VerifyProfileError,
     _excerpt,
     _format_fast_verify_failure,
     _format_local_verify_failure,
     _format_verify_failure,
     call_with_optional_stop_event,
     elapsed_ms_since,
+    format_verify_commands,
     render_pr_body,
+    run_verify_commands_supervised,
 )
 from forgecruise.engine._review_ops import (
     evaluate_pre_round_audit_guard,
@@ -35,6 +38,7 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    ControlIntentKind,
     FindingDelta,
     FindingDisposition,
     HandoffStage,
@@ -87,6 +91,7 @@ class ConvergenceConfig:
     allow_autofix: bool = True
     skip_initial_local_checks: bool = False
     reused_identity: str | None = None
+    reused_verify_profile: str | None = None
     post_review_comments: bool = True
     pr_body: str | None = None
     pr_body_renderer: Callable[[PrReportContext], str] | None = None
@@ -616,14 +621,40 @@ def finalize_passed_convergence(
     )
     if adv_status == "paused":
         return False, run
-    fp = runtime.verification_fingerprint(
-        spec,
-        outcome.head_sha,
-        cfg.stage,
-        boundary_approval=run.boundary_approval,
-        council_plan=council_plan,
-        verified_identity=outcome.verified_identity,
-    )
+    if runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)):
+        reason = (
+            f"Stale verification rejected for {spec.id}: pending set_verify_profile intent "
+            "requires re-verification before recording verified_runs."
+        )
+        paused = runtime.pause_cb(spec, run, reason, handoff_stage=cfg.handoff_stage)
+        return False, paused
+    try:
+        live_vprof = runtime.resolve_verify_profile(
+            spec, stage=cfg.stage, verified_identity=outcome.verified_identity
+        )
+        fp = runtime.verification_fingerprint(
+            spec,
+            outcome.head_sha,
+            cfg.stage,
+            boundary_approval=run.boundary_approval,
+            council_plan=council_plan,
+            verified_identity=outcome.verified_identity,
+        )
+    except VerifyProfileError as exc:
+        paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+        return False, paused
+    last_verified = runtime.get_last_verified_profile(run.id)
+    if (
+        last_verified is not None
+        and last_verified[0] == outcome.head_sha
+        and last_verified[1] != live_vprof
+    ):
+        reason = (
+            f"Stale verification rejected for {spec.id}: verify profile escalated before "
+            "recording verified_runs."
+        )
+        paused = runtime.pause_cb(spec, run, reason, handoff_stage=cfg.handoff_stage)
+        return False, paused
     runtime.store.record_verification(run.id, fp)
     pr_info = outcome.pr
     pr_head_synced = not cfg.check_remote_ci or (
@@ -896,7 +927,23 @@ def execute_verify_and_ci(
     """Run local verify + head_sha-aligned remote CI check, strictly separated from conflicts."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
     verify_step: TimelineStep | None = None
-    verify_cmd = cfg.verify_cmd
+    pre_forced_profile = runtime.get_forced_verify_profile(spec.id)
+    try:
+        verify_plan = runtime.resolve_verify_plan(
+            spec, stage=cfg.stage, forced_verify_profile=pre_forced_profile
+        )
+    except VerifyProfileError as exc:
+        return (
+            "paused",
+            runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage),
+            current_pr,
+            "",
+        )
+    if verify_plan.escalated or cfg.verify_cmd == verify_plan.display_command:
+        verify_commands = verify_plan.commands
+    else:
+        verify_commands = (cfg.verify_cmd,)
+    verify_cmd = format_verify_commands(verify_commands)
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
     verify_t0 = time.monotonic()
     local_exit_code: int | None = None
@@ -907,10 +954,33 @@ def execute_verify_and_ci(
             current_pr is not None and (not current_pr.head_sha or current_pr.head_sha == head_sha)
         )
     )
-    matched_profile = runtime.match_verify_profile(spec)
-    verify_profile_name = matched_profile.name if matched_profile is not None else "default"
+    verify_profile_name = verify_plan.profile_name or "default"
     status_target_sha = runtime.resolve_verify_target_sha(spec.target_branch) or base_sha
     if skip_local:
+        pending_escalation = runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        )
+        reused_mismatch = False
+        reused_prof = getattr(cfg, "reused_verify_profile", None)
+        if reused_prof is not None:
+            live_reused_prof = runtime.resolve_verify_profile(
+                spec,
+                stage=cfg.stage,
+                verified_identity=getattr(cfg, "reused_identity", None),
+                forced_verify_profile=pre_forced_profile,
+            )
+            reused_mismatch = live_reused_prof != reused_prof
+        if pending_escalation or reused_mismatch:
+            reason = (
+                f"Stale reused verification rejected for {spec.id}: verify profile escalated "
+                "or pending set_verify_profile intent requires fresh verification."
+            )
+            return (
+                "paused",
+                runtime.pause_cb(spec, run, reason, handoff_stage=cfg.handoff_stage),
+                current_pr,
+                "",
+            )
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
         recheck = runtime.sandbox.check_path_boundaries(
@@ -964,7 +1034,7 @@ def execute_verify_and_ci(
                 run_id=run.id,
             )
         verify_t0 = time.monotonic()
-        verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
+        verify_timeout_sec = verify_plan.timeout_sec
         try:
             if trial is not None:
                 verify_ctx = runtime.build_verify_context(
@@ -973,10 +1043,14 @@ def execute_verify_and_ci(
                     target_sha=trial.target_sha,
                     head_sha=trial.head_sha,
                     verify_stage="merge_trial",
+                    forced_verify_profile=pre_forced_profile,
+                )
+                trial_arg: str | Sequence[str] = (
+                    verify_commands[0] if len(verify_commands) == 1 else verify_commands
                 )
                 cmd_res = runtime.verify_merge_trial(
                     trial,
-                    verify_cmd,
+                    trial_arg,
                     stop_event=stop_event,
                     verify_context=verify_ctx,
                     timeout_sec=verify_timeout_sec,
@@ -989,15 +1063,22 @@ def execute_verify_and_ci(
                     target_sha=resolved_target_sha,
                     head_sha=head_sha,
                     verify_stage="merge_trial",
+                    forced_verify_profile=pre_forced_profile,
                 )
-                cmd_res = call_with_optional_stop_event(
-                    runtime.sandbox.run_verify_with_trial_merge,
-                    worktree_path,
-                    spec.target_branch,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    verify_context=verify_ctx,
+                cmd_res = run_verify_commands_supervised(
+                    verify_commands,
+                    run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
+                        runtime.sandbox.run_verify_with_trial_merge,
+                        worktree_path,
+                        spec.target_branch,
+                        cmd,
+                        stop_event=stop_event,
+                        verify_context=verify_ctx,
+                        timeout_sec=step_timeout,
+                    ),
                     timeout_sec=verify_timeout_sec,
+                    stop_event=stop_event,
+                    display_command=verify_cmd,
                 )
             else:
                 exec_stage = "promotion" if spec.is_promotion else cfg.stage
@@ -1008,20 +1089,64 @@ def execute_verify_and_ci(
                     target_sha=resolved_target_sha,
                     head_sha=head_sha,
                     verify_stage=exec_stage,
+                    forced_verify_profile=pre_forced_profile,
                 )
-                cmd_res = call_with_optional_stop_event(
-                    runtime.sandbox.run_verify,
-                    worktree_path,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    verify_context=verify_ctx,
+                cmd_res = run_verify_commands_supervised(
+                    verify_commands,
+                    run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
+                        runtime.sandbox.run_verify,
+                        worktree_path,
+                        cmd,
+                        stop_event=stop_event,
+                        verify_context=verify_ctx,
+                        timeout_sec=step_timeout,
+                    ),
                     timeout_sec=verify_timeout_sec,
+                    stop_event=stop_event,
+                    display_command=verify_cmd,
                 )
         except (WorkspaceError, OSError, ValueError) as exc:
             cmd_res = verify_infra_error(
                 verify_cmd, redact_text(str(exc)), elapsed_ms_since(verify_t0)
             )
         local_exit_code = cmd_res.exit_code
+
+        post_forced_profile = runtime.get_forced_verify_profile(spec.id)
+        pending_profile_intent = runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        )
+        if post_forced_profile != pre_forced_profile or pending_profile_intent:
+            step_duration_ms = (
+                cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
+            )
+            escalated_label = post_forced_profile or "pending"
+            stale_reason = (
+                f"Stale in-flight verification rejected for {spec.id}: verify profile escalated "
+                f"during verification ({pre_forced_profile or 'default'} -> {escalated_label}); "
+                "re-verification under the escalated profile is required."
+            )
+            if verify_step is not None:
+                runtime.finish_step(
+                    verify_step,
+                    StepStatus.FAILED,
+                    stale_reason,
+                    duration_ms=step_duration_ms,
+                    output_excerpt=_excerpt(cmd_res.combined_output),
+                    outcome_code=StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+                    local_exit_code=local_exit_code,
+                    duration_measured=True,
+                )
+            run = runtime.store.update_run(
+                run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+            )
+            paused = runtime.pause_cb(
+                spec,
+                run,
+                stale_reason,
+                handoff_stage=cfg.handoff_stage,
+                error_excerpt=stale_reason,
+            )
+            return "paused", paused, current_pr, ""
 
     step_duration_ms = (
         cmd_res.duration_ms if cmd_res.duration_ms > 0 else elapsed_ms_since(verify_t0)
@@ -1317,6 +1442,17 @@ def execute_verify_and_ci(
         return "conflict", run, refreshed_pr, ""
     if evidence is not None and not skip_local:
         evidence.verified_identity = getattr(cmd_res, "runtime_identity", None)
+    if not skip_local:
+        runtime.record_last_verified_profile(
+            run.id,
+            head_sha,
+            runtime.resolve_verify_profile(
+                spec,
+                stage=cfg.stage,
+                verified_identity=getattr(cmd_res, "runtime_identity", None),
+                forced_verify_profile=pre_forced_profile,
+            ),
+        )
     return "passed", run, refreshed_pr, ""
 
 
@@ -1377,14 +1513,30 @@ def execute_fast_verify(
     verify_t0 = time.monotonic()
     exec_stage = "promotion" if spec.is_promotion else cfg.stage
     resolved_target_sha = runtime.resolve_verify_target_sha(spec.target_branch)
-    verify_ctx = runtime.build_verify_context(
-        spec,
-        base_sha=base_sha,
-        target_sha=resolved_target_sha,
-        head_sha=head_sha,
-        verify_stage=exec_stage,
-    )
-    verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
+    try:
+        verify_ctx = runtime.build_verify_context(
+            spec,
+            base_sha=base_sha,
+            target_sha=resolved_target_sha,
+            head_sha=head_sha,
+            verify_stage=exec_stage,
+        )
+        verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
+    except VerifyProfileError as exc:
+        runtime.finish_step(
+            verify_step,
+            StepStatus.FAILED,
+            str(exc),
+            duration_ms=elapsed_ms_since(verify_t0),
+            output_excerpt=_excerpt(str(exc)),
+            outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            duration_measured=True,
+        )
+        return (
+            "paused",
+            runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage),
+            "",
+        )
     try:
         cmd_res = call_with_optional_stop_event(
             runtime.sandbox.run_verify,

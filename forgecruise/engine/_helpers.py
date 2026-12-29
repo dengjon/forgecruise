@@ -6,10 +6,12 @@ import contextlib
 import fnmatch
 import hashlib
 import inspect
+import math
 import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -60,7 +62,12 @@ from forgecruise.pr_report import PrReportContext, render_structured_pr_body
 from forgecruise.projections import redact_text
 from forgecruise.runners._protocol import RunnerExecutionError, RunnerTimeoutError
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import VerifyContext, WorkspaceError, resolve_subprocess_stop_event
+from forgecruise.workspace import (
+    VerifyContext,
+    WorkspaceError,
+    _VerifyExecutionResult,
+    resolve_subprocess_stop_event,
+)
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
 
@@ -816,6 +823,42 @@ def format_spike_pause(spec_id: str, cli_flag: str = "") -> tuple[str, str]:
     return reason, suggested_cli
 
 
+class VerifyProfileError(ValueError):
+    """Raised when verify-profile escalation or active forced-profile resolution fails."""
+
+
+@dataclass(frozen=True)
+class ResolvedVerifyPlan:
+    """Unified verification plan driving profile context, command tuple, fast gate, and timeout."""
+
+    effective_profile: VerifyProfileRule | None
+    branch_profile: VerifyProfileRule | None
+    forced_profile: VerifyProfileRule | None
+    forced_verify_profile_name: str | None
+    commands: tuple[str, ...]
+    fast_verify_cmd: str | None
+    timeout_sec: int
+    escalated: bool
+
+    @property
+    def profile_name(self) -> str | None:
+        return self.effective_profile.name if self.effective_profile is not None else None
+
+    @property
+    def display_command(self) -> str:
+        return format_verify_commands(self.commands)
+
+
+def format_verify_commands(commands: Sequence[str]) -> str:
+    """Format 1- or 2-command verification tuples cleanly without shell concatenation."""
+    if not commands:
+        return ""
+    if len(commands) == 1:
+        return commands[0]
+    total = len(commands)
+    return " | ".join(f"[{idx}/{total}] {cmd}" for idx, cmd in enumerate(commands, start=1))
+
+
 def match_verify_profile(
     config: ProjectConfig, target_branch: str | None
 ) -> VerifyProfileRule | None:
@@ -828,48 +871,399 @@ def match_verify_profile(
     return None
 
 
+def find_verify_profile_by_name(
+    config: ProjectConfig, profile_name: str | None
+) -> VerifyProfileRule | None:
+    """Look up a `VerifyProfileRule` by exact stripped name."""
+    if not isinstance(profile_name, str):
+        return None
+    cleaned = profile_name.strip()
+    if not cleaned:
+        return None
+    for rule in config.verify_profiles:
+        if rule.name == cleaned:
+            return rule
+    return None
+
+
+def profile_authoritative_verify_cmd(profile: VerifyProfileRule) -> str | None:
+    """Return authoritative verify command (`converge_verify_cmd` or `default_verify_cmd`)."""
+    return profile.converge_verify_cmd or profile.default_verify_cmd
+
+
+def _profile_stage_verify_cmd(
+    profile: VerifyProfileRule,
+    *,
+    stage: str,
+    fallback_to_converge: bool = False,
+) -> str | None:
+    if stage == "converge":
+        return profile.converge_verify_cmd or profile.default_verify_cmd
+    if fallback_to_converge:
+        return (
+            profile.dispatch_verify_cmd or profile.converge_verify_cmd or profile.default_verify_cmd
+        )
+    return profile.dispatch_verify_cmd or profile.default_verify_cmd
+
+
+def _require_active_forced_profile(
+    config: ProjectConfig, forced_verify_profile: str | None
+) -> VerifyProfileRule | None:
+    if forced_verify_profile is None:
+        return None
+    if not isinstance(forced_verify_profile, str):
+        raise VerifyProfileError("Active forced_verify_profile must be a string.")
+    cleaned = forced_verify_profile.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in forced_verify_profile):
+        raise VerifyProfileError(
+            "Active forced_verify_profile contains invalid control characters."
+        )
+    rule = find_verify_profile_by_name(config, cleaned)
+    if rule is None:
+        raise VerifyProfileError(
+            f"Active forced_verify_profile {cleaned!r} no longer exists in config.verify_profiles."
+        )
+    if profile_authoritative_verify_cmd(rule) is None:
+        raise VerifyProfileError(
+            f"Active forced_verify_profile {cleaned!r} defines neither "
+            "converge_verify_cmd nor default_verify_cmd."
+        )
+    return rule
+
+
+def validate_verify_profile_escalation(
+    config: ProjectConfig,
+    spec: SpecContract,
+    target_profile_name: str,
+    *,
+    current_forced_profile: str | None = None,
+) -> tuple[str | None, int, int, bool]:
+    """Validate monotonic escalation -> `(baseline_name, baseline_rank, target_rank, changed)`.
+
+    - Target profile must exist in `config.verify_profiles` and define `converge_verify_cmd` or
+      `default_verify_cmd`.
+    - Active `current_forced_profile` (if any) must also still exist and define a command.
+    - Baseline is the stronger of the branch-matching `VerifyProfileRule` and active
+      `current_forced_profile` (unprofiled baseline has rank `-1`).
+    - Same name as baseline -> idempotent no-op (`changed=False`).
+    - Otherwise requires strict `target.rank > baseline_rank` (rejects equal-rank different names
+      and downgrades fail-closed).
+    """
+    if not isinstance(target_profile_name, str) or not target_profile_name.strip():
+        raise VerifyProfileError("Verify profile name cannot be empty or whitespace-only.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target_profile_name):
+        raise VerifyProfileError("Verify profile name cannot contain control characters.")
+    clean_target = target_profile_name.strip()
+    target_rule = find_verify_profile_by_name(config, clean_target)
+    if target_rule is None:
+        raise VerifyProfileError(
+            f"Unknown verify profile {clean_target!r}: not defined in config.verify_profiles."
+        )
+    if profile_authoritative_verify_cmd(target_rule) is None:
+        raise VerifyProfileError(
+            f"Verify profile {clean_target!r} defines neither converge_verify_cmd nor "
+            "default_verify_cmd and cannot be used for escalation."
+        )
+
+    branch_rule = match_verify_profile(config, spec.target_branch)
+    forced_rule = _require_active_forced_profile(config, current_forced_profile)
+
+    baseline_rule: VerifyProfileRule | None
+    if branch_rule is not None and forced_rule is not None:
+        baseline_rule = branch_rule if branch_rule.rank > forced_rule.rank else forced_rule
+    elif forced_rule is not None:
+        baseline_rule = forced_rule
+    else:
+        baseline_rule = branch_rule
+
+    baseline_name = baseline_rule.name if baseline_rule is not None else None
+    baseline_rank = baseline_rule.rank if baseline_rule is not None else -1
+
+    if baseline_name is not None and target_rule.name == baseline_name:
+        return baseline_name, baseline_rank, target_rule.rank, False
+
+    if target_rule.rank == baseline_rank:
+        raise VerifyProfileError(
+            f"Cannot switch verify profile from {baseline_name!r} (rank={baseline_rank}) "
+            f"to equal-rank profile {target_rule.name!r} (rank={target_rule.rank}); "
+            "strict upward escalation (target.rank > current.rank) is required."
+        )
+    if target_rule.rank < baseline_rank:
+        raise VerifyProfileError(
+            f"Cannot downgrade verify profile from {baseline_name!r} (rank={baseline_rank}) "
+            f"to {target_rule.name!r} (rank={target_rule.rank}); "
+            "monotonic upward escalation is required."
+        )
+    return baseline_name, baseline_rank, target_rule.rank, True
+
+
+def resolve_verify_plan(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    stage: str,
+    forced_verify_profile: str | None = None,
+    cli_cmd: str | None = None,
+) -> ResolvedVerifyPlan:
+    """Resolve effective profile, ordered command tuple, fast command, and timeout uniformly."""
+    branch_rule = match_verify_profile(config, spec.target_branch)
+    forced_rule = _require_active_forced_profile(config, forced_verify_profile)
+    clean_forced = forced_rule.name if forced_rule is not None else None
+
+    effective_profile: VerifyProfileRule | None
+    if forced_rule is not None and branch_rule is not None:
+        effective_profile = branch_rule if branch_rule.rank > forced_rule.rank else forced_rule
+    elif forced_rule is not None:
+        effective_profile = forced_rule
+    else:
+        effective_profile = branch_rule
+
+    spec_timeout = (
+        branch_rule.timeout_sec
+        if branch_rule is not None and branch_rule.timeout_sec is not None
+        else config.verify_timeout_sec
+    )
+    if forced_rule is not None:
+        forced_timeout = (
+            forced_rule.timeout_sec
+            if forced_rule.timeout_sec is not None
+            else config.verify_timeout_sec
+        )
+        eff_timeout = (
+            effective_profile.timeout_sec
+            if effective_profile is not None and effective_profile.timeout_sec is not None
+            else config.verify_timeout_sec
+        )
+        timeout_sec = max(spec_timeout, forced_timeout, eff_timeout)
+    else:
+        timeout_sec = spec_timeout
+
+    if spec.fast_verify_cmd:
+        fast_cmd: str | None = spec.fast_verify_cmd
+    elif effective_profile is not None and effective_profile.fast_verify_cmd:
+        fast_cmd = effective_profile.fast_verify_cmd
+    elif forced_rule is not None and forced_rule.fast_verify_cmd:
+        fast_cmd = forced_rule.fast_verify_cmd
+    elif branch_rule is not None and branch_rule.fast_verify_cmd:
+        fast_cmd = branch_rule.fast_verify_cmd
+    else:
+        fast_cmd = config.fast_verify_cmd
+
+    commands: tuple[str, ...]
+    if cli_cmd is not None and cli_cmd.strip():
+        commands = (cli_cmd.strip(),)
+    elif forced_rule is not None:
+        prof_cmd: str | None = None
+        if effective_profile is not None and effective_profile is not forced_rule:
+            prof_cmd = _profile_stage_verify_cmd(
+                effective_profile, stage=stage, fallback_to_converge=True
+            )
+        if not prof_cmd:
+            prof_cmd = _profile_stage_verify_cmd(
+                forced_rule, stage=stage, fallback_to_converge=True
+            )
+        assert prof_cmd is not None
+        if spec.verify_cmd:
+            spec_cmd = spec.verify_cmd.strip()
+            commands = (spec_cmd,) if spec_cmd == prof_cmd else (spec_cmd, prof_cmd)
+        else:
+            commands = (prof_cmd,)
+    elif spec.verify_cmd:
+        commands = (spec.verify_cmd.strip(),)
+    else:
+        branch_cmd = (
+            _profile_stage_verify_cmd(branch_rule, stage=stage, fallback_to_converge=False)
+            if branch_rule is not None
+            else None
+        )
+        if branch_cmd:
+            commands = (branch_cmd,)
+        elif stage == "converge":
+            commands = (config.converge_verify_cmd or config.default_verify_cmd,)
+        else:
+            commands = (config.dispatch_verify_cmd or config.default_verify_cmd,)
+
+    return ResolvedVerifyPlan(
+        effective_profile=effective_profile,
+        branch_profile=branch_rule,
+        forced_profile=forced_rule,
+        forced_verify_profile_name=clean_forced,
+        commands=commands,
+        fast_verify_cmd=fast_cmd,
+        timeout_sec=timeout_sec,
+        escalated=forced_rule is not None,
+    )
+
+
+def run_verify_commands_supervised(
+    commands: Sequence[str],
+    *,
+    run_one: Callable[[str, int | None], CommandExecutionResult],
+    timeout_sec: int | None = None,
+    stop_event: threading.Event | None = None,
+    display_command: str | None = None,
+) -> CommandExecutionResult:
+    """Execute 1 or 2 verification commands independently under a shared deadline budget.
+
+    Never shell-wraps commands in `(<cmd1>) && (<cmd2>)`; each command runs via `run_one`
+    as its own supervised subprocess. Command 2 runs ONLY if Command 1 exits 0, `stop_event`
+    is unset, and positive shared deadline remains.
+    """
+    cmd_tuple = tuple(commands)
+    if not cmd_tuple:
+        raise ValueError("Verification command tuple cannot be empty.")
+    if len(cmd_tuple) == 1:
+        return run_one(cmd_tuple[0], timeout_sec)
+
+    total = len(cmd_tuple)
+    label = display_command or format_verify_commands(cmd_tuple)
+    sub_stop = resolve_subprocess_stop_event(stop_event)
+    started_mono = time.monotonic()
+    deadline_mono = (started_mono + float(timeout_sec)) if timeout_sec is not None else None
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    total_duration_ms = 0
+    identities: list[str | None] = []
+
+    def _is_cancelled() -> bool:
+        return bool(
+            (stop_event is not None and stop_event.is_set())
+            or (sub_stop is not None and sub_stop.is_set())
+        )
+
+    def _join(parts: list[str]) -> str:
+        return "\n".join(parts)
+
+    for idx, cmd in enumerate(cmd_tuple, start=1):
+        if _is_cancelled():
+            stderr_parts.append(
+                f"[verify {idx}/{total}] Verification cancelled by stop signal before execution"
+            )
+            return _VerifyExecutionResult.create(
+                command=label,
+                exit_code=143,
+                stdout=_join(stdout_parts),
+                stderr=_join(stderr_parts),
+                duration_ms=max(total_duration_ms, elapsed_ms_since(started_mono)),
+                cancelled=True,
+            )
+
+        step_timeout: int | None = timeout_sec
+        if deadline_mono is not None:
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0:
+                stderr_parts.append(
+                    f"[verify {idx}/{total}] Verification timed out after shared deadline "
+                    f"({timeout_sec}s) before command {idx}/{total}"
+                )
+                return _VerifyExecutionResult.create(
+                    command=label,
+                    exit_code=124,
+                    stdout=_join(stdout_parts),
+                    stderr=_join(stderr_parts),
+                    duration_ms=max(total_duration_ms, elapsed_ms_since(started_mono)),
+                    timed_out=True,
+                )
+            assert timeout_sec is not None
+            step_timeout = max(1, min(timeout_sec, math.ceil(remaining)))
+
+        res = run_one(cmd, step_timeout)
+        total_duration_ms += max(0, res.duration_ms)
+        if res.stdout.strip():
+            stdout_parts.append(f"[verify {idx}/{total}: {cmd}]\n{res.stdout.strip()}")
+        if res.stderr.strip():
+            stderr_parts.append(f"[verify {idx}/{total}: {cmd}]\n{res.stderr.strip()}")
+        identities.append(getattr(res, "runtime_identity", None))
+
+        if not res.succeeded:
+            if isinstance(res, _VerifyExecutionResult):
+                return _VerifyExecutionResult.create(
+                    command=label,
+                    exit_code=res.exit_code,
+                    stdout=_join(stdout_parts),
+                    stderr=_join(stderr_parts),
+                    duration_ms=total_duration_ms,
+                    runtime_identity=res.runtime_identity,
+                    attempts=res.attempts,
+                    max_attempts=res.max_attempts,
+                    transient_reason_code=res.transient_reason_code,
+                    transient_exhausted=res.transient_exhausted,
+                    timed_out=res.timed_out,
+                    cancelled=res.cancelled,
+                )
+            return _VerifyExecutionResult.create(
+                command=label,
+                exit_code=res.exit_code,
+                stdout=_join(stdout_parts),
+                stderr=_join(stderr_parts),
+                duration_ms=total_duration_ms,
+                runtime_identity=getattr(res, "runtime_identity", None),
+            )
+
+    non_null_ids = {item for item in identities if item is not None}
+    merged_identity = (
+        next(iter(non_null_ids))
+        if len(non_null_ids) == 1 and all(item is not None for item in identities)
+        else None
+    )
+    return _VerifyExecutionResult.create(
+        command=label,
+        exit_code=0,
+        stdout=_join(stdout_parts),
+        stderr=_join(stderr_parts),
+        duration_ms=total_duration_ms,
+        runtime_identity=merged_identity,
+    )
+
+
 def resolve_verify_cmd(
     config: ProjectConfig,
     spec: SpecContract,
     *,
     stage: str,
     cli_cmd: str | None = None,
+    forced_verify_profile: str | None = None,
 ) -> str:
-    """Resolve `verify_cmd` with CLI > spec > matched profile > project precedence."""
-    if cli_cmd is not None and cli_cmd.strip():
-        return cli_cmd.strip()
-    if spec.verify_cmd:
-        return spec.verify_cmd
-    profile = match_verify_profile(config, spec.target_branch)
-    if profile is not None:
-        profile_stage_cmd = (
-            profile.converge_verify_cmd if stage == "converge" else profile.dispatch_verify_cmd
-        )
-        if profile_stage_cmd:
-            return profile_stage_cmd
-        if profile.default_verify_cmd:
-            return profile.default_verify_cmd
-    if stage == "converge":
-        return config.converge_verify_cmd or config.default_verify_cmd
-    return config.dispatch_verify_cmd or config.default_verify_cmd
+    """Resolve effective `verify_cmd` display string via `resolve_verify_plan`."""
+    return resolve_verify_plan(
+        config,
+        spec,
+        stage=stage,
+        forced_verify_profile=forced_verify_profile,
+        cli_cmd=cli_cmd,
+    ).display_command
 
 
-def resolve_fast_verify_cmd(config: ProjectConfig, spec: SpecContract) -> str | None:
-    """Resolve optional pre-review `fast_verify_cmd` (spec > matched profile > project)."""
-    if spec.fast_verify_cmd:
-        return spec.fast_verify_cmd
-    profile = match_verify_profile(config, spec.target_branch)
-    if profile is not None and profile.fast_verify_cmd:
-        return profile.fast_verify_cmd
-    return config.fast_verify_cmd
+def resolve_fast_verify_cmd(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    forced_verify_profile: str | None = None,
+) -> str | None:
+    """Resolve optional pre-review `fast_verify_cmd` via `resolve_verify_plan`."""
+    return resolve_verify_plan(
+        config,
+        spec,
+        stage="dispatch",
+        forced_verify_profile=forced_verify_profile,
+    ).fast_verify_cmd
 
 
-def resolve_verify_timeout_sec(config: ProjectConfig, spec: SpecContract) -> int:
-    """Resolve effective per-attempt verify timeout (matched profile > project default)."""
-    profile = match_verify_profile(config, spec.target_branch)
-    if profile is not None and profile.timeout_sec is not None:
-        return profile.timeout_sec
-    return config.verify_timeout_sec
+def resolve_verify_timeout_sec(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    forced_verify_profile: str | None = None,
+) -> int:
+    """Resolve effective verify timeout via `resolve_verify_plan`."""
+    return resolve_verify_plan(
+        config,
+        spec,
+        stage="converge",
+        forced_verify_profile=forced_verify_profile,
+    ).timeout_sec
 
 
 def build_verify_context(
@@ -880,9 +1274,15 @@ def build_verify_context(
     target_sha: str | None = None,
     head_sha: str | None = None,
     verify_stage: str | None = None,
+    forced_verify_profile: str | None = None,
 ) -> VerifyContext:
     """Build control-plane `VerifyContext` for a `SpecContract` verification execution."""
-    profile = match_verify_profile(config, spec.target_branch)
+    plan = resolve_verify_plan(
+        config,
+        spec,
+        stage="converge" if verify_stage == "converge" else "dispatch",
+        forced_verify_profile=forced_verify_profile,
+    )
     return VerifyContext(
         target_branch=spec.target_branch,
         base_sha=base_sha,
@@ -891,7 +1291,7 @@ def build_verify_context(
         spec_id=spec.id,
         spec_kind=spec.kind.value,
         verify_stage=verify_stage,
-        verify_profile=profile.name if profile is not None else None,
+        verify_profile=plan.profile_name,
     )
 
 
@@ -904,9 +1304,17 @@ def run_worktree_verify(
     stage: str = "dispatch",
     verify_cmd: str | None = None,
     verify_stage: str | None = None,
+    forced_verify_profile: str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
-    """Resolve verify command/profile/context/timeout and invoke `sandbox.run_verify` once."""
-    cmd = resolve_verify_cmd(config, spec, stage=stage, cli_cmd=verify_cmd)
+    """Resolve verify plan and execute 1 or 2 supervised verification commands."""
+    plan = resolve_verify_plan(
+        config,
+        spec,
+        stage=stage,
+        forced_verify_profile=forced_verify_profile,
+        cli_cmd=verify_cmd,
+    )
     resolved_base: str | None = None
     resolved_target: str | None = None
     resolved_head: str | None = None
@@ -919,21 +1327,29 @@ def run_worktree_verify(
     exec_stage = (
         verify_stage if verify_stage is not None else ("promotion" if spec.is_promotion else stage)
     )
-    verify_ctx = build_verify_context(
-        config,
-        spec,
+    verify_ctx = VerifyContext(
+        target_branch=spec.target_branch,
         base_sha=resolved_base,
-        target_sha=resolved_target,
         head_sha=resolved_head,
+        target_sha=resolved_target,
+        spec_id=spec.id,
+        spec_kind=spec.kind.value,
         verify_stage=exec_stage,
+        verify_profile=plan.profile_name,
     )
-    timeout_sec = resolve_verify_timeout_sec(config, spec)
-    return call_with_optional_stop_event(
-        sandbox.run_verify,
-        worktree_path,
-        cmd,
-        verify_context=verify_ctx,
-        timeout_sec=timeout_sec,
+    return run_verify_commands_supervised(
+        plan.commands,
+        run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
+            sandbox.run_verify,
+            worktree_path,
+            cmd,
+            stop_event=stop_event,
+            verify_context=verify_ctx,
+            timeout_sec=step_timeout,
+        ),
+        timeout_sec=plan.timeout_sec,
+        stop_event=stop_event,
+        display_command=plan.display_command,
     )
 
 

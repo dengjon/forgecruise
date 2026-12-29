@@ -11,7 +11,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -2837,6 +2837,196 @@ class RuntimeStore:
         if event is not None:
             self._broadcast_event(subscribers_snapshot, event)
         return controls, applied_intent, event
+
+    def apply_spec_verify_profile(
+        self,
+        *,
+        spec_id: str,
+        profile_name: str,
+        validator: Callable[[str | None], tuple[str | None, int, int, bool]],
+        actor: str | None = None,
+        request_id: str | None = None,
+        intent_id: int | None = None,
+        run_id: str | None = None,
+        supersede_pending: bool = False,
+    ) -> tuple[SpecControls, ControlIntent | None, RuntimeEvent | None, bool]:
+        """Atomically persist `forced_verify_profile` and emit `run.verify_profile_escalated`.
+
+        - Runs `validator(current_forced_profile)` inside `BEGIN IMMEDIATE` so concurrent
+          escalations cannot race or downgrade.
+        - Preserves `held`, `hold_reason`, and `held_by` on conflict.
+        - When `changed=False` (idempotent same-name no-op), settles `intent_id`/`request_id`
+          as `APPLIED` without mutating `spec_controls` or emitting a duplicate event.
+        """
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+        if not isinstance(profile_name, str) or not profile_name.strip():
+            raise ValueError("Verify profile name cannot be empty or whitespace-only.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in profile_name):
+            raise ValueError("Verify profile name cannot contain control characters.")
+        clean_profile = profile_name.strip()
+        clean_request_id = self._normalize_optional_request_id(request_id)
+        clean_actor = actor.strip() if isinstance(actor, str) and actor.strip() else None
+
+        kind = ControlIntentKind.SET_VERIFY_PROFILE
+        now = utc_now_iso()
+        applied_intent: ControlIntent | None = None
+        event: RuntimeEvent | None = None
+        changed = False
+        subscribers_snapshot: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]
+        ] = []
+
+        with self._write_tx():
+            if intent_id is None and clean_request_id is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE kind = ? AND spec_id = ? "
+                    "AND request_id = ?",
+                    (kind.value, normalized_spec_id, clean_request_id),
+                ).fetchone()
+                if existing is not None:
+                    return (
+                        self._get_spec_controls_in_lock(normalized_spec_id),
+                        self._row_to_intent(existing),
+                        None,
+                        False,
+                    )
+
+            current_controls = self._get_spec_controls_in_lock(normalized_spec_id)
+            prev_profile, prev_rank, target_rank, changed = validator(
+                current_controls.forced_verify_profile
+            )
+
+            if intent_id is not None:
+                upd = self._conn.execute(
+                    """
+                    UPDATE control_intents
+                    SET status = ?, error = NULL, processed_at = ?
+                    WHERE id = ? AND status = ? AND kind = ? AND spec_id = ?
+                    """,
+                    (
+                        ControlIntentStatus.APPLIED.value,
+                        now,
+                        int(intent_id),
+                        ControlIntentStatus.PENDING.value,
+                        kind.value,
+                        normalized_spec_id,
+                    ),
+                )
+                if upd.rowcount != 1:
+                    return current_controls, None, None, False
+                intent_row = self._conn.execute(
+                    "SELECT * FROM control_intents WHERE id = ?",
+                    (int(intent_id),),
+                ).fetchone()
+                if intent_row is not None:
+                    applied_intent = self._row_to_intent(intent_row)
+                    if clean_actor is None:
+                        clean_actor = applied_intent.actor
+                    if clean_request_id is None:
+                        clean_request_id = applied_intent.request_id
+
+            if supersede_pending:
+                self._conn.execute(
+                    """
+                    UPDATE control_intents
+                    SET status = ?, error = ?, processed_at = ?
+                    WHERE spec_id = ?
+                      AND status = ?
+                      AND kind = ?
+                      AND (? IS NULL OR id != ?)
+                    """,
+                    (
+                        ControlIntentStatus.FAILED.value,
+                        ("superseded_by_direct_control: Superseded by direct set-verify-profile."),
+                        now,
+                        normalized_spec_id,
+                        ControlIntentStatus.PENDING.value,
+                        kind.value,
+                        int(intent_id) if intent_id is not None else None,
+                        int(intent_id) if intent_id is not None else None,
+                    ),
+                )
+
+            if changed:
+                self._conn.execute(
+                    """
+                    INSERT INTO spec_controls (
+                        spec_id, held, hold_reason, held_by, forced_verify_profile, updated_at
+                    ) VALUES (?, 0, NULL, NULL, ?, ?)
+                    ON CONFLICT(spec_id) DO UPDATE SET
+                        forced_verify_profile = excluded.forced_verify_profile,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        normalized_spec_id,
+                        clean_profile,
+                        now,
+                    ),
+                )
+
+            if intent_id is None and clean_request_id is not None:
+                direct_payload: dict[str, Any] = {"profile": clean_profile}
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO control_intents (
+                        kind, spec_id, payload_json, status, error, created_at, processed_at,
+                        request_id, actor
+                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                    """,
+                    (
+                        kind.value,
+                        normalized_spec_id,
+                        json.dumps(direct_payload),
+                        ControlIntentStatus.APPLIED.value,
+                        now,
+                        now,
+                        clean_request_id,
+                        clean_actor,
+                    ),
+                )
+                applied_intent = ControlIntent(
+                    id=int(cursor.lastrowid or 0),
+                    kind=kind,
+                    spec_id=normalized_spec_id,
+                    payload=direct_payload,
+                    status=ControlIntentStatus.APPLIED,
+                    error=None,
+                    created_at=now,
+                    processed_at=now,
+                    request_id=clean_request_id,
+                    actor=clean_actor,
+                )
+
+            controls = self._get_spec_controls_in_lock(normalized_spec_id)
+            if changed:
+                event_payload: dict[str, Any] = {
+                    "previous_profile": prev_profile,
+                    "profile": clean_profile,
+                    "forced_verify_profile": clean_profile,
+                    "previous_rank": prev_rank,
+                    "rank": target_rank,
+                    "actor": clean_actor,
+                    "request_id": clean_request_id,
+                }
+                if applied_intent is not None:
+                    event_payload["intent_id"] = applied_intent.id
+                event = self._insert_event(
+                    "run.verify_profile_escalated",
+                    (
+                        f"Escalated verify profile for {normalized_spec_id} to "
+                        f"{clean_profile!r} (rank {prev_rank} -> {target_rank})."
+                    ),
+                    normalized_spec_id,
+                    run_id,
+                    event_payload,
+                )
+                subscribers_snapshot = list(self._subscribers)
+
+        if event is not None:
+            self._broadcast_event(subscribers_snapshot, event)
+        return controls, applied_intent, event, changed
 
     # ------------------------------------------------------------------
     # Control Intents (CLI -> Daemon Safe Mutation Queue)
