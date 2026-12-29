@@ -28,6 +28,7 @@ from forgecruise.harness.lesson_health import (
     LessonGitAuditResult,
     collect_lesson_git_audit,
     compute_lesson_health,
+    resolve_lesson_audit_ref,
 )
 from forgecruise.harness.lessons import FilesystemLessonStore, validate_lesson_id
 from forgecruise.models import (
@@ -599,6 +600,7 @@ def _enforce_garden_brief_byte_budget(
 def build_lesson_garden_brief(
     ctx: WorkspaceContext,
     *,
+    watch_branch: str | None = None,
     git_runner: GardenGitRunnerFn | None = None,
     max_brief_bytes: int = DEFAULT_MAX_BRIEF_BYTES,
     max_excerpt_chars: int = DEFAULT_MAX_EXCERPT_CHARS,
@@ -662,11 +664,19 @@ def build_lesson_garden_brief(
 
     git_audit: dict[str, LessonGitAuditResult] = {}
     if ctx.target_repo.is_dir() and lessons:
+        adapted_git_runner = _adapt_git_runner_to_bytes(git_runner)
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            watch_branch=watch_branch,
+            default_branch=ctx.config.default_branch,
+            git_runner=adapted_git_runner,
+        )
         git_audit = collect_lesson_git_audit(
             ctx.target_repo,
             lessons,
             policy=ctx.config.lesson_policy,
-            git_runner=_adapt_git_runner_to_bytes(git_runner),
+            git_runner=adapted_git_runner,
+            pinned_ref=pinned_audit_ref,
         )
 
     evidence_scope = resolve_lesson_evidence_scope(

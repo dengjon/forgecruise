@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -26,6 +28,7 @@ from forgecruise.models import (
     StepOutcomeCode,
     StepStatus,
     TimelineStep,
+    validate_git_branch_name,
 )
 from forgecruise.projections import parse_iso_utc, pick_newer_iso
 from forgecruise.workspace import match_repo_path_rule, paths_may_overlap
@@ -33,6 +36,33 @@ from forgecruise.workspace import match_repo_path_rule, paths_may_overlap
 GitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]
 
 _MAX_CHURN_PATHSPECS = 200
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_DIRECT_GIT_PSEUDOREFS: frozenset[str] = frozenset(
+    {
+        "HEAD",
+        "FETCH_HEAD",
+        "ORIG_HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_HEAD",
+    }
+)
+
+_AMBIENT_GIT_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+    }
+)
 
 _INJECTION_STEP_KINDS: frozenset[StepKind] = frozenset(
     {StepKind.CODING, StepKind.AUTOFIX, StepKind.RECOVERY}
@@ -61,19 +91,128 @@ class LessonGitAuditResult:
     churn_commits: int | None = None
 
 
+def _build_git_clean_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a non-interactive Git env stripping ambient `GIT_*` override variables."""
+    source = os.environ if base_env is None else base_env
+    clean: dict[str, str] = {}
+    for key, value in source.items():
+        if key in _AMBIENT_GIT_OVERRIDE_KEYS or key.startswith("GIT_CONFIG_"):
+            continue
+        clean[key] = value
+    clean["GIT_TERMINAL_PROMPT"] = "0"
+    return clean
+
+
+def _validate_audit_ref(ref: str) -> str:
+    """Validate a pinned Git ref or commit SHA, rejecting flag-like or malformed values."""
+    cleaned = ref.strip()
+    if not cleaned:
+        raise ValueError("pinned_ref cannot be empty")
+    if cleaned.startswith("-"):
+        raise ValueError(f"pinned_ref cannot start with '-': {ref!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        raise ValueError(f"pinned_ref contains invalid whitespace or control character: {ref!r}")
+    return cleaned
+
+
 def _default_git_runner(
     argv: list[str],
     repo_dir: Path,
     timeout_sec: float,
 ) -> subprocess.CompletedProcess[bytes]:
+    run_argv = (
+        [argv[0], "--no-optional-locks", *argv[1:]]
+        if argv and argv[0] == "git" and "--no-optional-locks" not in argv
+        else argv
+    )
     return subprocess.run(
-        argv,
+        run_argv,
         cwd=repo_dir,
+        env=_build_git_clean_env(),
         capture_output=True,
         stdin=subprocess.DEVNULL,
         timeout=timeout_sec,
         check=False,
     )
+
+
+def resolve_lesson_audit_ref(
+    repo_dir: Path,
+    *,
+    watch_branch: str | None = None,
+    default_branch: str | None = None,
+    git_runner: GitRunnerFn | None = None,
+    timeout_sec: float = 10.0,
+    allow_direct_ref: bool = False,
+) -> str | None:
+    """Resolve a target-specific commit SHA from watch/default refs in `repo_dir`.
+
+    Tries `refs/remotes/origin/<watch_branch>` (and `refs/heads/<watch_branch>`, plus the
+    raw ref when `allow_direct_ref=True`), then `refs/remotes/origin/<default_branch>`.
+    Returns the verified commit SHA when present in `repo_dir`, or `None` to fall back
+    cleanly to working-tree `HEAD` / `git ls-files`.
+    """
+    if not repo_dir.is_dir():
+        return None
+
+    candidates: list[str] = []
+
+    def _add(ref: str) -> None:
+        if ref not in candidates:
+            candidates.append(ref)
+
+    if watch_branch and watch_branch.strip():
+        try:
+            clean_watch = validate_git_branch_name(watch_branch, field_name="watch_branch")
+        except ValueError:
+            clean_watch = ""
+        if clean_watch:
+            if clean_watch.startswith("refs/") or (
+                allow_direct_ref
+                and (
+                    clean_watch in _DIRECT_GIT_PSEUDOREFS
+                    or bool(_HEX_SHA_RE.fullmatch(clean_watch))
+                )
+            ):
+                _add(clean_watch)
+            else:
+                _add(f"refs/remotes/origin/{clean_watch}")
+                _add(f"refs/heads/{clean_watch}")
+                if allow_direct_ref:
+                    _add(clean_watch)
+
+    if default_branch and default_branch.strip():
+        try:
+            clean_default = validate_git_branch_name(default_branch, field_name="default_branch")
+        except ValueError:
+            clean_default = ""
+        if clean_default:
+            if clean_default.startswith("refs/"):
+                _add(clean_default)
+            else:
+                _add(f"refs/remotes/origin/{clean_default}")
+
+    if not candidates:
+        return None
+
+    runner = git_runner or _default_git_runner
+    base_git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    for candidate in candidates:
+        try:
+            proc = runner(
+                [*base_git, "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+                repo_dir,
+                timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode == 0:
+            raw_sha = proc.stdout.decode("utf-8", errors="replace").strip()
+            try:
+                return _validate_audit_ref(raw_sha)
+            except ValueError:
+                continue
+    return None
 
 
 def collect_lesson_git_audit(
@@ -83,6 +222,7 @@ def collect_lesson_git_audit(
     policy: LessonPolicyConfig | None = None,
     git_runner: GitRunnerFn | None = None,
     timeout_sec: float = 10.0,
+    pinned_ref: str | None = None,
 ) -> dict[str, LessonGitAuditResult]:
     """Explicit opt-in Git glob coverage and code-churn audit (never invoked on hot HTTP paths)."""
     if not lessons:
@@ -91,16 +231,37 @@ def collect_lesson_git_audit(
     runner = git_runner or _default_git_runner
     base_git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
-    try:
-        ls_proc = runner([*base_git, "ls-files", "-z"], repo_dir, timeout_sec)
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    if ls_proc.returncode != 0:
-        return {}
+    clean_ref: str | None = None
+    if pinned_ref is not None and pinned_ref.strip():
+        clean_ref = _validate_audit_ref(pinned_ref)
+
+    used_pinned_ref = False
+    ls_proc: subprocess.CompletedProcess[bytes] | None = None
+    if clean_ref is not None:
+        try:
+            pinned_proc = runner(
+                [*base_git, "ls-tree", "-r", "-z", "--name-only", clean_ref],
+                repo_dir,
+                timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if pinned_proc.returncode == 0:
+            ls_proc = pinned_proc
+            used_pinned_ref = True
+
+    if ls_proc is None:
+        try:
+            ls_proc = runner([*base_git, "ls-files", "-z"], repo_dir, timeout_sec)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if ls_proc.returncode != 0:
+            return {}
 
     tracked_files = [
         entry.decode("utf-8", errors="replace") for entry in ls_proc.stdout.split(b"\x00") if entry
     ]
+    audit_rev = clean_ref if (used_pinned_ref and clean_ref is not None) else "HEAD"
 
     results: dict[str, LessonGitAuditResult] = {}
     since_arg = f"--since={eff_policy.churn_window_days}.days.ago"
@@ -129,14 +290,14 @@ def collect_lesson_git_audit(
         churn_commits: int | None = 0
         if matched_count > 0:
             if "**" in clean_globs:
-                rev_argv = [*base_git, "rev-list", "--count", since_arg, "HEAD"]
+                rev_argv = [*base_git, "rev-list", "--count", since_arg, audit_rev]
             else:
                 rev_argv = [
                     *base_git,
                     "rev-list",
                     "--count",
                     since_arg,
-                    "HEAD",
+                    audit_rev,
                     "--",
                     *matched_files[:_MAX_CHURN_PATHSPECS],
                 ]
