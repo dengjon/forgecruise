@@ -85,6 +85,7 @@ class VerifyExecutionSnapshot:
 
 def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
     """Return a deterministic SHA-256 digest of runtime verification policy settings."""
+    exec_mode, exec_config_fp, exec_runtime_id = runtime.verify_executor_identity_fields()
     payload = {
         "prepend_worktree_pythonpath": bool(runtime.config.prepend_worktree_pythonpath),
         "verify_env_allowlist": list(runtime.config.verify_env_allowlist),
@@ -94,6 +95,9 @@ def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
         "verify_timeout_sec": runtime.config.verify_timeout_sec,
         "verify_transient_retries": runtime.config.verify_transient_retries,
         "verify_total_budget_sec": runtime.config.verify_total_budget_sec,
+        "verify_executor_mode": exec_mode,
+        "verify_executor_config_fingerprint": exec_config_fp,
+        "verify_executor_runtime_identity": exec_runtime_id,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -467,6 +471,7 @@ class SameRunDispatchProof:
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
             or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
+            or not runtime.verify_executor_allows_same_host_reuse()
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or council_plan.is_active
             or live_council_plan.is_active
@@ -597,6 +602,7 @@ class SameRunDispatchProof:
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
             or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
+            or not runtime.verify_executor_allows_same_host_reuse()
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
@@ -723,6 +729,7 @@ class SameRunDispatchProof:
             or cfg.verify_cmd != self.verify_cmd
             or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
             or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
+            or not runtime.verify_executor_allows_same_host_reuse()
             or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
@@ -799,7 +806,8 @@ def build_same_run_dispatch_proof(
     """Capture narrow in-memory dispatch proof for round-0 full reuse or round>=1 verify-only."""
     run = outcome.run
     if (
-        spec.is_promotion
+        not runtime.verify_executor_allows_same_host_reuse()
+        or spec.is_promotion
         or dispatch_cfg.stage != "dispatch"
         or dispatch_cfg.skip_review
         or not outcome.passed

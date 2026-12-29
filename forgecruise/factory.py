@@ -27,6 +27,7 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyExecutorMode,
     WebhookSinkConfig,
     WebhookTriggerConfig,
     WorkspaceContext,
@@ -61,6 +62,12 @@ from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+from forgecruise.verify_executors import (
+    DockerExecVerifyExecutor,
+    DockerRunVerifyExecutor,
+    HostVerifyExecutor,
+    VerifyExecutor,
+)
 from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
@@ -70,6 +77,26 @@ def build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | 
     if cfg.host == HostKind.GITHUB and cfg.github_app is not None:
         return GitHubAppTokenProvider(cfg.github_app)
     return None
+
+
+def build_verify_executor(ctx: WorkspaceContext) -> VerifyExecutor:
+    """Construct the configured `VerifyExecutor`, failing closed on unimplemented modes."""
+    exec_cfg = ctx.config.verify_executor
+    if exec_cfg.mode == VerifyExecutorMode.HOST:
+        return HostVerifyExecutor(exec_cfg)
+    if exec_cfg.mode == VerifyExecutorMode.DOCKER_RUN:
+        return DockerRunVerifyExecutor(
+            exec_cfg,
+            state_dir=ctx.state_dir,
+            verify_cache_dir=ctx.config.verify_cache_dir,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
+        )
+    if exec_cfg.mode == VerifyExecutorMode.DOCKER_EXEC:
+        return DockerExecVerifyExecutor(
+            exec_cfg,
+            prepend_worktree_pythonpath=ctx.config.prepend_worktree_pythonpath,
+        )
+    raise ConfigError(f"Unsupported verify_executor.mode: {exec_cfg.mode!r}")
 
 
 def build_sandbox(
@@ -82,6 +109,8 @@ def build_sandbox(
 ) -> WorkspaceSandbox:
     """Construct configured `WorkspaceSandbox` (`git` or `orca`) with locks & semaphores."""
     cfg = ctx.config
+    verify_executor = build_verify_executor(ctx)
+    verify_scratch_root = ctx.resolved_verify_scratch_root
     verify_forbidden_keys = tuple(
         dict.fromkeys((*cfg.configured_credential_env_keys(), *ctx.workspace_secret_env_keys))
     )
@@ -105,6 +134,8 @@ def build_sandbox(
             orca_config=cfg.orca,
             worktrees_root=ctx.worktrees_dir,
             state_dir=ctx.state_dir,
+            verify_scratch_root=verify_scratch_root,
+            verify_executor=verify_executor,
             project_id=ctx.project_id,
             include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
@@ -131,6 +162,8 @@ def build_sandbox(
         boundary_policy=cfg.boundary_policy,
         worktrees_root=ctx.worktrees_dir,
         state_dir=ctx.state_dir,
+        verify_scratch_root=verify_scratch_root,
+        verify_executor=verify_executor,
         project_id=ctx.project_id,
         include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
@@ -645,6 +678,7 @@ class EngineFactory:
     """Namespace facade exposing ForgeCruise DI builder functions."""
 
     build_github_token_provider = staticmethod(build_github_token_provider)
+    build_verify_executor = staticmethod(build_verify_executor)
     build_sandbox = staticmethod(build_sandbox)
     build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)

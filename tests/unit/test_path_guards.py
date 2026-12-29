@@ -2897,3 +2897,43 @@ def test_verify_env_passthrough_and_context_parity_between_git_and_orca_sandboxe
         )
     finally:
         git_sb.cleanup_worktree(wt)
+
+
+def test_cleanup_worktree_refuses_unregistered_and_symlinked_paths_while_cleaning_prior_root(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """`cleanup_worktree` verifies `git worktree list` registration before removing anything."""
+    prior_root = tmp_path / "prior-wt" / "worktrees"
+    current_root = tmp_path / "current-wt" / "worktrees"
+    scratch_root = tmp_path / "current-wt" / "trial-merge-scratch"
+
+    prior_sb = GitWorktreeSandbox(temp_repo, protected_paths=[], worktrees_root=prior_root)
+    wt, _ = prior_sb.prepare_worktree("FIX-066", "fc/FIX-066-prior", "main")
+    assert wt.is_dir()
+
+    current_sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        worktrees_root=current_root,
+        verify_scratch_root=scratch_root,
+    )
+    unregistered = tmp_path / "not-a-worktree"
+    unregistered.mkdir()
+    (unregistered / "keep.txt").write_text("safe\n", encoding="utf-8")
+    symlink_wt = tmp_path / "wt-symlink"
+    symlink_wt.symlink_to(wt)
+
+    # Unregistered directory is preserved untouched without calling shutil.rmtree
+    current_sb.cleanup_worktree(unregistered)
+    assert (unregistered / "keep.txt").is_file()
+
+    with pytest.raises(WorkspaceError, match="symlinked"):
+        current_sb.cleanup_worktree(symlink_wt)
+    assert wt.is_dir()
+
+    with pytest.raises(WorkspaceError, match="primary"):
+        current_sb.cleanup_worktree(temp_repo)
+
+    # Prior-root registered worktree IS cleaned safely
+    current_sb.cleanup_worktree(wt)
+    assert not wt.exists()

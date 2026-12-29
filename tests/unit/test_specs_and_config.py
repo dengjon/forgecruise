@@ -3557,3 +3557,61 @@ def test_guarded_spec_registry_deep_copy_stacked_idempotent_and_exact_path_isola
         spec_store.get_spec("FIX-001")
     guarded_path.write_bytes(original_guarded_bytes)
     assert spec_store.get_spec("FIX-001").verify_cmd == "pytest -q"
+
+
+def test_save_config_and_workspace_strip_worktree_root_and_local_verify_executor_keys(
+    tmp_path: Path,
+) -> None:
+    """Tracked YAML serializers omit `worktree_root` and local-only `verify_executor` keys."""
+    from forgecruise.config import (
+        HostReadOnlyMount,
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+        WorkspaceConfig,
+        load_config,
+        load_workspace_config,
+        save_config,
+        save_project_config,
+        save_workspace_config,
+    )
+
+    pinned = "ghcr.io/example/test@sha256:" + "b" * 64
+    cfg = ProjectConfig(
+        project_name="demo",
+        worktree_root=str(tmp_path / "wt-local"),
+        verify_executor=VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_RUN,
+            image=pinned,
+            user="1000:1000",
+            docker_bin="/usr/bin/docker",
+            extra_ro_mounts=[HostReadOnlyMount(host_path="/opt/ro", container_path="/ro/data")],
+        ),
+    )
+
+    single = tmp_path / "single"
+    save_config(single, cfg)
+    reloaded_single = load_config(single, apply_overrides=False)
+    assert reloaded_single.worktree_root is None
+    assert reloaded_single.verify_executor.mode == VerifyExecutorMode.DOCKER_RUN
+    assert reloaded_single.verify_executor.image == pinned
+    assert reloaded_single.verify_executor.user is None
+    assert reloaded_single.verify_executor.docker_bin is None
+    assert reloaded_single.verify_executor.extra_ro_mounts == []
+
+    ws = tmp_path / "ws"
+    ws_cfg = WorkspaceConfig(
+        projects_dir="projects",
+        defaults={"verify_executor": {"mode": "docker_run", "network": "none"}},
+    )
+    save_workspace_config(ws, ws_cfg)
+    reloaded_ws = load_workspace_config(ws)
+    assert reloaded_ws.defaults.verify_executor.mode == VerifyExecutorMode.DOCKER_RUN
+    assert reloaded_ws.defaults.verify_executor.image is None
+
+    proj_dir = ws / "projects" / "demo"
+    save_project_config(proj_dir, cfg)
+    raw_proj = yaml.safe_load((proj_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert "worktree_root" not in raw_proj
+    assert "user" not in raw_proj["verify_executor"]
+    assert "docker_bin" not in raw_proj["verify_executor"]
+    assert "extra_ro_mounts" not in raw_proj["verify_executor"]

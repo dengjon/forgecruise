@@ -153,7 +153,18 @@ When a Gate #2 pause is **waivable** (purely unauthorized `protected_paths` or h
    - **Layer 1 (Frozen-Delta & Convergence Guard)**: Auto-Fix re-reviews (`round >= 1`) audit only the frozen Round-0 Issue Ledger plus `delta_changed_files`, downgrading out-of-scope blocking claims to `minor` and halting stagnant or oscillating loops early.
    - **Layer 2 (Sharded Round-0 & Skeptic Verifier)**: Large Round-0 diffs partition deterministically into module-affinity shards reviewed in parallel; an independent Skeptic Verifier adversarially challenges blocking claims and refutes false positives (`refuted_by_verifier`) before Auto-Fix runs.
    - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles (unsandboxed host PoC execution is intentionally excluded so review never runs untrusted agent-authored code on the host).
-6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
+6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` through the configured `verify_executor` (`host`, `docker_run`, or machine-local `docker_exec`) and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
+
+### Host Coding Agents + Container Verification (`docker_run` / `docker_exec`)
+
+ForgeCruise keeps Coding and Independent Review agents (`codex`, `agy`, `orca`) on the host while transparently delegating `verify_cmd` into a container—so you never have to install or authenticate agent CLIs inside build images:
+
+1. **Choose the right executor for the trust boundary you need**:
+   - **`host` (default)**: Same-UID sanitized subprocess when the host toolchain matches the repository.
+   - **`docker_run` (recommended for reproducible isolation)**: Spins up a fresh hardened ephemeral container per verification attempt against a clean detached checkout with `.git` masked read-only and confirmed container cleanup on timeout/cancellation. Configure shared image/network/cache settings in tracked project config and keep host paths (`worktree_root`, `extra_ro_mounts`, `user`, `docker_bin`) in gitignored `.forgecruise/local.yaml`.
+   - **`docker_exec` (machine-local trusted dev-container convenience)**: Runs inside an existing running dev container configured strictly in `.forgecruise/local.yaml`. It shares that dev container's trust domain (no ephemeral isolation) and unconditionally disables verification reuse, while still enforcing clean detached checkouts, live `docker inspect` verification of writable bind `Mounts`, supervised in-container process-group cancellation, and host-side `_verify_checkout` tamper checks.
+2. **Validate before running**: Run `forgecruise doctor` to confirm Docker reachability, container/image availability, and that `worktree_root` places `verify_scratch_root` (and `worktrees_dir` under `sandbox: git`) inside a verified writable bind mount. Under `sandbox: orca`, Orca continues managing task worktrees while `worktree_root` places verification checkouts inside the mounted directory.
+3. **Run identically from autonomous loops or interactive ADEs**: Both `forgecruise run once` / `daemon` and the atomic CLI primitive `forgecruise verify <ID> --worktree <dir> --json` automatically use the configured `verify_executor` (requiring a clean committed worktree whenever container verification is active).
 
 ## Structured PR Reports & Description CI Validator
 

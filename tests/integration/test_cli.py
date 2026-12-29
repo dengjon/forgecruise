@@ -4040,3 +4040,174 @@ def test_cli_daemon_webhook_listen_fail_closed_and_notifier_scope(
         and ev["event_type"] == "run.needs_human"
         for ev in ws_recorded
     )
+
+
+def test_cli_verify_and_doctor_host_vs_docker_run(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """End-to-end CLI tests for `forgecruise verify` and `doctor --json` under host & docker_run."""
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+        local_overrides_path,
+    )
+    from forgecruise.models import SpecKind, SpecStatus
+    from forgecruise.specs import FilesystemSpecStore
+
+    repo = git_repo_factory(tmp_path / "cli-docker-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cli-docker-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_verify_cmd="echo host-verify-ok",
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="docker-verify-cli",
+        title="Docker verify CLI",
+        allowed_paths=["app.py"],
+    )
+    spec_store.set_status(spec.id, SpecStatus.READY)
+
+    # 1. Host mode: doctor --json reports mode=host without probing Docker; verify runs on host
+    doc_host = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_host.exit_code == 0, doc_host.stdout
+    doc_host_data = json.loads(doc_host.stdout)
+    assert doc_host_data["ok"] is True
+    assert doc_host_data["verify_executor_ok"] is True
+    assert doc_host_data["verify_executor"]["mode"] == "host"
+    assert doc_host_data["verify_executor"]["docker_checked"] is False
+
+    wt_dir = tmp_path / "wt-cli-docker"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            "fc/FEAT-001",
+            str(wt_dir),
+            "main",
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    ver_host = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_host.exit_code == 0, ver_host.stdout
+    ver_host_data = json.loads(ver_host.stdout)
+    assert ver_host_data["ok"] is True
+    assert ver_host_data["verify_executor_mode"] == "host"
+    assert "host-verify-ok" in ver_host_data["stdout"]
+
+    # 2. docker_run mode with real executable fake docker binary
+    image_id = "sha256:" + "d" * 64
+    pinned_image = f"ghcr.io/example/cli-verify@{image_id}"
+    record_file = tmp_path / "docker-argv.json"
+    fake_docker = tmp_path / "fake-docker-cli"
+    fake_docker.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['version']:\n"
+        "    print('28.2.0')\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['image', 'inspect']:\n"
+        f"    if args[-1] == {pinned_image!r}:\n"
+        f"        print({image_id!r})\n"
+        "        sys.exit(0)\n"
+        "    sys.stderr.write('Error: No such image\\n')\n"
+        "    sys.exit(1)\n"
+        "if args[:1] == ['run']:\n"
+        "    env_idx = args.index('--env-file') + 1\n"
+        "    env_lines = pathlib.Path(args[env_idx]).read_text(encoding='utf-8').splitlines()\n"
+        f"    pathlib.Path({str(record_file)!r}).write_text(\n"
+        "        json.dumps({'args': args, 'env_lines': env_lines}), encoding='utf-8'\n"
+        "    )\n"
+        "    print('docker-run-verify-ok')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    wt_root = tmp_path / "local-wt-root"
+    wt_root.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cli-docker-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_verify_cmd="echo container-cmd",
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=pinned_image,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "worktree_root": str(wt_root),
+                "verify_executor": {"docker_bin": str(fake_docker)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    doc_docker = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_docker.exit_code == 0, doc_docker.stdout
+    doc_docker_data = json.loads(doc_docker.stdout)
+    assert doc_docker_data["ok"] is True
+    assert doc_docker_data["verify_executor_ok"] is True
+    ve = doc_docker_data["verify_executor"]
+    assert ve["mode"] == "docker_run"
+    assert ve["daemon_reachable"] is True
+    assert ve["docker_server_version"] == "28.2.0"
+    assert ve["image_present"] is True
+    assert ve["image_id"] == image_id
+    assert ve["image_digest_pinned"] is True
+    assert ve["worktree_root_ok"] is True
+
+    ver_docker = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_docker.exit_code == 0, ver_docker.stdout
+    ver_docker_data = json.loads(ver_docker.stdout)
+    assert ver_docker_data["ok"] is True
+    assert ver_docker_data["verify_executor_mode"] == "docker_run"
+    assert "docker-run-verify-ok" in ver_docker_data["stdout"]
+
+    recorded = json.loads(record_file.read_text(encoding="utf-8"))
+    assert "--pull=never" in recorded["args"]
+    assert "--cap-drop=ALL" in recorded["args"]
+    assert image_id in recorded["args"]
+    assert "FORGECRUISE_VERIFY_EXECUTOR=docker_run" in recorded["env_lines"]
+    assert "FORGECRUISE_WORKTREE_DIR=/work" in recorded["env_lines"]
+
+    # Dirty worktree fails closed under docker_run via CLI `verify`
+    (wt_dir / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    ver_dirty = cli_runner.invoke(
+        app,
+        ["verify", spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ver_dirty.exit_code == 1
+    assert "clean committed Git checkout" in json.loads(ver_dirty.stdout)["error"]

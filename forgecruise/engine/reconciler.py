@@ -142,6 +142,13 @@ class RunReconciler:
                     error_excerpt=run.status_reason or "",
                 )
 
+    def _cleanup_persisted_worktree(self, worktree_path: Path) -> None:
+        """Remove a persisted worktree only if registered with `repo_root`."""
+        checker = getattr(self.runtime.sandbox, "is_registered_worktree", None)
+        if callable(checker) and not checker(worktree_path):
+            return
+        self.runtime.sandbox.cleanup_worktree(worktree_path)
+
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
     ) -> RunRecord:
@@ -155,7 +162,7 @@ class RunReconciler:
                 status="completed",
                 comment="Recovered already-merged PR on startup.",
             )
-            self.runtime.sandbox.cleanup_worktree(Path(run.worktree_path))
+            self._cleanup_persisted_worktree(Path(run.worktree_path))
 
         updated = self.runtime.store.update_run(
             run.model_copy(
@@ -193,12 +200,12 @@ class RunReconciler:
     def _recover_pre_pr_crash(
         self, run: RunRecord, existing_spec: SpecContract | None
     ) -> RunRecord:
-        if run.worktree_path:
-            self.runtime.sandbox.cleanup_worktree(Path(run.worktree_path))
-        else:
-            orphan = self.runtime.sandbox.worktree_path_for(run.spec_id)
-            if orphan.exists():
-                self.runtime.sandbox.cleanup_worktree(orphan)
+        persisted = Path(run.worktree_path) if run.worktree_path else None
+        if persisted is not None:
+            self._cleanup_persisted_worktree(persisted)
+        orphan = self.runtime.sandbox.worktree_path_for(run.spec_id)
+        if orphan != persisted and orphan.exists():
+            self._cleanup_persisted_worktree(orphan)
 
         updated = self.runtime.store.update_run(
             run.model_copy(

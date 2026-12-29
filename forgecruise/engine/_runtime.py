@@ -21,6 +21,7 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    VerifyExecutorMode,
     VerifyProfileRule,
     compute_boundary_policy_digest,
     validate_branch_policy_for_spec,
@@ -104,6 +105,12 @@ from forgecruise.projections import _sanitize_cli_project_flag, redact_text
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+from forgecruise.verify_executors import (
+    VerifyExecutor,
+    config_allows_cross_host_reuse,
+    config_allows_same_host_reuse,
+    verify_executor_config_fingerprint,
+)
 from forgecruise.workspace import (
     GitRepoLocks,
     VerifyContext,
@@ -383,15 +390,66 @@ class EngineRuntime:
             self.sandbox, self.config, spec, worktree_path, stage=stage, verify_cmd=verify_cmd
         )
 
+    def verify_executor(self) -> VerifyExecutor | None:
+        """Return the sandbox's `VerifyExecutor` if present."""
+        executor = getattr(self.sandbox, "verify_executor", None)
+        return executor if isinstance(executor, VerifyExecutor) else None
+
+    def verify_executor_identity_fields(self) -> tuple[str, str, str | None]:
+        """Return `(mode, config_fingerprint, runtime_identity)` for the active verify executor."""
+        executor = self.verify_executor()
+        cfg_exec = self.config.verify_executor
+        if executor is not None and (
+            executor.mode == cfg_exec.mode or cfg_exec.mode == VerifyExecutorMode.HOST
+        ):
+            return (
+                executor.mode.value,
+                executor.config_fingerprint(),
+                executor.runtime_identity(),
+            )
+        return (
+            cfg_exec.mode.value,
+            verify_executor_config_fingerprint(cfg_exec),
+            executor.runtime_identity() if executor is not None else None,
+        )
+
+    def verify_executor_allows_same_host_reuse(self) -> bool:
+        """Return True iff the active executor and config allow same-host verification reuse."""
+        executor = self.verify_executor()
+        runtime_id = executor.runtime_identity() if executor is not None else None
+        if executor is not None and not executor.allows_same_host_reuse():
+            return False
+        return config_allows_same_host_reuse(
+            self.config.verify_executor, runtime_identity=runtime_id
+        )
+
+    def verify_executor_allows_cross_host_reuse(self) -> bool:
+        """Return True iff the active executor and config allow cross-host verification reuse."""
+        executor = self.verify_executor()
+        if executor is not None and not executor.allows_cross_host_reuse():
+            return False
+        return config_allows_cross_host_reuse(self.config.verify_executor)
+
+    def verify_executor_allows_reuse(self, *, source_host: str | None = None) -> bool:
+        """Return True iff verification evidence from `source_host` may be reused on this host."""
+        if not self.verify_executor_allows_same_host_reuse():
+            return False
+        cleaned = source_host.strip() if isinstance(source_host, str) else ""
+        if not cleaned or cleaned != self.config.resolved_host_id():
+            return self.verify_executor_allows_cross_host_reuse()
+        return True
+
     def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
         verify_cmd = self.resolve_verify_cmd(spec, stage=stage)
         fast_cmd = self.resolve_fast_verify_cmd(spec)
         profile = self.match_verify_profile(spec)
         timeout_sec = self.resolve_verify_timeout_sec(spec)
+        exec_mode, exec_config_fp, exec_runtime_id = self.verify_executor_identity_fields()
         stage_sensitive = (
             bool(self.config.verify_profiles)
             or "FORGECRUISE_VERIFY_STAGE" in verify_cmd
             or (fast_cmd is not None and "FORGECRUISE_VERIFY_STAGE" in fast_cmd)
+            or not self.verify_executor_allows_same_host_reuse()
         )
         payload: dict[str, object] = {
             "verify_cmd": verify_cmd,
@@ -400,6 +458,9 @@ class EngineRuntime:
             "timeout_sec": timeout_sec,
             "target_branch": spec.target_branch,
             "verify_env_passthrough": sorted(self.config.verify_env_passthrough),
+            "verify_executor_mode": exec_mode,
+            "verify_executor_config_fingerprint": exec_config_fp,
+            "verify_executor_runtime_identity": exec_runtime_id,
             "stage": stage if stage_sensitive else None,
         }
         if self.config.verify_env_passthrough:
