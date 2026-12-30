@@ -1896,6 +1896,7 @@ def handle_review_failure_and_autofix(
         prior_ledger_closed=prior_ledger_closed,
         allow_autofix=cfg.allow_autofix,
         max_autofix_rounds=cfg.max_autofix_rounds,
+        stage=cfg.stage,
         handoff_stage=cfg.handoff_stage,
         stop_event=stop_event,
         worktree_path=worktree_path,
@@ -1971,6 +1972,7 @@ def handle_verify_failure_and_autofix(
         verify_cmd=verify_cmd,
         allow_autofix=cfg.allow_autofix,
         max_autofix_rounds=cfg.max_autofix_rounds,
+        stage=cfg.stage,
         handoff_stage=cfg.handoff_stage,
         stop_event=stop_event,
     )
@@ -2759,6 +2761,30 @@ def check_tree_oid_stagnation(
     return None, current_tree_oid
 
 
+def _format_circuit_breaker_budget_detail(
+    *,
+    run: RunRecord,
+    stage: str | None,
+    handoff_stage: HandoffStage,
+    round_num: int,
+    allow_autofix: bool,
+    max_autofix_rounds: int,
+) -> tuple[bool, str]:
+    """Return `(autofix_disabled, budget_detail)` for circuit-breaker pause reasons."""
+    effective_stage = (stage or "").strip() or handoff_stage.value
+    effective_cap = 0 if not allow_autofix else max(0, max_autofix_rounds)
+    autofix_disabled = (not allow_autofix) or (effective_cap == 0)
+    detail = f"{effective_stage} {round_num}/{effective_cap}"
+    run_ceiling = getattr(run, "max_autofix_rounds", None)
+    if (
+        isinstance(run_ceiling, int)
+        and not isinstance(run_ceiling, bool)
+        and run_ceiling != effective_cap
+    ):
+        detail = f"{detail}, run max_autofix_rounds={run_ceiling}"
+    return autofix_disabled, detail
+
+
 def check_review_autofix_gate(
     runtime: EngineRuntime,
     *,
@@ -2772,6 +2798,7 @@ def check_review_autofix_gate(
     max_autofix_rounds: int,
     handoff_stage: HandoffStage,
     stop_event: Any | None,
+    stage: str | None = None,
     prior_ledger_closed: list[bool] | None = None,
     eval_spec: SpecContract | None = None,
     worktree_path: Path | None = None,
@@ -2813,12 +2840,27 @@ def check_review_autofix_gate(
             run_id=run.id,
             payload={"round": round_num, "blocking_counts": list(counts)},
         )
-    if not allow_autofix or round_num >= max_autofix_rounds:
+    effective_cap = 0 if not allow_autofix else max(0, max_autofix_rounds)
+    if not allow_autofix or round_num >= effective_cap:
         titles = ", ".join(f.title for f in blocking[:3])
-        reason = (
-            f"Circuit breaker tripped after {round_num} autofix round(s); "
-            f"unresolved review findings: {titles}"
+        autofix_disabled, budget_detail = _format_circuit_breaker_budget_detail(
+            run=run,
+            stage=stage,
+            handoff_stage=handoff_stage,
+            round_num=round_num,
+            allow_autofix=allow_autofix,
+            max_autofix_rounds=max_autofix_rounds,
         )
+        if autofix_disabled:
+            reason = (
+                f"Circuit breaker tripped: autofix disabled ({budget_detail}); "
+                f"unresolved review findings: {titles}"
+            )
+        else:
+            reason = (
+                f"Circuit breaker tripped after {round_num} autofix round(s) "
+                f"({budget_detail}); unresolved review findings: {titles}"
+            )
         enriched_reason, extra_payload = _enrich_review_pause_with_anchor_conflicts(
             runtime,
             base_reason=reason,
@@ -2858,13 +2900,29 @@ def check_verify_autofix_gate(
     max_autofix_rounds: int,
     handoff_stage: HandoffStage,
     stop_event: Any | None,
+    stage: str | None = None,
 ) -> RunRecord | None:
     """Return a paused `RunRecord` if verify budget or shutdown trips, else `None`."""
-    if not allow_autofix or round_num >= max_autofix_rounds:
-        msg = (
-            f"Circuit breaker tripped: verification failed after {round_num} "
-            f"autofix round(s) ({verify_cmd})."
+    effective_cap = 0 if not allow_autofix else max(0, max_autofix_rounds)
+    if not allow_autofix or round_num >= effective_cap:
+        autofix_disabled, budget_detail = _format_circuit_breaker_budget_detail(
+            run=run,
+            stage=stage,
+            handoff_stage=handoff_stage,
+            round_num=round_num,
+            allow_autofix=allow_autofix,
+            max_autofix_rounds=max_autofix_rounds,
         )
+        if autofix_disabled:
+            msg = (
+                f"Circuit breaker tripped: verification failed with autofix disabled "
+                f"({budget_detail}) ({verify_cmd})."
+            )
+        else:
+            msg = (
+                f"Circuit breaker tripped: verification failed after {round_num} "
+                f"autofix round(s) ({budget_detail}) ({verify_cmd})."
+            )
         return runtime.pause_cb(
             spec, run, msg, handoff_stage=handoff_stage, error_excerpt=failure_log
         )

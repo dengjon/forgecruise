@@ -322,7 +322,7 @@ def test_no_conflict_pauses_are_bit_for_bit_unchanged(tmp_path: Path) -> None:
         )
         assert paused2 is not None
         expected_budget_reason = (
-            "Circuit breaker tripped after 2 autofix round(s); "
+            "Circuit breaker tripped after 2 autofix round(s) (converge 2/2); "
             "unresolved review findings: In-scope bug"
         )
         assert paused2.status_reason == expected_budget_reason
@@ -887,7 +887,8 @@ def test_enrichment_exception_falls_back_verbatim_on_all_three_review_pauses(
         )
         assert paused2 is not None
         assert paused2.status_reason == (
-            "Circuit breaker tripped after 2 autofix round(s); unresolved review findings: CI bug"
+            "Circuit breaker tripped after 2 autofix round(s) (converge 2/2); "
+            "unresolved review findings: CI bug"
         )
         _, payload2 = _latest_needs_human_event(store, run2.id)
         assert set(payload2.keys()) == {"gate", "suggested_cli", "pause_revision"}
