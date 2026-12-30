@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +40,7 @@ __all__ = [
     "parse_spec_markdown",
     "render_spec_markdown",
     "slugify",
+    "validate_research_dependency_edges",
 ]
 
 _FORBIDDEN_FRONTMATTER_KEYS: frozenset[str] = frozenset(
@@ -236,6 +237,30 @@ def _atomic_write_text(dest_file: Path, content: str) -> None:
         with suppress(OSError):
             tmp_file.unlink(missing_ok=True)
         raise
+
+
+def validate_research_dependency_edges(specs: Sequence[SpecContract]) -> list[str]:
+    """Reject non-terminal Specs that declare `depends_on` or `merge_after` on research SPIKEs."""
+    by_id = {spec.id: spec for spec in specs}
+    errors: list[str] = []
+    for spec in specs:
+        if spec.archived or spec.status in {SpecStatus.CLOSED, SpecStatus.MERGED}:
+            continue
+        for dep_id in spec.depends_on:
+            dep = by_id.get(dep_id)
+            if dep is not None and dep.research is not None:
+                errors.append(
+                    f"Spec {spec.id} cannot depend on research-enabled SPIKE {dep.id} "
+                    "via depends_on; use provenance_from instead"
+                )
+        for ma_id in spec.merge_after:
+            ma_spec = by_id.get(ma_id)
+            if ma_spec is not None and ma_spec.research is not None:
+                errors.append(
+                    f"Spec {spec.id} cannot declare merge_after on research-enabled SPIKE "
+                    f"{ma_spec.id}; use provenance_from instead"
+                )
+    return errors
 
 
 def _exact_spec_id_in_text(spec_id: str, text: str) -> bool:
@@ -868,7 +893,9 @@ class FilesystemSpecStore:
                 resolved_depends_on = sorted(
                     item.id
                     for item in existing_specs
-                    if item.target_branch == clean_promote_from and item.status != SpecStatus.CLOSED
+                    if item.target_branch == clean_promote_from
+                    and item.status != SpecStatus.CLOSED
+                    and item.research is None
                 )
             else:
                 resolved_depends_on = list(depends_on)
@@ -1057,6 +1084,7 @@ class FilesystemSpecStore:
             return False
 
         # 4. Validate depends_on, merge_after, backport_of, and implicit promotion deadlocks
+        errors.extend(validate_research_dependency_edges(all_specs))
         for spec in all_specs:
             spec_is_terminal = spec.archived or spec.status in {
                 SpecStatus.CLOSED,
@@ -1308,6 +1336,11 @@ class FilesystemSpecStore:
                 raise SpecValidationError(
                     f"Spec {spec.id} has kind {spec.kind.value!r}; only 'spike' Specs can be "
                     "converted."
+                )
+            if spec.research is not None:
+                raise SpecValidationError(
+                    f"Cannot convert research-enabled SPIKE {spec.id}; use the research "
+                    "decision workflow instead."
                 )
 
             old_spec_sha = compute_spec_sha(spec)

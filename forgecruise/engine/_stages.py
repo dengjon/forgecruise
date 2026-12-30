@@ -53,6 +53,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_text
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.review import build_issue_ledger
 from forgecruise.workspace import WorkspaceError
 
@@ -1243,6 +1244,14 @@ def _finalize_dispatch_handoff(
 def _check_coding_policy(
     runtime: EngineRuntime, spec: SpecContract, claimed_run: RunRecord | None, stage: HandoffStage
 ) -> RunRecord | None:
+    if spec.research is not None:
+        raise ValueError(
+            f"Spec {spec.id} is research-enabled and cannot enter ordinary coding execution."
+        )
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding execution.")
     if reason := runtime.branch_policy_error(spec):
         if claimed_run is None:
             raise ValueError(reason)

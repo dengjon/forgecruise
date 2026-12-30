@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -15,6 +16,7 @@ import subprocess
 import urllib.parse
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -47,6 +49,7 @@ from forgecruise.models import (
     TestIntegrityMode,
     validate_git_branch_name,
 )
+from forgecruise.research.models import KEY_RE, ResearchBudget
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_SANDBOX = "FORGECRUISE_SANDBOX"
@@ -96,6 +99,7 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "approval_policy",
         "control_policy",
         "lesson_policy",
+        "research_policy",
         "notifications",
         "webhook_trigger",
         "verify_executor",
@@ -139,6 +143,10 @@ _VERIFY_EXECUTOR_LOCAL_ONLY_KEYS: frozenset[str] = frozenset(
 )
 
 _ORCA_LOCAL_ONLY_KEYS: frozenset[str] = frozenset({"cli_bin"})
+
+_RESEARCH_POLICY_LOCAL_ONLY_KEYS: frozenset[str] = frozenset(
+    {"backend_bindings", "experiments_docs_root"}
+)
 
 _GIT_ENV_STRIP_KEYS: frozenset[str] = frozenset(
     {
@@ -1209,6 +1217,20 @@ def _collect_local_only_violations(data: Any, *, prefix: str = "") -> list[str]:
                 if val is not None or nested_key in orca.model_fields_set:
                     violations.append(f"{orca_prefix}{nested_key}")
 
+    rp = data.get("research_policy")
+    if rp is not None:
+        rp_prefix = f"{prefix}research_policy."
+        if isinstance(rp, Mapping):
+            for nested_key in sorted(
+                _RESEARCH_POLICY_LOCAL_ONLY_KEYS.intersection(str(k) for k in rp)
+            ):
+                violations.append(f"{rp_prefix}{nested_key}")
+        elif isinstance(rp, ResearchPolicyConfig):
+            if rp.backend_bindings:
+                violations.append(f"{rp_prefix}backend_bindings")
+            if rp.experiments_docs_root is not None:
+                violations.append(f"{rp_prefix}experiments_docs_root")
+
     defaults_block = data.get("defaults")
     if isinstance(defaults_block, Mapping):
         violations.extend(
@@ -1226,6 +1248,12 @@ def _collect_local_only_violations(data: Any, *, prefix: str = "") -> list[str]:
             local_subset["verify_executor"] = defaults_block.verify_executor
         if "orca" in defaults_block.model_fields_set or defaults_block.orca is not None:
             local_subset["orca"] = defaults_block.orca
+        if (
+            "research_policy" in defaults_block.model_fields_set
+            or defaults_block.research_policy.backend_bindings
+            or defaults_block.research_policy.experiments_docs_root is not None
+        ):
+            local_subset["research_policy"] = defaults_block.research_policy
         violations.extend(_collect_local_only_violations(local_subset, prefix=f"{prefix}defaults."))
 
     return sorted(dict.fromkeys(violations))
@@ -1263,6 +1291,13 @@ def _strip_local_only_tracked_fields(payload: dict[str, Any]) -> dict[str, Any]:
             cleaned["orca"] = orca_copy
         else:
             cleaned.pop("orca", None)
+    rp = cleaned.get("research_policy")
+    if isinstance(rp, dict):
+        rp_copy = {k: v for k, v in rp.items() if k not in _RESEARCH_POLICY_LOCAL_ONLY_KEYS}
+        if rp_copy:
+            cleaned["research_policy"] = rp_copy
+        else:
+            cleaned.pop("research_policy", None)
     return cleaned
 
 
@@ -1371,6 +1406,8 @@ class ControlPolicyConfig(BaseModel):
     boundary_approvers: list[str] = Field(default_factory=list)
     hold_operators: list[str] = Field(default_factory=list)
     profile_escalators: list[str] = Field(default_factory=list)
+    research_deciders: list[str] = Field(default_factory=list)
+    research_operators: list[str] = Field(default_factory=list)
     require_actor: bool = Field(default=False)
 
     @model_validator(mode="before")
@@ -1380,7 +1417,13 @@ class ControlPolicyConfig(BaseModel):
             return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
         return data
 
-    @field_validator("boundary_approvers", "hold_operators", "profile_escalators")
+    @field_validator(
+        "boundary_approvers",
+        "hold_operators",
+        "profile_escalators",
+        "research_deciders",
+        "research_operators",
+    )
     @classmethod
     def _validate_control_actors(cls, values: list[str], info: Any) -> list[str]:
         normalized: list[str] = []
@@ -1459,6 +1502,14 @@ def authorize_control_actor(
         canonical_action = "escalate_profile"
         allowlist_field = "profile_escalators"
         allowlist = cp.profile_escalators
+    elif norm_action in {"research_decide"}:
+        canonical_action = "research_decide"
+        allowlist_field = "research_deciders"
+        allowlist = cp.research_deciders
+    elif norm_action in {"research_cancel"}:
+        canonical_action = "research_cancel"
+        allowlist_field = "research_operators"
+        allowlist = cp.research_operators
     else:
         raise ValueError(f"Unsupported control action: {action!r}")
 
@@ -1499,6 +1550,471 @@ def authorize_control_actor(
             f"and control_policy.{allowlist_field} is empty."
         )
     return cleaned_actor
+
+
+class ResearchIsolationMode(StrEnum):
+    """Declared host/container isolation boundary for a local research backend binding."""
+
+    TRUSTED_LOCAL = "trusted_local"
+    ISOLATED_CONTAINER = "isolated_container"
+
+
+def _validate_research_docs_subdir(raw: str, *, field_name: str) -> str:
+    if not isinstance(raw, str) or _has_control_chars(raw):
+        raise ValueError(f"{field_name} must be a relative path string without control characters")
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned or cleaned == ".":
+        raise ValueError(f"{field_name} must name a non-empty relative subdirectory")
+    if cleaned.startswith(("/", "~")) or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ValueError(f"{field_name} must be a relative subdirectory path: {raw!r}")
+    parts = Path(cleaned).parts
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError(f"{field_name} cannot contain '.' or '..' traversal segments: {raw!r}")
+    if parts[0] in {".git", ".forgecruise"}:
+        raise ValueError(
+            f"{field_name} cannot target reserved metadata directory {parts[0]!r}: {raw!r}"
+        )
+    return cleaned
+
+
+def _validate_research_ro_mount(raw: Any) -> str:
+    """Validate a read-only mount entry as `<abs_host>`, `<abs_host>:<abs_dest>`, or `...:ro`."""
+    if not isinstance(raw, str) or _has_control_chars(raw):
+        raise ValueError("read_only_mounts entries must be strings without control characters")
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("read_only_mounts entries cannot be empty")
+    parts = stripped.split(":")
+    if len(parts) > 3:
+        raise ValueError(
+            f"read_only_mounts entry must be '<host>' or '<host>:<container>[:ro]': {raw!r}"
+        )
+    host_path = _validate_canonical_posix_abs_path(
+        parts[0],
+        key_name="read_only_mounts.host_path",
+        forbid_system_roots=True,
+        forbid_work_prefix=False,
+        forbid_docker_sock=True,
+        err_cls=ValueError,
+    )
+    if len(parts) == 1:
+        return host_path
+    container_path = _validate_canonical_posix_abs_path(
+        parts[1],
+        key_name="read_only_mounts.container_path",
+        forbid_system_roots=True,
+        forbid_work_prefix=True,
+        forbid_docker_sock=True,
+        err_cls=ValueError,
+    )
+    if len(parts) == 2:
+        return f"{host_path}:{container_path}"
+    mode = parts[2].strip().lower()
+    if mode != "ro":
+        raise ValueError(
+            f"read_only_mounts entry must be read-only (only ':ro' is permitted): {raw!r}"
+        )
+    return f"{host_path}:{container_path}:ro"
+
+
+class ResearchBackendBinding(BaseModel):
+    """Strictly machine-local (`local.yaml`-only) execution binding for one research backend."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    isolation_mode: ResearchIsolationMode = Field(default=ResearchIsolationMode.ISOLATED_CONTAINER)
+    executable: str | None = None
+    image_digest: str | None = None
+    fixed_argv: list[str] = Field(default_factory=list)
+    read_only_mounts: list[str] = Field(default_factory=list)
+    resource_limits: dict[str, int | float | str] = Field(default_factory=dict)
+    env_allowlist: list[str] = Field(default_factory=list)
+
+    @field_validator("executable")
+    @classmethod
+    def _validate_executable(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if _has_control_chars(cleaned):
+            raise ValueError("executable cannot contain control characters")
+        path = Path(cleaned)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError(
+                f"executable must be an absolute path without '..' segments: {value!r}"
+            )
+        return cleaned
+
+    @field_validator("image_digest")
+    @classmethod
+    def _validate_image_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+            raise ValueError(f"Invalid image_digest: {value!r}")
+        if _OCI_DIGEST_RE.fullmatch(cleaned):
+            return cleaned
+        if "@" not in cleaned:
+            raise ValueError(
+                f"image_digest must be pinned by '@sha256:<64-hex>' or 'sha256:<64-hex>': {value!r}"
+            )
+        name_part, digest_part = cleaned.split("@", 1)
+        if not name_part or not _OCI_DIGEST_RE.fullmatch(digest_part):
+            raise ValueError(
+                f"image_digest must contain a valid '@sha256:<64-hex>' digest: {value!r}"
+            )
+        if ".." in name_part or "//" in name_part or name_part.startswith("-"):
+            raise ValueError(f"Invalid image reference in image_digest: {value!r}")
+        return cleaned
+
+    @field_validator("fixed_argv")
+    @classmethod
+    def _validate_fixed_argv(cls, values: list[str]) -> list[str]:
+        cleaned_items: list[str] = []
+        for item in values:
+            if not isinstance(item, str) or _has_control_chars(item):
+                raise ValueError("fixed_argv entries cannot contain control characters")
+            cleaned_items.append(item)
+        return cleaned_items
+
+    @field_validator("read_only_mounts")
+    @classmethod
+    def _validate_read_only_mounts(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            entry = _validate_research_ro_mount(item)
+            if entry not in seen:
+                seen.add(entry)
+                normalized.append(entry)
+        return normalized
+
+    @field_validator("env_allowlist", mode="before")
+    @classmethod
+    def _validate_env_allowlist(cls, values: Any) -> list[str]:
+        if values is None:
+            return []
+        return validate_verify_env_passthrough(values, err_cls=ValueError)
+
+    @field_validator("resource_limits", mode="before")
+    @classmethod
+    def _validate_resource_limits(cls, value: Any) -> dict[str, int | float | str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("resource_limits must be a mapping")
+        cleaned: dict[str, int | float | str] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or _has_control_chars(k) or not k.strip():
+                raise ValueError(f"Invalid resource_limits key: {k!r}")
+            key = k.strip()
+            if isinstance(v, bool):
+                raise ValueError(f"resource_limits[{key!r}] cannot be a boolean")
+            if isinstance(v, float):
+                if not math.isfinite(v):
+                    raise ValueError(f"resource_limits[{key!r}] must be finite (no NaN/Inf)")
+                cleaned[key] = v
+            elif isinstance(v, int):
+                cleaned[key] = v
+            elif isinstance(v, str):
+                if _has_control_chars(v):
+                    raise ValueError(f"resource_limits[{key!r}] cannot contain control characters")
+                cleaned[key] = v
+            else:
+                raise ValueError(
+                    f"Unsupported resource_limits[{key!r}] value type: {type(v).__name__}"
+                )
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_binding_completeness(self) -> ResearchBackendBinding:
+        if self.isolation_mode == ResearchIsolationMode.ISOLATED_CONTAINER:
+            if not self.image_digest:
+                raise ValueError(
+                    "ResearchBackendBinding with isolation_mode='isolated_container' "
+                    "requires a pinned image_digest"
+                )
+        elif not self.executable and not self.image_digest:
+            raise ValueError(
+                "ResearchBackendBinding requires at least one of 'executable' or 'image_digest'"
+            )
+        return self
+
+
+class ResearchPolicyConfig(BaseModel):
+    """Trust-split research governance policy (tracked rules + machine-local bindings/root)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Tracked policy fields
+    enabled: bool = Field(default=False)
+    allowed_backends: list[str] = Field(default_factory=list)
+    max_budget: ResearchBudget | None = Field(default=None)
+    require_isolated_for_untrusted: bool = Field(default=True)
+    experiments_docs_subdir: str = Field(default="docs/experiments", min_length=1)
+    adr_docs_subdir: str = Field(default="docs/adr", min_length=1)
+
+    # Strictly machine-local (`local.yaml`-only) fields
+    backend_bindings: dict[str, ResearchBackendBinding] = Field(default_factory=dict)
+    experiments_docs_root: str | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            optional_nullable = {"max_budget", "experiments_docs_root"}
+            return {
+                k: v
+                for k, v in data.items()
+                if not (v is None and k in cls.model_fields and k not in optional_nullable)
+            }
+        return data
+
+    @field_validator("allowed_backends")
+    @classmethod
+    def _validate_allowed_backends(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            cleaned = raw.strip()
+            if not cleaned or not KEY_RE.match(cleaned):
+                raise ValueError(f"Invalid backend name in allowed_backends: {raw!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("experiments_docs_subdir", "adr_docs_subdir")
+    @classmethod
+    def _validate_docs_subdir(cls, value: str, info: ValidationInfo) -> str:
+        return _validate_research_docs_subdir(value, field_name=info.field_name or "subdir")
+
+    @field_validator("experiments_docs_root")
+    @classmethod
+    def _validate_experiments_docs_root(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if _has_control_chars(cleaned):
+            raise ValueError("experiments_docs_root cannot contain control characters")
+        expanded = Path(cleaned).expanduser()
+        if not expanded.is_absolute():
+            raise ValueError(f"experiments_docs_root must be an absolute path: {value!r}")
+        if ".." in expanded.parts:
+            raise ValueError(
+                f"experiments_docs_root cannot contain '..' traversal segments: {value!r}"
+            )
+        return str(expanded)
+
+    @field_validator("backend_bindings")
+    @classmethod
+    def _validate_backend_binding_keys(
+        cls, value: dict[str, ResearchBackendBinding]
+    ) -> dict[str, ResearchBackendBinding]:
+        cleaned: dict[str, ResearchBackendBinding] = {}
+        for k, binding in value.items():
+            key = k.strip()
+            if not key or not KEY_RE.match(key):
+                raise ValueError(f"Invalid backend name in backend_bindings: {k!r}")
+            cleaned[key] = binding
+        return cleaned
+
+
+@dataclass(frozen=True)
+class ResearchDocsPaths:
+    """Validated external filesystem paths for append-only research experiment/ADR docs."""
+
+    root: Path
+    experiments_dir: Path
+    adr_dir: Path
+
+
+def _looks_like_forgecruise_source_checkout(directory: Path) -> bool:
+    if not (
+        (directory / "forgecruise" / "models.py").is_file()
+        and (directory / "pyproject.toml").is_file()
+    ):
+        return False
+    try:
+        pyproject_text = (directory / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return bool(re.search(r'(?m)^name\s*=\s*["\']forgecruise["\']\s*$', pyproject_text))
+
+
+def _is_forgecruise_tool_checkout(candidate: Path, *, tool_repo_root: Path | None) -> bool:
+    resolved_cand = candidate.resolve(strict=False)
+    if tool_repo_root is not None:
+        resolved_tool = tool_repo_root.resolve(strict=False)
+        if (
+            resolved_cand == resolved_tool
+            or resolved_cand.is_relative_to(resolved_tool)
+            or resolved_tool.is_relative_to(resolved_cand)
+        ):
+            return True
+    # Detect secondary clones, git worktrees, and any subdirectory inside a ForgeCruise checkout.
+    return any(
+        _looks_like_forgecruise_source_checkout(ancestor)
+        for ancestor in (resolved_cand, *resolved_cand.parents)
+    )
+
+
+def _reject_ancestor_symlinks(path: Path, *, label: str) -> None:
+    cur = Path(path.anchor or "/")
+    for part in path.parts[1:] if path.is_absolute() else path.parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise ConfigError(f"Refusing symlinked path component in {label}: {cur}")
+        except OSError as exc:
+            raise ConfigError(f"Unable to inspect path component {cur} in {label}: {exc}") from exc
+
+
+def _validate_no_symlink_escape(root: Path, rel_subdir: str, *, label: str) -> Path:
+    resolved_root = root.resolve(strict=False)
+    current = root
+    for part in Path(rel_subdir).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ConfigError(
+                f"Invalid research docs {label}: symlink component rejected at {current}"
+            )
+    resolved_target = current.resolve(strict=False)
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ConfigError(
+            f"Invalid research docs {label}: {current} escapes docs root {resolved_root}"
+        )
+    return resolved_target
+
+
+def resolve_research_docs_paths(
+    ctx: WorkspaceContext,
+    config: ProjectConfig | None = None,
+    *,
+    tool_repo_root: Path | None = None,
+) -> ResearchDocsPaths:
+    """Resolve and validate append-only `docs/experiments` and `docs/adr` destination paths.
+
+    Defaults to the external control-plane root (`ctx.control_root`) and fails closed on:
+    - absolute or traversing subdirs,
+    - symlink escapes on root, ancestor components, or subdirectory components,
+    - any overlap with the ForgeCruise tool repository checkout (requiring an explicit
+      external machine-local `research_policy.experiments_docs_root` override whenever
+      single-repo mode points at the ForgeCruise tool repo),
+    - any overlap with worktrees, `.forgecruise/state/`, or managed repo clones.
+    """
+    effective_cfg = config if config is not None else ctx.config
+    rp = effective_cfg.research_policy
+    try:
+        exp_subdir = _validate_research_docs_subdir(
+            rp.experiments_docs_subdir, field_name="experiments_docs_subdir"
+        )
+        adr_subdir = _validate_research_docs_subdir(
+            rp.adr_docs_subdir, field_name="adr_docs_subdir"
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+    detected_tool_root: Path | None
+    if tool_repo_root is not None:
+        detected_tool_root = tool_repo_root.expanduser().resolve(strict=False)
+    else:
+        pkg_parent = Path(__file__).resolve().parent.parent
+        detected_tool_root = (
+            pkg_parent if _looks_like_forgecruise_source_checkout(pkg_parent) else None
+        )
+
+    if rp.experiments_docs_root is not None:
+        raw_root = Path(rp.experiments_docs_root).expanduser()
+        if not raw_root.is_absolute() or ".." in raw_root.parts:
+            raise ConfigError(
+                f"Invalid research_policy.experiments_docs_root: {rp.experiments_docs_root!r}"
+            )
+        _reject_ancestor_symlinks(raw_root, label="research_policy.experiments_docs_root")
+        base_root = raw_root
+    else:
+        base_root = ctx.control_root
+        _reject_ancestor_symlinks(base_root, label="research docs root")
+
+    resolved_root = base_root.resolve(strict=False)
+    if _is_forgecruise_tool_checkout(resolved_root, tool_repo_root=detected_tool_root):
+        raise ConfigError(
+            f"Research docs root {resolved_root} overlaps the ForgeCruise tool repository "
+            "checkout. Host research specs/docs in an external control-plane workspace or "
+            "configure an explicit external machine-local `research_policy.experiments_docs_root` "
+            "in `.forgecruise/local.yaml`."
+        )
+
+    experiments_dir = _validate_no_symlink_escape(
+        base_root, exp_subdir, label="experiments_docs_subdir"
+    )
+    adr_dir = _validate_no_symlink_escape(base_root, adr_subdir, label="adr_docs_subdir")
+
+    if (
+        experiments_dir == adr_dir
+        or experiments_dir.is_relative_to(adr_dir)
+        or adr_dir.is_relative_to(experiments_dir)
+    ):
+        raise ConfigError(
+            f"Research docs directories cannot overlap: experiments_dir={experiments_dir}, "
+            f"adr_dir={adr_dir}"
+        )
+
+    forbidden_roots: list[tuple[Path, str]] = [
+        (ctx.state_dir.resolve(strict=False), "state_dir"),
+        (state_dir_path(ctx.workspace_root).resolve(strict=False), ".forgecruise/state"),
+        (state_dir_path(ctx.control_root).resolve(strict=False), ".forgecruise/state"),
+        (ctx.worktrees_dir.resolve(strict=False), "worktrees_dir"),
+    ]
+    if detected_tool_root is not None:
+        forbidden_roots.insert(0, (detected_tool_root, "ForgeCruise tool repository"))
+    if effective_cfg.worktree_root:
+        forbidden_roots.append(
+            (Path(effective_cfg.worktree_root).expanduser().resolve(strict=False), "worktree_root")
+        )
+    if ctx.managed_repo_dir is not None:
+        forbidden_roots.append((ctx.managed_repo_dir.resolve(strict=False), "managed_repo_dir"))
+
+    # The base root itself must never sit inside state/worktrees/managed_repo/tool_repo.
+    for forbidden, label in forbidden_roots:
+        if resolved_root == forbidden or resolved_root.is_relative_to(forbidden):
+            raise ConfigError(
+                f"Research docs root {resolved_root} overlaps forbidden {label} ({forbidden})."
+            )
+        for target_dir, target_label in (
+            (experiments_dir, "experiments_dir"),
+            (adr_dir, "adr_dir"),
+        ):
+            if (
+                target_dir == forbidden
+                or target_dir.is_relative_to(forbidden)
+                or forbidden.is_relative_to(target_dir)
+            ):
+                raise ConfigError(
+                    f"Research {target_label} ({target_dir}) overlaps forbidden {label} "
+                    f"({forbidden})."
+                )
+            if _is_forgecruise_tool_checkout(target_dir, tool_repo_root=detected_tool_root):
+                raise ConfigError(
+                    f"Research {target_label} ({target_dir}) overlaps the ForgeCruise tool "
+                    "repository checkout."
+                )
+
+    return ResearchDocsPaths(
+        root=resolved_root,
+        experiments_dir=experiments_dir,
+        adr_dir=adr_dir,
+    )
 
 
 class BoundaryPolicyConfig(BaseModel):
@@ -3073,6 +3589,7 @@ class ProjectConfig(BaseModel):
     approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
     control_policy: ControlPolicyConfig = Field(default_factory=ControlPolicyConfig)
     lesson_policy: LessonPolicyConfig = Field(default_factory=LessonPolicyConfig)
+    research_policy: ResearchPolicyConfig = Field(default_factory=ResearchPolicyConfig)
     notifications: NotificationConfig | None = None
     webhook_trigger: WebhookTriggerConfig | None = None
 
@@ -3095,6 +3612,8 @@ class ProjectConfig(BaseModel):
             copied.pop("control_policy")
         if "lesson_policy" in copied and copied["lesson_policy"] is None:
             copied.pop("lesson_policy")
+        if "research_policy" in copied and copied["research_policy"] is None:
+            copied.pop("research_policy")
         if "verify_executor" in copied and copied["verify_executor"] is None:
             copied.pop("verify_executor")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
@@ -3161,13 +3680,18 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_verify_env_passthrough_credentials(self) -> ProjectConfig:
-        if self.verify_env_passthrough:
-            validate_verify_env_passthrough(
-                self.verify_env_passthrough,
-                extra_forbidden_keys=self.configured_credential_env_keys(),
-                err_cls=ConfigError,
-            )
+        self.validate_env_passthrough_credentials(self.configured_credential_env_keys())
         return self
+
+    def validate_env_passthrough_credentials(self, forbidden_creds: Sequence[str]) -> None:
+        """Keep project and workspace credentials out of verify and research workers."""
+        validate_verify_env_passthrough(
+            self.verify_env_passthrough, extra_forbidden_keys=forbidden_creds
+        )
+        for binding in self.research_policy.backend_bindings.values():
+            validate_verify_env_passthrough(
+                binding.env_allowlist, extra_forbidden_keys=forbidden_creds
+            )
 
     @field_validator("verify_proxy_url", mode="before")
     @classmethod
@@ -3441,9 +3965,49 @@ def deep_merge_config_dicts(
                     ):
                         merged[key] = dict(val)
                         continue
+                if key == "research_policy":
+                    base_rp = dict(base_val)
+                    over_rp = dict(val)
+                    has_bindings_override = "backend_bindings" in over_rp
+                    over_bindings = over_rp.pop("backend_bindings", None)
+                    base_bindings = base_rp.pop("backend_bindings", None)
+                    merged_rp = deep_merge_config_dicts(base_rp, over_rp, source=f"{source}.{key}")
+                    if not has_bindings_override:
+                        if isinstance(base_bindings, Mapping):
+                            merged_rp["backend_bindings"] = dict(base_bindings)
+                    elif over_bindings is None or over_bindings == {}:
+                        merged_rp["backend_bindings"] = {}
+                    else:
+                        if not isinstance(over_bindings, Mapping):
+                            raise ConfigError(
+                                f"Invalid configuration in {source}.research_policy: "
+                                "`backend_bindings` must be a YAML mapping or null."
+                            )
+                        merged_bindings: dict[str, Any] = (
+                            dict(base_bindings) if isinstance(base_bindings, Mapping) else {}
+                        )
+                        for b_key, b_val in over_bindings.items():
+                            if b_val is None:
+                                merged_bindings.pop(b_key, None)
+                            elif isinstance(b_val, BaseModel):
+                                merged_bindings[b_key] = b_val.model_dump(mode="python")
+                            elif isinstance(b_val, Mapping):
+                                merged_bindings[b_key] = dict(b_val)
+                            else:
+                                merged_bindings[b_key] = b_val
+                        merged_rp["backend_bindings"] = merged_bindings
+                    merged[key] = merged_rp
+                    continue
                 merged[key] = deep_merge_config_dicts(base_val, val, source=f"{source}.{key}")
             else:
-                merged[key] = dict(val)
+                if key == "research_policy" and isinstance(val.get("backend_bindings"), Mapping):
+                    rp_copy = dict(val)
+                    rp_copy["backend_bindings"] = {
+                        k: v for k, v in val["backend_bindings"].items() if v is not None
+                    }
+                    merged[key] = rp_copy
+                else:
+                    merged[key] = dict(val)
         elif isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
             merged[key] = deep_merge_config_dicts(merged[key], val, source=f"{source}.{key}")
         else:
@@ -3510,9 +4074,19 @@ class WorkspaceConfig(BaseModel):
                     local_only_set["verify_executor"] = raw_block.verify_executor
                 if "orca" in raw_block.model_fields_set or raw_block.orca is not None:
                     local_only_set["orca"] = raw_block.orca
+                if (
+                    "research_policy" in raw_block.model_fields_set
+                    or raw_block.research_policy.backend_bindings
+                    or raw_block.research_policy.experiments_docs_root is not None
+                ):
+                    local_only_set["research_policy"] = raw_block.research_policy
                 _reject_local_only_keys(local_only_set, source="workspace.yaml (defaults)")
                 for k in _LOCAL_ONLY_FIELDS:
                     raw_defaults.pop(k, None)
+                raw_rp = raw_defaults.get("research_policy")
+                if isinstance(raw_rp, dict):
+                    for k in _RESEARCH_POLICY_LOCAL_ONLY_KEYS:
+                        raw_rp.pop(k, None)
             elif isinstance(raw_block, Mapping):
                 _validate_layer_constraints(raw_block, source="workspace.yaml (defaults)")
                 _reject_local_only_keys(raw_block, source="workspace.yaml (defaults)")
@@ -3631,6 +4205,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "approval_policy": ApprovalPolicyConfig,
     "control_policy": ControlPolicyConfig,
     "lesson_policy": LessonPolicyConfig,
+    "research_policy": ResearchPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,
     "notifications": NotificationConfig,
@@ -3701,6 +4276,12 @@ def _validate_overlay_mapping(
                 ):
                     c_probe["seats"] = min(5, len(c_probe["members"]))
                 probe["council"] = c_probe
+        elif key == "research_policy":
+            raw_bindings = probe.get("backend_bindings")
+            if isinstance(raw_bindings, Mapping):
+                probe["backend_bindings"] = {
+                    b_key: b_val for b_key, b_val in raw_bindings.items() if b_val is not None
+                }
         elif key == "host_auth":
             probe.setdefault("provider", "github")
         elif key == "github_app":
@@ -3909,12 +4490,19 @@ class LocalOverridesConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_workspace_passthrough(self) -> LocalOverridesConfig:
-        # Each verification command inherits from the same daemon environment.
+        # Each verification command and research backend inherits from the same daemon environment.
         forbidden = self.configured_secret_env_keys()
         for mapping in (self.overrides, *self.projects.values()):
             validate_verify_env_passthrough(
                 mapping.get("verify_env_passthrough"), extra_forbidden_keys=forbidden
             )
+            rp = mapping.get("research_policy")
+            if isinstance(rp, Mapping) and isinstance(rp.get("backend_bindings"), Mapping):
+                for binding in rp["backend_bindings"].values():
+                    if isinstance(binding, Mapping) and binding.get("env_allowlist"):
+                        validate_verify_env_passthrough(
+                            binding.get("env_allowlist"), extra_forbidden_keys=forbidden
+                        )
         return self
 
     def project_override(self, project_id: str) -> dict[str, Any] | None:
@@ -4662,9 +5250,7 @@ def load_workspace_project_context(
     if apply_overrides:
         workspace_secrets.update(local_cfg.configured_secret_env_keys())
     workspace_secret_env_keys = tuple(sorted(workspace_secrets))
-    validate_verify_env_passthrough(
-        effective.verify_env_passthrough, extra_forbidden_keys=workspace_secret_env_keys
-    )
+    effective.validate_env_passthrough_credentials(workspace_secret_env_keys)
 
     # Resolve target_repo and managed checkout mode
     m_repo_dir = managed_repo_path(ws_root, clean_id) if effective.repo_url else None

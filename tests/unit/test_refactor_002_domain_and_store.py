@@ -1860,7 +1860,9 @@ def test_v7_migration_pins_literal_version_under_simulated_future_schema_bump(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    simulated_latest = 9
+    real_latest = LATEST_SCHEMA_VERSION
+    simulated_latest = real_latest + 1
+    future_beyond = real_latest + 2
     monkeypatch.setattr(store_mod, "LATEST_SCHEMA_VERSION", simulated_latest)
 
     parents: tuple[Literal["2f59664", "f029481"], ...] = ("2f59664", "f029481")
@@ -1869,40 +1871,41 @@ def test_v7_migration_pins_literal_version_under_simulated_future_schema_bump(
         _build_authentic_v6_db(db_path, parent)
 
         with RuntimeStore(db_path) as store:
-            # Must stamp literal 8 rather than LATEST_SCHEMA_VERSION (9).
-            assert store.schema_version() == 8
+            # Must stamp literal real_latest rather than simulated_latest.
+            assert store.schema_version() == real_latest
             spec = store.get_indexed_spec("FIX-024")
             assert spec is not None and spec.verify_cmd == "pytest -q"
             assert len(store.list_steps("run-001")) == 2
 
-        # All _V7_COLUMNS exist in their target tables alongside v8 spec_controls.
+        # All _V7_COLUMNS exist in their target tables alongside v8 spec_controls & v9 research.
         schema = _extract_logical_schema(db_path)
         for table, cols in _V7_COLUMNS.items():
             for col_name, _ in cols:
                 assert col_name in schema[table]["columns"]
         assert "spec_controls" in schema
+        assert "research_attempts" in schema
 
-    # Valid DB stamped at simulated latest v9 opens cleanly; v10 > v9 is rejected cleanly.
-    v9_path = tmp_path / "future_v9.db"
-    with RuntimeStore(v9_path):
+    # Valid DB stamped at simulated_latest opens cleanly; future_beyond > simulated_latest fails.
+    sim_path = tmp_path / f"future_v{simulated_latest}.db"
+    with RuntimeStore(sim_path):
         pass
-    with sqlite3.connect(str(v9_path)) as raw:
-        raw.execute("PRAGMA user_version = 9;")
+    with sqlite3.connect(str(sim_path)) as raw:
+        raw.execute(f"PRAGMA user_version = {simulated_latest};")
         raw.commit()
-    with RuntimeStore(v9_path) as store_v9:
-        assert store_v9.schema_version() == 9
+    with RuntimeStore(sim_path) as store_sim:
+        assert store_sim.schema_version() == simulated_latest
 
-    v10_path = tmp_path / "future_v10.db"
-    with RuntimeStore(v10_path):
+    beyond_path = tmp_path / f"future_v{future_beyond}.db"
+    with RuntimeStore(beyond_path):
         pass
-    with sqlite3.connect(str(v10_path)) as raw:
-        raw.execute("PRAGMA user_version = 10;")
+    with sqlite3.connect(str(beyond_path)) as raw:
+        raw.execute(f"PRAGMA user_version = {future_beyond};")
         raw.commit()
 
-    with pytest.raises(sqlite3.DatabaseError) as v10_exc:
-        RuntimeStore(v10_path)
-    assert "v10" in str(v10_exc.value)
-    assert "v9" in str(v10_exc.value)
+    with pytest.raises(sqlite3.DatabaseError) as beyond_exc:
+        RuntimeStore(beyond_path)
+    assert f"v{future_beyond}" in str(beyond_exc.value)
+    assert f"v{simulated_latest}" in str(beyond_exc.value)
 
 
 def _build_authentic_v7_db(db_path: Path) -> None:
@@ -1950,9 +1953,9 @@ def test_v7_to_v8_migration_ro_fallback_and_schema_guards(tmp_path: Path) -> Non
     with sqlite3.connect(str(v7_path)) as verify_ro:
         assert int(verify_ro.execute("PRAGMA user_version;").fetchone()[0]) == 7
 
-    # 2. Writer upgrades v7 -> v8, preserves existing intents, and matches fresh v8 schema.
+    # 2. Writer upgrades v7 -> latest, preserves existing intents, and matches fresh schema.
     with RuntimeStore(v7_path) as upgraded:
-        assert upgraded.schema_version() == 8
+        assert upgraded.schema_version() == LATEST_SCHEMA_VERSION
         pending_after = upgraded.list_pending_intents()
         assert len(pending_after) == 1 and pending_after[0].spec_id == "FIX-024"
         assert upgraded.get_spec_controls("FIX-024").held is False

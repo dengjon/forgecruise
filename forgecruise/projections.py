@@ -43,6 +43,12 @@ from forgecruise.models import (
     TimelineStep,
     compute_boundary_pause_digest,
 )
+from forgecruise.research.models import (
+    DiscoveryTask,
+    FeasibilityTask,
+    OptimizationTask,
+    ResearchContract,
+)
 
 if TYPE_CHECKING:
     from forgecruise.config import ProjectConfig, WorkspaceContext
@@ -490,6 +496,8 @@ def project_spec_views(
                         suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
                 elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                     suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                    suggested_cli = f"forgecruise research status {quoted_spec}{safe_project_flag}"
                 else:
                     suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
             elif latest_run is not None:
@@ -509,6 +517,10 @@ def project_spec_views(
                             )
                     elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                         suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                    elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                        suggested_cli = (
+                            f"forgecruise research status {quoted_spec}{safe_project_flag}"
+                        )
                     else:
                         suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
         elif effective_status == SpecStatus.DRAFT:
@@ -885,6 +897,31 @@ def redact_boundary_pause_summary(pause: BoundaryPauseSummary) -> BoundaryPauseS
     )
 
 
+def redact_research_contract(contract: ResearchContract) -> ResearchContract:
+    """Return a copy of `contract` with secrets redacted across all free-form text fields."""
+    task = contract.task
+    if isinstance(task, DiscoveryTask):
+        redacted_task: DiscoveryTask | OptimizationTask | FeasibilityTask = task.model_copy(
+            update={"decision_blocked": redact_text(task.decision_blocked)}
+        )
+    elif isinstance(task, FeasibilityTask):
+        redacted_task = task.model_copy(
+            update={
+                "baseline_h0": redact_text(task.baseline_h0),
+                "intervention_h1": redact_text(task.intervention_h1),
+                "falsifier": redact_text(task.falsifier),
+            }
+        )
+    else:
+        redacted_task = task.model_copy(update={"unit": redact_text(task.unit)})
+    return contract.model_copy(
+        update={
+            "question": redact_text(contract.question),
+            "task": redacted_task,
+        }
+    )
+
+
 def redact_spec_view(view: SpecView) -> SpecView:
     """Return a copy of `view` with secrets redacted from gate/handoff diagnostic fields."""
     return view.model_copy(
@@ -903,6 +940,9 @@ def redact_spec_view(view: SpecView) -> SpecView:
                 redact_boundary_pause_summary(view.boundary_pause)
                 if view.boundary_pause is not None
                 else None
+            ),
+            "research": (
+                redact_research_contract(view.research) if view.research is not None else None
             ),
             "hold_reason": redact_optional_text(view.hold_reason),
             "held_by": redact_optional_text(view.held_by),

@@ -57,6 +57,14 @@ _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 MAX_CLUSTER_EVIDENCE = 5
 MAX_EVIDENCE_EXCERPT_CHARS = 400
 
+EXPECTED_NON_FAILURE_GATES: frozenset[NeedsHumanGate] = frozenset(
+    {
+        NeedsHumanGate.SPEC_REVIEW_REQUIRED,
+        NeedsHumanGate.AWAITING_PR_APPROVAL,
+        NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+    }
+)
+
 _STEP_KIND_CLUSTER_MAP: dict[StepKind, tuple[str, str]] = {
     StepKind.VERIFY: ("gate:circuit_breaker:verify", "verification"),
     StepKind.REVIEW: ("gate:circuit_breaker:review", "review"),
@@ -412,7 +420,11 @@ def cluster_failures(
         return existing
 
     # 1. Human-gate pauses (`gate:*`) — counted strictly per gated run.
+    # Expected human decision pauses (`SPEC_REVIEW_REQUIRED`, `AWAITING_PR_APPROVAL`,
+    # `RESEARCH_DECISION_REQUIRED`) never produce failure clusters.
     for run in runs:
+        if run.needs_human_gate in EXPECTED_NON_FAILURE_GATES:
+            continue
         rkey = _run_key(run.project_id, run.id)
         eff_proj = (run.project_id or project_id or "").strip()
         spec_upper = run.spec_id.strip().upper()

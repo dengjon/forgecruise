@@ -17,7 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
-from forgecruise.harness.diagnostics import resolve_gate_failure_reason
+from forgecruise.harness.diagnostics import (
+    EXPECTED_NON_FAILURE_GATES,
+    resolve_gate_failure_reason,
+)
 from forgecruise.harness.lesson_health import _validate_audit_ref, resolve_lesson_audit_ref
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
@@ -1137,10 +1140,10 @@ def build_harness_evaluation_brief(
             )
             continue
 
-        is_failure_gate = run.phase == RunPhase.NEEDS_HUMAN and run.needs_human_gate not in {
-            NeedsHumanGate.AWAITING_PR_APPROVAL,
-            NeedsHumanGate.SPEC_REVIEW_REQUIRED,
-        }
+        is_failure_gate = (
+            run.phase == RunPhase.NEEDS_HUMAN
+            and run.needs_human_gate not in EXPECTED_NON_FAILURE_GATES
+        )
         if is_failure_gate or run.phase == RunPhase.ABORTED:
             raw_reason = resolve_gate_failure_reason(
                 run,

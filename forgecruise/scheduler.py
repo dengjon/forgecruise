@@ -36,7 +36,10 @@ from forgecruise._safe_files import (
     validate_state_file_target,
 )
 from forgecruise.config import WorkerRole, authorize_control_actor
-from forgecruise.engine._controls import restore_interrupted_boundary_claim
+from forgecruise.engine._controls import (
+    research_delivery_control_error,
+    restore_interrupted_boundary_claim,
+)
 from forgecruise.engine._helpers import (
     VerifyProfileError,
     _normalize_worker_role,
@@ -65,6 +68,8 @@ from forgecruise.notifications import (
 )
 from forgecruise.ports import EventNotifier
 from forgecruise.projections import parse_iso_utc
+from forgecruise.research.models import ResearchContract, ResearchSeedBinding
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, RuntimeStore
 from forgecruise.webhook import (
     MAX_WAKEUP_HINTS,
@@ -1970,6 +1975,9 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
+        if res_err := research_delivery_control_error(spec, latest, action="abort"):
+            self._fail_intent(proj, intent, res_err)
+            return
         if (
             spec.archived
             or spec.status == SpecStatus.MERGED
@@ -1999,6 +2007,9 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
+        if res_err := research_delivery_control_error(spec, latest, action="retry"):
+            self._fail_intent(proj, intent, res_err)
+            return
         if in_flight_entry is not None:
             self._fail_intent(
                 proj, intent, f"Cannot retry {spec.id}: an active run is already in flight."
@@ -2037,6 +2048,9 @@ class ConcurrentScheduler:
             )
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
+            return
+        if res_err := research_delivery_control_error(spec, latest, action="approve boundary for"):
+            self._fail_intent(proj, intent, res_err)
             return
         if (
             spec.archived
@@ -2105,6 +2119,9 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
+        if res_err := research_delivery_control_error(spec, latest, action="hold"):
+            self._fail_intent(proj, intent, res_err)
+            return
         raw_reason = intent.payload.get("reason")
         if not isinstance(raw_reason, str) or not raw_reason.strip():
             self._fail_intent(proj, intent, "Hold intent is missing a non-empty reason.")
@@ -2158,6 +2175,9 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
+        if res_err := research_delivery_control_error(spec, latest, action="unhold"):
+            self._fail_intent(proj, intent, res_err)
+            return
         if latest is not None and latest.phase == RunPhase.MERGING:
             # Preserve strict FIFO ordering with HOLD while a merge RPC is in flight.
             return
@@ -2191,6 +2211,11 @@ class ConcurrentScheduler:
             )
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
+            return
+        if res_err := research_delivery_control_error(
+            spec, latest, action="escalate verify profile for"
+        ):
+            self._fail_intent(proj, intent, res_err)
             return
         raw_profile = intent.payload.get("profile")
         if not isinstance(raw_profile, str) or not raw_profile.strip():
@@ -2261,6 +2286,18 @@ class ConcurrentScheduler:
         executor: ThreadPoolExecutor,
         notify_done: Callable[[Future[RunRecord | None]], None],
     ) -> int:
+        if res_err := research_delivery_control_error(spec, latest, action="approve PR for"):
+            self._fail_intent(proj, intent, res_err)
+            return 0
+        if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
+            spec, proj.engine.store, project_id=proj.project_id
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot approve PR for {spec.id}: seeded delivery Spec is not admissible.",
+            )
+            return 0
         if (
             spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
@@ -2401,6 +2438,18 @@ class ConcurrentScheduler:
                         continue
 
                     if not self._validate_intent_envelope(proj, intent, now_dt):
+                        continue
+
+                    if intent.kind in {
+                        ControlIntentKind.RESEARCH_DECIDE,
+                        ControlIntentKind.RESEARCH_CANCEL,
+                    }:
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Research lane not yet active: cannot process "
+                            f"{intent.kind.value} for {intent.spec_id}.",
+                        )
                         continue
 
                     try:
@@ -2750,6 +2799,20 @@ class ConcurrentScheduler:
                         ):
                             break
                         if candidate.id in in_flight_spec_ids:
+                            continue
+                        if isinstance(candidate.research, ResearchContract) or (
+                            isinstance(candidate.seed_binding, ResearchSeedBinding)
+                            and not is_seeded_spec_admissible(
+                                candidate,
+                                proj.engine.store,
+                                project_id=proj.project_id,
+                            )
+                        ):
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
                             continue
                         cached_plan = proj.engine.planner.get_cached_plan(candidate.id)
                         resumed_boundary_intent = (

@@ -1,6 +1,6 @@
 # Extending ForgeCruise
 
-ForgeCruise defines narrow structural `Protocol` interfaces in `forgecruise/ports.py` (`AgentRunner`, `GitHostAdapter`, `WorkspaceSandbox`, `WorktreeObserver`, and `SpecStore`). Because the decomposed `forgecruise/engine/` core depends strictly on these protocols rather than concrete adapter classes, teams can integrate custom coding CLIs, self-hosted Git platforms, or custom sandboxes without touching state-machine logic.
+ForgeCruise defines narrow structural `Protocol` interfaces in `forgecruise/ports.py` (`AgentRunner`, `GitHostAdapter`, `WorkspaceSandbox`, `WorktreeObserver`, `ResearchBackend`, and `SpecStore`). Because the decomposed `forgecruise/engine/` core depends strictly on these protocols rather than concrete adapter classes, teams can integrate custom coding CLIs, self-hosted Git platforms, research backends, or custom sandboxes without touching state-machine logic.
 
 ## Core Protocols (`forgecruise/ports.py`)
 
@@ -59,7 +59,25 @@ class GitHostAdapter(Protocol):
 
 `FilesystemSpecStore` (`forgecruise/specs.py`) reads and writes `specs/active/<ID>-<slug>/spec.md` and `specs/archive/<ID>-<slug>/spec.md` under lock protection. Alternative stores must maintain unique `<PREFIX>-<NNN>` identifiers, cycle-free `depends_on` validation, and Spec frontmatter immutability during active runs.
 
-### 5. ADE-Agnostic Atomic CLI Integration
+### 5. `ResearchBackend`
+
+```python
+@runtime_checkable
+class ResearchBackend(Protocol):
+    def ensure_started(self, request: ResearchRequest) -> ResearchJob: ...
+    def lookup(self, attempt_id: str, *, request_sha: str | None = None) -> ResearchJob | None: ...
+    def events(
+        self, job_handle: str, *, after_seq: int = 0
+    ) -> Sequence[ResearchProgress | ExperimentTrial]: ...
+    def status(self, job_handle: str) -> ResearchJob: ...
+    def collect(self, job_handle: str) -> ResearchArtifactBundle: ...
+    def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob: ...
+```
+
+- **Strict absence semantics**: `lookup(...)` must return `None` **only** when the backend confirms the attempt does not exist; any transport, timeout, or ambiguous state error must raise `ResearchLookupUncertainError` so callers never double-launch an uncertain attempt.
+- **Trust-split bindings**: Machine-local execution bindings (`research_policy.backend_bindings`) live strictly in gitignored `.forgecruise/local.yaml` and are hashed together with tracked `research_policy` settings via `compute_research_policy_sha(...)`.
+
+### 6. ADE-Agnostic Atomic CLI Integration
 
 External ADEs (Orca, Cursor, Claude Code, Codex, or CI orchestrators) can also integrate without implementing a Python adapter by composing ForgeCruise's deterministic `--json` atomic CLI primitives (`spec claim`, `check paths`, `verify`, `review`, `pr handoff`, and zero-token `run precheck`).
 

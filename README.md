@@ -47,7 +47,7 @@ forgecruise drop SOLO-001         # Or safely discard worktree, temp branch, and
 | Layer | Scope | Entry Commands | State Location |
 | --- | --- | --- | --- |
 | **L0 — Zero-Config Solo** | One developer, any local Git repo, zero repo files | `forgecruise do`, `tasks`, `diff`, `merge`, `drop` | Out-of-repo (`~/.local/state/forgecruise/repos/<key>/`) |
-| **L1–L2 — Single-Repo Spec & Quality** | Versioned `Spec` contracts, 4 `Needs You` gates, lessons, PRs | `forgecruise init`, `spec new/ready`, `run once/daemon`, `pr approve` | `.forgecruise/config.yaml` + `specs/` + SQLite WAL |
+| **L1–L2 — Single-Repo Spec & Quality** | Versioned `Spec` contracts, 5 `Needs You` gates (including opt-in research synthesis), lessons, PRs | `forgecruise init`, `spec new/ready`, `run once/daemon`, `pr approve` | `.forgecruise/config.yaml` + `specs/` + SQLite WAL |
 | **L3–L4 — Multi-Repo Control Plane & Team Console** | External `engineering-specs` workspace, split-stage `fc/state` handoff, read-only SSE console | `forgecruise workspace init`, `project add`, `run daemon --all-projects`, `serve` | Dedicated control-plane repo + per-project SQLite WAL |
 
 ## First-Principles Invariants
@@ -55,7 +55,7 @@ forgecruise drop SOLO-001         # Or safely discard worktree, temp branch, and
 | Invariant | How ForgeCruise Enforces It |
 | --- | --- |
 | **1 Spec = 1 Worktree = 1 PR** | Every task maps `1:1` to an isolated `git worktree` and Pull Request. Multi-step changes compose cleanly via `target_branch` and `depends_on` without heavyweight task trees. |
-| **4 High-Leverage Human Gates** | Routine feature-branch work flows zero-touch; engineers are interrupted only at four crisp `Needs You` gates (`spec_review_required`, `path_boundary_violation`, `circuit_breaker_tripped`, `awaiting_pr_approval`). |
+| **5 High-Leverage Human Gates** | Routine feature-branch work flows zero-touch; engineers are interrupted only at five crisp `Needs You` gates (`spec_review_required`, `path_boundary_violation`, `circuit_breaker_tripped`, `awaiting_pr_approval`, and opt-in L1–L4 `research_decision_required` — never triggered in L0 Solo or legacy SPIKEs). |
 | **Deterministic Control-Plane Truth & Semantic Boundaries** | Python directly inspects `git diff` across a decoupled 4-layer boundary model (hard `protected_paths`, `verification_control_paths`, operation-aware `test_integrity_mode`, `allowed_paths_mode`, `dot_typo_roots`, and advisory `diff_stats`), disables Git hooks (`-c core.hooksPath=/dev/null`), scrubs host credentials from subprocess environments, supports content-addressed owner-host-only `forgecruise run approve-boundary` resume without mutating `spec.md`, and checks real `verify_cmd` exit codes. |
 | **Single Mutation Surface** | All state mutations flow strictly through Git files, `forgecruise` CLI commands, and native Pull Requests. FastAPI exposes read-only `GET /api/*` and `/api/events` SSE exclusively. |
 | **Epistemic Reviewer Isolation & Convergent Review** | Git-tracked engineering lessons (`specs/lessons/*.yaml`) inject into Coding and Auto-Fix runs only—never into `AgentRunner.run_review(request)` by signature construction. A two-layer Convergent Review pipeline (frozen-delta scoping + monotonic convergence guard, plus sharded Round-0 review + independent Skeptic Verifier) eliminates false-positive review churn while keeping review strictly read-only. |
