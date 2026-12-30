@@ -1025,3 +1025,17 @@ def test_doctor_research_enabled_healthy_and_fail_closed_checks(
     # Clean up world-writable perms before tmp_path teardown
     ww_exe.chmod(0o755)
     ww_docs.chmod(0o755)
+
+    # 5. Failing build_verify_executor fails closed in doctor (never replay_isolation_ok=True)
+    from forgecruise.config import ConfigError
+
+    def _boom_verify_exec(_ctx: Any) -> Any:
+        raise ConfigError("simulated verify_executor failure")
+
+    monkeypatch.setattr("forgecruise.doctor.build_verify_executor", _boom_verify_exec)
+    res_ve_err = run_doctor(repo)
+    assert res_ve_err.exit_code == 1
+    assert res_ve_err.report["research_ok"] is False
+    ar_ve = res_ve_err.report["research"]["backends"][0]
+    assert ar_ve["replay_isolation_ok"] is False
+    assert any("simulated verify_executor failure" in e for e in ar_ve["errors"])

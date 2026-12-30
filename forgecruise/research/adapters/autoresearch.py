@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import math
 import os
+import re
 import shutil
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from forgecruise._safe_files import atomic_write_bytes_nofollow, read_json_nofollow
+from pydantic import ValidationError
+
+from forgecruise._safe_files import atomic_write_bytes_nofollow
 from forgecruise.config import ResearchBackendBinding
 from forgecruise.research.adapters import ExternalResearchAdapterBase
 from forgecruise.research.exchange import (
+    DEFAULT_MAX_EVENTS_BYTES,
     DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_WALK_DEPTH,
     ExchangeSeqConflictError,
     ExchangeValidationError,
     StagedExchangePaths,
@@ -27,6 +34,8 @@ from forgecruise.research.models import (
     DIGEST_RE,
     GIT_OID_RE,
     KEY_RE,
+    MAX_BUNDLE_TRIALS,
+    MAX_SCENARIO_IDS,
     ExperimentTrial,
     OptimizationTask,
     ResearchArtifact,
@@ -45,6 +54,22 @@ from forgecruise.workspace import (
 
 DEFAULT_AUTORESEARCH_MAX_TRIALS = 256
 DEFAULT_AUTORESEARCH_MAX_WALL_SECONDS = 24 * 3600
+
+_SHORT_OR_FULL_OID_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_MAX_GIT_META_ENTRIES = 8192
+
+_FORBIDDEN_GIT_CONFIG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?im)^\s*\[\s*remote\b"),
+    re.compile(r"(?im)^\s*\[\s*include(?:if)?\b"),
+    re.compile(r"(?im)^\s*\[\s*diff\b"),
+    re.compile(r"(?im)^\s*\[\s*filter\b"),
+    re.compile(r"(?im)^\s*\[\s*credential\b"),
+    re.compile(r"(?im)^\s*\[\s*submodule\b"),
+    re.compile(r"(?im)^\s*\[\s*url\b"),
+    re.compile(
+        r"(?im)^\s*(?:path|worktree|gitdir|hookspath|fsmonitor|sshcommand|external|textconv)\s*="
+    ),
+)
 
 _FORBIDDEN_UNBOUNDED_FLAGS: frozenset[str] = frozenset(
     {
@@ -172,7 +197,7 @@ def _parse_finite_score(raw: str, *, line_no: int) -> float | None:
         return None
     try:
         val = float(cleaned)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ExchangeValidationError(
             f"results.tsv line {line_no} has non-numeric score {raw!r}"
         ) from exc
@@ -186,12 +211,15 @@ def parse_autoresearch_results_tsv(
     *,
     metric_name: str,
     require_complete: bool = True,
+    max_rows: int = MAX_BUNDLE_TRIALS,
 ) -> list[ParsedAutoresearchRow]:
     """Deterministically translate `results.tsv` into ordered `ExperimentTrial` records.
 
     Preserves kept (`completed`), discarded (`pruned`), crashed (`failed`), and
-    `invalid` trials along the git-ratchet ancestry chain.
+    `invalid` trials along the git-ratchet ancestry chain while enforcing a strict
+    upper bound on parsed row count (`max_rows <= MAX_BUNDLE_TRIALS`).
     """
+    effective_max_rows = min(max(1, int(max_rows)), MAX_BUNDLE_TRIALS)
     if b"\x00" in raw_bytes:
         raise ExchangeValidationError("results.tsv contains NUL bytes")
     try:
@@ -238,11 +266,18 @@ def parse_autoresearch_results_tsv(
             f"results.tsv header missing score column for metric {metric_name!r}: {header!r}"
         )
 
+    data_lines = raw_lines[1:]
+    if len(data_lines) > effective_max_rows:
+        raise ExchangeValidationError(
+            f"Autoresearch results.tsv has {len(data_lines)} trials, exceeding hard trial cap "
+            f"({effective_max_rows})."
+        )
+
     rows: list[ParsedAutoresearchRow] = []
     seen_trial_ids: set[str] = set()
     latest_kept_trial_id: str | None = None
 
-    for row_idx, raw_line in enumerate(raw_lines[1:], start=1):
+    for row_idx, raw_line in enumerate(data_lines, start=1):
         line_no = row_idx + 1
         fields = raw_line.split("\t")
         if len(fields) != len(header):
@@ -276,10 +311,15 @@ def parse_autoresearch_results_tsv(
         seen_trial_ids.add(raw_tid)
 
         explicit_parent = row_map.get("parent_trial_id") or None
-        if explicit_parent is not None and not KEY_RE.fullmatch(explicit_parent):
-            raise ExchangeValidationError(
-                f"results.tsv line {line_no} has invalid parent_trial_id {explicit_parent!r}"
-            )
+        if explicit_parent is not None:
+            if not KEY_RE.fullmatch(explicit_parent):
+                raise ExchangeValidationError(
+                    f"results.tsv line {line_no} has invalid parent_trial_id {explicit_parent!r}"
+                )
+            if explicit_parent == raw_tid:
+                raise ExchangeValidationError(
+                    f"results.tsv line {line_no} self-parented trial {raw_tid!r}"
+                )
         parent_id = explicit_parent if explicit_parent is not None else latest_kept_trial_id
 
         raw_commit = row_map.get("commit") or None
@@ -308,6 +348,10 @@ def parse_autoresearch_results_tsv(
         raw_scenarios = row_map.get("scenario_ids")
         if raw_scenarios:
             parts = [s.strip() for s in raw_scenarios.split(",") if s.strip()]
+            if len(parts) > MAX_SCENARIO_IDS:
+                raise ExchangeValidationError(
+                    f"results.tsv line {line_no} exceeds {MAX_SCENARIO_IDS} scenario_ids"
+                )
             for scen in parts:
                 if not KEY_RE.fullmatch(scen):
                     raise ExchangeValidationError(
@@ -315,16 +359,22 @@ def parse_autoresearch_results_tsv(
                     )
             scenario_ids = tuple(parts)
 
-        trial = ExperimentTrial(
-            trial_id=raw_tid,
-            parent_trial_id=parent_id,
-            seq=row_idx,
-            candidate_sha=candidate_sha,
-            seed=seed,
-            scenario_ids=scenario_ids,
-            claimed_score=score,
-            state=mapped_state,
-        )
+        try:
+            trial = ExperimentTrial(
+                trial_id=raw_tid,
+                parent_trial_id=parent_id,
+                seq=row_idx,
+                candidate_sha=candidate_sha,
+                seed=seed,
+                scenario_ids=scenario_ids,
+                claimed_score=score,
+                state=mapped_state,
+            )
+        except ValidationError as exc:
+            raise ExchangeValidationError(
+                f"results.tsv line {line_no} failed trial schema validation: {exc}"
+            ) from exc
+
         rows.append(
             ParsedAutoresearchRow(
                 trial=trial,
@@ -370,19 +420,98 @@ def _copy_snapshot_tree_no_symlinks(src: Path, dst: Path) -> None:
             os.chmod(dst_file, 0o755 if os.access(src_file, os.X_OK) else 0o644)
 
 
+def _walk_git_dir_verify_contained(git_dir: Path) -> None:
+    """Descriptor-relative O_NOFOLLOW walk of `.git` rejecting symlinks, links, and redirects."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(git_dir, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ExchangeValidationError(f"Symlinked .git directory forbidden: {git_dir}") from exc
+        raise ExchangeValidationError(f"Unable to open scratch .git directory: {exc}") from exc
+
+    forbidden_top_entries = frozenset({"commondir", "gitdir", "worktrees", "modules"})
+    forbidden_rel_entries = frozenset(
+        {"objects/info/alternates", "objects/info/http-alternates", "info/grafts"}
+    )
+    entry_count = 0
+
+    def _walk(dir_fd: int, prefix: str, depth: int) -> None:
+        nonlocal entry_count
+        if depth > DEFAULT_MAX_WALK_DEPTH:
+            raise ExchangeValidationError(
+                f"Scratch .git directory nesting exceeded {DEFAULT_MAX_WALK_DEPTH}"
+            )
+        with os.scandir(dir_fd) as entries:
+            names = sorted(e.name for e in entries)
+        for name in names:
+            entry_count += 1
+            if entry_count > _MAX_GIT_META_ENTRIES:
+                raise ExchangeValidationError("Scratch .git entry count exceeded safe cap")
+            rel = f"{prefix}/{name}" if prefix else name
+            if (not prefix and name in forbidden_top_entries) or rel in forbidden_rel_entries:
+                raise ExchangeValidationError(
+                    f"Scratch Git repository contains forbidden redirect entry '.git/{rel}'"
+                )
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ExchangeValidationError(
+                    f"Symlink forbidden inside scratch .git directory: '.git/{rel}'"
+                )
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ExchangeValidationError(
+                        f"Unable to open scratch .git subdirectory '.git/{rel}': {exc}"
+                    ) from exc
+                try:
+                    _walk(child_fd, rel, depth + 1)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_nlink > 1:
+                    raise ExchangeValidationError(
+                        f"Hardlinked file forbidden inside scratch .git directory: '.git/{rel}'"
+                    )
+                if prefix == "hooks" and not name.endswith(".sample"):
+                    raise ExchangeValidationError(
+                        f"Custom Git hook forbidden inside scratch repo: '.git/{rel}'"
+                    )
+            else:
+                raise ExchangeValidationError(
+                    f"Non-regular file forbidden inside scratch .git directory: '.git/{rel}'"
+                )
+
+    try:
+        _walk(root_fd, "", 0)
+    finally:
+        os.close(root_fd)
+
+    # Validate .git/config strictly BEFORE invoking any host git subprocess on repo_dir.
+    cfg_path = git_dir / "config"
+    if cfg_path.exists() or cfg_path.is_symlink():
+        raw_cfg = _open_regular_file_nofollow_bounded(cfg_path, max_bytes=256 * 1024)
+        try:
+            cfg_text = raw_cfg.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ExchangeValidationError(f"Scratch .git/config is not valid UTF-8: {exc}") from exc
+        for pattern in _FORBIDDEN_GIT_CONFIG_PATTERNS:
+            if pattern.search(cfg_text):
+                raise ExchangeValidationError(
+                    "Scratch .git/config contains forbidden external/remote/hook/diff directive."
+                )
+
+
 def _assert_scratch_repo_disconnected(repo_dir: Path, *, git_bin: str = "git") -> None:
-    """Verify scratch Git repository has zero remotes and zero alternates (disconnected)."""
+    """Verify scratch Git repo is physically disconnected (no redirects, symlinks, or remotes)."""
     _assert_no_symlink_ancestors(repo_dir, label="autoresearch scratch repo")
     git_dir = repo_dir / ".git"
     if git_dir.is_symlink() or not git_dir.is_dir():
         raise ExchangeValidationError(
             f"Autoresearch scratch repository missing private .git directory: {repo_dir}"
         )
-    alternates = git_dir / "objects" / "info" / "alternates"
-    if alternates.exists() or alternates.is_symlink():
-        raise ExchangeValidationError(
-            "Autoresearch scratch repository must not link external Git alternates."
-        )
+    _walk_git_dir_verify_contained(git_dir)
     try:
         remotes = _run_git_hardened(
             ["remote"],
@@ -407,10 +536,10 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
 
     def _resolve_max_trials(self, request: ResearchRequest) -> int:
         if request.effective_budget.trials > 0:
-            return int(request.effective_budget.trials)
+            return min(int(request.effective_budget.trials), MAX_BUNDLE_TRIALS)
         if self._policy.max_budget is not None and self._policy.max_budget.trials > 0:
-            return int(self._policy.max_budget.trials)
-        return DEFAULT_AUTORESEARCH_MAX_TRIALS
+            return min(int(self._policy.max_budget.trials), MAX_BUNDLE_TRIALS)
+        return min(DEFAULT_AUTORESEARCH_MAX_TRIALS, MAX_BUNDLE_TRIALS)
 
     def _validate_before_start(
         self,
@@ -463,6 +592,8 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                 f"Failed to initialize disconnected autoresearch scratch repo: {exc}"
             ) from exc
 
+        if not GIT_OID_RE.fullmatch(baseline_oid):
+            raise ResearchLaunchError(f"Invalid scratch baseline commit OID: {baseline_oid!r}")
         _assert_scratch_repo_disconnected(repo_dir)
 
         base_program = ""
@@ -493,13 +624,16 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
             "evaluation_plan_sha": task.evaluation_plan_sha,
             "max_wall_seconds": request.effective_budget.wall_seconds,
             "max_trials": max_trials,
-            "hard_trial_limit": request.effective_budget.trials,
             "baseline_commit": baseline_oid,
             "repo_relpath": "repo",
             "results_tsv_relpath": "results.tsv",
         }
+        # Worker-readable copy in scratch/; authoritative copy lives ONLY in controller state.
         self._write_scratch_json(staged.scratch_dir, "autoresearch_config.json", config_payload)
-        self._write_scratch_json(staged.scratch_dir, ".fc-autoresearch-meta.json", config_payload)
+        self._write_controller_meta(
+            request.attempt_id,
+            {**config_payload, "bundle_materialized": False},
+        )
 
     def _find_results_tsv(self, record: Mapping[str, Any]) -> tuple[Path | None, bool]:
         scratch_tsv = Path(str(record["scratch_dir"])) / "results.tsv"
@@ -511,13 +645,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         return None, False
 
     def _load_meta(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        meta_path = Path(str(record["scratch_dir"])) / ".fc-autoresearch-meta.json"
-        parsed, exists, err = read_json_nofollow(meta_path)
-        if not exists or err is not None or parsed is None:
-            raise ExchangeValidationError(
-                f"Missing or corrupt autoresearch metadata at {meta_path}: {err}"
-            )
-        return dict(parsed)
+        return self._read_controller_meta(str(record["attempt_id"]))
 
     def _translate_events(
         self,
@@ -525,19 +653,23 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         *,
         after_seq: int,
     ) -> Sequence[ResearchProgress | ExperimentTrial] | None:
-        events_path = Path(str(record["events_path"]))
-        if events_path.exists():
+        meta = self._load_meta(record)
+        if meta.get("bundle_materialized") is True:
             return None
         tsv_path, _in_out = self._find_results_tsv(record)
         if tsv_path is None:
             return ()
-        meta = self._load_meta(record)
-        max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
+        max_bytes = min(
+            int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
+            DEFAULT_MAX_EVENTS_BYTES,
+        )
+        max_trials = int(meta["max_trials"])
         raw = _open_regular_file_nofollow_bounded(tsv_path, max_bytes=max_bytes)
         parsed_rows = parse_autoresearch_results_tsv(
             raw,
             metric_name=str(meta["metric_name"]),
             require_complete=False,
+            max_rows=max_trials,
         )
         raw_priors = record.get("prior_seq_hashes") or {}
         priors = {int(k): str(v) for k, v in raw_priors.items()}
@@ -560,8 +692,10 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                 f"Autoresearch results.tsv historical truncation at seq(s): {missing_priors}"
             )
         if observed != priors:
-            record["prior_seq_hashes"] = {str(k): v for k, v in sorted(observed.items())}
-            self._save_transport_record(record)
+            self._update_transport_record_fields(
+                str(record["attempt_id"]),
+                {"prior_seq_hashes": {str(k): v for k, v in sorted(observed.items())}},
+            )
         return tuple(out_events)
 
     def _select_winner_commit(
@@ -575,52 +709,78 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         kept_rows = [
             r for r in rows if r.trial.state == "completed" and r.trial.claimed_score is not None
         ]
-        winner: ParsedAutoresearchRow | None = None
-        if kept_rows:
-            if direction == "minimize":
-                winner = min(kept_rows, key=lambda r: float(r.trial.claimed_score or 0.0))
-            else:
-                winner = max(kept_rows, key=lambda r: float(r.trial.claimed_score or 0.0))
-        if winner is not None and winner.commit and GIT_OID_RE.fullmatch(winner.commit):
-            verify = _run_git_hardened(["cat-file", "-t", winner.commit], cwd=repo_dir, check=False)
-            if verify.returncode == 0 and verify.stdout.strip() == "commit":
-                return winner, winner.commit
+        if not kept_rows:
+            # Never fall through to scratch HEAD when zero trials were kept.
+            return None, baseline_commit
+        winner = (
+            min(kept_rows, key=lambda r: float(r.trial.claimed_score or 0.0))
+            if direction == "minimize"
+            else max(kept_rows, key=lambda r: float(r.trial.claimed_score or 0.0))
+        )
+        if winner.commit is not None:
+            if not _SHORT_OR_FULL_OID_RE.fullmatch(winner.commit):
+                raise ExchangeValidationError(
+                    f"Winning autoresearch trial {winner.trial.trial_id!r} has invalid commit "
+                    f"reference {winner.commit!r}"
+                )
+            verify = _run_git_hardened(
+                ["rev-parse", "--verify", "--quiet", f"{winner.commit}^{{commit}}"],
+                cwd=repo_dir,
+                check=False,
+            )
+            resolved_oid = verify.stdout.strip()
+            if verify.returncode != 0 or not GIT_OID_RE.fullmatch(resolved_oid):
+                raise ExchangeValidationError(
+                    f"Winning autoresearch commit {winner.commit!r} not found in scratch repo"
+                )
+            return winner, resolved_oid
         head_oid = _run_git_hardened(["rev-parse", "HEAD"], cwd=repo_dir, check=True).stdout.strip()
-        if head_oid != baseline_commit:
-            return winner, head_oid
-        return winner, baseline_commit
+        if not GIT_OID_RE.fullmatch(head_oid):
+            raise ExchangeValidationError(f"Invalid scratch HEAD OID: {head_oid!r}")
+        return winner, head_oid
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
         out_dir = Path(str(record["out_dir"]))
         scratch_dir = Path(str(record["scratch_dir"]))
         repo_dir = scratch_dir / "repo"
 
+        meta = self._load_meta(record)
         _assert_scratch_repo_disconnected(repo_dir)
-        if (out_dir / "bundle.json").exists():
+        if meta.get("bundle_materialized") is True:
             return
 
-        meta = self._load_meta(record)
+        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
+            raise ExchangeValidationError(
+                "Autoresearch worker must not pre-create controller-owned out/bundle.json."
+            )
+        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
+            raise ExchangeValidationError(
+                "Autoresearch worker must not pre-create controller-owned out/events.jsonl."
+            )
+
+        baseline_commit = str(meta["baseline_commit"])
+        if not GIT_OID_RE.fullmatch(baseline_commit):
+            raise ExchangeValidationError(
+                f"Invalid controller baseline_commit OID: {baseline_commit!r}"
+            )
+
         tsv_path, tsv_in_out = self._find_results_tsv(record)
         if tsv_path is None:
-            raise ExchangeValidationError(
-                "Autoresearch run produced neither out/bundle.json nor results.tsv."
-            )
-        max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
+            raise ExchangeValidationError("Autoresearch run did not produce results.tsv.")
+        max_bytes = min(
+            int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
+            DEFAULT_MAX_EVENTS_BYTES,
+        )
+        max_trials = int(meta["max_trials"])
         raw_tsv = _open_regular_file_nofollow_bounded(tsv_path, max_bytes=max_bytes)
         parsed_rows = parse_autoresearch_results_tsv(
             raw_tsv,
             metric_name=str(meta["metric_name"]),
             require_complete=True,
+            max_rows=max_trials,
         )
         if not parsed_rows:
             raise ExchangeValidationError("Autoresearch results.tsv contains zero trials.")
-
-        hard_trial_limit = int(meta.get("hard_trial_limit") or 0)
-        if hard_trial_limit > 0 and len(parsed_rows) > hard_trial_limit:
-            raise ExchangeValidationError(
-                f"Autoresearch emitted {len(parsed_rows)} trials, exceeding hard trial cap "
-                f"({hard_trial_limit})."
-            )
 
         trials = tuple(row.trial for row in parsed_rows)
         events_bytes = b"".join(canonical_json_bytes(t) + b"\n" for t in trials)
@@ -649,7 +809,6 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                 )
             )
 
-        baseline_commit = str(meta["baseline_commit"])
         direction = str(meta["direction"])
         winner_row, winner_ref = self._select_winner_commit(
             parsed_rows,
@@ -660,9 +819,12 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
 
         patch_bytes = b""
         explicit_patch = scratch_dir / "finalist.patch"
-        if explicit_patch.exists() or explicit_patch.is_symlink():
-            patch_bytes = _open_regular_file_nofollow_bounded(explicit_patch, max_bytes=max_bytes)
-        elif winner_ref != baseline_commit:
+        if winner_row is not None and (explicit_patch.exists() or explicit_patch.is_symlink()):
+            patch_bytes = _open_regular_file_nofollow_bounded(
+                explicit_patch,
+                max_bytes=int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
+            )
+        elif winner_row is not None and winner_ref != baseline_commit:
             try:
                 diff_proc = _run_git_hardened(
                     [
@@ -673,6 +835,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                         "--full-index",
                         baseline_commit,
                         winner_ref,
+                        "--",
                     ],
                     cwd=repo_dir,
                     check=True,
@@ -766,3 +929,5 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
             file_mode=0o600,
             sync_dir=True,
         )
+        meta["bundle_materialized"] = True
+        self._write_controller_meta(str(record["attempt_id"]), meta)

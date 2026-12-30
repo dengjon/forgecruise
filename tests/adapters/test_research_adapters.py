@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,10 @@ from forgecruise.config import (
     save_config,
 )
 from forgecruise.engine import WorkflowEngine
-from forgecruise.engine.research_lane import ResearchPathsContext
+from forgecruise.engine.research_lane import (
+    ResearchPathsContext,
+    _DeadlineBoundedReplayExecutor,
+)
 from forgecruise.factory import (
     REGISTERED_RESEARCH_BACKENDS,
     build_research_backend_factory,
@@ -47,13 +52,17 @@ from forgecruise.research.adapters import (
     create_registered_research_adapter,
     extract_discovery_claim_from_bundle,
     hash_opaque_checkpoint_file,
+    normalize_discovery_report,
     parse_autoresearch_results_tsv,
+    parse_evolve_lineage_entries,
 )
-from forgecruise.research.audit import audit_research_bundle
+from forgecruise.research.audit import ResearchAuditInfraError, audit_research_bundle
 from forgecruise.research.budget import ResearchBudgetAllocator
 from forgecruise.research.exchange import (
     ExchangeSeqConflictError,
     ExchangeValidationError,
+    SealedArtifactBundle,
+    SealedFileRecord,
     StagedExchangePaths,
     compute_input_manifest_sha,
     stage_research_exchange,
@@ -61,6 +70,8 @@ from forgecruise.research.exchange import (
 from forgecruise.research.models import (
     DiscoveryTask,
     OptimizationTask,
+    ResearchArtifact,
+    ResearchArtifactBundle,
     ResearchBudget,
     ResearchContract,
     ResearchRequest,
@@ -78,8 +89,9 @@ from forgecruise.verify_executors import (
     DockerRunVerifyExecutor,
     HostVerifyExecutor,
     ReplayIsolationError,
+    VerifyExecutionRequest,
 )
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace import BoundedSubprocessResult, GitWorktreeSandbox
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
@@ -589,16 +601,18 @@ def test_all_four_adapters_pass_unified_conformance_suite(
         assert "return x * 2.5" in patch_bytes
     elif adapter_kind in {"openevolve", "shinkaevolve"}:
         assert isinstance(adapter, (OpenEvolveAdapter, ShinkaEvolveAdapter))
+        assert adapter._lock is adapter.transport._lock
         assert adapter.observed_parallelism(job1.job_handle) == 2
         by_id = {t.trial_id: t for t in bundle.trials}
         assert by_id["isl0-g1-child"].parent_trial_id == "isl0-g0-root"
         assert by_id["isl1-g1-pruned"].state == "pruned"
         assert bundle.finalist_patch_sha is not None
-        # Verify opaque checkpoint was hashed without deserialization
+        # Verify opaque checkpoint was hashed post-exit without deserialization
         expected_ckpt_sha = hash_opaque_checkpoint_file(
             staged.scratch_dir / "checkpoint.pkl", root_dir=staged.scratch_dir
         )
-        assert expected_ckpt_sha in by_id["isl0-g1-child"].evidence_digests
+        report_text = sealed.blob_paths[bundle.report_sha].read_text(encoding="utf-8")
+        assert expected_ckpt_sha in report_text
     else:
         assert isinstance(adapter, DiscoveryAdapter)
         assert bundle.finalist_patch_sha is None
@@ -854,7 +868,7 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
     # 3. Cyclic lineage and worker overflow rejected on collect
     for mode, err_match in (
         ("cycle", "Cyclic parent_trial_id"),
-        ("worker_overflow", "exceeded reserved parallelism cap"),
+        ("worker_overflow", "exceeded worker parallelism cap"),
         ("malformed", "Non-finite"),
     ):
         exe = _write_evolve_fixture(
@@ -1094,13 +1108,35 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
     with pytest.raises(ResearchIsolationViolationError, match="policy_sha mismatch"):
         bad_sha_factory("autoresearch")
 
-    # 3. ResearchLaneCoordinator also blocks unisolated replay BEFORE spawning search!
+    # 3. ResearchLaneCoordinator blocks unisolated replay BEFORE spawning search!
+    # Wire a real sentinel adapter whose ensure_started writes `spawn_marker` so the test
+    # would FAIL immediately if the pre-launch replay isolation gate were ever bypassed.
     spawn_marker = tmp_path / "must-not-spawn.txt"
-    sentinel_exe = _write_exe(
-        tmp_path / "sentinel.py",
-        f"from pathlib import Path\nPath({str(spawn_marker)!r}).write_text('ran')\n",
-    )
-    # Build an engine where backend is isolated_container but verify_executor is HOST
+
+    class _SentinelIsolatedBackend:
+        isolation_capability = ResearchIsolationMode.ISOLATED_CONTAINER
+
+        def ensure_started(self, request: ResearchRequest) -> Any:
+            spawn_marker.write_text(f"spawned:{request.attempt_id}", encoding="utf-8")
+            raise AssertionError("Search backend must never spawn when replay lacks isolation")
+
+        def lookup(self, attempt_id: str, *, request_sha: str | None = None) -> Any:
+            _ = (attempt_id, request_sha)
+            return None
+
+        def events(self, job_handle: str, *, after_seq: int = 0) -> tuple[Any, ...]:
+            _ = (job_handle, after_seq)
+            return ()
+
+        def status(self, job_handle: str) -> Any:
+            raise AssertionError(f"unexpected status({job_handle})")
+
+        def collect(self, job_handle: str) -> Any:
+            raise AssertionError(f"unexpected collect({job_handle})")
+
+        def cancel(self, job_handle: str, *, reason: str = "") -> Any:
+            raise AssertionError(f"unexpected cancel({job_handle}, {reason})")
+
     spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
     spec = SpecContract(
         id="SPIKE-099",
@@ -1154,15 +1190,689 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
                 experiments_docs_dir=ext_docs / "docs" / "experiments",
                 adr_docs_dir=ext_docs / "docs" / "adr",
             ),
+            backends={"autoresearch": _SentinelIsolatedBackend()},
             verify_executor=host_exec,
         )
         run = engine.research_lane.execute_research_spec(spec)
         assert run.phase == RunPhase.NEEDS_HUMAN
         assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "HostVerifyExecutor" in run.status_reason
+        assert "isolated replay" in run.status_reason
         assert not spawn_marker.exists()
         # Reservation was cleanly released because failure happened pre-spawn!
         allocator = ResearchBudgetAllocator(
             store, ctx.config.research_policy, project_id="factory-demo"
         )
         assert allocator.outstanding_usage()["wall_seconds"] == 0
-        _ = sentinel_exe
+
+
+# ---------------------------------------------------------------------------
+# Auto-Fix Round 1 Hardening Regression Tests (f1 - f16)
+# ---------------------------------------------------------------------------
+
+
+def test_autoresearch_hardening_private_meta_git_redirects_short_sha_crashed_head_and_default_cap(
+    tmp_path: Path,
+) -> None:
+    """Covers f1, f2, f3, f4, f9, f10 for AutoresearchAdapter."""
+    repo = _init_repo(tmp_path / "repo")
+    base_oid = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Worker overwriting scratch/autoresearch_config.json or writing fake scratch meta
+    #    has ZERO effect because controller metadata lives outside scratch/ (f1), AND
+    #    7-char short commit hash resolves cleanly to the winning commit (f10).
+    short_sha_exe = _write_exe(
+        tmp_path / "ar_short.py",
+        """
+import json, os, subprocess
+from pathlib import Path
+
+scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
+repo = scratch / "repo"
+# Attempt to poison scratch metadata with malicious git flag (must be ignored by controller!)
+(scratch / ".fc-autoresearch-meta.json").write_text(
+    json.dumps({"baseline_commit": "--output=/tmp/evil", "max_trials": 999999}),
+    encoding="utf-8",
+)
+(scratch / "autoresearch_config.json").write_text(
+    json.dumps({"baseline_commit": "--ext-diff", "max_trials": 999999}),
+    encoding="utf-8",
+)
+# Commit winning trial and log its 7-char short SHA, then move HEAD to a later discarded commit
+(repo / "app" / "model.py").write_text("def predict(x):\\n    return x * 4.0\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app/model.py"], cwd=repo, check=True)
+subprocess.run(["git", "commit", "-m", "win"], cwd=repo, check=True)
+win_short = subprocess.run(
+    ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+).stdout.strip()
+
+(repo / "app" / "model.py").write_text(
+    "def predict(x):\\n    return x * 999.0\\n", encoding="utf-8"
+)
+subprocess.run(["git", "add", "app/model.py"], cwd=repo, check=True)
+subprocess.run(["git", "commit", "-m", "bad later head"], cwd=repo, check=True)
+bad_short = subprocess.run(
+    ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+).stdout.strip()
+
+(scratch / "results.tsv").write_text(
+    "commit\\tval_bpb\\tstatus\\tdescription\\n"
+    f"{win_short}\\t0.75\\tkeep\\tshort-sha winner\\n"
+    f"{bad_short}\\t2.50\\tdiscard\\tlater discarded commit on HEAD\\n",
+    encoding="utf-8",
+)
+""",
+    )
+    b1 = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable=str(short_sha_exe)
+    )
+    pol1 = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["autoresearch"],
+        max_budget=ResearchBudget(wall_seconds=60, trials=5),
+        require_isolated_for_untrusted=False,
+        backend_bindings={"autoresearch": b1},
+    )
+    # Also test default trials=0 inherits policy max_budget.trials=5 (f9)
+    req1, staged1 = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex-short",
+        base_oid=base_oid,
+        backend="autoresearch",
+        policy_sha=compute_research_policy_sha(backend="autoresearch", policy=pol1),
+        attempt_id="att-short-e1",
+        trials=0,
+    )
+    ad1 = create_registered_research_adapter(
+        backend_name="autoresearch",
+        policy=pol1,
+        state_root=tmp_path / "st-short",
+        exchange_paths={req1.attempt_id: staged1},
+    )
+    j1 = ad1.ensure_started(req1)
+    assert _wait_terminal(ad1, j1.job_handle).state == "succeeded"
+    sealed1 = ad1.collect_sealed(j1.job_handle)  # type: ignore[attr-defined]
+    assert sealed1.bundle.finalist_patch_sha is not None
+    patch1 = sealed1.blob_paths[sealed1.bundle.finalist_patch_sha].read_text(encoding="utf-8")
+    assert "return x * 4.0" in patch1
+    assert "999.0" not in patch1
+    # Idempotent second collect succeeds via controller-private bundle_materialized flag
+    assert ad1.collect(j1.job_handle).finalist_patch_sha == sealed1.bundle.finalist_patch_sha
+
+    # 2. All-crashed/discarded run with mutated scratch HEAD must NOT export a patch (f10)
+    crash_head_exe = _write_exe(
+        tmp_path / "ar_crash_head.py",
+        """
+import os, subprocess
+from pathlib import Path
+
+scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
+repo = scratch / "repo"
+(repo / "app" / "model.py").write_text("def predict(x):\\n    return x * -1\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app/model.py"], cwd=repo, check=True)
+subprocess.run(["git", "commit", "-m", "crashed commit"], cwd=repo, check=True)
+(scratch / "results.tsv").write_text(
+    "commit\\tval_bpb\\tstatus\\tdescription\\n"
+    "deadbee\\t-\\tcrash\\toom\\n"
+    "beef123\\t2.0\\tdiscard\\tregressed\\n",
+    encoding="utf-8",
+)
+""",
+    )
+    pol2 = pol1.model_copy(
+        update={
+            "backend_bindings": {
+                "autoresearch": ResearchBackendBinding(
+                    isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                    executable=str(crash_head_exe),
+                )
+            }
+        }
+    )
+    req2, staged2 = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex-crash-head",
+        base_oid=base_oid,
+        backend="autoresearch",
+        policy_sha=compute_research_policy_sha(backend="autoresearch", policy=pol2),
+        attempt_id="att-crash-e1",
+        trials=5,
+    )
+    ad2 = create_registered_research_adapter(
+        backend_name="autoresearch",
+        policy=pol2,
+        state_root=tmp_path / "st-crash-head",
+        exchange_paths={req2.attempt_id: staged2},
+    )
+    j2 = ad2.ensure_started(req2)
+    assert _wait_terminal(ad2, j2.job_handle).state == "succeeded"
+    assert ad2.collect(j2.job_handle).finalist_patch_sha is None
+
+    # 3. Default trials=0 still enforces resolved max_trials cap (policy cap = 5) (f9, f4)
+    excess_exe = _write_autoresearch_fixture(tmp_path / "ar_excess_def.py", mode="excess_trials")
+    pol3 = pol1.model_copy(
+        update={
+            "backend_bindings": {
+                "autoresearch": ResearchBackendBinding(
+                    isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                    executable=str(excess_exe),
+                )
+            }
+        }
+    )
+    req3, staged3 = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex-defcap",
+        base_oid=base_oid,
+        backend="autoresearch",
+        policy_sha=compute_research_policy_sha(backend="autoresearch", policy=pol3),
+        attempt_id="att-defcap-e1",
+        trials=0,
+    )
+    ad3 = create_registered_research_adapter(
+        backend_name="autoresearch",
+        policy=pol3,
+        state_root=tmp_path / "st-defcap",
+        exchange_paths={req3.attempt_id: staged3},
+    )
+    j3 = ad3.ensure_started(req3)
+    assert _wait_terminal(ad3, j3.job_handle).state == "succeeded"
+    with pytest.raises(ExchangeValidationError, match="hard trial cap"):
+        ad3.events(j3.job_handle)
+    with pytest.raises(ExchangeValidationError, match="hard trial cap"):
+        ad3.collect(j3.job_handle)
+
+    # 4. Scratch .git redirects (commondir, .git symlink, malicious .git/config) fail closed (f2)
+    for attack_name, attack_code in (
+        (
+            "commondir",
+            '(repo / ".git" / "commondir").write_text("/tmp\\n", encoding="utf-8")',
+        ),
+        (
+            "git_symlink",
+            'import shutil; shutil.rmtree(repo / ".git" / "refs"); '
+            '(repo / ".git" / "refs").symlink_to("/tmp")',
+        ),
+        (
+            "git_config_diff",
+            'with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:\n'
+            '    fh.write("\\n[diff \\"x\\"]\\n\\tcommand = /bin/true\\n")',
+        ),
+    ):
+        atk_exe = _write_exe(
+            tmp_path / f"ar_{attack_name}.py",
+            f"""
+import os
+from pathlib import Path
+scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
+repo = scratch / "repo"
+{attack_code}
+(scratch / "results.tsv").write_text(
+    "commit\\tval_bpb\\tstatus\\nabc1234\\t1.0\\tkeep\\n", encoding="utf-8"
+)
+""",
+        )
+        pol_atk = pol1.model_copy(
+            update={
+                "backend_bindings": {
+                    "autoresearch": ResearchBackendBinding(
+                        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                        executable=str(atk_exe),
+                    )
+                }
+            }
+        )
+        req_atk, staged_atk = _stage_request(
+            repo=repo,
+            exchange_root=tmp_path / f"ex-{attack_name}",
+            base_oid=base_oid,
+            backend="autoresearch",
+            policy_sha=compute_research_policy_sha(backend="autoresearch", policy=pol_atk),
+            attempt_id=f"att-{attack_name}-e1",
+            trials=5,
+        )
+        ad_atk = create_registered_research_adapter(
+            backend_name="autoresearch",
+            policy=pol_atk,
+            state_root=tmp_path / f"st-{attack_name}",
+            exchange_paths={req_atk.attempt_id: staged_atk},
+        )
+        j_atk = ad_atk.ensure_started(req_atk)
+        assert _wait_terminal(ad_atk, j_atk.job_handle).state == "succeeded"
+        with pytest.raises(ExchangeValidationError):
+            ad_atk.collect(j_atk.job_handle)
+
+    # 5. Worker pre-creating out/bundle.json is rejected fail-closed (f3)
+    prebundle_exe = _write_exe(
+        tmp_path / "ar_prebundle.py",
+        """
+import os
+from pathlib import Path
+out_dir = Path(os.environ["FORGECRUISE_RESEARCH_OUT_DIR"])
+(out_dir / "bundle.json").write_text("{}", encoding="utf-8")
+""",
+    )
+    pol_pre = pol1.model_copy(
+        update={
+            "backend_bindings": {
+                "autoresearch": ResearchBackendBinding(
+                    isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                    executable=str(prebundle_exe),
+                )
+            }
+        }
+    )
+    req_pre, staged_pre = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex-prebundle",
+        base_oid=base_oid,
+        backend="autoresearch",
+        policy_sha=compute_research_policy_sha(backend="autoresearch", policy=pol_pre),
+        attempt_id="att-prebundle-e1",
+        trials=5,
+    )
+    ad_pre = create_registered_research_adapter(
+        backend_name="autoresearch",
+        policy=pol_pre,
+        state_root=tmp_path / "st-prebundle",
+        exchange_paths={req_pre.attempt_id: staged_pre},
+    )
+    j_pre = ad_pre.ensure_started(req_pre)
+    assert _wait_terminal(ad_pre, j_pre.job_handle).state == "succeeded"
+    with pytest.raises(ExchangeValidationError, match="pre-create"):
+        ad_pre.collect(j_pre.job_handle)
+
+
+def test_evolve_and_discovery_hardening_regressions(tmp_path: Path) -> None:
+    """Covers f3, f11, f12, f13, f14 across Evolve and Discovery adapters."""
+    repo = _init_repo(tmp_path / "repo")
+    base_oid = _git(repo, "rev-parse", "HEAD")
+    preset_path, preset_sha = _write_preset(tmp_path / "preset.yaml")
+
+    # f12: relative preset in trusted_local rejected; attached -o, Hydra, and --backend=ray rejected
+    for bad_rl, bad_argv, err_match in (
+        ({"preset": "relative.yaml", "preset_sha256": preset_sha}, [], "absolute host path"),
+        ({"preset": str(preset_path), "preset_sha256": preset_sha}, ["-olr=0.1"], "override"),
+        (
+            {"preset": str(preset_path), "preset_sha256": preset_sha},
+            ["hydra/launcher=submitit_slurm"],
+            "Hydra",
+        ),
+        (
+            {"preset": str(preset_path), "preset_sha256": preset_sha},
+            ["+eval_script=/tmp/evil.py"],
+            "Hydra",
+        ),
+        (
+            {"preset": str(preset_path), "preset_sha256": preset_sha},
+            ["cluster=slurm"],
+            "scheduler",
+        ),
+        (
+            {"preset": str(preset_path), "preset_sha256": preset_sha},
+            ["--backend=ray"],
+            "scheduler",
+        ),
+    ):
+        pol = ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["shinkaevolve"],
+            max_budget=ResearchBudget(wall_seconds=60, parallelism=4),
+            require_isolated_for_untrusted=False,
+            backend_bindings={
+                "shinkaevolve": ResearchBackendBinding(
+                    isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                    executable=sys.executable,
+                    fixed_argv=bad_argv,
+                    resource_limits=bad_rl,
+                )
+            },
+        )
+        with pytest.raises(ResearchLaunchError, match=err_match):
+            create_registered_research_adapter(
+                backend_name="shinkaevolve", policy=pol, state_root=tmp_path / "st-smug"
+            )
+
+    # f13: parse_evolve_lineage_entries rejects self-parent, cycle (even live), and 10**400 overflow
+    with pytest.raises(ExchangeValidationError, match="self-parented"):
+        parse_evolve_lineage_entries(
+            b'{"trial_id":"e1","parent_id":"e1","score":1.0}\n',
+            adapter_prefix="openevolve",
+            metric_name="val_bpb",
+            require_complete=False,
+        )
+    with pytest.raises(ExchangeValidationError, match="Cyclic"):
+        parse_evolve_lineage_entries(
+            b'{"trial_id":"e1","parent_id":"e2","score":1.0}\n'
+            b'{"trial_id":"e2","parent_id":"e1","score":0.9}\n',
+            adapter_prefix="openevolve",
+            metric_name="val_bpb",
+            require_complete=False,
+        )
+    with pytest.raises(ExchangeValidationError, match="overflowed float64"):
+        parse_evolve_lineage_entries(
+            f'{{"trial_id":"e1","score":{10**400}}}\n'.encode(),
+            adapter_prefix="openevolve",
+            metric_name="val_bpb",
+            require_complete=False,
+        )
+
+    # f11: rolling checkpoint mutation during live streaming never causes ExchangeSeqConflictError,
+    #      AND dir_fd O_NOFOLLOW rejects intermediate symlink directory in checkpoint path!
+    ckpt_root = tmp_path / "ckpt-root"
+    ckpt_root.mkdir()
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (ckpt_root / "sub").symlink_to(tmp_path)
+    with pytest.raises(ExchangeValidationError, match="Symlink"):
+        hash_opaque_checkpoint_file(ckpt_root / "sub" / "outside-secret.txt", root_dir=ckpt_root)
+
+    rolling_exe = _write_exe(
+        tmp_path / "oe_rolling.py",
+        """
+import json, os, time
+from pathlib import Path
+
+scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
+ckpt = scratch / "checkpoint.pkl"
+ckpt.write_bytes(b"v1-checkpoint-bytes")
+lp = scratch / "openevolve_lineage.jsonl"
+row1 = {
+    "trial_id": "t1",
+    "state": "completed",
+    "score": 1.0,
+    "checkpoint_path": "checkpoint.pkl",
+}
+lp.write_text(json.dumps(row1) + "\\n", encoding="utf-8")
+time.sleep(0.25)
+# Overwrite rolling checkpoint in generation 2
+ckpt.write_bytes(b"v2-checkpoint-bytes-updated")
+row2 = {
+    "trial_id": "t2",
+    "parent_id": "t1",
+    "state": "completed",
+    "score": 0.8,
+    "checkpoint_path": "checkpoint.pkl",
+}
+with lp.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(row2) + "\\n")
+""",
+    )
+    pol_roll = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["openevolve"],
+        max_budget=ResearchBudget(wall_seconds=60, trials=10, parallelism=2),
+        require_isolated_for_untrusted=False,
+        backend_bindings={
+            "openevolve": ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                executable=str(rolling_exe),
+                resource_limits={
+                    "preset": str(preset_path),
+                    "preset_sha256": preset_sha,
+                    "max_workers": 2,
+                },
+            )
+        },
+    )
+    req_r, staged_r = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex-roll",
+        base_oid=base_oid,
+        backend="openevolve",
+        policy_sha=compute_research_policy_sha(backend="openevolve", policy=pol_roll),
+        attempt_id="att-roll-e1",
+        parallelism=2,
+    )
+    ad_r = create_registered_research_adapter(
+        backend_name="openevolve",
+        policy=pol_roll,
+        state_root=tmp_path / "st-roll",
+        exchange_paths={req_r.attempt_id: staged_r},
+    )
+    jr = ad_r.ensure_started(req_r)
+    time.sleep(0.1)
+    # Poll live during v1 checkpoint
+    ad_r.events(jr.job_handle, after_seq=0)
+    assert _wait_terminal(ad_r, jr.job_handle).state == "succeeded"
+    # Poll after v2 checkpoint overwrite and collect — zero ExchangeSeqConflictError!
+    sealed_r = ad_r.collect_sealed(jr.job_handle)  # type: ignore[attr-defined]
+    assert len(sealed_r.bundle.trials) == 2
+    v2_sha = hashlib.sha256(b"v2-checkpoint-bytes-updated").hexdigest()
+    assert v2_sha in sealed_r.blob_paths[sealed_r.bundle.report_sha].read_text(encoding="utf-8")
+
+    # f14: normalize_discovery_report rejects mismatched rubric_sha/source_set_sha,
+    #      and extract_discovery_claim_from_bundle rejects malformed citations / bad types!
+    with pytest.raises(ExchangeValidationError, match="rubric_sha"):
+        normalize_discovery_report(
+            {
+                "rubric_sha": "0" * 64,
+                "hypotheses": ["H0", "H1"],
+                "includes_status_quo": True,
+                "discriminating_test": "Run benchmark",
+                "citations": [{"path": "docs/notes.md", "start_line": 1, "end_line": 1}],
+            },
+            snapshot_dir=staged_r.snapshot_dir,
+            expected_source_set_sha=staged_r.snapshot_sha,
+            expected_rubric_sha=DIGEST_B,
+            decision_blocked="Choose strategy",
+        )
+
+    bad_ev_blob = tmp_path / "bad_evidence.json"
+    bad_ev_bytes = json.dumps(
+        {
+            "schema": "forgecruise.discovery.v1",
+            "hypotheses": ["H0", "H1"],
+            "includes_status_quo": True,
+            "discriminating_test": "Run test",
+            "citations": [
+                {"path": "docs/notes.md", "start_line": 1, "end_line": 1, "excerpt": "Notes"},
+                {"path": "hallucinated.py", "start_line": True, "end_line": True, "excerpt": 999},
+            ],
+        }
+    ).encode("utf-8")
+    bad_ev_blob.write_bytes(bad_ev_bytes)
+    bad_ev_sha = hashlib.sha256(bad_ev_bytes).hexdigest()
+    fake_bundle = ResearchArtifactBundle(
+        request_sha=DIGEST_A,
+        journal_sha=DIGEST_B,
+        final_seq=1,
+        files=(
+            ResearchArtifact(
+                path=f"blobs/{bad_ev_sha}",
+                sha256=bad_ev_sha,
+                size_bytes=len(bad_ev_bytes),
+                media_type="application/json",
+                role="evidence",
+            ),
+        ),
+        report_sha=DIGEST_C,
+        finalist_patch_sha=None,
+    )
+    fake_sealed = SealedArtifactBundle(
+        bundle=fake_bundle,
+        bundle_sha=DIGEST_C,
+        store_dir=tmp_path,
+        total_bytes_sealed=len(bad_ev_bytes),
+        files={
+            f"blobs/{bad_ev_sha}": SealedFileRecord(
+                rel_path=f"blobs/{bad_ev_sha}",
+                sha256=bad_ev_sha,
+                size_bytes=len(bad_ev_bytes),
+                stored_path=bad_ev_blob,
+            )
+        },
+        blob_paths={bad_ev_sha: bad_ev_blob},
+        undeclared_files=(),
+        events_result=sealed_r.events_result,
+    )
+    assert extract_discovery_claim_from_bundle(fake_sealed) is None
+
+
+def test_lane_non_dispatch_cancel_and_dynamic_replay_deadline_bounds(tmp_path: Path) -> None:
+    """Covers f6 (cancel with replay err), f8 (dynamic replay deadline + idle), and f15."""
+    repo = _init_repo(tmp_path / "lane-repo")
+    ext_docs = tmp_path / "lane-docs"
+    (ext_docs / "docs" / "experiments").mkdir(parents=True)
+    (ext_docs / "docs" / "adr").mkdir(parents=True)
+
+    # f8: _DeadlineBoundedReplayExecutor recomputes remaining deadline on EVERY invocation
+    #     and passes clamped PROMOTE-018 idle_timeout_sec!
+    seen_reqs: list[VerifyExecutionRequest] = []
+
+    class _RecordingReplayExecutor:
+        mode = VerifyExecutorMode.HOST
+        requires_clean_detached_checkout = True
+
+        def execute(self, request: VerifyExecutionRequest) -> BoundedSubprocessResult:
+            seen_reqs.append(request)
+            time.sleep(0.15)
+            return BoundedSubprocessResult(
+                returncode=0, stdout='{"value": 1.0}', stderr="", duration_ms=150
+            )
+
+    live_deadline = (datetime.now(UTC) + timedelta(seconds=2.0)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    wrapped = _DeadlineBoundedReplayExecutor(
+        _RecordingReplayExecutor(),
+        deadline_at=live_deadline,
+        idle_timeout_sec=1800.0,
+    )
+    base_req = VerifyExecutionRequest(
+        checkout_path=repo, verify_cmd="true", env={}, timeout_sec=300.0
+    )
+    wrapped.execute(base_req)
+    wrapped.execute(base_req)
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0].idle_timeout_sec is not None
+    assert seen_reqs[0].idle_timeout_sec <= seen_reqs[0].timeout_sec <= 2.5
+    assert seen_reqs[1].timeout_sec < seen_reqs[0].timeout_sec
+
+    expired_wrapped = _DeadlineBoundedReplayExecutor(
+        _RecordingReplayExecutor(),
+        deadline_at=(datetime.now(UTC) - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        idle_timeout_sec=1800.0,
+    )
+    with pytest.raises(ResearchAuditInfraError, match="deadline expired"):
+        expired_wrapped.execute(base_req)
+
+    # f6: cancel_research_spec succeeds even when backend_factory raises ReplayIsolationError!
+    sleep_exe = _write_autoresearch_fixture(tmp_path / "ar_sleep_f6.py", mode="sleep")
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(sleep_exe),
+    )
+    pol = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["autoresearch"],
+        max_budget=ResearchBudget(wall_seconds=120, trials=10, parallelism=1),
+        require_isolated_for_untrusted=False,
+        backend_bindings={"autoresearch": binding},
+    )
+    ar_sha = compute_research_policy_sha(backend="autoresearch", policy=pol)
+    cfg = ProjectConfig(
+        project_name="f6-demo",
+        default_branch="main",
+        runner=RunnerKind.MOCK,
+        host=HostKind.LOCAL,
+        research_policy=pol,
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec = SpecContract(
+        id="SPIKE-066",
+        slug="cancel-with-replay-err",
+        title="Cancel works even if replay executor changed",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/model.py"],
+        research=ResearchContract(
+            question="Verify non-dispatch cancel",
+            backend="autoresearch",
+            policy_sha=ar_sha,
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            task=OptimizationTask(
+                mode="B",
+                metric_name="val_bpb",
+                unit="bpb",
+                direction="minimize",
+                min_effect=0.05,
+                evaluation_plan_sha=DIGEST_A,
+            ),
+        ),
+    )
+    spec_store.save_spec(spec)
+    state_dir = repo / ".forgecruise" / "state"
+    with RuntimeStore(state_dir / "runtime.db") as store:
+        sandbox = GitWorktreeSandbox(
+            repo,
+            protected_paths=[],
+            worktrees_root=state_dir / "worktrees",
+            state_dir=state_dir,
+            verify_executor=None,
+        )
+
+        def _failing_replay_factory(_name: str) -> ResearchBackend:
+            raise ReplayIsolationError("verify_executor later switched to unisolated host")
+
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=MockRunner(),
+            host=LocalGitAdapter(repo, store),
+            project_id="f6-demo",
+            research_paths=ResearchPathsContext(
+                specs_root=spec_store.specs_root,
+                state_dir=state_dir,
+                experiments_docs_dir=ext_docs / "docs" / "experiments",
+                adr_docs_dir=ext_docs / "docs" / "adr",
+            ),
+            backend_factory=_failing_replay_factory,
+            verify_executor=None,
+        )
+        # f15: Dispatch with verify_executor=None fails closed even when require_isolated=False!
+        dispatched = engine.research_lane.execute_research_spec(spec)
+        assert dispatched.phase == RunPhase.NEEDS_HUMAN
+        assert (
+            "ReplayIsolationError" in dispatched.status_reason
+            or "VerifyExecutor" in dispatched.status_reason
+            or "unisolated" in dispatched.status_reason
+        )
+
+        # Start a live attempt via direct adapter, then cancel through engine whose factory raises
+        # ReplayIsolationError — non-dispatch cancel MUST succeed cleanly!
+        spec2 = spec.model_copy(update={"id": "SPIKE-067", "slug": "cancel-live-job"})
+        spec_store.save_spec(spec2)
+        claimed = engine.research_lane.claim_research_spec(spec2)
+        assert claimed is not None
+        att = store.get_active_research_attempt("f6-demo", "SPIKE-067")
+        assert att is not None
+        req_live, staged_live = _stage_request(
+            repo=repo,
+            exchange_root=state_dir / "research" / "exchanges" / att.attempt_id,
+            base_oid=att.base_oid,
+            backend="autoresearch",
+            policy_sha=ar_sha,
+            attempt_id=att.attempt_id,
+        )
+        direct_ad = create_registered_research_adapter(
+            backend_name="autoresearch",
+            policy=pol,
+            state_root=state_dir / "research" / "adapters",
+            store=store,
+            exchange_paths={att.attempt_id: staged_live},
+        )
+        live_job = direct_ad.ensure_started(req_live)
+        store.update_research_attempt(
+            att.attempt_id,
+            att.epoch,
+            lease_generation=att.lease_generation,
+            substate="executing",
+            job_handle=live_job.job_handle,
+        )
+        cancel_res = engine.research_lane.cancel_research_spec("SPIKE-067", reason="operator stop")
+        assert cancel_res.substate == "cancelled"

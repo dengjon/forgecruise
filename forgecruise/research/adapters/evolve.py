@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import math
 import os
@@ -9,10 +10,12 @@ import stat
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from forgecruise._safe_files import atomic_write_bytes_nofollow, read_json_nofollow
+from pydantic import ValidationError
+
+from forgecruise._safe_files import atomic_write_bytes_nofollow
 from forgecruise.config import ResearchBackendBinding, ResearchIsolationMode
 from forgecruise.research.adapters import (
     ExternalResearchAdapterBase,
@@ -20,6 +23,7 @@ from forgecruise.research.adapters import (
 )
 from forgecruise.research.budget import BudgetExceededError, enforce_worker_parallelism_cap
 from forgecruise.research.exchange import (
+    DEFAULT_MAX_EVENTS_BYTES,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_STREAM_CHUNK_BYTES,
     ExchangeQuotaExceededError,
@@ -34,6 +38,9 @@ from forgecruise.research.exchange import (
 from forgecruise.research.models import (
     DIGEST_RE,
     KEY_RE,
+    MAX_BUNDLE_TRIALS,
+    MAX_EVIDENCE_DIGESTS,
+    MAX_SCENARIO_IDS,
     ExperimentTrial,
     OptimizationTask,
     ResearchArtifact,
@@ -82,7 +89,30 @@ _FORBIDDEN_SCHEDULER_FLAGS: frozenset[str] = frozenset(
         "--distributed-backend",
         "--k8s",
         "--kubernetes",
+        "--launcher",
     }
+)
+
+_SCHEDULER_VALUE_TOKENS: frozenset[str] = frozenset(
+    {
+        "slurm",
+        "submitit",
+        "submitit_slurm",
+        "ray",
+        "dask",
+        "ssh",
+        "cluster",
+        "remote",
+        "distributed",
+        "mpi",
+        "mpirun",
+        "k8s",
+        "kubernetes",
+    }
+)
+
+_SCHEDULER_KEY_FLAGS: frozenset[str] = frozenset(
+    {"--backend", "--executor", "--runner", "--cluster", "--launcher", "--scheduler"}
 )
 
 _WORKER_FLAG_NAMES: frozenset[str] = frozenset(
@@ -129,29 +159,61 @@ def hash_opaque_checkpoint_file(
     root_dir: Path,
     max_bytes: int = DEFAULT_MAX_CHECKPOINT_HASH_BYTES,
 ) -> str:
-    """Stream-hash an untrusted checkpoint file as opaque bytes without EVER deserializing it.
+    """Stream-hash an untrusted checkpoint file via `dir_fd` `O_NOFOLLOW` without deserializing.
 
-    Enforces `O_NOFOLLOW`, regular-file-only, containment inside `root_dir`, and a byte cap.
+    Performs descriptor-relative step-by-step traversal from `root_dir` using `O_NOFOLLOW`
+    at every path component so concurrent directory swaps cannot escape `root_dir`.
     """
-    _assert_no_symlink_ancestors(checkpoint_path, label="evolve checkpoint")
-    resolved_root = root_dir.resolve(strict=True)
-    if checkpoint_path.is_symlink():
-        raise ExchangeValidationError(f"Symlink checkpoint forbidden: {checkpoint_path}")
-    real_path = checkpoint_path.resolve(strict=True)
-    if not real_path.is_relative_to(resolved_root):
+    _assert_no_symlink_ancestors(root_dir, label="checkpoint root_dir")
+    try:
+        rel_path = checkpoint_path.relative_to(root_dir)
+    except ValueError as exc:
         raise ExchangeValidationError(
             f"Checkpoint path escapes scratch workspace: {checkpoint_path}"
-        )
+        ) from exc
 
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    rel_posix = PurePosixPath(rel_path.as_posix())
+    parts = rel_posix.parts
+    if not parts or any(p in {".", "..", ""} or "/" in p or "\\" in p for p in parts):
+        raise ExchangeValidationError(f"Unsafe checkpoint relative path: {checkpoint_path}")
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        fd = os.open(real_path, flags)
+        cur_fd = os.open(root_dir, dir_flags)
     except OSError as exc:
         raise ExchangeValidationError(
-            f"Unable to open checkpoint {checkpoint_path}: {exc}"
+            f"Unable to open checkpoint root directory {root_dir}: {exc}"
         ) from exc
+
+    file_fd = -1
     try:
-        st = os.fstat(fd)
+        for segment in parts[:-1]:
+            try:
+                next_fd = os.open(segment, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise ExchangeValidationError(
+                        f"Symlink or non-directory forbidden in checkpoint path: {checkpoint_path}"
+                    ) from exc
+                raise ExchangeValidationError(
+                    f"Unable to traverse checkpoint path {checkpoint_path}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ExchangeValidationError(
+                    f"Symlink checkpoint forbidden: {checkpoint_path}"
+                ) from exc
+            raise ExchangeValidationError(
+                f"Unable to open checkpoint {checkpoint_path}: {exc}"
+            ) from exc
+
+        st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             raise ExchangeValidationError(f"Non-regular checkpoint forbidden: {checkpoint_path}")
         if st.st_nlink > 1:
@@ -163,7 +225,7 @@ def hash_opaque_checkpoint_file(
         hasher = hashlib.sha256()
         total = 0
         while True:
-            chunk = os.read(fd, DEFAULT_STREAM_CHUNK_BYTES)
+            chunk = os.read(file_fd, DEFAULT_STREAM_CHUNK_BYTES)
             if not chunk:
                 break
             total += len(chunk)
@@ -174,8 +236,11 @@ def hash_opaque_checkpoint_file(
             hasher.update(chunk)
         return hasher.hexdigest()
     finally:
+        if file_fd >= 0:
+            with suppress(OSError):
+                os.close(file_fd)
         with suppress(OSError):
-            os.close(fd)
+            os.close(cur_fd)
 
 
 def _extract_configured_workers(binding: ResearchBackendBinding) -> int | None:
@@ -225,10 +290,14 @@ def validate_evolve_binding(
     adapter_kind: str,
 ) -> tuple[str, str, int | None]:
     """Validate pinned reviewed preset, zero overrides, and zero unmanaged child schedulers."""
-    for token in binding.fixed_argv:
+    argv = list(binding.fixed_argv)
+    for idx, token in enumerate(argv):
         stripped = token.strip()
-        flag_head = stripped.split("=", 1)[0].lower()
-        if flag_head in _FORBIDDEN_OVERRIDE_FLAGS:
+        lowered = stripped.lower()
+        flag_head = lowered.split("=", 1)[0]
+        if flag_head in _FORBIDDEN_OVERRIDE_FLAGS or (
+            lowered.startswith("-o") and not lowered.startswith("--")
+        ):
             raise ResearchLaunchError(
                 f"{adapter_kind} refuses arbitrary config override flag {token!r} in fixed_argv; "
                 "pin a reviewed preset in local.yaml backend_bindings instead."
@@ -237,6 +306,34 @@ def validate_evolve_binding(
             raise ResearchLaunchError(
                 f"{adapter_kind} refuses unmanaged child scheduler flag {token!r} in fixed_argv."
             )
+        # Reject Hydra override/launcher smuggling (+eval_script=..., hydra/launcher=...).
+        if lowered.startswith(("+", "++", "~", "hydra/", "hydra.")):
+            raise ResearchLaunchError(
+                f"{adapter_kind} refuses arbitrary Hydra/override token {token!r} in fixed_argv."
+            )
+        if "=" in lowered and not lowered.startswith("-"):
+            lhs, rhs = lowered.split("=", 1)
+            if any(
+                k in lhs for k in ("launcher", "scheduler", "cluster", "distributed", "remote")
+            ) or any(v in rhs for v in _SCHEDULER_VALUE_TOKENS):
+                raise ResearchLaunchError(
+                    f"{adapter_kind} refuses unmanaged scheduler override {token!r} in fixed_argv."
+                )
+            raise ResearchLaunchError(
+                f"{adapter_kind} refuses arbitrary key=value config override {token!r} in "
+                "fixed_argv; pin all parameters inside a reviewed preset."
+            )
+        if flag_head in _SCHEDULER_KEY_FLAGS:
+            val_part = (
+                lowered.split("=", 1)[1].strip()
+                if "=" in lowered
+                else (argv[idx + 1].strip().lower() if idx + 1 < len(argv) else "")
+            )
+            if any(v in val_part for v in _SCHEDULER_VALUE_TOKENS):
+                raise ResearchLaunchError(
+                    f"{adapter_kind} refuses unmanaged child scheduler {token!r} ({val_part!r}) "
+                    "in fixed_argv."
+                )
 
     raw_preset = binding.resource_limits.get("preset")
     if not isinstance(raw_preset, str) or not raw_preset.strip() or ".." in Path(raw_preset).parts:
@@ -255,6 +352,14 @@ def validate_evolve_binding(
     preset_sha = raw_sha.strip()
 
     preset_path = Path(preset)
+    if (
+        binding.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL
+        and not preset_path.is_absolute()
+    ):
+        raise ResearchLaunchError(
+            f"{adapter_kind} under trusted_local requires an absolute host path for "
+            f"resource_limits.preset so its SHA-256 can be verified, got {preset!r}."
+        )
     if preset_path.is_absolute() and (
         binding.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL or preset_path.exists()
     ):
@@ -277,15 +382,55 @@ def validate_evolve_binding(
     return preset, preset_sha, configured_workers
 
 
+def _validate_lineage_graph(
+    candidates: Sequence[ParsedEvolveCandidate],
+    *,
+    require_parents_present: bool,
+) -> None:
+    """Validate acyclic lineage and reject self-parenting (plus missing parents at finalize)."""
+    by_id = {c.trial.trial_id: c.trial for c in candidates}
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    for trial_id in by_id:
+        if trial_id in visited:
+            continue
+        chain: list[str] = []
+        cursor: str | None = trial_id
+        while cursor is not None:
+            if cursor in visiting:
+                raise ExchangeValidationError(
+                    f"Cyclic parent_trial_id lineage detected involving {cursor!r}"
+                )
+            if cursor in visited:
+                break
+            if cursor not in by_id:
+                if require_parents_present:
+                    raise ExchangeValidationError(
+                        f"Trial parent_trial_id {cursor!r} references missing trial"
+                    )
+                break
+            visiting.add(cursor)
+            chain.append(cursor)
+            cursor = by_id[cursor].parent_trial_id
+        for node in chain:
+            visiting.discard(node)
+            visited.add(node)
+
+
 def parse_evolve_lineage_entries(
     raw_bytes: bytes,
     *,
     adapter_prefix: str,
     metric_name: str,
-    scratch_dir: Path | None = None,
     require_complete: bool = True,
+    max_rows: int = MAX_BUNDLE_TRIALS,
 ) -> tuple[list[ParsedEvolveCandidate], int]:
-    """Parse JSONL evolutionary lineage records into `ExperimentTrial` + peak workers."""
+    """Parse JSONL evolutionary lineage records into `ExperimentTrial` + peak workers.
+
+    Never reads mutable checkpoint files from disk during parsing (preventing rolling-checkpoint
+    seq_hash conflicts and live TOCTOU); validates acyclic lineage, strict row caps, and schema.
+    """
+    effective_max_rows = min(max(1, int(max_rows)), MAX_BUNDLE_TRIALS)
     if b"\x00" in raw_bytes:
         raise ExchangeValidationError("Evolutionary lineage log contains NUL bytes")
     if raw_bytes and not raw_bytes.endswith(b"\n"):
@@ -305,6 +450,10 @@ def parse_evolve_lineage_entries(
         stripped = raw_line.strip()
         if not stripped:
             continue
+        if len(candidates) >= effective_max_rows:
+            raise ExchangeValidationError(
+                f"{adapter_prefix} lineage log exceeds hard trial cap ({effective_max_rows})."
+            )
         obj = parse_untrusted_json_bytes(stripped)
         if not isinstance(obj, dict):
             raise ExchangeValidationError(f"Evolutionary lineage line {idx} must be a JSON object")
@@ -337,6 +486,10 @@ def parse_evolve_lineage_entries(
                     f"Evolutionary lineage line {idx} has invalid parent_id: {raw_parent!r}"
                 )
             parent_id = raw_parent.strip()
+            if parent_id == trial_id:
+                raise ExchangeValidationError(
+                    f"Evolutionary lineage line {idx} self-parented trial {trial_id!r}"
+                )
 
         raw_state = str(obj.get("state") or obj.get("status") or "completed").strip().lower()
         mapped_state = _EVOLVE_STATE_MAP.get(raw_state)
@@ -358,7 +511,12 @@ def parse_evolve_lineage_entries(
                 raise ExchangeValidationError(
                     f"Evolutionary lineage line {idx} has non-numeric score {raw_score!r}"
                 )
-            score = float(raw_score)
+            try:
+                score = float(raw_score)
+            except OverflowError as exc:
+                raise ExchangeValidationError(
+                    f"Evolutionary lineage line {idx} score overflowed float64"
+                ) from exc
             if not math.isfinite(score):
                 raise ExchangeValidationError(
                     f"Evolutionary lineage line {idx} has non-finite score {raw_score!r}"
@@ -385,9 +543,10 @@ def parse_evolve_lineage_entries(
         scenario_ids: tuple[str, ...] = ()
         raw_scens = obj.get("scenario_ids")
         if raw_scens is not None:
-            if not isinstance(raw_scens, list):
+            if not isinstance(raw_scens, list) or len(raw_scens) > MAX_SCENARIO_IDS:
                 raise ExchangeValidationError(
-                    f"Evolutionary lineage line {idx} scenario_ids must be a list"
+                    f"Evolutionary lineage line {idx} scenario_ids must be a list "
+                    f"(<= {MAX_SCENARIO_IDS})"
                 )
             cleaned_scens: list[str] = []
             for s in raw_scens:
@@ -401,9 +560,10 @@ def parse_evolve_lineage_entries(
         evidence_digests: list[str] = []
         raw_digests = obj.get("evidence_digests")
         if raw_digests is not None:
-            if not isinstance(raw_digests, list):
+            if not isinstance(raw_digests, list) or len(raw_digests) > MAX_EVIDENCE_DIGESTS:
                 raise ExchangeValidationError(
-                    f"Evolutionary lineage line {idx} evidence_digests must be a list"
+                    f"Evolutionary lineage line {idx} evidence_digests must be a list "
+                    f"(<= {MAX_EVIDENCE_DIGESTS})"
                 )
             for d in raw_digests:
                 if not isinstance(d, str) or not DIGEST_RE.fullmatch(d.strip()):
@@ -420,12 +580,6 @@ def parse_evolve_lineage_entries(
                     f"Evolutionary lineage line {idx} has invalid checkpoint_path"
                 )
             ckpt_rel = raw_ckpt.strip()
-            if scratch_dir is not None:
-                ckpt_full = scratch_dir / ckpt_rel
-                if ckpt_full.exists() or ckpt_full.is_symlink():
-                    ckpt_sha = hash_opaque_checkpoint_file(ckpt_full, root_dir=scratch_dir)
-                    if ckpt_sha not in evidence_digests:
-                        evidence_digests.append(ckpt_sha)
 
         raw_ckpt_sha = obj.get("checkpoint_sha256")
         if raw_ckpt_sha is not None:
@@ -434,6 +588,10 @@ def parse_evolve_lineage_entries(
                     f"Evolutionary lineage line {idx} has invalid checkpoint_sha256"
                 )
             if raw_ckpt_sha.strip() not in evidence_digests:
+                if len(evidence_digests) >= MAX_EVIDENCE_DIGESTS:
+                    raise ExchangeValidationError(
+                        f"Evolutionary lineage line {idx} exceeds {MAX_EVIDENCE_DIGESTS} digests"
+                    )
                 evidence_digests.append(raw_ckpt_sha.strip())
 
         raw_worker = obj.get("worker_id")
@@ -463,17 +621,23 @@ def parse_evolve_lineage_entries(
                 )
             generation = raw_gen
 
-        trial = ExperimentTrial(
-            trial_id=trial_id,
-            parent_trial_id=parent_id,
-            seq=len(candidates) + 1,
-            candidate_sha=candidate_sha,
-            seed=seed,
-            scenario_ids=scenario_ids,
-            claimed_score=score,
-            state=mapped_state,
-            evidence_digests=tuple(evidence_digests),
-        )
+        try:
+            trial = ExperimentTrial(
+                trial_id=trial_id,
+                parent_trial_id=parent_id,
+                seq=len(candidates) + 1,
+                candidate_sha=candidate_sha,
+                seed=seed,
+                scenario_ids=scenario_ids,
+                claimed_score=score,
+                state=mapped_state,
+                evidence_digests=tuple(evidence_digests),
+            )
+        except ValidationError as exc:
+            raise ExchangeValidationError(
+                f"Evolutionary lineage line {idx} failed trial schema validation: {exc}"
+            ) from exc
+
         candidates.append(
             ParsedEvolveCandidate(
                 trial=trial,
@@ -485,6 +649,7 @@ def parse_evolve_lineage_entries(
             )
         )
 
+    _validate_lineage_graph(candidates, require_parents_present=require_complete)
     observed_peak = max(reported_peak_workers, len(distinct_workers), 1 if candidates else 0)
     return candidates, observed_peak
 
@@ -543,9 +708,14 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             self._binding, adapter_kind=self.adapter_kind
         )
         effective_workers = (
-            configured_workers
+            min(configured_workers, int(request.effective_budget.parallelism))
             if configured_workers is not None
             else int(request.effective_budget.parallelism)
+        )
+        max_trials = (
+            min(int(request.effective_budget.trials), MAX_BUNDLE_TRIALS)
+            if request.effective_budget.trials > 0
+            else MAX_BUNDLE_TRIALS
         )
         config_payload = {
             "adapter": self.adapter_kind,
@@ -559,24 +729,27 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             "min_effect": task.min_effect,
             "evaluation_plan_sha": task.evaluation_plan_sha,
             "max_wall_seconds": request.effective_budget.wall_seconds,
-            "max_trials": request.effective_budget.trials,
+            "max_trials": max_trials,
             "max_workers": effective_workers,
             "reserved_parallelism": request.effective_budget.parallelism,
             "allow_unmanaged_schedulers": False,
             "lineage_relpath": self.lineage_filenames[0],
             "best_patch_relpath": self.patch_filenames[0],
         }
+        # Worker-readable config in scratch/; authoritative metadata strictly in controller state!
         self._write_scratch_json(staged.scratch_dir, self.config_filename, config_payload)
-        self._write_scratch_json(staged.scratch_dir, ".fc-evolve-meta.json", config_payload)
+        self._write_controller_meta(
+            request.attempt_id,
+            {**config_payload, "bundle_materialized": False},
+        )
 
     def _load_meta(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        meta_path = Path(str(record["scratch_dir"])) / ".fc-evolve-meta.json"
-        parsed, exists, err = read_json_nofollow(meta_path)
-        if not exists or err is not None or parsed is None:
-            raise ExchangeValidationError(
-                f"Missing or corrupt {self.adapter_kind} metadata at {meta_path}: {err}"
-            )
-        return dict(parsed)
+        return self._read_controller_meta(str(record["attempt_id"]))
+
+    def _effective_worker_cap(self, meta: Mapping[str, Any]) -> int:
+        reserved = int(meta.get("reserved_parallelism") or 1)
+        binding_cap = int(meta.get("max_workers") or reserved)
+        return max(1, min(reserved, binding_cap))
 
     def _find_lineage_file(self, record: Mapping[str, Any]) -> Path | None:
         scratch_dir = Path(str(record["scratch_dir"]))
@@ -595,10 +768,9 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             observed = record.get("observed_parallelism")
             if isinstance(observed, int) and observed >= 1:
                 return observed
-            meta_path = Path(str(record["scratch_dir"])) / ".fc-evolve-meta.json"
-            parsed, exists, err = read_json_nofollow(meta_path)
-            if exists and err is None and parsed is not None:
-                raw_w = parsed.get("max_workers")
+            with suppress(ExchangeValidationError):
+                meta = self._load_meta(record)
+                raw_w = meta.get("max_workers")
                 if isinstance(raw_w, int) and raw_w >= 1:
                     return raw_w
             return 1
@@ -609,27 +781,30 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
         *,
         after_seq: int,
     ) -> Sequence[ResearchProgress | ExperimentTrial] | None:
-        events_path = Path(str(record["events_path"]))
-        if events_path.exists():
+        meta = self._load_meta(record)
+        if meta.get("bundle_materialized") is True:
             return None
         lineage_path = self._find_lineage_file(record)
         if lineage_path is None:
             return ()
-        meta = self._load_meta(record)
-        max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
+        max_bytes = min(
+            int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
+            DEFAULT_MAX_EVENTS_BYTES,
+        )
+        max_trials = int(meta.get("max_trials") or MAX_BUNDLE_TRIALS)
         raw = _open_regular_file_nofollow_bounded(lineage_path, max_bytes=max_bytes)
         parsed_cands, peak_workers = parse_evolve_lineage_entries(
             raw,
             adapter_prefix=self.adapter_kind,
             metric_name=str(meta["metric_name"]),
-            scratch_dir=Path(str(record["scratch_dir"])),
             require_complete=False,
+            max_rows=max_trials,
         )
-        cap = int(meta.get("reserved_parallelism") or meta.get("max_workers") or 1)
+        cap = self._effective_worker_cap(meta)
         if peak_workers > cap:
             raise ExchangeValidationError(
                 f"{self.adapter_kind} observed {peak_workers} concurrent workers, "
-                f"exceeding reserved parallelism cap ({cap})."
+                f"exceeding worker parallelism cap ({cap})."
             )
         raw_priors = record.get("prior_seq_hashes") or {}
         priors = {int(k): str(v) for k, v in raw_priors.items()}
@@ -651,68 +826,79 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             raise ExchangeSeqConflictError(
                 f"{self.adapter_kind} lineage historical truncation at seq(s): {missing_priors}"
             )
-        changed = observed != priors or (
-            peak_workers > int(record.get("observed_parallelism") or 0)
-        )
-        if changed:
-            record["prior_seq_hashes"] = {str(k): v for k, v in sorted(observed.items())}
-            if peak_workers > 0:
-                record["observed_parallelism"] = max(
-                    peak_workers, int(record.get("observed_parallelism") or 0)
-                )
-            self._save_transport_record(record)
+        updates: dict[str, Any] = {}
+        if observed != priors:
+            updates["prior_seq_hashes"] = {str(k): v for k, v in sorted(observed.items())}
+        if peak_workers > int(record.get("observed_parallelism") or 0):
+            updates["observed_parallelism"] = peak_workers
+        if updates:
+            self._update_transport_record_fields(str(record["attempt_id"]), updates)
         return tuple(out_events)
 
-    def _collect_opaque_checkpoint_hashes(self, scratch_dir: Path) -> dict[str, str]:
-        """Hash known checkpoint files in `scratch_dir` strictly as opaque raw bytes."""
+    def _collect_opaque_checkpoint_hashes(
+        self,
+        scratch_dir: Path,
+        candidates: Sequence[ParsedEvolveCandidate],
+    ) -> dict[str, str]:
+        """Hash checkpoint files post-exit strictly as opaque raw bytes (never deserialized)."""
         hashes: dict[str, str] = {}
-        for fname in self.checkpoint_filenames:
-            p = scratch_dir / fname
+        rel_targets: list[str] = list(self.checkpoint_filenames)
+        for cand in candidates:
+            if cand.checkpoint_relpath and cand.checkpoint_relpath not in rel_targets:
+                rel_targets.append(cand.checkpoint_relpath)
+        for rel in rel_targets:
+            p = scratch_dir / rel
             if p.exists() or p.is_symlink():
-                hashes[fname] = hash_opaque_checkpoint_file(p, root_dir=scratch_dir)
+                hashes[rel] = hash_opaque_checkpoint_file(p, root_dir=scratch_dir)
         return hashes
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
         out_dir = Path(str(record["out_dir"]))
         scratch_dir = Path(str(record["scratch_dir"]))
-        if (out_dir / "bundle.json").exists():
+        meta = self._load_meta(record)
+        if meta.get("bundle_materialized") is True:
             return
 
-        meta = self._load_meta(record)
+        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
+            raise ExchangeValidationError(
+                f"{self.adapter_kind} worker must not pre-create controller-owned out/bundle.json."
+            )
+        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
+            raise ExchangeValidationError(
+                f"{self.adapter_kind} worker must not pre-create controller-owned out/events.jsonl."
+            )
+
         lineage_path = self._find_lineage_file(record)
         if lineage_path is None:
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} produced neither out/bundle.json nor lineage log."
-            )
-        max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
+            raise ExchangeValidationError(f"{self.adapter_kind} did not produce a lineage log.")
+        max_bytes = min(
+            int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
+            DEFAULT_MAX_EVENTS_BYTES,
+        )
+        max_trials = int(meta.get("max_trials") or MAX_BUNDLE_TRIALS)
         raw_lineage = _open_regular_file_nofollow_bounded(lineage_path, max_bytes=max_bytes)
         candidates, peak_workers = parse_evolve_lineage_entries(
             raw_lineage,
             adapter_prefix=self.adapter_kind,
             metric_name=str(meta["metric_name"]),
-            scratch_dir=scratch_dir,
             require_complete=True,
+            max_rows=max_trials,
         )
         if not candidates:
             raise ExchangeValidationError(f"{self.adapter_kind} lineage log contains zero trials.")
 
-        cap = int(meta.get("reserved_parallelism") or meta.get("max_workers") or 1)
+        cap = self._effective_worker_cap(meta)
         if peak_workers > cap:
             raise ExchangeValidationError(
                 f"{self.adapter_kind} peak concurrent workers ({peak_workers}) exceeded "
-                f"reserved parallelism cap ({cap})."
-            )
-        hard_trial_limit = int(meta.get("max_trials") or 0)
-        if hard_trial_limit > 0 and len(candidates) > hard_trial_limit:
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} emitted {len(candidates)} trials, exceeding "
-                f"max_trials={hard_trial_limit}."
+                f"worker parallelism cap ({cap})."
             )
 
-        record["observed_parallelism"] = max(
-            peak_workers, int(record.get("observed_parallelism") or 1)
+        effective_observed = max(peak_workers, int(record.get("observed_parallelism") or 1))
+        self._update_transport_record_fields(
+            str(record["attempt_id"]),
+            {"observed_parallelism": effective_observed},
         )
-        self._save_transport_record(record)
 
         trials = tuple(c.trial for c in candidates)
         events_bytes = b"".join(canonical_json_bytes(t) + b"\n" for t in trials)
@@ -735,7 +921,8 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             candidate_patch = scratch_dir / patch_name
             if candidate_patch.exists() or candidate_patch.is_symlink():
                 patch_bytes = _open_regular_file_nofollow_bounded(
-                    candidate_patch, max_bytes=max_bytes
+                    candidate_patch,
+                    max_bytes=int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES),
                 )
                 break
 
@@ -759,8 +946,8 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
                 )
             )
 
-        # Compute opaque SHA-256 digests for checkpoints (NEVER deserialized).
-        opaque_checkpoints = self._collect_opaque_checkpoint_hashes(scratch_dir)
+        # Hash checkpoints strictly POST-EXIT via dir_fd O_NOFOLLOW (never deserialized).
+        opaque_checkpoints = self._collect_opaque_checkpoint_hashes(scratch_dir, candidates)
 
         completed_cands = [
             c
@@ -781,7 +968,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             "",
             f"- **Reviewed Preset**: `{meta['preset']}` (sha256=`{meta['preset_sha256']}`)",
             f"- **Metric**: `{meta['metric_name']}` ({direction}, unit=`{meta['unit']}`)",
-            f"- **Concurrent Workers**: peak={record['observed_parallelism']} / cap={cap}",
+            f"- **Concurrent Workers**: peak={effective_observed} / cap={cap}",
             f"- **Trials**: total={len(trials)}, completed={len(completed_cands)}",
             f"- **Best Candidate**: "
             f"{best_cand.trial.trial_id if best_cand else 'none'} "
@@ -844,6 +1031,8 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             file_mode=0o600,
             sync_dir=True,
         )
+        meta["bundle_materialized"] = True
+        self._write_controller_meta(str(record["attempt_id"]), meta)
 
 
 class OpenEvolveAdapter(_BaseEvolveAdapter):

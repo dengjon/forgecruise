@@ -9,7 +9,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from forgecruise._safe_files import atomic_write_json_checked
+from forgecruise._safe_files import (
+    atomic_write_json_checked,
+    ensure_private_dir,
+    read_json_nofollow,
+)
 from forgecruise.config import (
     ResearchBackendBinding,
     ResearchIsolationMode,
@@ -18,6 +22,7 @@ from forgecruise.config import (
 from forgecruise.ports import ResearchBackend, VerifyExecutor
 from forgecruise.research.exchange import (
     ExchangeError,
+    ExchangeValidationError,
     SealedArtifactBundle,
     StagedExchangePaths,
 )
@@ -36,6 +41,7 @@ from forgecruise.research.process import (
     ResearchBackendError,
     ResearchIsolationViolationError,
     ResearchLaunchError,
+    _safe_file_stem,
     create_research_adapter,
     validate_research_dispatch_isolation,
 )
@@ -136,11 +142,11 @@ class ExternalResearchAdapterBase:
         self._binding = binding
         self._policy = policy
         self._state_root = Path(state_root)
+        self._meta_dir = self._state_root / "meta"
         self._store = store
         self._exchange_paths: dict[str, StagedExchangePaths] = dict(exchange_paths or {})
         self._exchange_resolver = exchange_resolver
         self._executes_untrusted_code = bool(executes_untrusted_code)
-        self._lock = threading.RLock()
 
         self._transport: LocalProcessResearchAdapter | ContainerResearchAdapter
         if binding.isolation_mode == ResearchIsolationMode.ISOLATED_CONTAINER:
@@ -178,6 +184,10 @@ class ExternalResearchAdapterBase:
             raise ResearchIsolationViolationError(
                 f"Unsupported isolation_mode: {binding.isolation_mode!r}"
             )
+        # Share the transport's lock so events()/collect()/status()/cancel()/watchers
+        # serialize all job-record mutations and never clobber terminal state.
+        self._lock: threading.RLock = self._transport._lock
+        ensure_private_dir(self._meta_dir, mode=0o700)
 
     @property
     def isolation_capability(self) -> ResearchIsolationMode:
@@ -318,8 +328,40 @@ class ExternalResearchAdapterBase:
         """Request confirmed idempotent cancellation of `job_handle`."""
         return self._transport.cancel(job_handle, reason=reason)
 
-    def _save_transport_record(self, record: dict[str, Any]) -> None:
-        self._transport._write_record(record)
+    def _controller_meta_path(self, attempt_id: str) -> Path:
+        stem = _safe_file_stem(attempt_id, label="attempt_id")
+        return self._meta_dir / f"{stem}.json"
+
+    def _write_controller_meta(self, attempt_id: str, payload: Mapping[str, Any]) -> Path:
+        """Persist controller-trusted metadata strictly outside worker-writable mounts."""
+        ensure_private_dir(self._meta_dir, mode=0o700)
+        dest = self._controller_meta_path(attempt_id)
+        atomic_write_json_checked(dest, dict(payload), state_dir=self._state_root)
+        return dest
+
+    def _read_controller_meta(self, attempt_id: str) -> dict[str, Any]:
+        """Read controller-trusted metadata from private state_root (never from scratch/)."""
+        path = self._controller_meta_path(attempt_id)
+        parsed, exists, err = read_json_nofollow(path)
+        if not exists or err is not None or parsed is None:
+            raise ExchangeValidationError(
+                f"Missing or corrupt controller-private {self.adapter_kind} metadata at "
+                f"{path}: {err}"
+            )
+        return dict(parsed)
+
+    def _update_transport_record_fields(
+        self,
+        attempt_id: str,
+        updates: Mapping[str, Any],
+    ) -> None:
+        """Atomically update selected fields on the live transport record under shared lock."""
+        with self._lock:
+            live = self._transport._read_record_by_attempt(attempt_id)
+            if live is None:
+                return
+            live.update(updates)
+            self._transport._write_record(live)
 
     def _write_scratch_json(
         self,

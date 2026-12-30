@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from forgecruise._safe_files import atomic_write_bytes_nofollow, read_json_nofollow
+from forgecruise._safe_files import atomic_write_bytes_nofollow
 from forgecruise.config import (
     ResearchBackendBinding,
     ResearchPolicyConfig,
@@ -319,6 +319,20 @@ def normalize_discovery_report(
         raise ExchangeValidationError(
             "Type A discovery output must never include finalist_patch_sha or code patches"
         )
+    if "source_set_sha" in raw_obj:
+        reported_src = raw_obj.get("source_set_sha")
+        if not isinstance(reported_src, str) or reported_src.strip() != expected_source_set_sha:
+            raise ExchangeValidationError(
+                f"Discovery output source_set_sha ({reported_src!r}) does not match pinned "
+                f"expected source_set_sha ({expected_source_set_sha})."
+            )
+    if "rubric_sha" in raw_obj:
+        reported_rubric = raw_obj.get("rubric_sha")
+        if not isinstance(reported_rubric, str) or reported_rubric.strip() != expected_rubric_sha:
+            raise ExchangeValidationError(
+                f"Discovery output rubric_sha ({reported_rubric!r}) does not match pinned "
+                f"expected rubric_sha ({expected_rubric_sha})."
+            )
 
     actual_source_sha = compute_tree_manifest_sha(snapshot_dir)
     if actual_source_sha != expected_source_set_sha:
@@ -413,29 +427,52 @@ def extract_discovery_claim_from_bundle(
             if (
                 not isinstance(raw_hyps, list)
                 or not isinstance(raw_cits, list)
+                or not raw_cits
                 or not isinstance(raw_test, str)
+                or not raw_test.strip()
+                or parsed.get("includes_status_quo") is not True
             ):
-                continue
+                return None
+            hypotheses: list[str] = []
+            for h in raw_hyps:
+                if not isinstance(h, str) or not h.strip():
+                    return None
+                hypotheses.append(h.strip())
             citations: list[DiscoveryCitation] = []
             for c in raw_cits:
+                if not isinstance(c, Mapping):
+                    return None
+                c_path = c.get("path")
+                c_start = c.get("start_line")
+                c_end = c.get("end_line")
+                c_excerpt = c.get("excerpt")
                 if (
-                    isinstance(c, Mapping)
-                    and isinstance(c.get("path"), str)
-                    and isinstance(c.get("start_line"), int)
-                    and isinstance(c.get("end_line"), int)
+                    not isinstance(c_path, str)
+                    or not c_path.strip()
+                    or isinstance(c_start, bool)
+                    or not isinstance(c_start, int)
+                    or c_start < 1
+                    or isinstance(c_end, bool)
+                    or not isinstance(c_end, int)
+                    or c_end < c_start
                 ):
-                    citations.append(
-                        DiscoveryCitation(
-                            path=c["path"],
-                            start_line=c["start_line"],
-                            end_line=c["end_line"],
-                            excerpt=c.get("excerpt") if isinstance(c.get("excerpt"), str) else None,
-                        )
+                    return None
+                if c_excerpt is not None and (
+                    not isinstance(c_excerpt, str) or not c_excerpt.strip()
+                ):
+                    return None
+                citations.append(
+                    DiscoveryCitation(
+                        path=c_path.strip(),
+                        start_line=c_start,
+                        end_line=c_end,
+                        excerpt=c_excerpt.strip() if c_excerpt is not None else None,
                     )
+                )
             return DiscoveryClaim(
-                hypotheses=tuple(str(h) for h in raw_hyps),
-                includes_status_quo=bool(parsed.get("includes_status_quo") is True),
-                discriminating_test=raw_test,
+                hypotheses=tuple(hypotheses),
+                includes_status_quo=True,
+                discriminating_test=raw_test.strip(),
                 citations=tuple(citations),
             )
     return None
@@ -568,17 +605,15 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
             "allow_egress": self._allow_egress,
             "output_relpath": self.output_filenames[0],
         }
+        # Worker-readable config in scratch/; authoritative metadata strictly in controller state!
         self._write_scratch_json(staged.scratch_dir, "discovery_config.json", config_payload)
-        self._write_scratch_json(staged.scratch_dir, ".fc-discovery-meta.json", config_payload)
+        self._write_controller_meta(
+            request.attempt_id,
+            {**config_payload, "bundle_materialized": False},
+        )
 
     def _load_meta(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        meta_path = Path(str(record["scratch_dir"])) / ".fc-discovery-meta.json"
-        parsed, exists, err = read_json_nofollow(meta_path)
-        if not exists or err is not None or parsed is None:
-            raise ExchangeValidationError(
-                f"Missing or corrupt discovery metadata at {meta_path}: {err}"
-            )
-        return dict(parsed)
+        return self._read_controller_meta(str(record["attempt_id"]))
 
     def _find_discovery_output(self, record: Mapping[str, Any]) -> Path | None:
         scratch_dir = Path(str(record["scratch_dir"]))
@@ -596,8 +631,8 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
         *,
         after_seq: int,
     ) -> Sequence[ResearchProgress | ExperimentTrial] | None:
-        events_path = Path(str(record["events_path"]))
-        if events_path.exists():
+        meta = self._load_meta(record)
+        if meta.get("bundle_materialized") is True:
             return None
         return ()
 
@@ -629,14 +664,23 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
                 f"got {actual_source_sha}"
             )
 
-        if (out_dir / "bundle.json").exists():
+        if meta.get("bundle_materialized") is True:
             return
+
+        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
+            raise ExchangeValidationError(
+                "Type A DiscoveryAdapter worker must not pre-create controller-owned "
+                "out/bundle.json."
+            )
+        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
+            raise ExchangeValidationError(
+                "Type A DiscoveryAdapter worker must not pre-create controller-owned "
+                "out/events.jsonl."
+            )
 
         output_path = self._find_discovery_output(record)
         if output_path is None:
-            raise ExchangeValidationError(
-                "Discovery run produced neither out/bundle.json nor discovery_output.json."
-            )
+            raise ExchangeValidationError("Discovery run did not produce discovery_output.json.")
         max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
         raw_obj = parse_untrusted_json_file(output_path, max_bytes=max_bytes)
         normalized = normalize_discovery_report(
@@ -725,3 +769,5 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
             file_mode=0o600,
             sync_dir=True,
         )
+        meta["bundle_materialized"] = True
+        self._write_controller_meta(str(record["attempt_id"]), meta)

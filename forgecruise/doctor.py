@@ -1048,11 +1048,14 @@ def _evaluate_research_readiness(
                         (spec.id, spec.research.policy_sha)
                     )
 
-    # Construct verify_executor once for paired replay isolation checks.
+    # Construct verify_executor once for paired replay isolation checks (fail closed on error).
     verify_exec = None
+    verify_exec_error: str | None = None
     if ctx is not None:
-        with contextlib.suppress(ConfigError):
+        try:
             verify_exec = build_verify_executor(ctx)
+        except ConfigError as exc:
+            verify_exec_error = redact_text(str(exc))
 
     # Lazy Docker daemon check (probed at most once if any isolated_container binding exists).
     docker_probed = False
@@ -1115,11 +1118,6 @@ def _evaluate_research_readiness(
             except ResearchBackendError as exc:
                 b_errors.append(redact_text(str(exc)))
 
-            expected_pin = binding.resource_limits.get("expected_policy_sha")
-            if expected_pin is None:
-                expected_pin = binding.resource_limits.get("policy_sha")
-            expected_pin_str = str(expected_pin).strip() if expected_pin is not None else None
-
             # Validate isolation capability match, preset pins, policy_sha, and paired replay.
             if allowed:
                 try:
@@ -1127,7 +1125,7 @@ def _evaluate_research_readiness(
                         backend_name=name,
                         policy=rp,
                         verify_executor=verify_exec,
-                        expected_policy_sha=expected_pin_str,
+                        expected_policy_sha=None,
                     )
                     isolation_ok = True
                     policy_digest_ok = True
@@ -1140,11 +1138,19 @@ def _evaluate_research_readiness(
                             backend_name=name,
                             policy=rp,
                             verify_executor=None,
-                            expected_policy_sha=expected_pin_str,
+                            expected_policy_sha=None,
                         )
                         policy_digest_ok = True
                 except ResearchBackendError as exc:
                     b_errors.append(redact_text(str(exc)))
+
+                # Fail closed if paired replay VerifyExecutor failed to construct for Type B/C.
+                if ctx is not None and verify_exec is None and adapter_kind != "discovery":
+                    replay_isolation_ok = False
+                    b_errors.append(
+                        f"Paired replay VerifyExecutor unavailable for {name!r}: "
+                        f"{verify_exec_error or 'unconfigured'}"
+                    )
 
             # Check active research specs referencing this backend for policy_sha drift.
             if computed_policy_sha is not None and name in active_spec_policy_shas:
