@@ -9,44 +9,38 @@ from pathlib import Path
 from typing import Literal
 
 from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
-from forgecruise.engine._helpers import (
-    VerifyProfileError,
-    check_merge_after_prerequisites,
-    format_merge_after_hold_reason,
-    format_spike_pause,
-)
+from forgecruise.engine._helpers import VerifyProfileError
 from forgecruise.engine._merge_trial import (
     BranchFreshnessResult,
+    DeferredTrialMerge,
     MergeConflictInfo,
+    TrialMergeKey,
+    adjudicate_deferred_trial_failure_in_lock,
+    check_landing_spec_prerequisites,
+    cleanup_active_worktrees,
     evaluate_branch_freshness_in_lock,
-    execute_merge_step_in_lock,
+    finalize_ready_merge_in_lock,
     format_trial_merge_pause_reason,
-    is_pr_checks_and_approval_ready,
-    pause_on_landing_approval_error,
-    reserve_merge_or_pause,
+    pause_if_pr_not_ready_for_landing,
+    pause_run_for_control_gate,
     resolve_in_lock_control_gate,
+    run_deferred_trial_merge_verify,
 )
 from forgecruise.engine._pr_guard import (
-    pre_merge_error,
     record_external_merge,
     validate_pr_branch_identity,
 )
 from forgecruise.engine._runtime import EngineRuntime
-from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     HandoffStage,
-    NeedsHumanGate,
     PullRequestInfo,
     PullRequestState,
     RunPhase,
     RunRecord,
     SpecContract,
-    SpecKind,
-    SpecStatus,
 )
 from forgecruise.workspace import (
     TransientVerifyFailure,
-    WorkspaceError,
     resolve_subprocess_stop_event,
 )
 
@@ -91,34 +85,9 @@ class MergeQueue:
             paused_run = self.runtime.pause_cb(spec, run, message, handoff_stage=handoff_stage)
             return MergeOutcome(run=paused_run)
 
-        def pause_awaiting(
-            message: str,
-            *,
-            suggested_cli: str,
-            extra_payload: dict[str, object] | None = None,
-        ) -> MergeOutcome:
-            if (
-                run.phase == RunPhase.NEEDS_HUMAN
-                and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-            ):
-                if run.status_reason == message and run.suggested_cli == suggested_cli:
-                    return MergeOutcome(run=run)
-                updated = self.runtime.store.update_run(
-                    run.model_copy(
-                        update={"status_reason": message, "suggested_cli": suggested_cli}
-                    )
-                )
-                return MergeOutcome(run=updated)
-            paused = self.runtime.pause_needs_human(
-                spec=spec,
-                run=run,
-                gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                reason=message,
-                suggested_cli=suggested_cli,
-                handoff_stage=handoff_stage,
-                extra_event_payload=extra_payload,
-            )
-            return MergeOutcome(run=paused)
+        def external_merge(merged_pr: PullRequestInfo) -> MergeOutcome:
+            updated = self.record_external_merge(spec, run, merged_pr)
+            return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
 
         step_round = run.autofix_round if round_num is None else round_num
         by_id = {item.id: item for item in self.runtime.sync_specs()}
@@ -126,40 +95,10 @@ class MergeQueue:
 
         if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
             return pause(reason)
-
-        if spec.kind == SpecKind.SPIKE:
-            spike_reason, spike_cli = format_spike_pause(spec.id, self.runtime.cli_flag)
-            return pause_awaiting(
-                spike_reason,
-                suggested_cli=spike_cli,
-                extra_payload={"reason_code": "spike_non_mergeable"},
-            )
-
-        if policy_err := self.runtime.branch_policy_error(spec):
-            return pause(policy_err)
-
-        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
-            self.runtime.fetch_target_origin()
-
-        unmet = [
-            dep
-            for dep in spec.depends_on
-            if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
-        ]
-        if unmet:
-            return pause_awaiting(
-                f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)}).",
-                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
-            )
-
-        closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
-        if closed_ma or pending_ma:
-            ma_reason, ma_payload = format_merge_after_hold_reason(spec.id, closed_ma, pending_ma)
-            return pause_awaiting(
-                ma_reason,
-                suggested_cli=f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}",
-                extra_payload=ma_payload,
-            )
+        if prereq_paused := check_landing_spec_prerequisites(
+            self.runtime, spec, run, by_id, handoff_stage=handoff_stage
+        ):
+            return MergeOutcome(run=prereq_paused)
 
         live_pr = self.runtime.safe_get_pull_request(
             branch_name=run.branch_name,
@@ -176,8 +115,7 @@ class MergeQueue:
         if reason := validate_pr_branch_identity(spec, run.branch_name, live_pr):
             return pause(reason)
         if live_pr.state == PullRequestState.MERGED:
-            updated = self.record_external_merge(spec, run, live_pr)
-            return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            return external_merge(live_pr)
         if live_pr.state != PullRequestState.OPEN:
             reason = f"Cannot merge PR #{live_pr.number}: PR state is {live_pr.state.value}."
             return pause(reason)
@@ -208,53 +146,10 @@ class MergeQueue:
             )
             return MergeOutcome(run=res_run, needs_converge_recheck=not spec.is_promotion)
 
-        head_sha_lagging = bool(
-            live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
-        )
-        stale_spike_approval = self.runtime.has_stale_spike_approval(spec, run, live_pr)
-        if (
-            head_sha_lagging
-            or stale_spike_approval
-            or not is_pr_checks_and_approval_ready(self.runtime, spec.target_branch, live_pr)
+        if not_ready_run := pause_if_pr_not_ready_for_landing(
+            self.runtime, spec, run, live_pr, handoff_stage=handoff_stage
         ):
-            if run.phase.is_transient:
-                needs_approval = self.runtime.requires_human_approval(spec.target_branch)
-                if head_sha_lagging:
-                    reason = (
-                        f"Waiting for host PR #{live_pr.number} head_sha to catch up "
-                        f"and CI checks to settle on {spec.target_branch!r}."
-                    )
-                elif stale_spike_approval:
-                    reason = (
-                        f"Prior SPIKE PR #{live_pr.number} approval was invalidated on "
-                        f"conversion; fresh human PR approval required on {spec.target_branch!r}."
-                    )
-                elif needs_approval and not live_pr.approved:
-                    reason = (
-                        f"All checks and review passed; awaiting human PR approval on "
-                        f"{spec.target_branch!r} (PR #{live_pr.number})."
-                    )
-                else:
-                    reason = (
-                        f"Waiting for PR #{live_pr.number} readiness on "
-                        f"{spec.target_branch!r} (checks={live_pr.checks_status.value})."
-                    )
-                cli = (
-                    f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-                    if needs_approval and not head_sha_lagging
-                    else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
-                )
-                return MergeOutcome(
-                    run=self.runtime.pause_needs_human(
-                        spec=spec,
-                        run=run,
-                        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                        reason=reason,
-                        suggested_cli=cli,
-                        handoff_stage=handoff_stage,
-                    )
-                )
-            return MergeOutcome(run=run)
+            return MergeOutcome(run=not_ready_run)
 
         self.runtime.store.append_event(
             "run.merge_queued",
@@ -282,119 +177,170 @@ class MergeQueue:
         merged_run: RunRecord | None = None
         merged_summary = ""
 
-        with self.runtime.repo_locks.merge_branch(spec.target_branch):
+        max_trial_launches = 3
+        max_control_reentries = 1
+        trial_launches = 0
+        control_reentries = 0
+        verified_trial_key: TrialMergeKey | None = None
 
-            def _eval_fresh() -> BranchFreshnessResult:
-                return evaluate_branch_freshness_in_lock(
+        def _eval_fresh(
+            cur_run: RunRecord, cur_verified: TrialMergeKey | None
+        ) -> BranchFreshnessResult:
+            return evaluate_branch_freshness_in_lock(
+                self.runtime,
+                spec=spec,
+                run=cur_run,
+                pr_number=live_pr.number,
+                base_sha=base_sha,
+                pinned_head_sha=live_sha or cur_run.head_sha,
+                active_wt=active_wt,
+                verify_cmd=resolved_cmd,
+                step_round=step_round,
+                stop_event=stop_event,
+                defer_trial_merge_verify=True,
+                verified_trial_key=cur_verified,
+            )
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return pause("Landing cancelled")
+
+            deferred: DeferredTrialMerge | None = None
+            with self.runtime.repo_locks.merge_branch(spec.target_branch):
+                fresh = _eval_fresh(run, verified_trial_key)
+                run = fresh.run
+                if fresh.already_merged_pr is not None:
+                    return external_merge(fresh.already_merged_pr)
+                fresh, gated_run = resolve_in_lock_control_gate(
+                    self.runtime,
+                    fresh=fresh,
+                    spec=spec,
+                    handoff_stage=handoff_stage,
+                    reevaluate=lambda cur_run=run, cur_key=verified_trial_key: _eval_fresh(
+                        cur_run, cur_key
+                    ),
+                )
+                run = fresh.run
+                if fresh.already_merged_pr is not None:
+                    return external_merge(fresh.already_merged_pr)
+                if gated_run is not None:
+                    return MergeOutcome(run=gated_run)
+                if fresh.in_lock_pr_error is not None:
+                    return pause(fresh.in_lock_pr_error)
+                if fresh.regated_run is not None:
+                    return MergeOutcome(run=fresh.regated_run)
+
+                if fresh.deferred_trial_verify is not None:
+                    deferred = fresh.deferred_trial_verify
+                    if (
+                        spec.is_promotion
+                        and verified_trial_key is not None
+                        and deferred.key.target_sha == verified_trial_key.target_sha
+                        and deferred.key.envelope_digest != verified_trial_key.envelope_digest
+                    ):
+                        return pause(
+                            "Promotion member envelope changed during verification. "
+                            "Retry to re-audit."
+                        )
+                    if trial_launches >= max_trial_launches:
+                        return pause("Target changed during merge verification, retry required")
+                else:
+                    drift_conflict_err = fresh.conflict_err
+                    drift_conflict_info = fresh.conflict_info
+                    drift_failure = fresh.verify_failure
+                    drift_transient = fresh.verify_transient
+                    drift_timeout_reason = fresh.verify_timeout_reason
+                    if (
+                        drift_conflict_err is None
+                        and drift_conflict_info is None
+                        and drift_failure is None
+                    ):
+                        merge_res = finalize_ready_merge_in_lock(
+                            self.runtime,
+                            spec=spec,
+                            run=run,
+                            fresh=fresh,
+                            pr_number=live_pr.number,
+                            step_round=step_round,
+                            handoff_stage=handoff_stage,
+                            cleanup_worktrees=lambda: self._cleanup_active_worktrees(
+                                spec.id, active_wt
+                            ),
+                            stop_event=stop_event,
+                        )
+                        run = merge_res.run
+                        if merge_res.already_merged_pr is not None:
+                            return external_merge(merge_res.already_merged_pr)
+                        if merge_res.paused_run is not None:
+                            return MergeOutcome(run=merge_res.paused_run)
+                        if merge_res.pause_reason is not None:
+                            return pause(merge_res.pause_reason)
+                        merged_run = merge_res.merged_run
+                        merged_summary = merge_res.merged_summary
+                        merge_err = merge_res.merge_err
+                    break
+
+            if stop_event is not None and stop_event.is_set():
+                return pause("Landing cancelled")
+            assert deferred is not None
+            outcome = run_deferred_trial_merge_verify(
+                self.runtime,
+                spec=spec,
+                run=run,
+                deferred=deferred,
+                active_wt=active_wt,
+                verify_cmd=resolved_cmd,
+                step_round=step_round,
+                stop_event=stop_event,
+            )
+            run = outcome.run
+            if outcome.launched:
+                trial_launches += 1
+            if outcome.cancelled or (stop_event is not None and stop_event.is_set()):
+                return pause("Landing cancelled")
+            if not outcome.launched and outcome.control_changed:
+                control_reentries += 1
+                verified_trial_key = None
+                if control_reentries <= max_control_reentries:
+                    continue
+                if paused := pause_run_for_control_gate(
+                    self.runtime, spec, run, handoff_stage=handoff_stage
+                ):
+                    return MergeOutcome(run=paused)
+                return pause("Landing controls changed during merge verification, retry required")
+            if outcome.verified_key is not None:
+                verified_trial_key = outcome.verified_key
+                continue
+
+            with self.runtime.repo_locks.merge_branch(spec.target_branch):
+                disp = adjudicate_deferred_trial_failure_in_lock(
                     self.runtime,
                     spec=spec,
                     run=run,
                     pr_number=live_pr.number,
-                    base_sha=base_sha,
-                    pinned_head_sha=live_sha or run.head_sha,
-                    active_wt=active_wt,
-                    verify_cmd=resolved_cmd,
-                    step_round=step_round,
+                    deferred=deferred,
+                    outcome=outcome,
+                    handoff_stage=handoff_stage,
                     stop_event=stop_event,
                 )
-
-            fresh = _eval_fresh()
-            run = fresh.run
-            if fresh.already_merged_pr is not None:
-                updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
-                return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
-            fresh, gated_run = resolve_in_lock_control_gate(
-                self.runtime,
-                fresh=fresh,
-                spec=spec,
-                handoff_stage=handoff_stage,
-                reevaluate=_eval_fresh,
-            )
-            run = fresh.run
-            if fresh.already_merged_pr is not None:
-                updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
-                return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
-            if gated_run is not None:
-                return MergeOutcome(run=gated_run)
-            if fresh.in_lock_pr_error is not None:
-                return pause(fresh.in_lock_pr_error)
-            if fresh.regated_run is not None:
-                return MergeOutcome(run=fresh.regated_run)
-            cur_target_sha = fresh.cur_target_sha
-            drift_conflict_err = fresh.conflict_err
-            drift_conflict_info = fresh.conflict_info
-            drift_failure = fresh.verify_failure
-            drift_transient = fresh.verify_transient
-            drift_timeout_reason = fresh.verify_timeout_reason
-
-            if drift_conflict_err is None and drift_conflict_info is None and drift_failure is None:
-                final_pr = (
-                    self.runtime.safe_get_pull_request(
-                        branch_name=run.branch_name,
-                        pr_number=live_pr.number,
-                        spec_id=spec.id,
-                        run_id=run.id,
-                    )
-                    if fresh.trial_verify_ran
-                    else fresh.in_lock_pr
-                )
-                if (
-                    final_pr is not None
-                    and final_pr.number == live_pr.number
-                    and final_pr.state == PullRequestState.MERGED
-                ):
-                    updated = self.record_external_merge(spec, run, final_pr)
-                    return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
-                if reason := pre_merge_error(self.runtime, spec, run, live_pr.number, final_pr):
-                    return pause(reason)
-                if paused := pause_on_landing_approval_error(
-                    self.runtime, spec, run, handoff_stage=handoff_stage
-                ):
-                    return MergeOutcome(run=paused)
-                if (
-                    not isinstance(self.runtime.host, LocalGitAdapter)
-                    or self.runtime.handoff_enabled()
-                ):
-                    try:
-                        self.runtime.git_ops.verify_remote_target(
-                            spec.target_branch, cur_target_sha
-                        )
-                    except WorkspaceError as exc:
-                        return pause(str(exc))
-                if self.runtime.resolve_target_branch_sha(spec.target_branch) != cur_target_sha:
-                    return pause("Target changed during merge verification, retry required")
-                if stop_event is not None and stop_event.is_set():
-                    return pause("Landing cancelled")
-                if spec.is_promotion and (
-                    fresh.trial is None
-                    or not self.runtime.promotion_envelope_matches(run, fresh.trial)
-                ):
-                    return pause(
-                        "Promotion member envelope changed during verification. Retry to re-audit."
-                    )
-                strategy = self.runtime.resolve_merge_strategy(spec)
-                if error := self.runtime.merge_strategy_error(strategy):
-                    return pause(error)
-                run = reserve_merge_or_pause(self.runtime, spec, run, handoff_stage=handoff_stage)
-                if run.phase != RunPhase.MERGING:
-                    return MergeOutcome(run=run)
-                merged_run, merged_summary, merge_err, cancelled_in_merge = (
-                    execute_merge_step_in_lock(
-                        self.runtime,
-                        spec=spec,
-                        run=run,
-                        pr_number=live_pr.number,
-                        step_round=step_round,
-                        cur_target_sha=cur_target_sha,
-                        strategy=strategy,
-                        cleanup_worktrees=lambda: self._cleanup_active_worktrees(
-                            spec.id, active_wt
-                        ),
-                        stop_event=stop_event,
-                    )
-                )
-                if cancelled_in_merge:
-                    return pause("Landing cancelled")
+                run = disp.run
+                if disp.already_merged_pr is not None:
+                    return external_merge(disp.already_merged_pr)
+                if disp.paused_run is not None:
+                    return MergeOutcome(run=disp.paused_run)
+                if disp.pause_reason is not None:
+                    return pause(disp.pause_reason)
+            if disp.retry_stale:
+                verified_trial_key = None
+                if trial_launches < max_trial_launches:
+                    continue
+                return pause("Target changed during merge verification, retry required")
+            if outcome.publish_failure is not None:
+                outcome.publish_failure()
+            drift_failure = disp.verify_failure
+            drift_transient = disp.verify_transient
+            drift_timeout_reason = disp.verify_timeout_reason
+            break
 
         if merged_run is not None:
             if active_wt is not None:
@@ -435,13 +381,4 @@ class MergeQueue:
         return record_external_merge(self.runtime, spec, run, pr)
 
     def _cleanup_active_worktrees(self, spec_id: str, active_wt: Path | None) -> None:
-        checker = getattr(self.runtime.sandbox, "is_registered_worktree", None)
-        if active_wt is not None and (not callable(checker) or checker(active_wt)):
-            self.runtime.sandbox.cleanup_worktree(active_wt)
-        canonical = self.runtime.sandbox.worktree_path_for(spec_id)
-        if (
-            canonical != active_wt
-            and canonical.exists()
-            and (not callable(checker) or checker(canonical))
-        ):
-            self.runtime.sandbox.cleanup_worktree(canonical)
+        cleanup_active_worktrees(self.runtime, spec_id, active_wt)

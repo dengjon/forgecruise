@@ -187,6 +187,13 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 - **Fail-Closed 消费铁律**：当验证运行在脏工作树、非 Git 目录、缺少 `target_sha`、merge-base 为零或多个、或遇到不支持的 Git 状态/diff 错误时，控制面诚实标记 `complete: false` 并将不可证明的差异数组置为 `null`（绝不伪造 `[]`）。**下游 `verify_cmd` 脚本在 `FORGECRUISE_CHANGED_FILES_FILE` 未设置、文件不存在/不可读、JSON 非法或 `complete != true` 时，必须回退执行全量验证。**
 - **跨执行器投递**：`host` 导出宿主机临时清单路径（临时路径不计入 `verify_env_equivalence_snapshot`）；`docker_run` 保留 `/run/fc-meta/changed-files.json`（拒绝与 `workdir`、`cache_mounts` 或 `extra_ro_mounts` 重叠），在可遍历临时目录中以 `0444` 只读挂载 `:ro` 并在 `0600` `--env-file` 中导出该路径，同时保持 `<workdir>/.git:ro` 屏蔽不变；`docker_exec` 在经 `resolve_verified_docker_exec_workdir` 校验的 `verify_scratch_root` 同级临时目录落盘、导出容器内映射路径并在 `finally:` 清理，且保持零复用策略不变。
 
+### 按槽位隔离的验证缓存挂载（`cache_mounts[].scope`）与 `FORGECRUISE_VERIFY_SLOT_ID`
+
+为在高并发验证场景下安全复用 CMake、Cargo、Gradle、Bazel 等增量构建缓存而不引入构建工具耦合，`GitWorktreeSandbox` 在每次验证尝试获取 `verify_semaphore` 后按最小空闲非负整数（`0, 1, 2, ...`）分配确定性槽位 ID，并在 `finally:` 中先于 `verify_semaphore` 释放（包含瞬时重试退避期间），同时将该变量排除在 `verify_env_equivalence_snapshot` 之外，并向 `host`、`docker_run` 与 `docker_exec` 统一导出 `FORGECRUISE_VERIFY_SLOT_ID`（剥离宿主机伪造值）：
+
+- **`verify_executor.cache_mounts[].scope`（`shared` | `per_slot`，默认 `shared`）**：`shared` 完整保留既有 `<cache_root>/<name>` 布局与字节一致指纹；`per_slot` 严格落在保留前缀 `<cache_root>/.per-slot/<name>/...` 下（使用显式 `verify_cache_dir` 时附加按 `state_dir` 哈希隔离的 `proj-<project_id>-<state_hash>` 或 `ctx-<state_hash>` 命名空间，最终挂载 `slot-<id>`），杜绝与 `shared` 挂载、跨项目或同 `project_id` 不同工作区之间的路径重叠，并对每一级路径执行无符号链接与根目录约束校验。
+- **预写持久化槽位隔离标记（防未确认清理污染）**：`DockerRunVerifyExecutor` 在启动 `docker run` 前为每个 `per_slot` 挂载在容器挂载目录之外原子写入 `0600` 预写标记 `<per_slot_base>/.slot-<id>.quarantined.json`（含 `container_name`、`nonce`、`slot_id`；任一写入失败即回滚已写标记并拒绝启动），仅在容器正常退出或 `_confirm_container_cleanup` 确认容器不存在后删除。若清理未确认或进程被强杀，标记跨进程持久保留，后续运行（含新启动的 `forgecruise run once`）会通过 `docker inspect` 检查容器：确认不存在则自动清理并复用槽位，否则立即 fail-closed 并提示 `docker rm -f <container_name>` 恢复命令。`forgecruise doctor` 会以只读方式探测 `per_slot` 挂载（含 `slot-0` 与残留隔离标记）并输出 `scope`。
+
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：
@@ -302,7 +309,7 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 2. **用解耦四层语义边界（`boundary_policy`）平衡安全红线与工程吞吐**：
    - **第 1 层（硬安全边界）**：`protected_paths` 始终在提交前硬拦截（除非在 `authorized_protected_paths` 中显式授权）；`verification_control_paths`（如 `conftest.py`、`pytest.ini`、`pyproject.toml`、`vitest.config.*`、`setupTests.*` 等测试框架与验证控制文件）始终被确定性标记并送入零经验独立审查；
    - **第 2 层（操作感知测试完整性 `test_integrity_mode`: `audit` | `hard` | `off`）**：基于 `test_paths`（默认 `tests/`、`web/src/**/*.test.*`、`**/*.spec.*`）区分**新增测试文件（允许）**与**修改/删除既有测试文件**——在 `audit` 模式下交由零经验独立审查重点审计是否弱化断言（产出 `test_integrity` 发现），在 `hard` 模式下未经授权则 fail-closed 拦截至 Gate #2；
-   - **第 3 层（语义范围 `allowed_paths_mode`: `hard` | `advisory`）**：`hard` 模式下触碰 `allowed_paths` 之外的文件会暂停至 Gate #2；`advisory` 模式下 `allowed_paths` 作为范围提示，越界路径（`advisory_outside_allowed`）进入零经验独立审查执行 `scope_drift` 审计。在 `advisory` 模式下，`path_overlap_policy: defer` 仍提供尽力而为的粗粒度并发防冲突，真正的合入正确性由按分支串行化的 `MergeQueue.land()` `trial_merge_verify` 兜底；
+   - **第 3 层（语义范围 `allowed_paths_mode`: `hard` | `advisory`）**：`hard` 模式下触碰 `allowed_paths` 之外的文件会暂停至 Gate #2；`advisory` 模式下 `allowed_paths` 作为范围提示，越界路径（`advisory_outside_allowed`）进入零经验独立审查执行 `scope_drift` 审计。在 `advisory` 模式下，`path_overlap_policy: defer` 仍提供尽力而为的粗粒度并发防冲突，真正的合入正确性由 `MergeQueue.land()` 的乐观锁外 `trial_merge_verify` 配合短持锁复核与失败裁决兜底——慢速试合并验证在 `merge_branch` 分支锁外针对锚定提交执行（至多 3 次启动，不阻塞同分支兄弟 Spec 合入），通过后短持锁校验规范 `TrialMergeKey`（含 `target_sha`、`head_sha`、`forced_verify_profile`、`spec_sha`、`trial_tree_oid` 与 `envelope_digest`）再原子执行 `reserve_merge`、工作区清理与合入；锁外失败也会短持锁裁决，优先处理外部已合入、`HOLD`/`SET_VERIFY_PROFILE`、授权与取消信号，并在目标分支已推进时丢弃过时失败日志重试，避免基于陈旧目标误触发 Auto-Fix；
    - **第 4 层（卫生与体量预算）**：自动检测疑似拼写错误的顶层点目录/点文件（`dot_typo_roots`），并记录 `diff_stats`（文件数、增删行、二进制文件数及 `exceeds_budget` 警告，默认阈值 `max_files_warning: 25`、`max_lines_warning: 1200`）；
    - **Fail-Closed 迁移 vs 新脚手架默认值**：存量项目未配置 `boundary_policy` 时保持既有硬策略（`protected_paths: ["tests/", ".github/", ".forgecruise/"]`、`allowed_paths_mode: hard`、`test_integrity_mode: audit`），绝不静默降级；新建脚手架项目（`forgecruise init` / `workspace init`）默认采用 `protected_paths: [".github/", ".forgecruise/"]` + `allowed_paths_mode: advisory` + `test_integrity_mode: audit`。存量仓库可按需将 `tests/` 移出 `protected_paths` 并显式配置 `boundary_policy` 平滑迁移。
 3. **防止 Agent 弱化既有测试同时允许自由补充新测试**：

@@ -414,6 +414,13 @@ class VerifyExecutorMode(StrEnum):
     DOCKER_EXEC = "docker_exec"
 
 
+class VerifyCacheMountScope(StrEnum):
+    """Concurrency isolation scope for controller-managed `docker_run` cache mounts."""
+
+    SHARED = "shared"
+    PER_SLOT = "per_slot"
+
+
 class MergeFreshnessPolicy(StrEnum):
     """Freshness verification policy when the target branch advances before merge."""
 
@@ -2531,6 +2538,7 @@ class VerifyCacheMount(BaseModel):
 
     name: str
     target: str
+    scope: VerifyCacheMountScope = VerifyCacheMountScope.SHARED
 
     @field_validator("name")
     @classmethod

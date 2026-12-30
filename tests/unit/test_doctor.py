@@ -18,6 +18,7 @@ from forgecruise.config import (
     RunnerKind,
     SandboxKind,
     VerifyCacheMount,
+    VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
     local_overrides_path,
@@ -739,3 +740,121 @@ def test_doctor_submodule_mirror_validation_and_zero_overhead_when_none(
     rendered_bad = buf_bad.getvalue()
     assert "Submodules" in rendered_bad
     assert "FAIL" in rendered_bad
+
+
+def test_doctor_per_slot_cache_mounts_read_only_scope_symlink_and_quarantine_checks(
+    tmp_path: Path,
+) -> None:
+    """FEAT-089: `doctor` checks per_slot mounts read-only and reports scope on ok & error rows."""
+    from forgecruise.verify_executors import resolve_cache_mount_host_dir
+
+    repo = _init_git_repo(tmp_path / "doctor-perslot-repo")
+    cache_root = tmp_path / "perslot-cache-root"
+    fake_docker = _write_fake_docker(
+        tmp_path,
+        version_out="28.1.0",
+        inspect_map={PINNED_IMAGE: (0, PINNED_ID, "")},
+    )
+
+    shared_mount = VerifyCacheMount(name="ccache", target="/cache/ccache")
+    per_slot_mount = VerifyCacheMount(
+        name="cmake-build", target="/cache/build", scope=VerifyCacheMountScope.PER_SLOT
+    )
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cpp-core",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                cache_mounts=[shared_mount, per_slot_mount],
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_cache_dir": str(cache_root),
+                "verify_executor": {"docker_bin": str(fake_docker)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Missing cache_root succeeds read-only without creating any directories; reports scope
+    res_clean = run_doctor(repo)
+    assert res_clean.exit_code == 0, res_clean.report
+    assert not cache_root.exists()
+    ve_clean = res_clean.report["verify_executor"]
+    assert ve_clean["cache_mounts_ok"] is True
+    by_name = {row["name"]: row for row in ve_clean["cache_mounts"]}
+    assert by_name["ccache"]["scope"] == "shared"
+    assert by_name["ccache"]["ok"] is True
+    assert by_name["cmake-build"]["scope"] == "per_slot"
+    assert by_name["cmake-build"]["ok"] is True
+    assert by_name["cmake-build"]["exists"] is False
+    assert "/.per-slot/cmake-build/" in by_name["cmake-build"]["host_path"]
+    assert by_name["cmake-build"]["host_path"].endswith("/slot-0")
+
+    # Compute exact per_slot slot-0 path without mutating disk
+    assert res_clean.ctx is not None
+    slot0_path = resolve_cache_mount_host_dir(
+        per_slot_mount,
+        verify_cache_dir=cache_root,
+        state_dir=res_clean.ctx.state_dir,
+        workdir="/work",
+        create=False,
+        slot_id=0,
+        project_id=res_clean.ctx.project_id,
+    )
+    assert not cache_root.exists()
+
+    # 2. Symlinked slot-0 fails closed and reports scope="per_slot" on error row
+    slot0_path.parent.mkdir(parents=True)
+    outside = tmp_path / "outside-slot"
+    outside.mkdir()
+    slot0_path.symlink_to(outside)
+
+    res_sym = run_doctor(repo)
+    assert res_sym.exit_code == 1
+    assert res_sym.report["verify_executor_ok"] is False
+    ve_sym = res_sym.report["verify_executor"]
+    assert ve_sym["cache_mounts_ok"] is False
+    sym_by_name = {row["name"]: row for row in ve_sym["cache_mounts"]}
+    assert sym_by_name["ccache"]["scope"] == "shared"
+    assert sym_by_name["ccache"]["ok"] is True
+    assert sym_by_name["cmake-build"]["scope"] == "per_slot"
+    assert sym_by_name["cmake-build"]["ok"] is False
+    assert "symlink" in (sym_by_name["cmake-build"]["error"] or "").lower()
+
+    # 3. Non-directory slot-0 fails closed with scope="per_slot"
+    slot0_path.unlink()
+    slot0_path.write_text("not-a-dir\n", encoding="utf-8")
+    res_file = run_doctor(repo)
+    assert res_file.exit_code == 1
+    file_by_name = {row["name"]: row for row in res_file.report["verify_executor"]["cache_mounts"]}
+    assert file_by_name["cmake-build"]["scope"] == "per_slot"
+    assert file_by_name["cmake-build"]["ok"] is False
+    assert "not a directory" in (file_by_name["cmake-build"]["error"] or "").lower()
+
+    # 4. Lingering .slot-0.quarantined.json marker is surfaced read-only without deleting it
+    slot0_path.unlink()
+    slot0_path.mkdir()
+    marker_path = slot0_path.parent / ".slot-0.quarantined.json"
+    marker_path.write_text(
+        json.dumps({"container_name": "fc-verify-deadbeef", "nonce": "deadbeef", "slot_id": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+    res_quar = run_doctor(repo)
+    assert res_quar.exit_code == 1
+    quar_by_name = {row["name"]: row for row in res_quar.report["verify_executor"]["cache_mounts"]}
+    assert quar_by_name["cmake-build"]["scope"] == "per_slot"
+    assert quar_by_name["cmake-build"]["ok"] is False
+    assert "fc-verify-deadbeef" in (quar_by_name["cmake-build"]["error"] or "")
+    assert "quarantined" in (quar_by_name["cmake-build"]["error"] or "").lower()
+    assert marker_path.is_file()

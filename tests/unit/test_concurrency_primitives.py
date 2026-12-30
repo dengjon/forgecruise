@@ -935,3 +935,277 @@ def test_run_verify_backoff_releases_semaphore_honors_stop_event_and_budget(
         attempts=1,
         max_attempts=4,
     )
+
+
+def test_verify_slot_allocator_assigns_disjoint_slots_and_reuses_zero(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FEAT-089: Concurrent verifications get disjoint bounded slots and reuse slot 0."""
+    verify_sem = threading.Semaphore(2)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=verify_sem,
+    )
+    wt_a, _ = sandbox.prepare_worktree("FEAT-891", "fc/FEAT-891-slot-a", "main")
+    wt_b, _ = sandbox.prepare_worktree("FEAT-892", "fc/FEAT-892-slot-b", "main")
+    wt_c, _ = sandbox.prepare_worktree("FEAT-893", "fc/FEAT-893-slot-c", "main")
+
+    # 1. verify_env_equivalence_snapshot is invariant to FORGECRUISE_VERIFY_SLOT_ID
+    snap_base = sandbox.verify_env_equivalence_snapshot(wt_a, base_env={"PATH": "/usr/bin"})
+    snap_s0 = sandbox.verify_env_equivalence_snapshot(
+        wt_a, base_env={"PATH": "/usr/bin", "FORGECRUISE_VERIFY_SLOT_ID": "0"}
+    )
+    snap_s1 = sandbox.verify_env_equivalence_snapshot(
+        wt_a, base_env={"PATH": "/usr/bin", "FORGECRUISE_VERIFY_SLOT_ID": "1"}
+    )
+    assert snap_base == snap_s0 == snap_s1
+
+    # 2. Concurrent runs under Semaphore(2) receive strictly disjoint slots in {0, 1}
+    import forgecruise.workspace as workspace_mod
+
+    real_exec = sandbox.verify_executor.execute
+    active_slots: set[int] = set()
+    active_lock = threading.Lock()
+    observed_concurrent_pairs: list[tuple[int, int]] = []
+    seen_slots: list[int] = []
+    both_inside = threading.Barrier(2)
+    pair_synced = {"done": False}
+
+    def _spy_exec(request: Any) -> Any:
+        assert request.verify_slot_id is not None
+        sid = request.verify_slot_id
+        with active_lock:
+            assert sid not in active_slots, f"Duplicate concurrent slot_id {sid}"
+            active_slots.add(sid)
+            seen_slots.append(sid)
+            should_sync = not pair_synced["done"] and len(seen_slots) <= 2
+        try:
+            if should_sync:
+                both_inside.wait(timeout=5.0)
+                with active_lock:
+                    observed_concurrent_pairs.append((len(active_slots), max(active_slots)))
+                    pair_synced["done"] = True
+            return real_exec(request)
+        finally:
+            with active_lock:
+                active_slots.discard(sid)
+
+    print_slot_cmd = "python3 -c 'import os; print(os.environ[\"FORGECRUISE_VERIFY_SLOT_ID\"])'"
+    mp = pytest.MonkeyPatch()
+    mp.setattr(sandbox.verify_executor, "execute", _spy_exec)
+    errors: list[BaseException] = []
+    outputs: list[int] = []
+    out_lock = threading.Lock()
+    try:
+
+        def _worker(wt: Path) -> None:
+            try:
+                res = sandbox.run_verify(wt, print_slot_cmd)
+                assert res.succeeded, res.stderr
+                with out_lock:
+                    outputs.append(int(res.stdout.strip()))
+            except BaseException as exc:  # pragma: no cover
+                with out_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(wt_a,)),
+            threading.Thread(target=_worker, args=(wt_b,)),
+            threading.Thread(target=_worker, args=(wt_c,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+    finally:
+        mp.undo()
+
+    assert errors == []
+    assert len(outputs) == 3
+    assert set(outputs).issubset({0, 1})
+    assert observed_concurrent_pairs == [(2, 1), (2, 1)]
+
+    # 3. Sequential runs reuse slot 0 deterministically
+    for _ in range(3):
+        seq_res = sandbox.run_verify(wt_a, print_slot_cmd)
+        assert seq_res.succeeded
+        assert seq_res.stdout.strip() == "0"
+
+    # 4. Slot is released BEFORE verify_semaphore on both command failure and executor exception
+    fail_res = sandbox.run_verify(wt_a, "exit 1")
+    assert not fail_res.succeeded
+    assert sandbox.run_verify(wt_a, print_slot_cmd).stdout.strip() == "0"
+
+    orig_release = verify_sem.release
+    release_order: list[str] = []
+
+    def _spy_sem_release(n: int = 1) -> None:
+        # When semaphore is released, slot 0 MUST already be free in allocator!
+        with sandbox._verify_slot_allocator._lock:
+            assert 0 not in sandbox._verify_slot_allocator._in_use
+        release_order.append("sem_released_after_slot_free")
+        orig_release(n)
+
+    def _boom_exec(_req: Any) -> Any:
+        raise RuntimeError("executor-boom")
+
+    mp2 = pytest.MonkeyPatch()
+    mp2.setattr(verify_sem, "release", _spy_sem_release)
+    mp2.setattr(sandbox.verify_executor, "execute", _boom_exec)
+    try:
+        with pytest.raises(RuntimeError, match="executor-boom"):
+            sandbox.run_verify(wt_a, "true")
+    finally:
+        mp2.undo()
+    assert release_order == ["sem_released_after_slot_free"]
+    assert sandbox.run_verify(wt_a, print_slot_cmd).stdout.strip() == "0"
+
+    # 5. Distinct slots are still assigned concurrently when verify_semaphore is None
+    unbounded_sb = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"], verify_semaphore=None)
+    unbounded_barrier = threading.Barrier(2)
+    unbounded_slots: list[int] = []
+    unbounded_lock = threading.Lock()
+    unbounded_real = unbounded_sb.verify_executor.execute
+
+    def _unbounded_spy(req: Any) -> Any:
+        assert req.verify_slot_id is not None
+        unbounded_barrier.wait(timeout=5.0)
+        with unbounded_lock:
+            unbounded_slots.append(req.verify_slot_id)
+        return unbounded_real(req)
+
+    mp3 = pytest.MonkeyPatch()
+    mp3.setattr(unbounded_sb.verify_executor, "execute", _unbounded_spy)
+    try:
+        t1 = threading.Thread(target=unbounded_sb.run_verify, args=(wt_a, "true"))
+        t2 = threading.Thread(target=unbounded_sb.run_verify, args=(wt_b, "true"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+    finally:
+        mp3.undo()
+    assert sorted(unbounded_slots) == [0, 1]
+    assert workspace_mod is not None
+
+
+def test_verify_slot_released_during_retry_backoff_cancel_and_budget_expiry(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FEAT-089: Slot is released during retry backoff, reacquired on retry, and never leaked."""
+    sem = threading.Semaphore(1)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=sem,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.35,
+    )
+    wt_a, _ = sandbox.prepare_worktree("FIX-894", "fc/FIX-894-slot-backoff-a", "main")
+    wt_b, _ = sandbox.prepare_worktree("FIX-895", "fc/FIX-895-slot-backoff-b", "main")
+
+    # 1. During Run A's retry backoff, Run B acquires slot 0; Run A reacquires slot 0 on retry
+    slot_log = tmp_path / "slot_order.log"
+    a_counter = tmp_path / "slot_a_count.txt"
+    cmd_a = _write_verify_script(
+        tmp_path,
+        "slot_backoff_a.py",
+        (
+            "import os, pathlib, sys\n"
+            f"c = pathlib.Path({str(a_counter)!r})\n"
+            f"log = pathlib.Path({str(slot_log)!r})\n"
+            "n = int(c.read_text()) + 1 if c.exists() else 1\n"
+            "c.write_text(str(n))\n"
+            'slot = os.environ["FORGECRUISE_VERIFY_SLOT_ID"]\n'
+            'with log.open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(f"A-{n}:slot={slot}\\n")\n'
+            "if n == 1:\n"
+            '    sys.stderr.write("npm error code ERR_SSL_BAD_RECORD_TYPE\\n")\n'
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    cmd_b = _write_verify_script(
+        tmp_path,
+        "slot_backoff_b.py",
+        (
+            "import os, pathlib\n"
+            f"log = pathlib.Path({str(slot_log)!r})\n"
+            'slot = os.environ["FORGECRUISE_VERIFY_SLOT_ID"]\n'
+            'with log.open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(f"B-1:slot={slot}\\n")\n'
+        ),
+    )
+    holder: dict[str, Any] = {}
+    t_a = threading.Thread(target=lambda: holder.__setitem__("a", sandbox.run_verify(wt_a, cmd_a)))
+    t_a.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if slot_log.exists() and "A-1:slot=0" in slot_log.read_text():
+            break
+        time.sleep(0.01)
+    res_b = sandbox.run_verify(wt_b, cmd_b)
+    t_a.join(timeout=10.0)
+    assert not t_a.is_alive()
+    assert res_b.succeeded and holder["a"].succeeded
+    assert slot_log.read_text().splitlines() == ["A-1:slot=0", "B-1:slot=0", "A-2:slot=0"]
+
+    # 2. Cancellation during backoff never leaks slot
+    stop_ev = threading.Event()
+    sb_cancel = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=threading.Semaphore(1),
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=5.0,
+    )
+    c_file = tmp_path / "slot_cancel.txt"
+    cancel_cmd = _write_verify_script(
+        tmp_path,
+        "slot_cancel.py",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(c_file)!r}).write_text('1')\n"
+            'sys.stderr.write("npm error code EAI_AGAIN\\n")\n'
+            "sys.exit(1)\n"
+        ),
+    )
+    c_res: list[Any] = []
+    tc = threading.Thread(
+        target=lambda: c_res.append(sb_cancel.run_verify(wt_a, cancel_cmd, stop_event=stop_ev))
+    )
+    tc.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not c_file.exists():
+        time.sleep(0.01)
+    time.sleep(0.05)
+    stop_ev.set()
+    tc.join(timeout=3.0)
+    assert not tc.is_alive()
+    assert getattr(c_res[0], "cancelled", False) is True
+    assert sb_cancel._verify_slot_allocator._in_use == set()
+
+    # 3. Budget expiry before attempt execution never leaks slot
+    sb_budget = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=threading.Semaphore(1),
+        verify_transient_retries=2,
+        verify_total_budget_sec=1,
+        verify_retry_backoff_sec=0.6,
+    )
+    budget_cmd = _write_verify_script(
+        tmp_path,
+        "slot_budget.py",
+        (
+            "import sys, time\n"
+            "time.sleep(0.5)\n"
+            'sys.stderr.write("npm error code ENOTFOUND\\n")\n'
+            "sys.exit(1)\n"
+        ),
+    )
+    res_bgt = sb_budget.run_verify(wt_a, budget_cmd)
+    assert not res_bgt.succeeded
+    assert sb_budget._verify_slot_allocator._in_use == set()
