@@ -458,7 +458,7 @@ def _admissible_actions_for(
         return ("DROP", "DEFER")
     if finding in {"falsified", "inconclusive"}:
         return ("REWRITE", "DROP", "DEFER")
-    if finding == "supported" and promote_blocked_by_stage_two:
+    if promote_blocked_by_stage_two:
         return ("REWRITE", "DROP", "DEFER")
     return ("PROMOTE", "REWRITE", "DROP", "DEFER")
 
@@ -643,7 +643,7 @@ def _verify_type_a_citations(
         try:
             real_target = cur.resolve(strict=True)
             st = os.lstat(real_target)
-        except OSError as exc:
+        except (FileNotFoundError, NotADirectoryError) as exc:
             errors.append(f"Citation #{idx} unreadable ({citation.path!r}): {exc}")
             continue
         if not real_target.is_relative_to(resolved_root) or not stat.S_ISREG(st.st_mode):
@@ -713,7 +713,7 @@ def _apply_patch_hardened(
         return "Finalist patch is empty"
     try:
         check_proc = _run_git_hardened(
-            ["apply", "--check", "--whitespace=nowarn", "-"],
+            ["apply", "--check", "--index", "--whitespace=nowarn", "-"],
             cwd=checkout_dir,
             git_bin=git_bin,
             stdin_text=patch_text,
@@ -725,7 +725,7 @@ def _apply_patch_hardened(
             )
             return f"Finalist patch failed clean git apply --check: {detail}"
         apply_proc = _run_git_hardened(
-            ["apply", "--whitespace=nowarn", "-"],
+            ["apply", "--index", "--whitespace=nowarn", "-"],
             cwd=checkout_dir,
             git_bin=git_bin,
             stdin_text=patch_text,
@@ -772,7 +772,9 @@ def _evaluate_finalist_hard_boundary(
     # Zero waivers: strip authorized_protected_paths on the evaluation contract.
     zero_waiver_spec = spec.model_copy(update={"authorized_protected_paths": []})
     try:
-        with strict_sandbox.detached_checkout(base_oid) as checkout_dir:
+        with strict_sandbox.detached_checkout(
+            base_oid, materialize_submodules=False
+        ) as checkout_dir:
             apply_err = _apply_patch_hardened(
                 checkout_dir, patch_bytes, git_bin=strict_sandbox.git_bin
             )
@@ -786,7 +788,7 @@ def _evaluate_finalist_hard_boundary(
                 require_non_empty_allowed_paths=True,
             )
             return boundary_check, None
-    except WorkspaceError as exc:
+    except (WorkspaceError, OSError) as exc:
         raise ResearchAuditInfraError(
             f"Controller failed to create detached checkout for boundary audit: {exc}"
         ) from exc
@@ -926,11 +928,16 @@ def audit_research_bundle(
                 integrity_errors=("Missing Type A snapshot or discovery claim",),
                 promote_blocked_by_stage_two=promote_blocked_by_stage_two,
             )
-        citation_errors = _verify_type_a_citations(
-            source_snapshot_dir,
-            expected_source_set_sha=task.source_set_sha,
-            claim=discovery_claim,
-        )
+        try:
+            citation_errors = _verify_type_a_citations(
+                source_snapshot_dir,
+                expected_source_set_sha=task.source_set_sha,
+                claim=discovery_claim,
+            )
+        except OSError as exc:
+            raise ResearchAuditInfraError(
+                f"Controller failed to read Type A snapshot: {exc}"
+            ) from exc
         if citation_errors:
             return _build_audit_result(
                 bundle_sha=bundle_sha,

@@ -15,6 +15,7 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -23,6 +24,7 @@ from forgecruise.config import SubmoduleMode, _has_control_chars, validate_submo
 from forgecruise.research.models import (
     DIGEST_RE,
     MAX_BUNDLE_FILES,
+    MAX_BUNDLE_TRIALS,
     ExperimentTrial,
     ResearchArtifactBundle,
     ResearchProgress,
@@ -45,6 +47,9 @@ from forgecruise.workspace import (
 DEFAULT_MAX_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB cap for untrusted JSON payloads
 DEFAULT_MAX_JSON_DEPTH = 16
 DEFAULT_MAX_EVENTS_BYTES = 16 * 1024 * 1024  # 16 MiB cap for events.jsonl
+# Leave room for progress events and keep persisted seq hashes within the 1 MiB job record.
+_MAX_EVENT_SEQ = 2 * MAX_BUNDLE_TRIALS
+_MAX_GAP_SAMPLE = 32
 DEFAULT_MAX_WALK_DEPTH = 16
 DEFAULT_STREAM_CHUNK_BYTES = 65536
 _MAX_OUT_FILES_OVERHEAD = 64  # bundle.json, events.jsonl, logs beyond MAX_BUNDLE_FILES
@@ -819,6 +824,7 @@ def _validate_events_bytes(
         complete_bytes = raw[: last_nl + 1] if last_nl >= 0 else b""
 
     observed_hashes: dict[int, str] = {}
+    trial_ids: set[str] = set()
     events_by_seq: dict[int, ResearchProgress | ExperimentTrial] = {}
     for line_no, raw_line in enumerate(complete_bytes.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -827,9 +833,9 @@ def _validate_events_bytes(
         parsed = parse_untrusted_json_bytes(stripped, max_bytes=max_line_bytes, max_depth=max_depth)
         event = _parse_event_object(parsed)
         seq = event.seq
-        if seq < 1:
+        if not 1 <= seq <= _MAX_EVENT_SEQ:
             raise ExchangeValidationError(
-                f"Journal event on line {line_no} has invalid seq={seq} (must be >= 1)"
+                f"Journal line {line_no} has invalid seq={seq} (expected 1..{_MAX_EVENT_SEQ})"
             )
         seq_hash = compute_event_seq_hash(event)
 
@@ -848,6 +854,10 @@ def _validate_events_bytes(
             # Identical duplicate record: deduplicate cleanly.
             continue
 
+        if isinstance(event, ExperimentTrial):
+            if event.trial_id in trial_ids:
+                raise ExchangeValidationError(f"Duplicate journal trial_id: {event.trial_id!r}")
+            trial_ids.add(event.trial_id)
         observed_hashes[seq] = seq_hash
         if seq > after_seq:
             events_by_seq[seq] = event
@@ -862,7 +872,10 @@ def _validate_events_bytes(
         )
 
     highest_seq = max(observed_hashes.keys(), default=0)
-    missing_seqs = tuple(seq for seq in range(1, highest_seq + 1) if seq not in observed_hashes)
+    missing_seqs: tuple[int, ...] = ()
+    if len(observed_hashes) != highest_seq:
+        gaps = (seq for seq in range(1, highest_seq + 1) if seq not in observed_hashes)
+        missing_seqs = tuple(islice(gaps, _MAX_GAP_SAMPLE))
     if require_no_gaps and missing_seqs:
         raise ExchangeValidationError(
             f"events.jsonl has missing sequence gap(s) before final_seq={highest_seq}: "
@@ -897,7 +910,7 @@ def read_events_jsonl(
     - Verifies every observed sequence number against `prior_seq_hashes` (quarantining
       historical conflicting replays or deletions even when `seq <= after_seq`).
     - Deduplicates identical `(seq, seq_hash)` records cleanly.
-    - Detects missing sequence gaps and partial trailing lines.
+    - Reports a bounded sample of missing sequences and detects partial trailing lines.
     """
     try:
         raw = _open_regular_file_nofollow_bounded(path, max_bytes=max_bytes)
@@ -1076,6 +1089,7 @@ def seal_artifact_bundle(
     ensure_private_dir(staging_tmp, mode=0o700)
 
     cumulative_bytes = 0
+    entry_count = 0
     file_count = 0
     max_total_files = MAX_BUNDLE_FILES + _MAX_OUT_FILES_OVERHEAD
     sealed_files: dict[str, SealedFileRecord] = {}
@@ -1189,11 +1203,20 @@ def seal_artifact_bundle(
                 os.close(src_fd)
 
     def _walk_out(dir_fd: int, prefix: str, depth: int) -> None:
+        nonlocal entry_count
         if depth > DEFAULT_MAX_WALK_DEPTH:
             raise ExchangeValidationError(
                 f"out/ directory nesting exceeded maximum depth ({DEFAULT_MAX_WALK_DEPTH})"
             )
-        for name in sorted(os.listdir(dir_fd)):
+        # Bound enumeration itself before sorting, including empty directories.
+        names = []
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                entry_count += 1
+                if entry_count > 2 * max_total_files:
+                    raise ExchangeQuotaExceededError("out/ entry count exceeded limit")
+                names.append(entry.name)
+        for name in sorted(names):
             rel = f"{prefix}/{name}" if prefix else name
             _validate_out_entry_name(name, rel_path=rel)
             st = os.lstat(name, dir_fd=dir_fd)

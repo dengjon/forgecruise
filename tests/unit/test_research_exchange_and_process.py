@@ -993,6 +993,36 @@ def test_container_adapter_capabilities_hardened_argv_uncertain_lookup_and_cance
     with pytest.raises(ResearchCancelError, match="cancellation unconfirmed"):
         adapter.cancel(rec["job_handle"])
 
+    with monkeypatch.context() as mp:
+        payload: dict[str, Any] = {}
+        mp.setattr(adapter, "_inspect_container_raw", lambda *_: ("present", payload, ""))
+        with pytest.raises(ResearchLookupUncertainError):
+            adapter.lookup(req.attempt_id)
+        state = {"Status": "created", "Running": False, "ExitCode": 0}
+        payload["State"] = state
+        assert adapter.status(rec["job_handle"]).state == "launching"
+        with pytest.raises(ResearchBackendError, match="writer termination"):
+            adapter.collect_sealed(rec["job_handle"])
+        for status in ("restarting", "removing", "dead", "unknown"):
+            state["Status"] = status
+            with pytest.raises(ResearchLookupUncertainError):
+                adapter.lookup(req.attempt_id)
+        state.update(Status="running", Running=True)
+        # A client-side error cannot prove that the daemon stopped the writer.
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(125)"]) as cli:
+            assert cli.wait() == 125
+            adapter._procs[req.attempt_id] = cli
+            assert adapter.status(rec["job_handle"]).state == "running"
+        state.update(Status="exited", Running=False, ExitCode=True)
+        with pytest.raises(ResearchLookupUncertainError):
+            adapter.lookup(req.attempt_id)
+        state.update(ExitCode=0, OOMKilled=True)
+        assert adapter.status(rec["job_handle"]).state == "failed"
+        adapter._write_record(rec)
+        state["OOMKilled"] = False
+        assert adapter.status(rec["job_handle"]).state == "succeeded"
+        adapter._write_record(rec)
+
     # Confirmed absence after docker rm -f succeeds cleanly and is idempotent.
     def _rm_and_absent(cmd: list[str], **_kw: Any) -> BoundedSubprocessResult:
         if cmd[1] == "rm":
@@ -1575,4 +1605,200 @@ def test_timeout_watchers_retry_cancel_after_local_proc_exits(
         assert l_final["state"] == "cancelled"
         assert l_final["cancellation_confirmed"] is True
     finally:
+        cleanup_staged_exchange(staged.root)
+
+
+def test_journal_limits_sequence_and_gap_diagnostics(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    sparse = ExperimentTrial(trial_id="sparse", seq=4096, state="completed")
+    _write_valid_out_dir(out, request_sha=DIGEST_A, trials=[sparse])
+    sample = read_events_jsonl(out / "events.jsonl").missing_seqs
+    assert sample == tuple(range(1, 33))
+
+    huge = sparse.model_copy(update={"seq": 10**12})
+    _write_valid_out_dir(out, request_sha=DIGEST_A, trials=[huge])
+    with pytest.raises(ExchangeValidationError, match="invalid seq"):
+        read_events_jsonl(out / "events.jsonl")
+    with pytest.raises(ExchangeValidationError, match="invalid seq"):
+        seal_artifact_bundle(
+            out, tmp_path / "store", expected_request_sha=DIGEST_A, max_output_bytes=10000
+        )
+
+
+def test_duplicate_trial_id_cannot_replace_pinned_failure(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    failed = ExperimentTrial(trial_id="same", seq=1, state="failed")
+    win = ExperimentTrial(trial_id="same", seq=2, state="completed")
+    _write_valid_out_dir(out, request_sha=DIGEST_A, trials=[win], extra_events=[failed, win])
+    prior = {1: compute_event_seq_hash(failed)}
+    with pytest.raises(ExchangeValidationError, match="Duplicate journal trial_id"):
+        read_events_jsonl(out / "events.jsonl", after_seq=1, prior_seq_hashes=prior)
+    with pytest.raises(ExchangeValidationError, match="Duplicate journal trial_id"):
+        seal_artifact_bundle(
+            out,
+            tmp_path / "store",
+            expected_request_sha=DIGEST_A,
+            max_output_bytes=10000,
+            prior_seq_hashes=prior,
+        )
+
+
+def test_empty_directory_quota_is_cumulative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("forgecruise.research.exchange.MAX_BUNDLE_FILES", 1)
+    out = tmp_path / "out"
+    for group in range(12):
+        for child in range(12):
+            (out / str(group) / str(child)).mkdir(parents=True)
+    with pytest.raises(ExchangeQuotaExceededError, match="entry count"):
+        seal_artifact_bundle(
+            out, tmp_path / "store", expected_request_sha=DIGEST_A, max_output_bytes=1
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process recovery")
+def test_prelaunch_validation_handle_recovery_and_uncertain_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.research import process
+
+    repo = tmp_path / "repo"
+    req = _make_request(_init_repo(repo), attempt_id="a" * 128, epoch=10**12)
+    staged = stage_research_exchange(
+        tmp_path / "exchange", request=req, repo_root=repo, program_md="test", public_plan={}
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable="/bin/true"
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": binding},
+    )
+
+    def crash(job: Any) -> None:
+        assert len(job.job_handle) <= 128
+        raise RuntimeError("intent persisted")
+
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=tmp_path / "state",
+        exchange_paths={req.attempt_id: staged},
+        on_launch_intent_persisted=crash,
+    )
+
+    def reject_env(**kwargs: object) -> None:
+        raise ResearchLaunchError("invalid environment")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(adapter, "_build_env", reject_env)
+        with pytest.raises(ResearchLaunchError, match="invalid environment"):
+            adapter.ensure_started(req)
+    assert adapter.lookup(req.attempt_id) is None
+    with pytest.raises(RuntimeError, match="intent persisted"):
+        adapter.ensure_started(req)
+    record = adapter._read_record_by_attempt(req.attempt_id)
+    assert record is not None
+    handle = record["job_handle"]
+    adapter._handle_index_path(handle).unlink()
+    assert adapter.status(handle).state == "launching"
+
+    assert not process._is_pid_matching_alive(os.getpid(), None)
+    assert record["launch_ticks"] > 0
+    record.update(pid=99999999, start_marker="123", state="running")
+    adapter._write_record(record)
+    with monkeypatch.context() as mp:
+        mp.setattr(process, "_scan_proc_for_handle", lambda _: ([], False))
+        with pytest.raises(ResearchLookupUncertainError, match="/proc"):
+            adapter.collect_sealed(handle)
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError("inaccessible")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", denied)
+        with pytest.raises(ResearchLookupUncertainError, match="inaccessible"):
+            adapter.lookup(req.attempt_id)
+    for stat_result in (None, ("Z", 1, "20")):
+        with monkeypatch.context() as mp:
+            mp.setattr(process, "_scan_proc_for_handle", lambda _: ([99], True))
+            mp.setattr(process, "_read_linux_proc_stat", lambda _, result=stat_result: result)
+            with pytest.raises(ResearchLookupUncertainError, match="disappeared"):
+                adapter.lookup(req.attempt_id)
+        assert adapter._read_record_by_attempt(req.attempt_id) == record
+    adapter._handle_index_path(handle).unlink()
+    assert adapter.cancel(handle).state == "cancelled"
+    cleanup_staged_exchange(staged.root)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process recovery")
+def test_container_restart_recovers_cli_before_confirming_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.research import process
+
+    repo = tmp_path / "repo"
+    req = _make_request(_init_repo(repo), attempt_id="b" * 128)
+    staged = stage_research_exchange(
+        tmp_path / "exchange", request=req, repo_root=repo, program_md="test", public_plan={}
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER, image_digest=PINNED_IMAGE
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        backend_bindings={"sandbox-runner": binding},
+    )
+    cli = tmp_path / "docker"
+    cli.write_text("#!/bin/sh\nexec sleep 30\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(process, "resolve_docker_bin", lambda _: str(cli))
+    monkeypatch.setattr(
+        process, "inspect_docker_image_id", lambda *a, **kw: (IMAGE_ID, None, False)
+    )
+
+    def make_adapter() -> ContainerResearchAdapter:
+        return ContainerResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=binding,
+            policy=policy,
+            state_root=tmp_path / "state",
+            exchange_paths={req.attempt_id: staged},
+        )
+
+    first = make_adapter()
+    monkeypatch.setattr(first, "_watch_container", lambda **kw: None)
+    job = first.ensure_started(req)
+    proc = first._procs[req.attempt_id]
+    try:
+        assert len(job.job_handle) <= 128
+        recovered = make_adapter()
+        record = recovered._read_record_by_handle(job.job_handle)
+        assert record["pid"] == proc.pid
+        assert record["start_marker"]
+        assert process._has_host_handle(proc.pid, job.job_handle)
+        monkeypatch.setattr(recovered, "_inspect_container_raw", lambda *_: ("absent", None, ""))
+        assert recovered.status(job.job_handle).state == "launching"
+        # Also recover a CLI spawned just before the PID update could be written.
+        record.update(pid=None, start_marker=None, state="launching")
+        recovered._write_record(record)
+        assert recovered.status(job.job_handle).state == "launching"
+        assert recovered._read_record_by_handle(job.job_handle)["pid"] == proc.pid
+
+        def remove(cmd: list[str], **kwargs: object) -> BoundedSubprocessResult:
+            assert cmd[1] == "rm"
+            assert proc.poll() is not None
+            return BoundedSubprocessResult(0, "", "", 1)
+
+        monkeypatch.setattr(process, "run_subprocess_bounded", remove)
+        assert recovered.cancel(job.job_handle).state == "cancelled"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
         cleanup_staged_exchange(staged.root)

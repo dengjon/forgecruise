@@ -1025,7 +1025,9 @@ def test_empty_allowed_paths_finalist_rejected_fail_closed(tmp_path: Path) -> No
     assert len(executor.calls) == 0
 
 
-def test_type_a_citation_verification_framed_and_bogus_citation_invalid(tmp_path: Path) -> None:
+def test_type_a_citation_verification_framed_and_bogus_citation_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "repo"
     base_oid = _init_eval_repo(repo)
     sandbox = _make_sandbox(repo, tmp_path)
@@ -1098,6 +1100,52 @@ def test_type_a_citation_verification_framed_and_bogus_citation_invalid(tmp_path
     assert framed.verdict.finding == "framed"
     assert framed.verdict.reusable_patch is False
     assert framed.admissible_actions == ("PROMOTE", "REWRITE", "DROP", "DEFER")
+
+    gated_req = req.model_copy(
+        update={
+            "contract": req.contract.model_copy(
+                update={"stage_two": "external_attestation_required"}
+            )
+        }
+    )
+    gated_bundle = _seal_bundle_fixture(
+        tmp_path,
+        tag="type-a-gated",
+        request=gated_req,
+        patch_text=None,
+        trials=list(sealed.bundle.trials),
+        task_mode="A",
+    )
+    gated = audit_research_bundle(
+        request=gated_req,
+        spec=spec,
+        sealed_bundle=gated_bundle,
+        policy=policy,
+        sandbox=sandbox,
+        backend_binding=binding,
+        discovery_claim=valid_claim,
+        source_snapshot_dir=snapshot,
+    )
+    assert gated.verdict.finding == "framed"
+    assert gated.promote_blocked_by_stage_two
+    assert "PROMOTE" not in gated.admissible_actions
+
+    def unavailable(path: Path) -> str:
+        raise OSError("snapshot I/O failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("forgecruise.research.audit.compute_tree_manifest_sha", unavailable)
+        with pytest.raises(ResearchAuditInfraError, match="snapshot I/O failure"):
+            audit_research_bundle(
+                request=req,
+                spec=spec,
+                sealed_bundle=sealed,
+                policy=policy,
+                sandbox=sandbox,
+                backend_binding=binding,
+                discovery_claim=valid_claim,
+                source_snapshot_dir=snapshot,
+            )
 
     # Bogus citation (nonexistent file / out-of-range line / wrong excerpt) -> invalid.
     bogus_claim = DiscoveryClaim(
@@ -1665,3 +1713,46 @@ def test_audit_handles_untrusted_numeric_overflow_and_nul_bytes_without_crashing
         'print(json.dumps(out))"'
     )
     assert _run_case("json-nul", cmd_json_nul) == "falsified"
+
+
+@pytest.mark.parametrize("mode", ["100644", "120000"])
+def test_finalist_cannot_write_below_gitlink(tmp_path: Path, mode: str) -> None:
+    from forgecruise.research.audit import _evaluate_finalist_hard_boundary
+
+    repo = tmp_path / "repo"
+    oid = _init_eval_repo(repo)
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{oid},vendor/sub")
+    _git(repo, "commit", "-m", "pin submodule")
+    patch = _make_patch_for_file(repo, "src/solver.py", "# legitimate edit\n")
+    patch += (
+        "diff --git a/vendor/sub/hidden b/vendor/sub/hidden\n"
+        f"new file mode {mode}\n"
+        "--- /dev/null\n+++ b/vendor/sub/hidden\n@@ -0,0 +1 @@\n"
+        "+../../../outside\n\\ No newline at end of file\n"
+    )
+    boundary, error = _evaluate_finalist_hard_boundary(
+        _make_sandbox(repo, tmp_path),
+        base_oid=_git(repo, "rev-parse", "HEAD"),
+        spec=_make_spec(),
+        patch_bytes=patch.encode(),
+        extra_protected_paths=["vendor/"],
+    )
+    assert error or (boundary is not None and not boundary.passed)
+
+
+def test_boundary_checkout_io_error_is_infrastructure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.research.audit import _evaluate_finalist_hard_boundary
+
+    repo = tmp_path / "repo"
+    oid = _init_eval_repo(repo)
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise PermissionError("scratch inaccessible")
+
+    monkeypatch.setattr(GitWorktreeSandbox, "detached_checkout", unavailable)
+    with pytest.raises(ResearchAuditInfraError, match="scratch inaccessible"):
+        _evaluate_finalist_hard_boundary(
+            _make_sandbox(repo, tmp_path), base_oid=oid, spec=_make_spec(), patch_bytes=b"patch"
+        )

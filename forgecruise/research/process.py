@@ -151,20 +151,14 @@ def _read_linux_proc_stat(pid: int) -> tuple[str, int, str] | None:
         raw = stat_path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    except OSError:
-        return None
+    except OSError as exc:
+        raise ResearchLookupUncertainError(f"Cannot inspect {stat_path}: {exc}") from exc
     rparen = raw.rfind(")")
-    if rparen == -1:
-        return None
     fields = raw[rparen + 1 :].strip().split()
     # After `(comm)`: field[0]=state (3), field[1]=ppid (4), field[19]=starttime (22).
-    if len(fields) < 20:
-        return None
-    try:
-        ppid = int(fields[1])
-    except ValueError:
-        return None
-    return fields[0], ppid, fields[19]
+    if rparen == -1 or len(fields) < 20 or not fields[1].isdigit() or not fields[19].isdigit():
+        raise ResearchLookupUncertainError(f"Malformed {stat_path}")
+    return fields[0], int(fields[1]), fields[19]
 
 
 def _select_root_handle_pid(matched_pids: Sequence[int]) -> int:
@@ -198,7 +192,7 @@ def _is_pid_matching_alive(pid: int, start_marker: str | None) -> bool:
         state_char, _ppid, observed_start = info
         if state_char == "Z":
             return False
-        return start_marker is None or observed_start == start_marker
+        return observed_start == start_marker
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -208,17 +202,29 @@ def _is_pid_matching_alive(pid: int, start_marker: str | None) -> bool:
     return True
 
 
-def _scan_proc_for_handle(job_handle: str) -> tuple[list[int], bool]:
+def _has_host_handle(pid: int, job_handle: str) -> bool:
+    env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")
+    # A container visible in host procfs also receives the public job handle.
+    return (
+        f"FORGECRUISE_RESEARCH_HANDLE={job_handle}".encode() in env
+        and b"FORGECRUISE_RESEARCH_IN_DIR=/research/in" not in env
+    )
+
+
+def _scan_proc_for_handle(record: Mapping[str, Any]) -> tuple[list[int], bool]:
     """Scan `/proc/[0-9]*/environ` on Linux for `FORGECRUISE_RESEARCH_HANDLE=<job_handle>`.
 
     Returns `(matching_live_pids, proc_available)`.
     """
     if sys.platform != "linux":
         return [], False
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
+    job_handle = record["job_handle"]
+    not_before = record.get("launch_ticks", 0)
+    if type(not_before) is not int or not_before < 0:
         return [], False
-    needle = f"FORGECRUISE_RESEARCH_HANDLE={job_handle}".encode()
+    proc_root = Path("/proc")
+    if not (proc_root / "self/stat").is_file():
+        return [], False
     self_pid = os.getpid()
     found: list[int] = []
     try:
@@ -231,17 +237,112 @@ def _scan_proc_for_handle(job_handle: str) -> tuple[list[int], bool]:
         pid = int(entry.name)
         if pid <= 1 or pid == self_pid:
             continue
-        info = _read_linux_proc_stat(pid)
-        if info is None or info[0] == "Z":
-            continue
-        env_path = Path(entry.path) / "environ"
         try:
-            raw_env = env_path.read_bytes()
-        except OSError:
+            if entry.stat().st_uid != os.geteuid():
+                continue
+            info = _read_linux_proc_stat(pid)
+            # Processes predating intent cannot be our worker. Avoid reading
+            # unrelated environments, including non-dumpable desktop services.
+            if info is None or info[0] == "Z" or int(info[2]) < not_before:
+                continue
+            if _has_host_handle(pid, job_handle):
+                found.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        if needle in raw_env.split(b"\x00"):
-            found.append(pid)
+        except (OSError, ResearchLookupUncertainError) as exc:
+            logger.debug("Unable to inspect process %d: %s", pid, exc)
+            return [], False
     return found, True
+
+
+def _recover_process(record: dict[str, Any]) -> bool:
+    """Resolve the host supervisor or Docker CLI after losing its Popen object."""
+    pid = record.get("pid")
+    marker = record.get("start_marker")
+    if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, marker):
+        return True
+
+    handle = record["job_handle"]
+    matches, proc_ok = _scan_proc_for_handle(record)
+    if not proc_ok:
+        raise ResearchLookupUncertainError(f"Unable to inspect /proc for {handle!r}")
+    if not matches:
+        return False
+    root = _select_root_handle_pid(matches)
+    info = _read_linux_proc_stat(root)
+    if info is None or info[0] == "Z":
+        raise ResearchLookupUncertainError(f"Process disappeared during recovery of {handle!r}")
+    # Bind the sampled start time to a live handle-bearing process even if the
+    # original PID was recycled between enumeration and selection.
+    confirmed, proc_ok = _scan_proc_for_handle(record)
+    if not proc_ok or root not in confirmed or not _is_pid_matching_alive(root, info[2]):
+        raise ResearchLookupUncertainError(
+            f"Process identity changed during recovery of {handle!r}"
+        )
+    record.update(pid=root, start_marker=info[2])
+    return True
+
+
+def _record_spawned_process(record: dict[str, Any], pid: int) -> None:
+    """Keep launch intent recoverable by handle until a live PID can be pinned."""
+    marker = None
+    if sys.platform == "linux":
+        try:
+            info = _read_linux_proc_stat(pid)
+        except ResearchLookupUncertainError:
+            # The Popen watcher still owns the child and must capture its exit.
+            return
+        if info is None or info[0] == "Z":
+            return
+        marker = info[2]
+    record.update(pid=pid, start_marker=marker, state="running", substate="executing")
+
+
+def _stop_host_processes(record: Mapping[str, Any], grace: float) -> None:
+    """Stop pinned host processes and handle-bearing survivors before confirming cleanup."""
+    pid = record.get("pid")
+    marker = record.get("start_marker")
+    handle = record["job_handle"]
+
+    def live_targets() -> set[int]:
+        matches, ok = _scan_proc_for_handle(record)
+        if not ok and (sys.platform == "linux" or not isinstance(pid, int) or pid <= 1):
+            raise ResearchCancelError(f"Cannot cancel {handle!r}: /proc handle scan unavailable")
+        targets = set(matches)
+        if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, marker):
+            targets.add(pid)
+        return targets
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            targets = live_targets()
+            if not targets:
+                return
+            for target in targets:
+                with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
+                    if sys.platform != "linux":
+                        os.kill(target, sig)
+                        continue
+                    # Pin before rechecking identity so PID recycling cannot redirect the signal.
+                    fd = os.pidfd_open(target)
+                    try:
+                        if (
+                            target == pid and _is_pid_matching_alive(target, marker)
+                        ) or _has_host_handle(target, handle):
+                            signal.pidfd_send_signal(fd, sig)
+                    finally:
+                        os.close(fd)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                # A dying process can briefly deny environ reads before becoming a zombie.
+                time.sleep(0.02)
+                with suppress(ResearchCancelError):
+                    if not live_targets():
+                        return
+        if live_targets():
+            raise ResearchCancelError(f"Failed to confirm termination of {handle!r}")
+    except (OSError, ResearchLookupUncertainError) as exc:
+        raise ResearchCancelError(f"Cannot confirm cancellation of {handle!r}: {exc}") from exc
 
 
 def _parse_job_record(raw: Mapping[str, Any], *, attempt_id: str) -> dict[str, Any]:
@@ -365,13 +466,13 @@ class _BaseFileExchangeResearchAdapter:
         attempt_id = str(record["attempt_id"])
         job_handle = str(record["job_handle"])
         atomic_write_json_checked(
-            self._job_record_path(attempt_id),
-            record,
+            self._handle_index_path(job_handle),
+            {"attempt_id": attempt_id, "job_handle": job_handle},
             state_dir=self._state_root,
         )
         atomic_write_json_checked(
-            self._handle_index_path(job_handle),
-            {"attempt_id": attempt_id, "job_handle": job_handle},
+            self._job_record_path(attempt_id),
+            record,
             state_dir=self._state_root,
         )
 
@@ -412,7 +513,15 @@ class _BaseFileExchangeResearchAdapter:
     def _resolve_attempt_id_for_handle(self, job_handle: str) -> str:
         path = self._handle_index_path(job_handle)
         parsed, exists, err = read_json_nofollow(path)
-        if err is not None or not exists or parsed is None:
+        if not exists and err is None and not self._jobs_dir.is_symlink():
+            # Older writers could crash after publishing the job but before its index.
+            for candidate in self._jobs_dir.glob("*.json"):
+                job, _, error = read_json_nofollow(candidate)
+                if not error and job and job.get("job_handle") == job_handle:
+                    rec = _parse_job_record(job, attempt_id=str(job.get("attempt_id")))
+                    if self._job_record_path(rec["attempt_id"]) == candidate:
+                        return str(rec["attempt_id"])
+        if err is not None or parsed is None or parsed.get("job_handle") != job_handle:
             raise ResearchBackendError(f"Unknown or unreadable research job_handle: {job_handle!r}")
         attempt_id = parsed.get("attempt_id")
         if not isinstance(attempt_id, str) or not attempt_id:
@@ -422,7 +531,7 @@ class _BaseFileExchangeResearchAdapter:
     def _read_record_by_handle(self, job_handle: str) -> dict[str, Any]:
         attempt_id = self._resolve_attempt_id_for_handle(job_handle)
         rec = self._read_record_by_attempt(attempt_id)
-        if rec is None:
+        if rec is None or rec["job_handle"] != job_handle:
             raise ResearchBackendError(f"Research job record missing for {job_handle!r}")
         return rec
 
@@ -465,6 +574,11 @@ class _BaseFileExchangeResearchAdapter:
             "prior_seq_hashes": {},
             **(dict(extra) if extra else {}),
         }
+        if sys.platform == "linux":
+            # Same boot-relative clock and units as /proc/<pid>/stat field 22.
+            record["launch_ticks"] = (
+                time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 10**9
+            )
         if self._store is not None:
             updated = self._store.finalize_research_prelaunch(
                 request.attempt_id,
@@ -795,15 +909,7 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
 
             staged = self._resolve_exchange(request)
             executable = self._validate_executable()
-            job_handle = f"local:{request.attempt_id}:e{request.epoch}:{request_sha[:12]}"
-
-            record = self._persist_launch_intent(
-                request=request,
-                request_sha=request_sha,
-                job_handle=job_handle,
-                staged=staged,
-                extra={"pid": None, "start_marker": None},
-            )
+            job_handle = f"local:{request.attempt_id[:64]}:e{request.epoch}:{request_sha[:32]}"
 
             argv: list[str] = [executable, *self._binding.fixed_argv]
             if sys.platform == "linux":
@@ -816,6 +922,14 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                 job_handle=job_handle,
                 staged=staged,
             )
+            record = self._persist_launch_intent(
+                request=request,
+                request_sha=request_sha,
+                job_handle=job_handle,
+                staged=staged,
+                extra={"pid": None, "start_marker": None},
+            )
+
             try:
                 proc = subprocess.Popen(
                     argv,
@@ -834,12 +948,7 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                 self._write_record(record)
                 raise ResearchLaunchError(record["detail"]) from exc
 
-            stat_info = _read_linux_proc_stat(proc.pid) if sys.platform == "linux" else None
-            start_marker = stat_info[2] if stat_info is not None else None
-            record["pid"] = proc.pid
-            record["start_marker"] = start_marker
-            record["state"] = "running"
-            record["substate"] = "executing"
+            _record_spawned_process(record, proc.pid)
             self._write_record(record)
 
             self._procs[request.attempt_id] = proc
@@ -903,54 +1012,20 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                 self._write_record(record)
                 return _record_to_research_job(record)
 
-            pid = record.get("pid")
-            start_marker = record.get("start_marker")
-            job_handle = str(record["job_handle"])
-
-            if isinstance(pid, int) and pid > 1:
-                if _is_pid_matching_alive(pid, start_marker):
-                    record["state"] = "running"
-                    return _record_to_research_job(record)
-                # Before marking dead, verify no surviving descendant/root still carries our handle.
-                surviving, proc_ok = _scan_proc_for_handle(job_handle)
-                if proc_ok and surviving:
-                    root_pid = _select_root_handle_pid(surviving)
-                    stat_info = _read_linux_proc_stat(root_pid)
-                    record["pid"] = root_pid
-                    record["start_marker"] = stat_info[2] if stat_info else None
-                    record["state"] = "running"
-                    record["substate"] = "executing"
-                    self._write_record(record)
-                    return _record_to_research_job(record)
-                # Process exited; check if watcher already persisted terminal status.
+            if _recover_process(record):
+                record.update(state="running", substate="executing")
+                self._write_record(record)
+            elif record["state"] != "launching":
                 refreshed = self._read_record_by_attempt(attempt_id)
                 if refreshed is not None and refreshed["state"] in _TERMINAL_JOB_STATES:
                     return _record_to_research_job(refreshed)
-                # Orphaned dead process without exit status (e.g. controller crashed mid-run).
-                record["state"] = "failed"
-                record["substate"] = "failed"
-                record["finished_at"] = utc_now_iso()
-                record["detail"] = (
-                    "Supervised local process terminated without controller exit capture"
+                record.update(
+                    state="failed",
+                    substate="failed",
+                    finished_at=utc_now_iso(),
+                    detail="Supervised local process terminated without controller exit capture",
                 )
                 self._write_record(record)
-                return _record_to_research_job(record)
-
-            # `state == 'launching'` with `pid is None` (crash between intent write and spawn).
-            matched_pids, proc_ok = _scan_proc_for_handle(job_handle)
-            if not proc_ok:
-                raise ResearchLookupUncertainError(
-                    f"Unable to inspect /proc to confirm launch state for {attempt_id!r}"
-                )
-            if matched_pids:
-                recovered_pid = _select_root_handle_pid(matched_pids)
-                stat_info = _read_linux_proc_stat(recovered_pid)
-                record["pid"] = recovered_pid
-                record["start_marker"] = stat_info[2] if stat_info else None
-                record["state"] = "running"
-                record["substate"] = "executing"
-                self._write_record(record)
-                return _record_to_research_job(record)
             return _record_to_research_job(record)
 
     def status(self, job_handle: str) -> ResearchJob:
@@ -970,67 +1045,16 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                 return _record_to_research_job(record)
 
             attempt_id = str(record["attempt_id"])
-            pid = record.get("pid")
-            start_marker = record.get("start_marker")
+            _stop_host_processes(record, self._cancel_grace_sec)
             proc = self._procs.get(attempt_id)
-
-            def _alive_targets() -> tuple[list[int], bool]:
-                live: list[int] = []
-                if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, start_marker):
-                    live.append(pid)
-                scanned, proc_ok = _scan_proc_for_handle(job_handle)
-                for spid in scanned:
-                    if spid not in live:
-                        live.append(spid)
-                return live, proc_ok
-
-            targets, proc_ok = _alive_targets()
-            if targets:
-                for target_pid in targets:
-                    with suppress(ProcessLookupError, PermissionError, OSError):
-                        os.kill(target_pid, signal.SIGTERM)
-                deadline = time.monotonic() + self._cancel_grace_sec
-                while time.monotonic() < deadline:
-                    if proc is not None and proc.poll() is not None:
-                        pass
-                    cur_live, proc_ok = _alive_targets()
-                    if not cur_live:
-                        break
-                    time.sleep(0.02)
-
-                still_alive, proc_ok = _alive_targets()
-                if still_alive:
-                    for target_pid in still_alive:
-                        with suppress(ProcessLookupError, PermissionError, OSError):
-                            os.killpg(target_pid, signal.SIGKILL)
-                        with suppress(ProcessLookupError, PermissionError, OSError):
-                            os.kill(target_pid, signal.SIGKILL)
-                    kill_deadline = time.monotonic() + self._cancel_grace_sec
-                    while time.monotonic() < kill_deadline:
-                        if proc is not None:
-                            with suppress(OSError):
-                                proc.poll()
-                        cur_live, proc_ok = _alive_targets()
-                        if not cur_live:
-                            break
-                        time.sleep(0.02)
-
             if proc is not None:
-                with suppress(subprocess.TimeoutExpired, OSError):
+                try:
                     proc.wait(timeout=0.5)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    raise ResearchCancelError(
+                        f"Cannot confirm local exit for {job_handle!r}"
+                    ) from exc
                 self._procs.pop(attempt_id, None)
-
-            remaining, proc_ok = _alive_targets()
-            if not proc_ok and (not isinstance(pid, int) or pid <= 1 or sys.platform == "linux"):
-                raise ResearchCancelError(
-                    f"Cannot confirm cancellation of local research job {job_handle!r}: "
-                    "/proc handle scan unavailable."
-                )
-            if remaining:
-                raise ResearchCancelError(
-                    f"Failed to confirm termination of local research job {job_handle!r}; "
-                    f"live PIDs remain: {remaining}"
-                )
 
             record["state"] = "cancelled"
             record["substate"] = "cancelled"
@@ -1457,22 +1481,13 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                         self._write_record(rec)
             return
 
-        exit_code = proc.returncode if proc.returncode is not None else 1
+        # Use the same CLI and daemon checks as a concurrent status poll.
         with self._lock:
-            self._procs.pop(attempt_id, None)
-            rec = self._read_record_by_attempt(attempt_id)
-            if rec is None or rec["state"] in _TERMINAL_JOB_STATES:
-                return
-            rec["exit_code"] = int(exit_code)
-            rec["finished_at"] = utc_now_iso()
-            if exit_code == 0:
-                rec["state"] = "succeeded"
-                rec["substate"] = "collecting"
-            else:
-                rec["state"] = "failed"
-                rec["substate"] = "failed"
-                rec["detail"] = f"Research container exited with status {exit_code}"
-            self._write_record(rec)
+            if self._procs.get(attempt_id) is proc:
+                try:
+                    self.lookup(attempt_id)
+                except ResearchLookupUncertainError as exc:
+                    logger.warning("Container exit unconfirmed for %s: %s", job_handle, exc)
 
     def ensure_started(self, request: ResearchRequest) -> ResearchJob:
         """Validate container isolation capabilities, persist launch intent, and spawn container."""
@@ -1493,7 +1508,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
             ensure_private_dir(staged.scratch_dir / ".fc-home", mode=0o700)
             safe_attempt = _safe_file_stem(request.attempt_id, label="attempt_id")[:32]
             container_name = f"fc-res-{safe_attempt}-e{request.epoch}-{request_sha[:12]}"
-            job_handle = f"docker:{request.attempt_id}:e{request.epoch}:{request_sha[:12]}"
+            job_handle = f"docker:{request.attempt_id[:64]}:e{request.epoch}:{request_sha[:32]}"
 
             env_map = self._build_container_env(
                 request=request,
@@ -1521,6 +1536,8 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 limits=limits,
             )
 
+            cli_env = build_docker_cli_env()
+            cli_env["FORGECRUISE_RESEARCH_HANDLE"] = job_handle
             try:
                 record = self._persist_launch_intent(
                     request=request,
@@ -1528,6 +1545,8 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                     job_handle=job_handle,
                     staged=staged,
                     extra={
+                        "pid": None,
+                        "start_marker": None,
                         "container_name": container_name,
                         "image_id": image_id,
                         "docker_bin": docker_bin,
@@ -1542,7 +1561,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 proc = subprocess.Popen(
                     argv,
                     cwd=staged.scratch_dir,
-                    env=build_docker_cli_env(),
+                    env=cli_env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -1558,8 +1577,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 self._write_record(record)
                 raise ResearchLaunchError(record["detail"]) from exc
 
-            record["state"] = "running"
-            record["substate"] = "executing"
+            _record_spawned_process(record, proc.pid)
             self._write_record(record)
 
             self._procs[request.attempt_id] = proc
@@ -1641,17 +1659,18 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 if rc is None:
                     return _record_to_research_job(record)
                 self._procs.pop(attempt_id, None)
-                record["exit_code"] = int(rc)
-                record["finished_at"] = utc_now_iso()
                 if rc == 0:
-                    record["state"] = "succeeded"
-                    record["substate"] = "collecting"
-                else:
-                    record["state"] = "failed"
-                    record["substate"] = "failed"
-                    record["detail"] = f"Research container exited with status {rc}"
+                    record.update(
+                        exit_code=0,
+                        finished_at=utc_now_iso(),
+                        state="succeeded",
+                        substate="collecting",
+                    )
+                    self._write_record(record)
+                    return _record_to_research_job(record)
+                # A failed client may have disconnected from a still-writing container.
+                record["cli_exit_code"] = rc
                 self._write_record(record)
-                return _record_to_research_job(record)
 
             container_name = record.get("container_name")
             if not isinstance(container_name, str) or not container_name:
@@ -1664,26 +1683,56 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                     "Docker executable unavailable during lookup; absence unconfirmed."
                 )
 
+            # Check the host before the daemon: an orphaned CLI can still create the container.
+            cli_alive = _recover_process(record)
             kind, payload, detail = self._inspect_container_raw(docker_bin, container_name)
-            if kind == "uncertain":
+            if kind == "present" and payload is not None:
+                state = payload.get("State")
+                if not isinstance(state, dict):
+                    raise ResearchLookupUncertainError(
+                        f"Invalid Docker State for {container_name!r}"
+                    )
+                status = state.get("Status")
+                running = state.get("Running")
+                if status == "created" and running is False:
+                    record.update(state="launching", substate="launching")
+                elif status == "running" and running is True:
+                    record.update(state="running", substate="executing")
+                elif status == "exited" and running is False:
+                    rc = state.get("ExitCode")
+                    oom = state.get("OOMKilled", False)
+                    if (
+                        type(rc) is not int
+                        or not 0 <= rc <= 255
+                        or not isinstance(oom, bool)
+                        or state.get("Restarting")
+                        or state.get("Dead")
+                        or state.get("Paused")
+                    ):
+                        raise ResearchLookupUncertainError(
+                            f"Invalid Docker exit state for {container_name!r}"
+                        )
+                    success = rc == 0 and not oom and not state.get("Error")
+                    record.update(
+                        exit_code=rc,
+                        finished_at=utc_now_iso(),
+                        state="succeeded" if success else "failed",
+                        substate="collecting" if success else "failed",
+                    )
+                    if oom:
+                        record["detail"] = "Research container was OOM-killed"
+                else:
+                    raise ResearchLookupUncertainError(
+                        f"Unconfirmed Docker status {status!r} for {container_name!r}"
+                    )
+                self._write_record(record)
+                return _record_to_research_job(record)
+            if kind != "absent":
                 raise ResearchLookupUncertainError(
                     f"Unable to confirm container state for {container_name!r}: {detail}"
                 )
-            if kind == "present" and payload is not None:
-                raw_state = payload.get("State")
-                state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
-                running = state_obj.get("Running") is True
-                if running:
-                    record["state"] = "running"
-                    record["substate"] = "executing"
-                    self._write_record(record)
-                    return _record_to_research_job(record)
-                exit_code = state_obj.get("ExitCode")
-                rc = int(exit_code) if isinstance(exit_code, int) else 1
-                record["exit_code"] = rc
-                record["finished_at"] = utc_now_iso()
-                record["state"] = "succeeded" if rc == 0 else "failed"
-                record["substate"] = "collecting" if rc == 0 else "failed"
+            if cli_alive:
+                record.update(state="launching", substate="launching")
                 self._write_record(record)
                 return _record_to_research_job(record)
 
@@ -1691,8 +1740,13 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
             refreshed = self._read_record_by_attempt(attempt_id)
             if refreshed is not None and refreshed["state"] in _TERMINAL_JOB_STATES:
                 return _record_to_research_job(refreshed)
-            if record["state"] == "launching":
+            if (
+                record["state"] == "launching"
+                and record.get("pid") is None
+                and "cli_exit_code" not in record
+            ):
                 return _record_to_research_job(record)
+            record["exit_code"] = record.get("cli_exit_code")
             record["state"] = "failed"
             record["substate"] = "failed"
             record["finished_at"] = utc_now_iso()
@@ -1748,6 +1802,8 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                         "client process refused to terminate."
                     )
                 self._procs.pop(attempt_id, None)
+            else:
+                _stop_host_processes(record, self._cancel_grace_sec)
 
             docker_env = build_docker_cli_env()
             rm_detail = ""
