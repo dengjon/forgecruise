@@ -48,26 +48,30 @@ class RunReconciler:
         return expiry_dt is not None and expiry_dt > now_dt
 
     def reconcile_interrupted_runs(self) -> list[RunRecord]:
-        """Reconcile expired/unleased transient runs left behind by an interrupted process."""
+        """Reconcile research state first, then expired/unleased delivery runs."""
         specs = self.runtime.sync_specs()
+        recovered: list[RunRecord] = []
+        if self.runtime.research_lane is not None:
+            recovered.extend(self.runtime.research_lane.reconcile_research_state())
         if self.runtime.handoff_enabled():
             self._recover_boundary_handoffs({spec.id: spec for spec in specs})
         now_dt = datetime.now(UTC)
         interrupted = [
             run
             for run in self.runtime.list_active_runs()
-            if not self._has_active_lease(run, now_dt=now_dt)
+            if run.phase != RunPhase.RESEARCHING and not self._has_active_lease(run, now_dt=now_dt)
         ]
-        recovered: list[RunRecord] = []
 
         for run in interrupted:
+            existing_spec: SpecContract | None = None
+            with contextlib.suppress(Exception):
+                existing_spec = self.runtime.spec_store.get_spec(run.spec_id)
+            if self.runtime.is_research_managed(run.spec_id, existing_spec):
+                continue
             self.runtime.reconcile_running_steps(
                 run.id,
                 summary_suffix=" (worker interrupted)",
             )
-            existing_spec: SpecContract | None = None
-            with contextlib.suppress(Exception):
-                existing_spec = self.runtime.spec_store.get_spec(run.spec_id)
 
             is_pre_pr_promo = (
                 run.pr_number is None and existing_spec is not None and existing_spec.is_promotion

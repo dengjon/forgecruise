@@ -55,8 +55,8 @@ ACTIVE_CLAIM_STATES = frozenset(
 
 
 def _is_research_or_inadmissible_seed(runtime: EngineRuntime, spec: SpecContract) -> bool:
-    """Fail closed for research-enabled SPIKEs and unadmitted seeded delivery Specs."""
-    if spec.research is not None:
+    """Fail closed for research-managed SPIKEs and unadmitted seeded delivery Specs."""
+    if runtime.is_research_managed(spec.id, spec):
         return True
     if spec.seed_binding is not None:
         return not is_seeded_spec_admissible(spec, runtime.store, project_id=runtime.project_id)
@@ -389,7 +389,18 @@ def plan_ready_phase2(
     is_promotion_drained: PromotionCheck,
     make_plan: Callable[..., Any],
 ) -> Any | None:
-    """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
+    """Evaluate a `READY` Spec in Phase 2 (Research, Promotion, verified resume, Dispatch, Full)."""
+    if spec.kind == SpecKind.SPIKE and spec.research is not None and not spec.is_promotion:
+        lane = runtime.research_lane
+        if lane is not None and lane.can_plan_research(spec, latest=latest):
+            return make_plan(
+                spec,
+                "research",
+                RunStage.FULL,
+                f"Ready for isolated research execution ({spec.research.backend}).",
+                latest_run=latest,
+            )
+        return None
     if _is_research_or_inadmissible_seed(runtime, spec):
         return None
     if runtime.branch_policy_error(spec) is not None:

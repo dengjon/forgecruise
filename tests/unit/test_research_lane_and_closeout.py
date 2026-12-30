@@ -1,0 +1,877 @@
+"""Unit & lifecycle tests for ResearchLaneCoordinator, reconciler, and closeout (FEAT-085)."""
+
+from __future__ import annotations
+
+import stat
+import subprocess
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.config import (
+    ApprovalPolicyConfig,
+    ControlPolicyConfig,
+    HandoffMode,
+    ProjectConfig,
+    ResearchBackendBinding,
+    ResearchIsolationMode,
+    ResearchPolicyConfig,
+    VerifyExecutorConfig,
+    VerifyExecutorMode,
+    load_config,
+    save_config,
+)
+from forgecruise.engine import WorkflowEngine
+from forgecruise.engine._controls import run_convert_spec
+from forgecruise.engine.research_lane import ResearchPathsContext
+from forgecruise.handoff import GitStateChannel
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    HandoffStage,
+    HandoffState,
+    NeedsHumanGate,
+    PullRequestInfo,
+    RunPhase,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+)
+from forgecruise.ports import ResearchLookupUncertainError
+from forgecruise.research.audit import ReplayEvaluationPlan, ScenarioFixture
+from forgecruise.research.budget import ResearchBudgetAllocator
+from forgecruise.research.closeout import (
+    ResearchCloseoutError,
+    ResearchDecisionConflictError,
+    recover_pending_research_outbox,
+)
+from forgecruise.research.models import (
+    ExperimentTrial,
+    FeasibilityTask,
+    ResearchArtifactBundle,
+    ResearchBudget,
+    ResearchContract,
+    ResearchJob,
+    ResearchProgress,
+    ResearchRequest,
+    compute_research_policy_sha,
+    compute_research_request_sha,
+)
+from forgecruise.runners.mock import MockRunner
+from forgecruise.specs import FilesystemSpecStore, SpecValidationError
+from forgecruise.store import RuntimeStore
+from forgecruise.verify_executors import HostVerifyExecutor
+from forgecruise.workspace import GitWorktreeSandbox
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_type_c_worker_script(script_path: Path, *, mode: str = "succeed") -> Path:
+    """Create a tiny deterministic local Type C research backend executable."""
+    script_body = f"""#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+
+in_dir = Path(os.environ["FORGECRUISE_RESEARCH_IN_DIR"])
+out_dir = Path(os.environ["FORGECRUISE_RESEARCH_OUT_DIR"])
+req = json.loads((in_dir / "request.json").read_text(encoding="utf-8"))
+req_sha = os.environ["FORGECRUISE_RESEARCH_REQUEST_SHA"]
+
+mode = {mode!r}
+if mode == "fail":
+    sys.stderr.write("simulated backend infra failure\\n")
+    sys.exit(2)
+
+out_dir.mkdir(parents=True, exist_ok=True)
+blobs_dir = out_dir / "blobs"
+blobs_dir.mkdir(parents=True, exist_ok=True)
+
+report_bytes = b"# Feasibility Report\\nCandidate improved latency cleanly.\\n"
+report_sha = hashlib.sha256(report_bytes).hexdigest()
+(blobs_dir / "report.md").write_bytes(report_bytes)
+
+# Build a clean unified diff patch touching app/algo.py (allowed_paths)
+patch_text = (
+    "diff --git a/app/algo.py b/app/algo.py\\n"
+    "--- a/app/algo.py\\n"
+    "+++ b/app/algo.py\\n"
+    "@@ -1 +1 @@\\n"
+    "-SCORE = 1.0\\n"
+    "+SCORE = 2.0\\n"
+)
+patch_bytes = patch_text.encode("utf-8")
+patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+(blobs_dir / "finalist.patch").write_bytes(patch_bytes)
+
+trial = {{
+    "trial_id": "trial-1",
+    "seq": 1,
+    "state": "completed",
+    "scenario_ids": ["scen-1"],
+    "claimed_score": 2.0,
+    "evidence_digests": [report_sha],
+}}
+events_bytes = (json.dumps(trial, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")
+journal_sha = hashlib.sha256(events_bytes).hexdigest()
+(out_dir / "events.jsonl").write_bytes(events_bytes)
+
+bundle = {{
+    "request_sha": req_sha,
+    "journal_sha": journal_sha,
+    "final_seq": 1,
+    "files": [
+        {{
+            "path": "blobs/report.md",
+            "sha256": report_sha,
+            "size_bytes": len(report_bytes),
+            "media_type": "text/markdown",
+            "role": "report",
+        }},
+        {{
+            "path": "blobs/finalist.patch",
+            "sha256": patch_sha,
+            "size_bytes": len(patch_bytes),
+            "media_type": "text/x-diff",
+            "role": "patch",
+        }},
+    ],
+    "trials": [trial],
+    "report_sha": report_sha,
+    "finalist_patch_sha": patch_sha,
+}}
+(out_dir / "bundle.json").write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
+"""
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(script_body, encoding="utf-8")
+    script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
+    return script_path
+
+
+def _setup_research_env(
+    tmp_path: Path,
+    temp_repo: Path,
+    *,
+    worker_mode: str = "succeed",
+    handoff_mode: HandoffMode = HandoffMode.NONE,
+    control_policy: ControlPolicyConfig | None = None,
+    approval_policy: ApprovalPolicyConfig | None = None,
+    extra_backends: dict[str, Any] | None = None,
+) -> tuple[
+    WorkflowEngine,
+    FilesystemSpecStore,
+    RuntimeStore,
+    ResearchPathsContext,
+    ReplayEvaluationPlan,
+    SpecContract,
+]:
+    # Ensure app/algo.py exists in target repo on main
+    algo_file = temp_repo / "app" / "algo.py"
+    algo_file.parent.mkdir(parents=True, exist_ok=True)
+    algo_file.write_text("SCORE = 1.0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/algo.py")
+    _git(temp_repo, "commit", "-m", "chore: seed baseline algo.py")
+
+    worker_exe = _write_type_c_worker_script(tmp_path / "run_research.py", mode=worker_mode)
+    ext_docs_root = tmp_path / "control-docs"
+    exp_dir = ext_docs_root / "docs" / "experiments"
+    adr_dir = ext_docs_root / "docs" / "adr"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    adr_dir.mkdir(parents=True, exist_ok=True)
+
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(worker_exe),
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["local-sim"],
+        max_budget=ResearchBudget(
+            wall_seconds=120,
+            cpu_seconds=120,
+            trials=20,
+            parallelism=2,
+            output_bytes=16 * 1024 * 1024,
+        ),
+        require_isolated_for_untrusted=False,
+        experiments_docs_root=str(ext_docs_root),
+        backend_bindings={"local-sim": binding},
+    )
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "research_policy": policy,
+            "handoff_mode": handoff_mode,
+            "control_policy": control_policy or ControlPolicyConfig(),
+            "approval_policy": approval_policy or ApprovalPolicyConfig(),
+        }
+    )
+    save_config(temp_repo, cfg)
+    # Reload won't have local-only fields from tracked config, so keep `cfg` in memory.
+
+    plan = ReplayEvaluationPlan(
+        plan_id="plan-type-c",
+        scenarios=(
+            ScenarioFixture(
+                scenario_id="scen-1",
+                command=(
+                    'python3 -c "import json, pathlib; '
+                    "ns={}; exec(pathlib.Path('app/algo.py').read_text(), ns); "
+                    "print(json.dumps({'value': float(ns['SCORE'])}))\""
+                ),
+                seeds=(0,),
+            ),
+        ),
+        metric_name="score",
+        unit="pts",
+        direction="maximize",
+        min_effect=0.5,
+    )
+    policy_sha = compute_research_policy_sha(backend="local-sim", policy=policy)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec = SpecContract(
+        id="SPIKE-001",
+        slug="algo-speedup",
+        title="Test algo speedup feasibility",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/algo.py"],
+        research=ResearchContract(
+            version=1,
+            question="Does doubling SCORE pass paired confirmation replay?",
+            backend="local-sim",
+            policy_sha=policy_sha,
+            budget=ResearchBudget(
+                wall_seconds=60,
+                cpu_seconds=60,
+                trials=8,
+                parallelism=1,
+                output_bytes=4 * 1024 * 1024,
+            ),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="SCORE remains 1.0",
+                intervention_h1="SCORE improves to 2.0",
+                falsifier="Effect <= 0.0",
+                evaluation_plan_sha=plan.compute_seal_sha(),
+            ),
+        ),
+        body_markdown="## Goal\nEvaluate Type C feasibility cleanly.\n",
+    )
+    spec_store.save_spec(spec)
+
+    state_dir = temp_repo / ".forgecruise" / "state"
+    store = RuntimeStore(state_dir / "runtime.db")
+    paths = ResearchPathsContext(
+        specs_root=spec_store.specs_root,
+        state_dir=state_dir,
+        experiments_docs_dir=exp_dir,
+        adr_docs_dir=adr_dir,
+    )
+    verify_exec = HostVerifyExecutor(VerifyExecutorConfig(mode=VerifyExecutorMode.HOST))
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+        worktrees_root=state_dir / "worktrees",
+        state_dir=state_dir,
+        verify_executor=verify_exec,
+    )
+    host = LocalGitAdapter(temp_repo, store)
+    handoff_channel = (
+        GitStateChannel(temp_repo, single_repo=True)
+        if handoff_mode == HandoffMode.GIT_STATE
+        else None
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+        handoff_channel=handoff_channel,
+        project_id="demo",
+        research_paths=paths,
+        backends=extra_backends,
+        evaluation_plans={spec.id: plan},
+        verify_executor=verify_exec,
+    )
+    return engine, spec_store, store, paths, plan, spec
+
+
+# ---------------------------------------------------------------------------
+# 1. Mandatory Named Test: Zero PRs & All Alternate Control Guards
+# ---------------------------------------------------------------------------
+
+
+def test_research_spike_zero_pr_and_alternate_control_guards(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Research SPIKE executes locally -> Gate #5 with zero PRs and blocks all alternate paths."""
+    engine, spec_store, store, _paths, _plan, spec = _setup_research_env(
+        tmp_path, temp_repo, handoff_mode=HandoffMode.GIT_STATE
+    )
+    try:
+        # Honor FEAT-079 `hold` before launching
+        store.apply_spec_hold(
+            spec_id=spec.id, held=True, reason="maintenance freeze", actor="alice"
+        )
+        assert engine.inspect_pending_work(spec_id=spec.id) == []
+        assert engine.claim_spec_run(spec) is None
+        with pytest.raises(ValueError, match="held"):
+            engine.execute_spec(spec)
+        store.apply_spec_hold(spec_id=spec.id, held=False, reason=None, actor="alice")
+
+        # Execute end-to-end Type C via tick() -> Gate #5 RESEARCH_DECISION_REQUIRED
+        runs = engine.tick(spec_id=spec.id)
+        assert len(runs) == 1
+        run = runs[0]
+        assert run.phase == RunPhase.NEEDS_HUMAN
+        assert run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+        assert run.pr_number is None
+        assert engine.host.list_open_pull_requests() == []
+
+        # Verified events emitted: research.trial_recorded & research.audited
+        ev_types = [e.event_type for e in store.list_events()]
+        assert "research.trial_recorded" in ev_types
+        assert "research.audited" in ev_types
+
+        # ZERO generic fc/state envelopes published
+        assert engine.handoff_channel is not None
+        assert engine.handoff_channel.get_envelope("demo", spec.id, pull_first=False) is None
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.runtime.publish_handoff_state(
+                spec=spec,
+                run=run,
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.RUNNING,
+            )
+
+        # Block ALL alternate control paths (YAML + durable research_attempts)
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.handoff_worktree(spec, temp_repo)
+        with pytest.raises(SpecValidationError, match="research-enabled"):
+            spec_store.prepare_conversion(spec.id, to_kind=SpecKind.FEAT)
+        with pytest.raises(SpecValidationError, match="research-enabled"):
+            run_convert_spec(
+                spec_store=spec_store,
+                store=store,
+                config=engine.config,
+                spec_id=spec.id,
+                to_kind=SpecKind.FEAT,
+            )
+        with pytest.raises(SpecValidationError, match="research-enabled"):
+            spec_store.retarget_specs([spec.id], target_branch="feat/other")
+        with pytest.raises(ValueError, match="retry"):
+            engine.retry_spec(spec.id)
+        with pytest.raises(ValueError, match="forgecruise research cancel"):
+            engine.abort_spec(spec.id)
+        with pytest.raises(ValueError, match="boundary"):
+            engine.request_boundary_approval(spec.id, expected_sha="a" * 40)
+        with pytest.raises(ValueError, match="approve PR"):
+            engine.approve_pr(spec.id)
+
+        # MergeQueue.land refuses research-managed Spec fail-closed
+        fake_pr = PullRequestInfo(
+            number=99,
+            url="https://local/pr/99",
+            branch_name=run.branch_name,
+            target_branch="main",
+            head_sha="a" * 40,
+        )
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.merge_queue.land(spec, run, fake_pr)
+
+        # Even with YAML `research` stripped, durable `research_attempts` still blocks controls!
+        stripped = spec.model_copy(update={"research": None})
+        spec_store.save_spec(stripped)
+        with pytest.raises(ValueError, match="durable research attempts"):
+            run_convert_spec(
+                spec_store=spec_store,
+                store=store,
+                config=engine.config,
+                spec_id=spec.id,
+                to_kind=SpecKind.FEAT,
+            )
+        with pytest.raises(ValueError, match="durable research attempts"):
+            engine.retry_spec(spec.id)
+        # Restore original contract
+        spec_store.save_spec(spec)
+
+        # Legacy non-research SPIKE still works untouched!
+        legacy_spike = spec_store.create_spec(
+            kind=SpecKind.SPIKE,
+            slug="legacy-spike",
+            title="Legacy non-research spike",
+            target_branch="main",
+            allowed_paths=["app/"],
+            spec_review=False,
+        )
+        spec_store.mark_ready(legacy_spike.id)
+        legacy_runs = engine.tick(spec_id=legacy_spike.id)
+        assert len(legacy_runs) == 1
+        assert legacy_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert legacy_runs[0].pr_number is not None
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Mandatory Named Test: Crash-Idempotent Outbox & Single Spec Materialization
+# ---------------------------------------------------------------------------
+
+
+def test_research_outbox_crash_recovery_idempotent_single_spec(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Crash after outbox commit recovers idempotently with companion-first order."""
+    engine, spec_store, store, paths, _plan, spec = _setup_research_env(tmp_path, temp_repo)
+    try:
+        runs = engine.tick(spec_id=spec.id)
+        assert runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+
+        # 1. Strictly non-mutating preview (no decision_sha or revision required!)
+        pinned_dt = datetime(2026, 12, 31, 23, 59, 0, tzinfo=UTC)
+        preview = engine.research_lane.preview(
+            spec.id,
+            action="rewrite",
+            target_kind=SpecKind.FEAT,
+            reason="Verified 2x speedup; rewrite cleanly",
+            include_adr=True,
+            now_utc=pinned_dt,
+        )
+        assert preview.action == "REWRITE"
+        assert preview.active_revision == 0
+        assert preview.reserved_spec_id == "FEAT-001"
+        assert preview.pinned_date == "2026-12"
+        assert [eff["effect_key"] for eff in preview.outbox_effects] == [
+            "01_experiment_report",
+            "02_adr_doc",
+            "99_spec_proposal",
+        ]
+        # Preview wrote ZERO files
+        assert list(paths.experiments_docs_dir.iterdir()) == []
+        assert list(paths.adr_docs_dir.iterdir()) == []
+
+        # 2. Simulate crash right AFTER atomic DB commit of decision + outbox (zero files on disk)
+        attempt = store.get_latest_research_attempt(spec.id, project_id="demo")
+        assert attempt is not None
+        dec_row, outbox_rows, created = store.commit_research_decision(
+            attempt_id=attempt.attempt_id,
+            epoch=attempt.epoch,
+            expected_revision=preview.active_revision,
+            decision_sha=preview.decision_sha,
+            action=preview.action,
+            target_kind=preview.target_kind,
+            actor="alice",
+            reason=preview.reason,
+            verdict_json=preview.verdict_json,
+            rendered_digests=preview.rendered_digests,
+            outbox_rows=preview.outbox_effects,
+            project_id="demo",
+            spec_id=spec.id,
+            run_id=attempt.run_id,
+            owner=spec.owner,
+        )
+        assert created is True
+        assert dec_row["status"] == "pending"
+        assert len(outbox_rows) == 3
+
+        # Conflicting second decision on same target fails closed via SQLite unique index
+        import sqlite3
+
+        with pytest.raises((ValueError, sqlite3.IntegrityError)):
+            store.commit_research_decision(
+                attempt_id=attempt.attempt_id,
+                epoch=attempt.epoch,
+                expected_revision=1,
+                decision_sha="f" * 64,
+                action="DROP",
+                target_kind=None,
+                actor="bob",
+                reason="conflict",
+                verdict_json=preview.verdict_json,
+                rendered_digests=preview.rendered_digests,
+                outbox_rows=preview.outbox_effects[:1],
+                project_id="demo",
+                spec_id=spec.id,
+                run_id=attempt.run_id,
+                owner=spec.owner,
+            )
+
+        # Simulate partial write before crash: companion experiment report written, spec.md missing!
+        exp_path = paths.experiments_docs_dir / "2026-12-SPIKE-001-algo-speedup.md"
+        exp_content = preview.rendered_files[str(exp_path.resolve(strict=False))]
+        exp_path.write_text(exp_content, encoding="utf-8")
+
+        # Run startup recovery even while run is at NEEDS_HUMAN (and across month rollover!)
+        recovered = engine.reconcile_interrupted_runs()
+        assert any(
+            r.id == attempt.run_id and r.phase == RunPhase.RESEARCH_CLOSED for r in recovered
+        )
+
+        # Companion report + ADR + exactly ONE follow-up review_required Spec exist
+        assert exp_path.is_file()
+        assert "2026-12" in exp_path.name
+        adr_files = list(paths.adr_docs_dir.glob("0001-*.md"))
+        assert len(adr_files) == 1
+        created_spec = spec_store.get_spec("FEAT-001")
+        assert created_spec.status == SpecStatus.REVIEW_REQUIRED
+        assert created_spec.spec_approved is False
+        assert created_spec.provenance_from == "SPIKE-001"
+        assert created_spec.seed_binding is None
+
+        # SPIKE-001 archived as CLOSED (NEVER MERGED)
+        archived_spike = spec_store.get_spec("SPIKE-001")
+        assert archived_spike.archived is True
+        assert archived_spike.status == SpecStatus.CLOSED
+
+        # Re-running decide with same decision_sha is crash-idempotent and creates ZERO duplicates
+        replay_res = engine.research_lane.decide(
+            spec.id,
+            action="rewrite",
+            expected_revision=0,
+            expected_decision_sha=preview.decision_sha,
+            target_kind=SpecKind.FEAT,
+            reason="Verified 2x speedup; rewrite cleanly",
+            include_adr=True,
+            actor="alice",
+        )
+        assert replay_res.created_spec_id == "FEAT-001"
+        assert (
+            len(
+                [
+                    s
+                    for s in spec_store.list_specs(include_archived=True)
+                    if s.id.startswith("FEAT-")
+                ]
+            )
+            == 1
+        )
+
+        # Exactly ONE research.decided event emitted for this decision_sha
+        decided_events = [
+            e
+            for e in store.list_events_by_types(["research.decided"], run_ids=[attempt.run_id])
+            if e.payload.get("decision_sha") == preview.decision_sha
+        ]
+        assert len(decided_events) == 1
+
+        # CLOSED archival NEVER satisfies downstream depends_on after restart
+        downstream = SpecContract(
+            id="FIX-010",
+            slug="downstream-dep",
+            title="Depends on closed spike",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            depends_on=["SPIKE-001"],
+            allowed_paths=["app/"],
+            body_markdown="## Goal\nDownstream.\n",
+        )
+        by_id = {s.id: s for s in spec_store.list_specs(include_archived=True)}
+        assert engine.runtime.are_dependencies_merged(downstream, by_id) is False
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. DEFER, DROP (Audited & Infra-Aborted), PROMOTE Rejection & Content Conflict
+# ---------------------------------------------------------------------------
+
+
+def test_defer_atomic_zero_outbox_promote_fail_closed_and_infra_aborted_drop(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    # A: Audited attempt -> DEFER stays open across restart, PROMOTE fails closed, then DROP closes
+    engine, spec_store, store, paths, _plan, spec = _setup_research_env(tmp_path, temp_repo)
+    try:
+        runs = engine.tick(spec_id=spec.id)
+        assert runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+
+        # PROMOTE fails closed until FEAT-087
+        with pytest.raises(ResearchCloseoutError, match="FEAT-087"):
+            engine.research_lane.preview(spec.id, action="promote")
+
+        # DEFER settles atomically in SQLite with ZERO outbox rows and bumps active_revision
+        defer_prev = engine.research_lane.preview(spec.id, action="defer", reason="Need more data")
+        assert defer_prev.outbox_effects == ()
+        assert defer_prev.active_revision == 0
+        defer_res = engine.research_lane.decide(
+            spec.id,
+            action="defer",
+            expected_revision=0,
+            expected_decision_sha=defer_prev.decision_sha,
+            reason="Need more data",
+            actor="alice",
+        )
+        assert defer_res.action == "DEFER"
+        assert defer_res.revision == 1
+        assert store.list_research_outbox(decision_sha=defer_prev.decision_sha) == []
+        assert list(paths.experiments_docs_dir.iterdir()) == []
+
+        # Restart reconciler MUST keep DEFER open at RESEARCH_DECISION_REQUIRED (never archives!)
+        assert engine.reconcile_interrupted_runs() == []
+        live_spec = spec_store.get_spec(spec.id)
+        assert live_spec.archived is False
+        live_run = store.get_run(runs[0].id)
+        assert live_run is not None
+        assert live_run.phase == RunPhase.NEEDS_HUMAN
+        assert live_run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+
+        # Stale revision 0 now rejected; fresh preview reflects active_revision == 1
+        drop_prev = engine.research_lane.preview(spec.id, action="drop", reason="Not worth it")
+        assert drop_prev.active_revision == 1
+        with pytest.raises(ResearchDecisionConflictError, match="Revision mismatch"):
+            engine.research_lane.decide(
+                spec.id,
+                action="drop",
+                expected_revision=0,
+                expected_decision_sha=drop_prev.decision_sha,
+                reason="Not worth it",
+            )
+
+        # Content mismatch on pre-existing report file halts fail-closed
+        target_report = Path(next(iter(drop_prev.rendered_files)))
+        target_report.write_text("CONFLICTING CONTENT\n", encoding="utf-8")
+        with pytest.raises(ResearchDecisionConflictError, match="conflicting digest"):
+            engine.research_lane.decide(
+                spec.id,
+                action="drop",
+                expected_revision=1,
+                expected_decision_sha=drop_prev.decision_sha,
+                reason="Not worth it",
+            )
+        # Remove conflicting file, then startup recovery finishes the committed outbox cleanly!
+        target_report.unlink()
+        recovered = recover_pending_research_outbox(
+            store=store,
+            spec_store=spec_store,
+            sandbox=engine.sandbox,
+            state_dir=paths.state_dir,
+            project_id="demo",
+        )
+        assert len(recovered) == 1
+        assert recovered[0].run_phase == RunPhase.RESEARCH_CLOSED
+        assert target_report.is_file()
+        assert spec_store.get_spec(spec.id).status == SpecStatus.CLOSED
+    finally:
+        store.close()
+
+    # B: Infra-aborted attempt (bundle_sha=None, audit_sha=None) supports explicit DROP!
+    repo_b = tmp_path / "repo-b"
+    repo_b.mkdir()
+    _git(repo_b, "init", "-b", "main")
+    _git(repo_b, "config", "user.name", "Test")
+    _git(repo_b, "config", "user.email", "test@example.com")
+    (repo_b / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git(repo_b, "add", "README.md")
+    _git(repo_b, "commit", "-m", "init")
+    save_config(repo_b, ProjectConfig(project_name="demo-b", default_branch="main"))
+
+    engine_b, spec_store_b, store_b, paths_b, _plan_b, spec_b = _setup_research_env(
+        tmp_path / "b-env", repo_b, worker_mode="fail"
+    )
+    try:
+        runs_b = engine_b.tick(spec_id=spec_b.id)
+        assert runs_b[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        att_b = store_b.get_latest_research_attempt(spec_b.id, project_id="demo")
+        assert att_b is not None
+        assert att_b.bundle_sha is None
+        assert att_b.audit_sha is None
+
+        # Preview DROP succeeds without bundle_sha/audit_sha; REWRITE/DEFER rejected
+        with pytest.raises(ResearchCloseoutError, match="inadmissible"):
+            engine_b.research_lane.preview(spec_b.id, action="rewrite")
+        drop_b = engine_b.research_lane.preview(
+            spec_b.id, action="drop", reason="Backend crashed repeatedly"
+        )
+        assert drop_b.outcome_tag == "infra_aborted"
+        assert drop_b.bundle_sha is None
+        assert drop_b.audit_sha is None
+        res_b = engine_b.research_lane.decide(
+            spec_b.id,
+            action="drop",
+            expected_revision=drop_b.active_revision,
+            expected_decision_sha=drop_b.decision_sha,
+            reason="Backend crashed repeatedly",
+        )
+        assert res_b.run_phase == RunPhase.RESEARCH_CLOSED
+        assert spec_store_b.get_spec(spec_b.id).status == SpecStatus.CLOSED
+        assert len(list(paths_b.experiments_docs_dir.glob("*-SPIKE-001-*.md"))) == 1
+    finally:
+        store_b.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Crash Recovery at Every Boundary + Expired-Lease Takeover + Stale Cancel
+# ---------------------------------------------------------------------------
+
+
+def test_crash_recovery_staging_launching_takeover_uncertain_and_stale_cancel(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    class _StubBackend:
+        def __init__(self) -> None:
+            self.mode = "running"
+            self.events_list: list[ResearchProgress | ExperimentTrial] = [
+                ExperimentTrial(trial_id="t-rec-1", seq=1, state="completed", claimed_score=1.5)
+            ]
+            self.cancelled_handles: list[str] = []
+
+        def ensure_started(self, request: ResearchRequest) -> ResearchJob:
+            return ResearchJob(
+                attempt_id=request.attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{request.attempt_id}",
+                request_sha=compute_research_request_sha(request),
+                state="running",
+            )
+
+        def lookup(
+            self, attempt_id: str, *, request_sha: str | None = None, epoch: int | None = None
+        ) -> ResearchJob | None:
+            _ = epoch
+            if self.mode == "uncertain":
+                raise ResearchLookupUncertainError("backend socket timed out")
+            if self.mode == "absent":
+                return None
+            return ResearchJob(
+                attempt_id=attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{attempt_id}",
+                request_sha=request_sha or DIGEST_A,
+                state=self.mode,  # type: ignore[arg-type]
+            )
+
+        def events(
+            self, job_handle: str, *, after_seq: int = 0
+        ) -> Sequence[ResearchProgress | ExperimentTrial]:
+            _ = job_handle
+            return [e for e in self.events_list if e.seq > after_seq]
+
+        def status(self, job_handle: str) -> ResearchJob:
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state=self.mode,  # type: ignore[arg-type]
+            )
+
+        def collect(self, job_handle: str) -> ResearchArtifactBundle:
+            raise AssertionError("not called in stub test")
+
+        def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:
+            _ = reason
+            self.cancelled_handles.append(job_handle)
+            self.mode = "cancelled"
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state="cancelled",
+            )
+
+    stub = _StubBackend()
+    engine, _spec_store, store, _paths, _plan, spec = _setup_research_env(
+        tmp_path, temp_repo, extra_backends={"local-sim": stub}
+    )
+    try:
+        allocator = ResearchBudgetAllocator(store, engine.config.research_policy, project_id="demo")
+
+        # Case 1: Crash in `staging` (request_sha is None) -> release budget & mark aborted
+        claimed1 = engine.claim_spec_run(spec)
+        assert claimed1 is not None
+        run1, _ = claimed1
+        assert allocator.outstanding_usage()["wall_seconds"] > 0
+        rec1 = engine.reconcile_interrupted_runs()
+        assert any(r.id == run1.id and r.phase == RunPhase.ABORTED for r in rec1)
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+
+        # Case 2: Crash in `launching` with confirmed `None` -> release budget & mark aborted
+        claimed2 = engine.claim_spec_run(spec)
+        assert claimed2 is not None
+        run2, _ = claimed2
+        att2 = store.get_active_research_attempt("demo", spec.id)
+        assert att2 is not None and att2.epoch == 2
+        store.finalize_research_prelaunch(att2.attempt_id, att2.epoch, request_sha=DIGEST_A)
+        stub.mode = "absent"
+        rec2 = engine.reconcile_interrupted_runs()
+        assert any(r.id == run2.id and r.phase == RunPhase.ABORTED for r in rec2)
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+
+        # Case 3: Running with EXPIRED lease -> fenced takeover + event resume
+        claimed3 = engine.claim_spec_run(spec)
+        assert claimed3 is not None
+        run3, _ = claimed3
+        att3 = store.get_active_research_attempt("demo", spec.id)
+        assert att3 is not None and att3.epoch == 3
+        store.finalize_research_prelaunch(att3.attempt_id, att3.epoch, request_sha=DIGEST_A)
+        store.update_research_attempt(
+            att3.attempt_id,
+            att3.epoch,
+            substate="executing",
+            job_handle=f"job-{att3.attempt_id}",
+            lease_until="2020-01-01T00:00:00Z",
+        )
+        stub.mode = "running"
+        rec3 = engine.reconcile_interrupted_runs()
+        assert any(r.id == run3.id for r in rec3)
+        refreshed3 = store.get_research_attempt(att3.attempt_id)
+        assert refreshed3 is not None
+        assert refreshed3.lease_until != "2020-01-01T00:00:00Z"
+        assert refreshed3.last_seq == 1
+        assert len(store.list_research_trials(att3.attempt_id)) == 1
+
+        # Case 4: ResearchLookupUncertainError -> fence writes, retain budget, pause at CB
+        stub.mode = "uncertain"
+        rec4 = engine.reconcile_interrupted_runs()
+        assert any(
+            r.id == run3.id and r.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            for r in rec4
+        )
+        # Budget reservation MUST still be retained!
+        assert allocator.outstanding_usage()["wall_seconds"] > 0
+
+        # Stale cancel targeting old epoch 2 MUST be rejected against current epoch 3!
+        with pytest.raises(ResearchCloseoutError, match="Stale research cancel"):
+            engine.research_lane.cancel_research_spec(
+                spec.id, attempt_id=att2.attempt_id, epoch=att2.epoch
+            )
+
+        # Confirmed cancel on current (att3, epoch=3) succeeds, settles budget, emits CANCEL event
+        stub.mode = "running"
+        cancel_res = engine.research_lane.cancel_research_spec(
+            spec.id, attempt_id=att3.attempt_id, epoch=att3.epoch, actor="ops", reason="stop now"
+        )
+        assert cancel_res.substate == "cancelled"
+        assert cancel_res.run_phase == RunPhase.ABORTED.value
+        assert f"job-{att3.attempt_id}" in stub.cancelled_handles
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+        cancel_events = [
+            e
+            for e in store.list_events_by_types(["research.decided"], run_ids=[run3.id])
+            if e.payload.get("action") == "CANCEL"
+        ]
+        assert len(cancel_events) == 1
+    finally:
+        store.close()

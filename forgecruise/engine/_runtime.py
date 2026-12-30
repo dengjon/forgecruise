@@ -14,7 +14,10 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from forgecruise.engine.research_lane import ResearchLaneCoordinator
 
 from forgecruise.config import (
     SQUASH_FF_ONLY_ERROR,
@@ -197,9 +200,16 @@ class EngineRuntime:
         self._last_verified_profile_by_run: dict[str, tuple[str, str]] = {}
         self._claim_stops: dict[str, threading.Event] = {}
         self._claim_lock = threading.Lock()
+        self.research_lane: ResearchLaneCoordinator | None = None
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
+
+    def is_research_managed(self, spec_id: str, spec: SpecContract | None = None) -> bool:
+        """Return True iff `spec` has a research contract OR durable `research_attempts`."""
+        if spec is not None and spec.research is not None:
+            return True
+        return self.store.has_research_attempts(spec_id, project_id=self.project_id) is True
 
     def sync_specs(self) -> list[SpecContract]:
         with self.spec_store.locked():
@@ -1912,6 +1922,11 @@ class EngineRuntime:
         error_excerpt: str = "",
         expected_blob_oid: str | None = _UNSET,
     ) -> None:
+        if self.is_research_managed(spec.id, spec):
+            raise ValueError(
+                f"Spec {spec.id} is research-managed and cannot publish generic fc/state "
+                "handoff envelopes."
+            )
         if not self.handoff_enabled():
             return
         assert self.handoff_channel is not None

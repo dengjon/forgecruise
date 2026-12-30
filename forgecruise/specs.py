@@ -804,6 +804,11 @@ class FilesystemSpecStore:
                         f"Cannot retarget Promotion Spec {spec.id} "
                         f"(promote_from={spec.promote_from!r})"
                     )
+                if spec.research is not None:
+                    raise SpecValidationError(
+                        f"Cannot retarget research-enabled SPIKE {spec.id}; "
+                        "use the research workflow instead."
+                    )
                 if spec.archived or spec.status not in mutable_statuses:
                     raise SpecValidationError(
                         f"Cannot retarget Spec {spec.id} in status {spec.status.value!r}"
@@ -1166,7 +1171,11 @@ class FilesystemSpecStore:
         implicit_promo_edges: dict[str, list[str]] = {}
         active_members_by_branch: dict[str, list[str]] = {}
         for spec in all_specs:
-            if not spec.archived and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+            if (
+                not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                and spec.research is None
+            ):
                 active_members_by_branch.setdefault(spec.target_branch, []).append(spec.id)
         for spec in all_specs:
             if (
@@ -1408,3 +1417,40 @@ class FilesystemSpecStore:
                 shutil.move(str(old_dir), str(dest_dir))
 
             return self.save_spec(archived_spec)
+
+    def archive_closed_spec(self, spec_id: str) -> SpecContract:
+        """Idempotently archive `spec_id` as `CLOSED` (never `MERGED`) under lock."""
+        with self._lock:
+            self.ensure_dirs()
+            spec = self.get_spec(spec_id)
+            if spec.status == SpecStatus.MERGED:
+                raise SpecValidationError(f"Cannot archive MERGED Spec {spec.id} as CLOSED.")
+            if spec.archived and spec.status == SpecStatus.CLOSED:
+                return spec
+
+            existing_active = self._find_existing_spec_file(spec.id, archived=False)
+            old_dir = (
+                existing_active.parent
+                if existing_active is not None
+                else self._spec_file_for(spec).parent
+            )
+
+            closed_spec = spec.model_copy(update={"status": SpecStatus.CLOSED, "archived": True})
+            existing_archive = self._find_existing_spec_file(spec.id, archived=True)
+            dest_file = (
+                existing_archive
+                if existing_archive is not None
+                else self._canonical_spec_file_for(closed_spec)
+            )
+            dest_dir = dest_file.parent
+
+            if not spec.archived and old_dir.is_dir() and old_dir != dest_dir:
+                if dest_dir.is_symlink():
+                    raise SpecValidationError(
+                        f"Archive destination is a forbidden symlink: {dest_dir}"
+                    )
+                if dest_dir.exists():
+                    raise SpecValidationError(f"Archive destination already occupied: {dest_dir}")
+                shutil.move(str(old_dir), str(dest_dir))
+
+            return self.save_spec(closed_spec)

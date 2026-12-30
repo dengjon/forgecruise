@@ -4458,3 +4458,215 @@ def test_progress_requires_confirmed_idle_before_continuation(
     assert not any(
         e.event_type == "run.coding_continuation" for e in runtime_store.list_events(since_id=0)
     )
+
+
+def test_feat_085_workflow_research_type_c_lifecycle_and_no_reaudit_recovery(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """End-to-end local Type C tick -> Gate #5 -> recovery without re-audit -> DROP -> CLOSED."""
+    import stat
+    import subprocess
+
+    from forgecruise.config import (
+        ResearchBackendBinding,
+        ResearchIsolationMode,
+        ResearchPolicyConfig,
+        VerifyExecutorConfig,
+        VerifyExecutorMode,
+    )
+    from forgecruise.engine.research_lane import ResearchPathsContext
+    from forgecruise.research.audit import ReplayEvaluationPlan, ScenarioFixture
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+        compute_research_policy_sha,
+    )
+    from forgecruise.verify_executors import HostVerifyExecutor
+
+    algo = temp_repo / "app" / "wf_algo.py"
+    algo.write_text("VAL = 1.0\n", encoding="utf-8")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "add", "app/wf_algo.py"],
+        cwd=temp_repo,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "chore: seed wf_algo.py",
+        ],
+        cwd=temp_repo,
+        check=True,
+    )
+
+    script = tmp_path / "wf_research_worker.py"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import hashlib, json, os\n"
+        "from pathlib import Path\n"
+        "out_dir = Path(os.environ['FORGECRUISE_RESEARCH_OUT_DIR'])\n"
+        "req_sha = os.environ['FORGECRUISE_RESEARCH_REQUEST_SHA']\n"
+        "blobs = out_dir / 'blobs'\n"
+        "blobs.mkdir(parents=True, exist_ok=True)\n"
+        "rep = b'# Report\\nMeasured\\n'\n"
+        "rep_sha = hashlib.sha256(rep).hexdigest()\n"
+        "(blobs / 'report.md').write_bytes(rep)\n"
+        "patch = (\n"
+        "    'diff --git a/app/wf_algo.py b/app/wf_algo.py\\n'\n"
+        "    '--- a/app/wf_algo.py\\n+++ b/app/wf_algo.py\\n'\n"
+        "    '@@ -1 +1 @@\\n-VAL = 1.0\\n+VAL = 3.0\\n'\n"
+        ").encode('utf-8')\n"
+        "patch_sha = hashlib.sha256(patch).hexdigest()\n"
+        "(blobs / 'finalist.patch').write_bytes(patch)\n"
+        "trial = {\n"
+        "    'trial_id': 't1', 'seq': 1, 'state': 'completed',\n"
+        "    'scenario_ids': ['s1'], 'claimed_score': 3.0,\n"
+        "}\n"
+        "ev = (json.dumps(trial, sort_keys=True, separators=(',', ':')) + '\\n').encode('utf-8')\n"
+        "j_sha = hashlib.sha256(ev).hexdigest()\n"
+        "(out_dir / 'events.jsonl').write_bytes(ev)\n"
+        "bundle = {\n"
+        "    'request_sha': req_sha, 'journal_sha': j_sha, 'final_seq': 1,\n"
+        "    'files': [\n"
+        "        {'path': 'blobs/report.md', 'sha256': rep_sha,\n"
+        "         'size_bytes': len(rep), 'role': 'report'},\n"
+        "        {'path': 'blobs/finalist.patch', 'sha256': patch_sha,\n"
+        "         'size_bytes': len(patch), 'role': 'patch'},\n"
+        "    ],\n"
+        "    'trials': [trial], 'report_sha': rep_sha, 'finalist_patch_sha': patch_sha,\n"
+        "}\n"
+        "(out_dir / 'bundle.json').write_text(json.dumps(bundle), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
+
+    ext_docs = tmp_path / "wf-docs"
+    exp_dir = ext_docs / "docs" / "experiments"
+    adr_dir = ext_docs / "docs" / "adr"
+    exp_dir.mkdir(parents=True)
+    adr_dir.mkdir(parents=True)
+
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["local-sim"],
+        max_budget=ResearchBudget(wall_seconds=120, trials=10, parallelism=1),
+        require_isolated_for_untrusted=False,
+        experiments_docs_root=str(ext_docs),
+        backend_bindings={
+            "local-sim": ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                executable=str(script),
+            )
+        },
+    )
+    cfg = load_config(temp_repo).model_copy(update={"research_policy": policy})
+    plan = ReplayEvaluationPlan(
+        plan_id="wf-plan",
+        scenarios=(
+            ScenarioFixture(
+                scenario_id="s1",
+                command=(
+                    'python3 -c "import json, pathlib; ns={}; '
+                    "exec(pathlib.Path('app/wf_algo.py').read_text(), ns); "
+                    "print(json.dumps({'value': float(ns['VAL'])}))\""
+                ),
+                seeds=(0,),
+            ),
+        ),
+        metric_name="val",
+        unit="x",
+        direction="maximize",
+        min_effect=1.0,
+    )
+    policy_sha = compute_research_policy_sha(backend="local-sim", policy=policy)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spike = SpecContract(
+        id="SPIKE-050",
+        slug="wf-type-c",
+        title="Workflow Type C research",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/wf_algo.py"],
+        research=ResearchContract(
+            version=1,
+            question="Does VAL=3 pass paired replay?",
+            backend="local-sim",
+            policy_sha=policy_sha,
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="VAL=1",
+                intervention_h1="VAL=3",
+                falsifier="effect <= 0",
+                evaluation_plan_sha=plan.compute_seal_sha(),
+            ),
+        ),
+        body_markdown="## Goal\nWorkflow Type C end-to-end.\n",
+    )
+    spec_store.save_spec(spike)
+
+    verify_exec = HostVerifyExecutor(VerifyExecutorConfig(mode=VerifyExecutorMode.HOST))
+    state_dir = temp_repo / ".forgecruise" / "state"
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+        worktrees_root=state_dir / "worktrees",
+        state_dir=state_dir,
+        verify_executor=verify_exec,
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+        project_id="wf-demo",
+        research_paths=ResearchPathsContext(
+            specs_root=spec_store.specs_root,
+            state_dir=state_dir,
+            experiments_docs_dir=exp_dir,
+            adr_docs_dir=adr_dir,
+        ),
+        evaluation_plans={spike.id: plan},
+        verify_executor=verify_exec,
+    )
+
+    runs = engine.tick(spec_id=spike.id)
+    assert len(runs) == 1
+    assert runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+
+    # Simulate crash where audit_sha is saved while run stayed RESEARCHING -> recovery
+    # transitions directly to RESEARCH_DECISION_REQUIRED without re-auditing!
+    att = runtime_store.get_latest_research_attempt(spike.id, project_id="wf-demo")
+    assert att is not None and att.audit_sha is not None
+    runtime_store.update_run(
+        runs[0].model_copy(update={"phase": RunPhase.RESEARCHING, "needs_human_gate": None})
+    )
+    rec = engine.reconcile_interrupted_runs()
+    assert any(
+        r.id == runs[0].id and r.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+        for r in rec
+    )
+
+    prev = engine.research_lane.preview(spike.id, action="drop", reason="Documented and closed")
+    res = engine.research_lane.decide(
+        spike.id,
+        action="drop",
+        expected_revision=prev.active_revision,
+        expected_decision_sha=prev.decision_sha,
+        reason="Documented and closed",
+    )
+    assert res.run_phase == RunPhase.RESEARCH_CLOSED
+    assert spec_store.get_spec(spike.id).status == SpecStatus.CLOSED
+    assert len(list(exp_dir.glob("*-SPIKE-050-*.md"))) == 1

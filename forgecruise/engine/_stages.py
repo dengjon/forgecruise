@@ -968,6 +968,10 @@ def dispatch_claimed_spec(
             active_lessons=active_lessons,
             stop_event=stop_event,
         )
+    if run.phase == RunPhase.RESEARCHING or (spec.research is not None and not spec.is_promotion):
+        return engine.research_lane.execute_research_spec(
+            spec, claimed_run=run, stop_event=stop_event
+        )
     if spec.is_promotion:
         return engine.execute_promotion(spec, claimed_run=run, stop_event=stop_event)
     if run.stage == RunStage.DISPATCH:
@@ -1244,9 +1248,9 @@ def _finalize_dispatch_handoff(
 def _check_coding_policy(
     runtime: EngineRuntime, spec: SpecContract, claimed_run: RunRecord | None, stage: HandoffStage
 ) -> RunRecord | None:
-    if spec.research is not None:
+    if runtime.is_research_managed(spec.id, spec):
         raise ValueError(
-            f"Spec {spec.id} is research-enabled and cannot enter ordinary coding execution."
+            f"Spec {spec.id} is research-managed and cannot enter ordinary coding execution."
         )
     if spec.seed_binding is not None and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id
@@ -1270,6 +1274,15 @@ def run_dispatch_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    if (
+        spec.research is not None
+        and not spec.is_promotion
+        and runtime.config.research_policy.enabled
+        and runtime.research_lane is not None
+    ):
+        return runtime.research_lane.execute_research_spec(
+            spec, claimed_run=claimed_run, stop_event=stop_event
+        )
     if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.DISPATCH):
         return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
@@ -1341,6 +1354,15 @@ def run_full_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Single-host FULL execution: single claim, single ConvergenceLoop, single MergeQueue."""
+    if (
+        spec.research is not None
+        and not spec.is_promotion
+        and runtime.config.research_policy.enabled
+        and runtime.research_lane is not None
+    ):
+        return runtime.research_lane.execute_research_spec(
+            spec, claimed_run=claimed_run, stop_event=stop_event
+        )
     if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.CONVERGE):
         return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")

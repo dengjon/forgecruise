@@ -58,10 +58,16 @@ from forgecruise.research.models import (
     GIT_OID_RE,
     KEY_RE,
     TERMINAL_RESEARCH_SUBSTATES,
+    ExperimentTrial,
     ResearchBudget,
     ResearchContract,
     ResearchSeedBinding,
 )
+
+
+class ResearchBudgetCapacityError(ValueError):
+    """Raised when an atomic SQLite budget reservation exceeds aggregate policy ceilings."""
+
 
 LATEST_SCHEMA_VERSION = 9
 DEFAULT_RUN_LEASE_TTL_SEC = 600
@@ -3777,6 +3783,90 @@ class RuntimeStore:
             updated_at=str(row["updated_at"]),
         )
 
+    def _outstanding_research_budget_in_tx(
+        self, *, project_id: str | None = None
+    ) -> dict[str, int]:
+        """Compute aggregate outstanding reserved/unknown budget inside an active transaction."""
+        dims = (
+            "wall_seconds",
+            "cpu_seconds",
+            "gpu_seconds",
+            "tokens",
+            "trials",
+            "parallelism",
+            "output_bytes",
+        )
+        totals = {d: 0 for d in dims}
+        if project_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT l.allocation_id, l.attempt_id, l.entry_kind,
+                       l.wall_seconds, l.cpu_seconds, l.gpu_seconds,
+                       l.tokens, l.trials, l.parallelism, l.output_bytes
+                FROM research_budget_ledger AS l
+                JOIN research_attempts AS a ON a.attempt_id = l.attempt_id
+                WHERE a.project_id = ?
+                """,
+                (project_id.strip(),),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT allocation_id, attempt_id, entry_kind,
+                       wall_seconds, cpu_seconds, gpu_seconds,
+                       tokens, trials, parallelism, output_bytes
+                FROM research_budget_ledger
+                """
+            ).fetchall()
+
+        closed_allocs: set[str] = set()
+        reserve_rows: dict[str, sqlite3.Row] = {}
+        for row in rows:
+            alloc_id = str(row["allocation_id"])
+            kind = str(row["entry_kind"])
+            if kind in {"settle", "release"}:
+                closed_allocs.add(alloc_id)
+            elif kind == "reserve" and alloc_id not in reserve_rows:
+                reserve_rows[alloc_id] = row
+
+        peak_parallel_by_attempt: dict[str, int] = {}
+        for alloc_id, row in reserve_rows.items():
+            if alloc_id in closed_allocs:
+                continue
+            for dim in (
+                "wall_seconds",
+                "cpu_seconds",
+                "gpu_seconds",
+                "tokens",
+                "trials",
+                "output_bytes",
+            ):
+                totals[dim] += int(row[dim])
+            att_id = str(row["attempt_id"])
+            peak_parallel_by_attempt[att_id] = max(
+                peak_parallel_by_attempt.get(att_id, 0), int(row["parallelism"])
+            )
+        totals["parallelism"] = sum(peak_parallel_by_attempt.values())
+        return totals
+
+    def get_outstanding_research_budget(self, *, project_id: str | None = None) -> dict[str, int]:
+        """Return aggregate outstanding reserved/unknown budget (graceful zeros on pre-v9 DBs)."""
+        with self._lock:
+            try:
+                return self._outstanding_research_budget_in_tx(project_id=project_id)
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return {
+                        "wall_seconds": 0,
+                        "cpu_seconds": 0,
+                        "gpu_seconds": 0,
+                        "tokens": 0,
+                        "trials": 0,
+                        "parallelism": 0,
+                        "output_bytes": 0,
+                    }
+                raise
+
     def claim_research_attempt(
         self,
         *,
@@ -3793,13 +3883,18 @@ class RuntimeStore:
         deadline_at: str | None = None,
         lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
         lease_owner_pid: int | None = None,
+        search_budget: ResearchBudget | None = None,
+        replay_budget: ResearchBudget | None = None,
+        aggregate_ceiling: ResearchBudget | None = None,
     ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
         """Atomically reserve `(run_id, attempt_id, epoch)` in `staging` with initial budget.
 
         - Allocates a new `RunRecord` in `RunPhase.RESEARCHING`.
         - Inserts `research_attempts` with `substate='staging'` and `request_sha=NULL`
           (distinguishing proven never-launched claims from `launching`/`executing`).
-        - Records the initial idempotent budget reservation in `research_budget_ledger`.
+        - Records initial idempotent budget reservation(s) in `research_budget_ledger`
+          (split into search + replay allocations when both are provided) after checking
+          optional `aggregate_ceiling` atomically under `BEGIN IMMEDIATE`.
         - Enforces at most one live non-terminal attempt per `(project_id, spec_id)` and
           refuses to supersede active runs, unresolved human gates or completed deliveries.
         """
@@ -3857,6 +3952,28 @@ class RuntimeStore:
             ).fetchone()
             if existing_live is not None:
                 return None
+
+            if aggregate_ceiling is not None:
+                outstanding = self._outstanding_research_budget_in_tx(
+                    project_id=normalized_project_id
+                )
+                for dim in (
+                    "wall_seconds",
+                    "cpu_seconds",
+                    "gpu_seconds",
+                    "tokens",
+                    "trials",
+                    "parallelism",
+                    "output_bytes",
+                ):
+                    req_val = int(getattr(budget, dim))
+                    max_val = int(getattr(aggregate_ceiling, dim))
+                    if req_val > 0 and outstanding[dim] + req_val > max_val:
+                        raise ResearchBudgetCapacityError(
+                            f"Aggregate research budget ceiling exceeded for {dim!r}: "
+                            f"outstanding={outstanding[dim]} + requested={req_val} > "
+                            f"ceiling={max_val}."
+                        )
 
             epoch_row = self._conn.execute(
                 """
@@ -3917,30 +4034,40 @@ class RuntimeStore:
                 ),
             )
 
-            self._conn.execute(
-                """
-                INSERT INTO research_budget_ledger (
-                    allocation_id, settlement_id, attempt_id, phase, entry_kind,
-                    wall_seconds, cpu_seconds, gpu_seconds, tokens, trials,
-                    parallelism, output_bytes, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    f"alloc:{attempt_id}",
-                    "reserve:0",
-                    attempt_id,
-                    "staging",
-                    "reserve",
-                    budget.wall_seconds,
-                    budget.cpu_seconds,
-                    budget.gpu_seconds,
-                    budget.tokens,
-                    budget.trials,
-                    budget.parallelism,
-                    budget.output_bytes,
-                    now,
-                ),
-            )
+            reservations: tuple[tuple[str, str, ResearchBudget], ...]
+            if search_budget is not None and replay_budget is not None:
+                reservations = (
+                    (f"alloc:{attempt_id}:search", "search", search_budget),
+                    (f"alloc:{attempt_id}:replay", "replay", replay_budget),
+                )
+            else:
+                reservations = ((f"alloc:{attempt_id}", "staging", budget),)
+
+            for alloc_id, phase_label, res_budget in reservations:
+                self._conn.execute(
+                    """
+                    INSERT INTO research_budget_ledger (
+                        allocation_id, settlement_id, attempt_id, phase, entry_kind,
+                        wall_seconds, cpu_seconds, gpu_seconds, tokens, trials,
+                        parallelism, output_bytes, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        alloc_id,
+                        "reserve:0",
+                        attempt_id,
+                        phase_label,
+                        "reserve",
+                        res_budget.wall_seconds,
+                        res_budget.cpu_seconds,
+                        res_budget.gpu_seconds,
+                        res_budget.tokens,
+                        res_budget.trials,
+                        res_budget.parallelism,
+                        res_budget.output_bytes,
+                        now,
+                    ),
+                )
 
             attempt_row = self._conn.execute(
                 "SELECT * FROM research_attempts WHERE attempt_id = ?",
@@ -4064,6 +4191,1106 @@ class RuntimeStore:
                     return []
                 raise
         return [dict(row) for row in rows]
+
+    def record_research_budget_settlement(
+        self,
+        *,
+        attempt_id: str,
+        allocation_id: str,
+        settlement_id: str,
+        phase: str,
+        entry_kind: str,
+        usage: Mapping[str, int],
+    ) -> bool:
+        """Idempotently insert a budget settlement/release/unknown_hold row by PK."""
+        if entry_kind not in {"settle", "release", "unknown_hold"}:
+            raise ValueError(f"Unsupported budget entry_kind: {entry_kind!r}")
+        now = utc_now_iso()
+        with self._write_tx():
+            existing = self._conn.execute(
+                """
+                SELECT * FROM research_budget_ledger
+                WHERE allocation_id = ? AND settlement_id = ?
+                """,
+                (allocation_id, settlement_id),
+            ).fetchone()
+            if existing is not None:
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO research_budget_ledger (
+                    allocation_id, settlement_id, attempt_id, phase, entry_kind,
+                    wall_seconds, cpu_seconds, gpu_seconds, tokens, trials,
+                    parallelism, output_bytes, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    allocation_id,
+                    settlement_id,
+                    attempt_id,
+                    phase,
+                    entry_kind,
+                    int(usage.get("wall_seconds", 0)),
+                    int(usage.get("cpu_seconds", 0)),
+                    int(usage.get("gpu_seconds", 0)),
+                    int(usage.get("tokens", 0)),
+                    int(usage.get("trials", 0)),
+                    int(usage.get("parallelism", 0)),
+                    int(usage.get("output_bytes", 0)),
+                    now,
+                ),
+            )
+            return True
+
+    def has_research_attempts(self, spec_id: str, *, project_id: str | None = None) -> bool:
+        """Return True iff durable `research_attempts` contains any row for `spec_id`."""
+        with self._lock:
+            try:
+                if project_id is not None:
+                    row = self._conn.execute(
+                        """
+                        SELECT 1 FROM research_attempts
+                        WHERE project_id = ? AND spec_id = ?
+                        LIMIT 1
+                        """,
+                        (project_id.strip(), spec_id.strip().upper()),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        """
+                        SELECT 1 FROM research_attempts
+                        WHERE spec_id = ?
+                        LIMIT 1
+                        """,
+                        (spec_id.strip().upper(),),
+                    ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return False
+                raise
+        return row is not None
+
+    def get_latest_research_attempt(
+        self, spec_id: str, *, project_id: str | None = None
+    ) -> ResearchAttemptRecord | None:
+        """Return the newest research attempt for `spec_id` (by epoch desc)."""
+        with self._lock:
+            try:
+                if project_id is not None:
+                    row = self._conn.execute(
+                        """
+                        SELECT * FROM research_attempts
+                        WHERE project_id = ? AND spec_id = ?
+                        ORDER BY epoch DESC, created_at DESC
+                        LIMIT 1
+                        """,
+                        (project_id.strip(), spec_id.strip().upper()),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        """
+                        SELECT * FROM research_attempts
+                        WHERE spec_id = ?
+                        ORDER BY epoch DESC, created_at DESC
+                        LIMIT 1
+                        """,
+                        (spec_id.strip().upper(),),
+                    ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return None
+                raise
+        return self._row_to_research_attempt(row) if row is not None else None
+
+    def list_active_research_attempts(
+        self, *, project_id: str | None = None
+    ) -> list[ResearchAttemptRecord]:
+        """List all non-terminal research attempts regardless of lease expiry."""
+        with self._lock:
+            try:
+                if project_id is not None:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM research_attempts
+                        WHERE project_id = ?
+                          AND substate NOT IN ('decided', 'cancelled', 'failed', 'closed')
+                        ORDER BY created_at ASC, epoch ASC
+                        """,
+                        (project_id.strip(),),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM research_attempts
+                        WHERE substate NOT IN ('decided', 'cancelled', 'failed', 'closed')
+                        ORDER BY created_at ASC, epoch ASC
+                        """
+                    ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [self._row_to_research_attempt(row) for row in rows]
+
+    def update_research_attempt(
+        self,
+        attempt_id: str,
+        epoch: int,
+        *,
+        substate: str | None = None,
+        job_handle: str | None = None,
+        lease_until: str | None = None,
+        last_seq: int | None = None,
+        deadline_at: str | None = None,
+        bundle_sha: str | None = None,
+        audit_sha: str | None = None,
+        auditor_report_sha: str | None = None,
+        skeptic_report_sha: str | None = None,
+        verdict_json: str | None = None,
+        expected_substates: Sequence[str] | None = None,
+    ) -> ResearchAttemptRecord | None:
+        """Fenced CAS update for a `research_attempts` row."""
+        now = utc_now_iso()
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now]
+        if substate is not None:
+            sets.append("substate = ?")
+            params.append(substate)
+        if job_handle is not None:
+            sets.append("job_handle = ?")
+            params.append(job_handle)
+        if lease_until is not None:
+            sets.append("lease_until = ?")
+            params.append(lease_until)
+        if last_seq is not None:
+            sets.append("last_seq = MAX(last_seq, ?)")
+            params.append(int(last_seq))
+        if deadline_at is not None:
+            sets.append("deadline_at = ?")
+            params.append(deadline_at)
+        if bundle_sha is not None:
+            sets.append("bundle_sha = ?")
+            params.append(bundle_sha)
+        if audit_sha is not None:
+            sets.append("audit_sha = ?")
+            params.append(audit_sha)
+        if auditor_report_sha is not None:
+            sets.append("auditor_report_sha = ?")
+            params.append(auditor_report_sha)
+        if skeptic_report_sha is not None:
+            sets.append("skeptic_report_sha = ?")
+            params.append(skeptic_report_sha)
+        if verdict_json is not None:
+            sets.append("verdict_json = ?")
+            params.append(verdict_json)
+
+        where = ["attempt_id = ?", "epoch = ?"]
+        params.extend([attempt_id, int(epoch)])
+        if expected_substates is not None:
+            clean_subs = list(expected_substates)
+            if not clean_subs:
+                return None
+            placeholders = ",".join("?" for _ in clean_subs)
+            where.append(f"substate IN ({placeholders})")
+            params.extend(clean_subs)
+
+        with self._write_tx():
+            cur = self._conn.execute(
+                f"UPDATE research_attempts SET {', '.join(sets)} WHERE {' AND '.join(where)}",
+                params,
+            )
+            if cur.rowcount != 1:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            return self._row_to_research_attempt(row) if row is not None else None
+
+    def renew_research_attempt_lease(
+        self,
+        attempt_id: str,
+        epoch: int,
+        *,
+        lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
+        lease_owner_pid: int | None = None,
+        expected_substates: Sequence[str] | None = None,
+    ) -> ResearchAttemptRecord | None:
+        """Atomically renew `research_attempts.lease_until` and its owning `runs` lease."""
+        now_dt = datetime.now(UTC)
+        now = _format_utc_iso(now_dt)
+        lease_until = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
+        owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
+
+        where = ["attempt_id = ?", "epoch = ?"]
+        params: list[Any] = [lease_until, now, attempt_id, int(epoch)]
+        if expected_substates is not None:
+            clean_subs = list(expected_substates)
+            if not clean_subs:
+                return None
+            placeholders = ",".join("?" for _ in clean_subs)
+            where.append(f"substate IN ({placeholders})")
+            params.extend(clean_subs)
+
+        with self._write_tx():
+            cur = self._conn.execute(
+                f"""
+                UPDATE research_attempts
+                SET lease_until = ?, updated_at = ?
+                WHERE {" AND ".join(where)}
+                """,
+                params,
+            )
+            if cur.rowcount != 1:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET lease_expires_at = ?, lease_owner_pid = ?, updated_at = ?
+                WHERE id = ? AND phase = 'researching'
+                """,
+                (lease_until, owner_pid, now, str(row["run_id"])),
+            )
+            return self._row_to_research_attempt(row)
+
+    def record_research_trial(
+        self,
+        *,
+        attempt_id: str,
+        project_id: str,
+        spec_id: str,
+        run_id: str,
+        trial: ExperimentTrial,
+        seq_hash: str,
+        owner: str | None = None,
+    ) -> bool:
+        """Idempotently persist a verified trial and emit redacted `research.trial_recorded`."""
+        now = utc_now_iso()
+        evidence_json = json.dumps(list(trial.evidence_digests))
+        with self._write_tx():
+            existing = self._conn.execute(
+                """
+                SELECT seq, seq_hash FROM research_trials
+                WHERE attempt_id = ? AND trial_id = ?
+                """,
+                (attempt_id, trial.trial_id),
+            ).fetchone()
+            if existing is not None:
+                if int(existing["seq"]) != trial.seq or str(existing["seq_hash"]) != seq_hash:
+                    raise ValueError(
+                        f"Conflicting replay for trial {trial.trial_id!r} on {attempt_id!r}"
+                    )
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO research_trials (
+                    attempt_id, trial_id, parent_trial_id, seq, seq_hash,
+                    candidate_sha, seed, claimed_score, state, evidence_json, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    trial.trial_id,
+                    trial.parent_trial_id,
+                    trial.seq,
+                    seq_hash,
+                    trial.candidate_sha,
+                    trial.seed,
+                    trial.claimed_score,
+                    trial.state,
+                    evidence_json,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE research_attempts
+                SET last_seq = MAX(last_seq, ?), updated_at = ?
+                WHERE attempt_id = ?
+                """,
+                (trial.seq, now, attempt_id),
+            )
+            payload = {
+                "project_id": project_id,
+                "owner": redact_text(owner) if owner else None,
+                "spec_id": spec_id,
+                "run_id": run_id,
+                "attempt_id": attempt_id,
+                "seq": trial.seq,
+                "trial_id": redact_text(trial.trial_id)[:128],
+                "state": trial.state,
+                "claimed_score": trial.claimed_score,
+            }
+            event = self._insert_event(
+                "research.trial_recorded",
+                _bound_redacted_excerpt(
+                    f"Recorded trial {trial.trial_id} (seq={trial.seq}, state={trial.state}) "
+                    f"for {spec_id}.",
+                    400,
+                ),
+                spec_id,
+                run_id,
+                payload,
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+        return True
+
+    def list_research_trials(self, attempt_id: str) -> list[dict[str, Any]]:
+        """List recorded research trials ordered by `seq ASC`."""
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM research_trials
+                    WHERE attempt_id = ?
+                    ORDER BY seq ASC, trial_id ASC
+                    """,
+                    (attempt_id,),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [dict(row) for row in rows]
+
+    def record_research_audit_and_pause(
+        self,
+        *,
+        attempt_id: str,
+        epoch: int,
+        run_id: str,
+        project_id: str,
+        spec_id: str,
+        owner: str | None,
+        bundle_sha: str,
+        audit_sha: str,
+        auditor_report_sha: str | None,
+        verdict_payload: Mapping[str, Any],
+        reason: str,
+        suggested_cli: str,
+        finding: str,
+        admissible_actions: Sequence[str],
+    ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
+        """Atomically persist audit verdict, pause at Gate #5, and emit redacted events."""
+        now = utc_now_iso()
+        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        redacted_verdict_json = redact_text(
+            json.dumps(dict(verdict_payload), sort_keys=True, ensure_ascii=False)
+        )
+        with self._write_tx():
+            cur = self._conn.execute(
+                """
+                UPDATE research_attempts
+                SET substate = 'awaiting_decision',
+                    bundle_sha = ?,
+                    audit_sha = ?,
+                    auditor_report_sha = COALESCE(?, auditor_report_sha),
+                    verdict_json = ?,
+                    updated_at = ?
+                WHERE attempt_id = ?
+                  AND epoch = ?
+                  AND substate NOT IN ('decided', 'cancelled', 'closed')
+                """,
+                (
+                    bundle_sha,
+                    audit_sha,
+                    auditor_report_sha,
+                    redacted_verdict_json,
+                    now,
+                    attempt_id,
+                    int(epoch),
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            run = self.get_run(run_id)
+            if run is None:
+                return None
+            paused_run = self.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.NEEDS_HUMAN,
+                        "needs_human_gate": NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+                        "status_reason": redacted_reason,
+                        "suggested_cli": redact_text(suggested_cli),
+                        "had_human_intervention": True,
+                        "pause_revision": run.pause_revision + 1,
+                        "lease_expires_at": None,
+                        "lease_owner_pid": None,
+                    }
+                )
+            )
+            att_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            assert att_row is not None
+            att = self._row_to_research_attempt(att_row)
+
+            audited_payload = {
+                "project_id": project_id,
+                "owner": redact_text(owner) if owner else None,
+                "spec_id": spec_id,
+                "run_id": run_id,
+                "attempt_id": attempt_id,
+                "revision": att.active_revision,
+                "bundle_sha": bundle_sha,
+                "audit_sha": audit_sha,
+                "finding": finding,
+                "admissible_actions": list(admissible_actions),
+            }
+            ev_audited = self._insert_event(
+                "research.audited",
+                _bound_redacted_excerpt(
+                    f"Audited {spec_id} ({attempt_id}): finding={finding}.", 400
+                ),
+                spec_id,
+                run_id,
+                audited_payload,
+            )
+            ev_needs = self._insert_event(
+                "run.needs_human",
+                redacted_reason,
+                spec_id,
+                run_id,
+                {
+                    "gate": NeedsHumanGate.RESEARCH_DECISION_REQUIRED.value,
+                    "suggested_cli": paused_run.suggested_cli,
+                    "pause_revision": paused_run.pause_revision,
+                    "attempt_id": attempt_id,
+                    "audit_sha": audit_sha,
+                    "finding": finding,
+                },
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, ev_audited)
+        self._broadcast_event(subscribers, ev_needs)
+        return paused_run, att
+
+    def record_research_infra_pause(
+        self,
+        *,
+        attempt_id: str,
+        epoch: int,
+        run_id: str,
+        spec_id: str,
+        reason: str,
+        suggested_cli: str,
+        outcome: str = "infra_aborted",
+        new_substate: str | None = "failed",
+    ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
+        """Pause a research run at `CIRCUIT_BREAKER_TRIPPED` with tagged `outcome`."""
+        now = utc_now_iso()
+        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        meta_json = redact_text(
+            json.dumps(
+                {"outcome": outcome, "reason": redacted_reason, "recorded_at": now},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+        with self._write_tx():
+            if new_substate is not None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE research_attempts
+                    SET substate = ?,
+                        verdict_json = COALESCE(verdict_json, ?),
+                        updated_at = ?
+                    WHERE attempt_id = ?
+                      AND epoch = ?
+                      AND substate NOT IN ('decided', 'cancelled', 'closed')
+                    """,
+                    (new_substate, meta_json, now, attempt_id, int(epoch)),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE research_attempts
+                    SET verdict_json = ?,
+                        updated_at = ?
+                    WHERE attempt_id = ?
+                      AND epoch = ?
+                      AND substate NOT IN ('decided', 'cancelled', 'closed')
+                    """,
+                    (meta_json, now, attempt_id, int(epoch)),
+                )
+            if cur.rowcount != 1:
+                return None
+            run = self.get_run(run_id)
+            if run is None:
+                return None
+            paused_run = self.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.NEEDS_HUMAN,
+                        "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        "status_reason": redacted_reason,
+                        "suggested_cli": redact_text(suggested_cli),
+                        "had_human_intervention": True,
+                        "pause_revision": run.pause_revision + 1,
+                        "lease_expires_at": None,
+                        "lease_owner_pid": None,
+                    }
+                )
+            )
+            att_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            assert att_row is not None
+            att = self._row_to_research_attempt(att_row)
+            ev_needs = self._insert_event(
+                "run.needs_human",
+                redacted_reason,
+                spec_id,
+                run_id,
+                {
+                    "gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED.value,
+                    "suggested_cli": paused_run.suggested_cli,
+                    "pause_revision": paused_run.pause_revision,
+                    "attempt_id": attempt_id,
+                    "outcome": outcome,
+                },
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, ev_needs)
+        return paused_run, att
+
+    def commit_research_decision(
+        self,
+        *,
+        attempt_id: str,
+        epoch: int,
+        expected_revision: int,
+        decision_sha: str,
+        action: str,
+        target_kind: str | None,
+        actor: str | None,
+        reason: str,
+        verdict_json: str,
+        rendered_digests: Mapping[str, str],
+        outbox_rows: Sequence[Mapping[str, Any]],
+        project_id: str,
+        spec_id: str,
+        run_id: str,
+        owner: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+        """Atomically persist immutable `research_decisions` (+ `research_outbox` for terminals).
+
+        For `DEFER`: settles in one `BEGIN IMMEDIATE` transaction (`status='applied'`,
+        `active_revision += 1`, `research.decided` event, ZERO outbox rows).
+        Returns `(decision_row, outbox_rows, newly_created)`.
+        """
+        now = utc_now_iso()
+        clean_action = action.strip().upper()
+        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        redacted_actor = redact_text(actor) if actor else None
+        event_to_broadcast: RuntimeEvent | None = None
+        subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
+
+        with self._write_tx():
+            existing_dec = self._conn.execute(
+                "SELECT * FROM research_decisions WHERE decision_sha = ?",
+                (decision_sha,),
+            ).fetchone()
+            if existing_dec is not None:
+                if (
+                    str(existing_dec["attempt_id"]) != attempt_id
+                    or str(existing_dec["action"]).upper() != clean_action
+                ):
+                    raise ValueError(
+                        f"decision_sha {decision_sha!r} already exists for a different decision."
+                    )
+                existing_outbox = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        """
+                        SELECT * FROM research_outbox
+                        WHERE decision_sha = ?
+                        ORDER BY effect_key ASC
+                        """,
+                        (decision_sha,),
+                    ).fetchall()
+                ]
+                return dict(existing_dec), existing_outbox, False
+
+            att_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if att_row is None:
+                raise ValueError(f"Research attempt {attempt_id!r} not found.")
+            if int(att_row["epoch"]) != int(epoch):
+                raise ValueError(
+                    f"Epoch mismatch for {attempt_id!r}: expected {epoch}, "
+                    f"live epoch is {int(att_row['epoch'])}."
+                )
+            if int(att_row["active_revision"]) != int(expected_revision):
+                raise ValueError(
+                    f"Stale revision for {attempt_id!r}: expected {expected_revision}, "
+                    f"live active_revision is {int(att_row['active_revision'])}."
+                )
+            live_substate = str(att_row["substate"])
+            if live_substate in {"decided", "cancelled", "closed"}:
+                raise ValueError(
+                    f"Research attempt {attempt_id!r} is already terminal ({live_substate!r})."
+                )
+
+            next_revision = int(expected_revision) + 1
+            if clean_action == "DEFER":
+                if outbox_rows:
+                    raise ValueError("DEFER decision must produce zero research_outbox rows.")
+                self._conn.execute(
+                    """
+                    INSERT INTO research_decisions (
+                        attempt_id, revision, decision_sha, action, target_kind,
+                        actor, reason, verdict_json, rendered_digests_json,
+                        status, created_at, applied_at
+                    ) VALUES (?, ?, ?, 'DEFER', NULL, ?, ?, ?, '{}', 'applied', ?, ?)
+                    """,
+                    (
+                        attempt_id,
+                        next_revision,
+                        decision_sha,
+                        redacted_actor,
+                        redacted_reason,
+                        redact_text(verdict_json),
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE research_attempts
+                    SET active_revision = ?, updated_at = ?
+                    WHERE attempt_id = ? AND epoch = ? AND active_revision = ?
+                    """,
+                    (next_revision, now, attempt_id, int(epoch), int(expected_revision)),
+                )
+                event_to_broadcast = self._insert_event(
+                    "research.decided",
+                    _bound_redacted_excerpt(
+                        f"Deferred decision on {spec_id} ({attempt_id}, rev={next_revision}).",
+                        400,
+                    ),
+                    spec_id,
+                    run_id,
+                    {
+                        "project_id": project_id,
+                        "owner": redact_text(owner) if owner else None,
+                        "spec_id": spec_id,
+                        "run_id": run_id,
+                        "attempt_id": attempt_id,
+                        "revision": next_revision,
+                        "action": "DEFER",
+                        "decision_sha": decision_sha,
+                        "actor": redacted_actor,
+                    },
+                )
+                subscribers = list(self._subscribers)
+                dec_row = self._conn.execute(
+                    "SELECT * FROM research_decisions WHERE decision_sha = ?",
+                    (decision_sha,),
+                ).fetchone()
+                assert dec_row is not None
+                result_dec = dict(dec_row)
+                result_outbox: list[dict[str, Any]] = []
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO research_decisions (
+                        attempt_id, revision, decision_sha, action, target_kind,
+                        actor, reason, verdict_json, rendered_digests_json,
+                        status, created_at, applied_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                    """,
+                    (
+                        attempt_id,
+                        next_revision,
+                        decision_sha,
+                        clean_action,
+                        target_kind,
+                        redacted_actor,
+                        redacted_reason,
+                        redact_text(verdict_json),
+                        json.dumps(dict(rendered_digests), sort_keys=True),
+                        now,
+                    ),
+                )
+                for ob in outbox_rows:
+                    self._conn.execute(
+                        """
+                        INSERT INTO research_outbox (
+                            decision_sha, effect_key, effect_kind, spec_id,
+                            canonical_target, reserved_spec_id, expected_digest,
+                            status, payload_json, created_at, applied_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+                        """,
+                        (
+                            decision_sha,
+                            str(ob["effect_key"]),
+                            str(ob["effect_kind"]),
+                            spec_id.strip().upper(),
+                            ob.get("canonical_target"),
+                            ob.get("reserved_spec_id"),
+                            ob.get("expected_digest"),
+                            json.dumps(ob.get("payload", {}), sort_keys=True, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                self._conn.execute(
+                    """
+                    UPDATE research_attempts
+                    SET substate = 'decided',
+                        active_revision = ?,
+                        updated_at = ?
+                    WHERE attempt_id = ? AND epoch = ? AND active_revision = ?
+                    """,
+                    (next_revision, now, attempt_id, int(epoch), int(expected_revision)),
+                )
+                dec_row = self._conn.execute(
+                    "SELECT * FROM research_decisions WHERE decision_sha = ?",
+                    (decision_sha,),
+                ).fetchone()
+                assert dec_row is not None
+                result_dec = dict(dec_row)
+                result_outbox = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        """
+                        SELECT * FROM research_outbox
+                        WHERE decision_sha = ?
+                        ORDER BY effect_key ASC
+                        """,
+                        (decision_sha,),
+                    ).fetchall()
+                ]
+
+        if event_to_broadcast is not None:
+            self._broadcast_event(subscribers, event_to_broadcast)
+        return result_dec, result_outbox, True
+
+    def list_research_decisions(
+        self,
+        *,
+        attempt_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List research decisions (graceful empty list on pre-v9 DBs)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if attempt_id is not None:
+            clauses.append("attempt_id = ?")
+            params.append(attempt_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM research_decisions
+                    {where}
+                    ORDER BY created_at ASC, revision ASC
+                    """,
+                    params,
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [dict(row) for row in rows]
+
+    def list_research_outbox(
+        self,
+        *,
+        decision_sha: str | None = None,
+        status: str | None = None,
+        spec_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List research outbox rows ordered deterministically by `effect_key`."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if decision_sha is not None:
+            clauses.append("decision_sha = ?")
+            params.append(decision_sha)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if spec_id is not None:
+            clauses.append("spec_id = ?")
+            params.append(spec_id.strip().upper())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM research_outbox
+                    {where}
+                    ORDER BY created_at ASC, decision_sha ASC, effect_key ASC
+                    """,
+                    params,
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [dict(row) for row in rows]
+
+    def list_pending_terminal_research_decisions(
+        self, *, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return all pending terminal `research_decisions` (excluding `DEFER`)."""
+        with self._lock:
+            try:
+                if project_id is not None:
+                    rows = self._conn.execute(
+                        """
+                        SELECT d.*, a.project_id, a.spec_id, a.run_id, a.epoch
+                        FROM research_decisions AS d
+                        JOIN research_attempts AS a ON a.attempt_id = d.attempt_id
+                        WHERE d.status = 'pending'
+                          AND d.action != 'DEFER'
+                          AND a.project_id = ?
+                        ORDER BY d.created_at ASC, d.revision ASC
+                        """,
+                        (project_id.strip(),),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT d.*, a.project_id, a.spec_id, a.run_id, a.epoch
+                        FROM research_decisions AS d
+                        JOIN research_attempts AS a ON a.attempt_id = d.attempt_id
+                        WHERE d.status = 'pending'
+                          AND d.action != 'DEFER'
+                        ORDER BY d.created_at ASC, d.revision ASC
+                        """
+                    ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [dict(row) for row in rows]
+
+    def mark_research_outbox_applied(
+        self,
+        decision_sha: str,
+        effect_key: str,
+    ) -> bool:
+        """Mark one `research_outbox` effect row as `applied` idempotently."""
+        now = utc_now_iso()
+        with self._write_tx():
+            cur = self._conn.execute(
+                """
+                UPDATE research_outbox
+                SET status = 'applied', applied_at = COALESCE(applied_at, ?)
+                WHERE decision_sha = ? AND effect_key = ? AND status = 'pending'
+                """,
+                (now, decision_sha, effect_key),
+            )
+            return cur.rowcount == 1
+
+    def finalize_terminal_research_close_in_store(
+        self,
+        *,
+        attempt_id: str,
+        epoch: int,
+        run_id: str,
+        decision_sha: str,
+        action: str,
+        project_id: str,
+        spec_id: str,
+        owner: str | None,
+        revision: int,
+        actor: str | None,
+        reason: str,
+        created_spec_id: str | None = None,
+        written_files: Sequence[str] = (),
+    ) -> tuple[RunRecord, ResearchAttemptRecord]:
+        """Idempotently close attempt/decision as RESEARCH_CLOSED and emit one event."""
+        now = utc_now_iso()
+        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        event_to_broadcast: RuntimeEvent | None = None
+        subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
+
+        with self._write_tx():
+            dec_cur = self._conn.execute(
+                """
+                UPDATE research_decisions
+                SET status = 'applied', applied_at = COALESCE(applied_at, ?)
+                WHERE decision_sha = ? AND status != 'applied'
+                """,
+                (now, decision_sha),
+            )
+            self._conn.execute(
+                """
+                UPDATE research_attempts
+                SET substate = 'closed', lease_until = NULL, updated_at = ?
+                WHERE attempt_id = ? AND epoch = ?
+                """,
+                (now, attempt_id, int(epoch)),
+            )
+            run = self.get_run(run_id)
+            if run is None:
+                raise ValueError(f"Run {run_id!r} not found during terminal research close")
+            closed_run = self.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.RESEARCH_CLOSED,
+                        "needs_human_gate": None,
+                        "status_reason": redacted_reason,
+                        "suggested_cli": None,
+                        "lease_expires_at": None,
+                        "lease_owner_pid": None,
+                        "finished_at": run.finished_at or now,
+                    }
+                )
+            )
+            att_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            assert att_row is not None
+            att = self._row_to_research_attempt(att_row)
+
+            # Emit at most one `research.decided` event per `decision_sha`.
+            emit_needed = dec_cur.rowcount == 1
+            if not emit_needed:
+                prior_events = self._conn.execute(
+                    """
+                    SELECT payload_json FROM events
+                    WHERE event_type = 'research.decided' AND run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchall()
+                already_emitted = any(
+                    json.loads(str(r["payload_json"])).get("decision_sha") == decision_sha
+                    for r in prior_events
+                )
+                emit_needed = not already_emitted
+            if emit_needed:
+                event_to_broadcast = self._insert_event(
+                    "research.decided",
+                    _bound_redacted_excerpt(
+                        f"Closed research {spec_id} ({attempt_id}) via {action}.", 400
+                    ),
+                    spec_id,
+                    run_id,
+                    {
+                        "project_id": project_id,
+                        "owner": redact_text(owner) if owner else None,
+                        "spec_id": spec_id,
+                        "run_id": run_id,
+                        "attempt_id": attempt_id,
+                        "revision": revision,
+                        "action": action,
+                        "decision_sha": decision_sha,
+                        "actor": redact_text(actor) if actor else None,
+                        "created_spec_id": created_spec_id,
+                        "written_files": [redact_text(p) for p in written_files],
+                    },
+                )
+                subscribers = list(self._subscribers)
+
+        if event_to_broadcast is not None:
+            self._broadcast_event(subscribers, event_to_broadcast)
+        return closed_run, att
+
+    def cancel_research_attempt_in_store(
+        self,
+        *,
+        attempt_id: str,
+        epoch: int,
+        project_id: str,
+        spec_id: str,
+        owner: str | None,
+        actor: str | None,
+        reason: str,
+    ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
+        """Atomically transition a confirmed-cancelled attempt to `cancelled` + `ABORTED`."""
+        now = utc_now_iso()
+        redacted_reason = _bound_redacted_excerpt(reason or "Cancelled by operator.", 1200)
+        event_to_broadcast: RuntimeEvent | None = None
+        subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
+
+        with self._write_tx():
+            att_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if att_row is None or int(att_row["epoch"]) != int(epoch):
+                return None
+            substate = str(att_row["substate"])
+            if substate in {"decided", "closed"}:
+                return None
+            was_already_cancelled = substate == "cancelled"
+            self._conn.execute(
+                """
+                UPDATE research_attempts
+                SET substate = 'cancelled', lease_until = NULL, updated_at = ?
+                WHERE attempt_id = ? AND epoch = ?
+                """,
+                (now, attempt_id, int(epoch)),
+            )
+            run_id = str(att_row["run_id"])
+            run = self.get_run(run_id)
+            if run is None:
+                return None
+            updated_run = self.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.ABORTED,
+                        "needs_human_gate": None,
+                        "status_reason": redacted_reason,
+                        "suggested_cli": None,
+                        "lease_expires_at": None,
+                        "lease_owner_pid": None,
+                        "finished_at": run.finished_at or now,
+                    }
+                )
+            )
+            refreshed_row = self._conn.execute(
+                "SELECT * FROM research_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            assert refreshed_row is not None
+            att = self._row_to_research_attempt(refreshed_row)
+            if not was_already_cancelled:
+                event_to_broadcast = self._insert_event(
+                    "research.decided",
+                    _bound_redacted_excerpt(
+                        f"Cancelled research attempt {attempt_id} for {spec_id}.", 400
+                    ),
+                    spec_id,
+                    run_id,
+                    {
+                        "project_id": project_id,
+                        "owner": redact_text(owner) if owner else None,
+                        "spec_id": spec_id,
+                        "run_id": run_id,
+                        "attempt_id": attempt_id,
+                        "epoch": int(epoch),
+                        "revision": att.active_revision,
+                        "action": "CANCEL",
+                        "actor": redact_text(actor) if actor else None,
+                        "reason": redacted_reason,
+                    },
+                )
+                subscribers = list(self._subscribers)
+
+        if event_to_broadcast is not None:
+            self._broadcast_event(subscribers, event_to_broadcast)
+        return updated_run, att
 
     # ------------------------------------------------------------------
     # Projection Query Support & Compatibility Shim

@@ -151,21 +151,34 @@ def research_delivery_control_error(
     latest: RunRecord | None,
     *,
     action: str,
+    store: RuntimeStore | None = None,
+    project_id: str | None = None,
 ) -> str | None:
     """Return an error reason when `spec`/`latest` is protected by the research lifecycle."""
+    abort_hint = (
+        f" Use `forgecruise research cancel {spec.id}` instead."
+        if action.strip().lower() == "abort"
+        else ""
+    )
     if isinstance(spec.research, ResearchContract):
         return (
             f"Cannot {action} {spec.id}: research-enabled SPIKE cannot use ordinary "
-            "delivery controls."
+            f"delivery controls.{abort_hint}"
+        )
+    if store is not None and store.has_research_attempts(spec.id, project_id=project_id) is True:
+        return (
+            f"Cannot {action} {spec.id}: Spec has durable research attempts and cannot use "
+            f"ordinary delivery controls.{abort_hint}"
         )
     if latest is not None and latest.phase == RunPhase.RESEARCHING:
         return (
-            f"Cannot {action} {spec.id}: active research run {latest.id} is in phase 'researching'."
+            f"Cannot {action} {spec.id}: active research run {latest.id} is in phase "
+            f"'researching'.{abort_hint}"
         )
     if latest is not None and latest.phase == RunPhase.RESEARCH_CLOSED:
         return (
             f"Cannot {action} {spec.id}: terminal research run {latest.id} is in phase "
-            "'research_closed'."
+            f"'research_closed'.{abort_hint}"
         )
     if (
         latest is not None
@@ -174,7 +187,7 @@ def research_delivery_control_error(
     ):
         return (
             f"Cannot {action} {spec.id}: run {latest.id} is paused at Gate #5 "
-            "(research_decision_required)."
+            f"(research_decision_required).{abort_hint}"
         )
     return None
 
@@ -290,9 +303,9 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
-    if isinstance(spec.research, ResearchContract):
+    if runtime.is_research_managed(spec.id, spec):
         raise ValueError(
-            f"Spec {spec.id} is research-enabled and cannot use ordinary coding handoff."
+            f"Spec {spec.id} is research-managed and cannot use ordinary coding handoff."
         )
     if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id
@@ -485,7 +498,7 @@ def run_poll_approved_prs(
             or not _matches_owner(spec, owner)
             or spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            or isinstance(spec.research, ResearchContract)
+            or runtime.is_research_managed(spec.id, spec)
             or (
                 isinstance(spec.seed_binding, ResearchSeedBinding)
                 and not is_seeded_spec_admissible(
@@ -689,9 +702,9 @@ def _validate_boundary_resume_context(
         )
 
     spec = runtime.spec_store.get_spec(spec_id)
-    if isinstance(spec.research, ResearchContract):
+    if runtime.is_research_managed(spec.id, spec):
         raise ValueError(
-            f"Spec {spec.id} is research-enabled and cannot use ordinary coding handoff."
+            f"Spec {spec.id} is research-managed and cannot use ordinary boundary approval."
         )
     if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id
@@ -1126,7 +1139,9 @@ def run_hold_spec(
             return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
-    if res_err := research_delivery_control_error(spec, latest, action="hold"):
+    if res_err := research_delivery_control_error(
+        spec, latest, action="hold", store=runtime.store, project_id=runtime.project_id
+    ):
         return _fail_or_raise(res_err)
     if (
         spec.archived
@@ -1190,7 +1205,9 @@ def run_unhold_spec(
             return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
-    if res_err := research_delivery_control_error(spec, latest, action="unhold"):
+    if res_err := research_delivery_control_error(
+        spec, latest, action="unhold", store=runtime.store, project_id=runtime.project_id
+    ):
         if pending_intent is not None:
             failed = runtime.store.complete_intent(
                 pending_intent.id, status=ControlIntentStatus.FAILED, error=res_err
@@ -1299,7 +1316,11 @@ def run_set_verify_profile(
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if res_err := research_delivery_control_error(
-        spec, latest, action="escalate verify profile for"
+        spec,
+        latest,
+        action="escalate verify profile for",
+        store=runtime.store,
+        project_id=runtime.project_id,
     ):
         return _fail_or_raise(ValueError(res_err))
     if (
@@ -1738,6 +1759,10 @@ def run_claim_spec(
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
     if isinstance(spec.research, ResearchContract):
+        if not spec.is_promotion and runtime.research_lane is not None:
+            return runtime.research_lane.claim_research_spec(spec, stop_event=stop_event)
+        return None
+    if runtime.is_research_managed(spec.id, spec):
         return None
     if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id
@@ -1849,7 +1874,13 @@ def run_approve_pr(
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
     latest_for_guard = runtime.store.get_latest_run_for_spec(spec.id)
-    if res_err := research_delivery_control_error(spec, latest_for_guard, action="approve PR for"):
+    if res_err := research_delivery_control_error(
+        spec,
+        latest_for_guard,
+        action="approve PR for",
+        store=runtime.store,
+        project_id=runtime.project_id,
+    ):
         raise ValueError(res_err)
     if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id
@@ -2026,6 +2057,11 @@ def run_convert_spec(
         candidate, old_spec_sha = spec_store.prepare_conversion(
             spec_id, to_kind=to_kind, config=config
         )
+        if store.has_research_attempts(candidate.id):
+            raise ValueError(
+                f"Cannot convert {candidate.id}: Spec has durable research attempts; "
+                "use the research decision workflow instead."
+            )
         runs = store.list_runs(spec_id=candidate.id)
         for existing_run in runs:
             if existing_run.phase.is_transient:
@@ -2217,7 +2253,9 @@ def _format_retry_superseded_reason(existing: str | None) -> str:
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     latest = runtime.store.get_latest_run_for_spec(spec.id)
-    if res_err := research_delivery_control_error(spec, latest, action="retry"):
+    if res_err := research_delivery_control_error(
+        spec, latest, action="retry", store=runtime.store, project_id=runtime.project_id
+    ):
         raise ValueError(res_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(
@@ -2325,7 +2363,9 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
 def run_abort_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     latest = runtime.store.get_latest_run_for_spec(spec.id)
-    if res_err := research_delivery_control_error(spec, latest, action="abort"):
+    if res_err := research_delivery_control_error(
+        spec, latest, action="abort", store=runtime.store, project_id=runtime.project_id
+    ):
         raise ValueError(res_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(

@@ -1757,3 +1757,168 @@ def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_pro
     finally:
         store_a.close()
         store_b.close()
+
+
+def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_epoch_fencing(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Scheduler prioritizes RESEARCH_CANCEL ahead of RESEARCH_DECIDE and fences stale epochs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        ResearchPolicyConfig,
+    )
+    from forgecruise.engine.research_lane import ResearchPathsContext
+    from forgecruise.models import SpecContract
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+        compute_research_policy_sha,
+    )
+
+    exp_dir = tmp_path / "ext" / "docs" / "experiments"
+    adr_dir = tmp_path / "ext" / "docs" / "adr"
+    exp_dir.mkdir(parents=True)
+    adr_dir.mkdir(parents=True)
+
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["local-sim"],
+        max_budget=ResearchBudget(wall_seconds=120, trials=10, parallelism=1),
+        require_isolated_for_untrusted=False,
+    )
+    cfg = ProjectConfig(
+        project_name="demo",
+        default_branch="main",
+        default_verify_cmd="true",
+        approval_policy=ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+        control_policy=ControlPolicyConfig(
+            research_deciders=["alice"],
+            research_operators=["bob"],
+            require_actor=True,
+        ),
+        research_policy=policy,
+    )
+    policy_sha = compute_research_policy_sha(backend="local-sim", policy=policy)
+    engine, spec_store = _build_engine(temp_repo, runtime_store, config=cfg)
+    engine.project_id = "demo"
+    engine.runtime.project_id = "demo"
+    engine.research_lane.paths = ResearchPathsContext(
+        specs_root=spec_store.specs_root,
+        state_dir=temp_repo / ".forgecruise" / "state",
+        experiments_docs_dir=exp_dir,
+        adr_docs_dir=adr_dir,
+    )
+
+    spike = SpecContract(
+        id="SPIKE-088",
+        slug="sched-research",
+        title="Scheduler research intent priority",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/service.py"],
+        research=ResearchContract(
+            version=1,
+            question="Test cancel vs decide ordering",
+            backend="local-sim",
+            policy_sha=policy_sha,
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="H0",
+                intervention_h1="H1",
+                falsifier="None",
+                evaluation_plan_sha="a" * 64,
+            ),
+        ),
+        body_markdown="## Goal\nScheduler research intents.\n",
+    )
+    spec_store.save_spec(spike)
+    claimed = runtime_store.claim_research_attempt(
+        project_id="demo",
+        spec_id=spike.id,
+        spec_sha="a" * 64,
+        base_oid="1" * 40,
+        policy_sha=policy_sha,
+        backend="local-sim",
+        budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+        branch_name="fc/research-SPIKE-088",
+        target_branch="main",
+    )
+    assert claimed is not None
+    run, att = claimed
+    runtime_store.record_research_audit_and_pause(
+        attempt_id=att.attempt_id,
+        epoch=att.epoch,
+        run_id=run.id,
+        project_id="demo",
+        spec_id=spike.id,
+        owner=None,
+        bundle_sha="b" * 64,
+        audit_sha="c" * 64,
+        auditor_report_sha="d" * 64,
+        verdict_payload={
+            "finding": "supported",
+            "rationale": "Good",
+            "admissible_actions": ["REWRITE", "DROP", "DEFER"],
+        },
+        reason="Good",
+        suggested_cli="forgecruise research preview SPIKE-088 --action drop",
+        finding="supported",
+        admissible_actions=["REWRITE", "DROP", "DEFER"],
+    )
+    prev = engine.research_lane.preview(spike.id, action="drop", reason="drop it")
+
+    # Enqueue DECIDE first, then CANCEL second (plus unauthorized bot + stale epoch cancel)
+    i_bot = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_DECIDE,
+        spec_id=spike.id,
+        actor="fc-bot[bot]",
+        payload={
+            "action": "DROP",
+            "revision": prev.active_revision,
+            "decision_sha": prev.decision_sha,
+            "reason": "drop it",
+        },
+    )
+    i_decide = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_DECIDE,
+        spec_id=spike.id,
+        actor="alice",
+        payload={
+            "action": "DROP",
+            "revision": prev.active_revision,
+            "decision_sha": prev.decision_sha,
+            "reason": "drop it",
+        },
+    )
+    i_stale_cancel = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_CANCEL,
+        spec_id=spike.id,
+        actor="bob",
+        payload={"attempt_id": att.attempt_id, "epoch": 99},
+    )
+    i_cancel = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_CANCEL,
+        spec_id=spike.id,
+        actor="bob",
+        payload={"attempt_id": att.attempt_id, "epoch": att.epoch, "reason": "cancel wins"},
+    )
+
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scheduler._drain_control_intents(pool, lambda _f: None)
+
+    assert runtime_store.get_intent(i_bot.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(i_stale_cancel.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    # CANCEL ran FIRST ahead of DECIDE, so CANCEL succeeded and DECIDE then failed cleanly!
+    assert runtime_store.get_intent(i_cancel.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(i_decide.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    final_att = runtime_store.get_research_attempt(att.attempt_id)
+    assert final_att is not None and final_att.substate == "cancelled"

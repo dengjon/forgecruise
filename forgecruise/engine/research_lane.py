@@ -1,0 +1,1755 @@
+"""Dedicated research-lane coordinator, crash recovery, and alternate-path guards."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import json
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from forgecruise.config import ResearchPolicyConfig, authorize_control_actor
+from forgecruise.models import (
+    ControlIntentKind,
+    NeedsHumanGate,
+    RunPhase,
+    RunRecord,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    StepKind,
+    StepOutcomeCode,
+    StepStatus,
+    compute_spec_sha,
+    utc_now_iso,
+)
+from forgecruise.ports import ResearchBackend, ResearchLookupUncertainError, VerifyExecutor
+from forgecruise.projections import parse_iso_utc, redact_text
+from forgecruise.research.audit import (
+    DiscoveryClaim,
+    ReplayEvaluationPlan,
+    ReplayScorer,
+    ResearchAuditInfraError,
+    ResearchAuditResult,
+    audit_research_bundle,
+)
+from forgecruise.research.budget import (
+    BudgetUsage,
+    ResearchBudgetAllocator,
+    ResearchBudgetError,
+    replay_allocation_id_for,
+    search_allocation_id_for,
+)
+from forgecruise.research.closeout import (
+    ResearchCloseoutError,
+    ResearchDecisionPreview,
+    ResearchDecisionResult,
+    ResearchDocsContext,
+    decide_research_spec,
+    preview_research_decision,
+    recover_pending_research_outbox,
+    show_research_status,
+)
+from forgecruise.research.exchange import (
+    ExchangeError,
+    SealedArtifactBundle,
+    SealedFileRecord,
+    StagedExchangePaths,
+    compute_event_seq_hash,
+    compute_input_manifest_sha,
+    compute_tree_manifest_sha,
+    stage_research_exchange,
+)
+from forgecruise.research.models import (
+    DiscoveryTask,
+    ExperimentTrial,
+    FeasibilityTask,
+    OptimizationTask,
+    ResearchContract,
+    ResearchJob,
+    ResearchProgress,
+    ResearchRequest,
+    compute_research_bundle_sha,
+    compute_research_policy_sha,
+    compute_research_request_sha,
+)
+from forgecruise.research.process import (
+    ResearchBackendError,
+    ResearchCancelError,
+    create_research_adapter,
+)
+from forgecruise.store import ResearchAttemptRecord
+from forgecruise.verify_executors import ReplayIsolationError
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+
+if TYPE_CHECKING:
+    from forgecruise.engine._runtime import EngineRuntime
+
+ResearchPathsContext = ResearchDocsContext
+
+ResearchBackendFactory = Callable[[str], ResearchBackend]
+EvaluationPlanResolver = Callable[[SpecContract], ReplayEvaluationPlan | None]
+DiscoveryClaimResolver = Callable[[SpecContract, SealedArtifactBundle], DiscoveryClaim | None]
+
+_POLL_INTERVAL_SEC = 0.05
+_LEASE_RENEW_INTERVAL_SEC = 60.0
+
+
+@dataclass(frozen=True)
+class ResearchCancelResult:
+    """Confirmed cancellation outcome bound to `(attempt_id, epoch)`."""
+
+    spec_id: str
+    run_id: str
+    attempt_id: str
+    epoch: int
+    substate: str
+    run_phase: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "spec_id": self.spec_id,
+            "run_id": self.run_id,
+            "attempt_id": self.attempt_id,
+            "epoch": self.epoch,
+            "substate": self.substate,
+            "run_phase": self.run_phase,
+            "reason": self.reason,
+        }
+
+
+def is_research_spike(spec: SpecContract) -> bool:
+    """Return True iff `spec` is an opt-in research-enabled SPIKE."""
+    return spec.kind == SpecKind.SPIKE and isinstance(spec.research, ResearchContract)
+
+
+def is_spec_research_managed(
+    runtime: EngineRuntime,
+    spec_id: str,
+    spec: SpecContract | None = None,
+) -> bool:
+    """Guard by BOTH current YAML `spec.research` AND durable `research_attempts` rows."""
+    if spec is not None and isinstance(spec.research, ResearchContract):
+        return True
+    return runtime.store.has_research_attempts(spec_id, project_id=runtime.project_id)
+
+
+def _call_backend_lookup(
+    backend: ResearchBackend,
+    attempt_id: str,
+    *,
+    request_sha: str | None = None,
+    epoch: int | None = None,
+) -> ResearchJob | None:
+    """Call `backend.lookup` passing `epoch` when supported by the adapter signature."""
+    sig = inspect.signature(backend.lookup)
+    kwargs: dict[str, Any] = {}
+    if "request_sha" in sig.parameters:
+        kwargs["request_sha"] = request_sha
+    if "epoch" in sig.parameters and epoch is not None:
+        kwargs["epoch"] = epoch
+    return backend.lookup(attempt_id, **kwargs)
+
+
+def _has_active_attempt_lease(attempt: ResearchAttemptRecord, *, now_dt: datetime) -> bool:
+    if not attempt.lease_until:
+        return False
+    expiry = parse_iso_utc(attempt.lease_until)
+    return expiry is not None and expiry > now_dt
+
+
+def _build_program_markdown(spec: SpecContract) -> str:
+    contract = spec.research
+    assert contract is not None
+    lines = [
+        f"# Research Program: {spec.id} — {spec.title}",
+        "",
+        f"Question: {contract.question}",
+        f"Backend: {contract.backend}",
+        "",
+    ]
+    task = contract.task
+    if isinstance(task, FeasibilityTask):
+        lines.extend(
+            [
+                f"Baseline (H0): {task.baseline_h0}",
+                f"Intervention (H1): {task.intervention_h1}",
+                f"Falsifier: {task.falsifier}",
+            ]
+        )
+    elif isinstance(task, OptimizationTask):
+        lines.extend(
+            [
+                f"Metric: {task.metric_name} ({task.direction}, "
+                f"unit={task.unit}, min_effect={task.min_effect})",
+            ]
+        )
+    elif isinstance(task, DiscoveryTask):
+        lines.extend([f"Decision Blocked: {task.decision_blocked}"])
+    lines.extend(["", "## Spec Body", spec.body_markdown.strip()])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _build_public_plan(
+    spec: SpecContract,
+    evaluation_plan: ReplayEvaluationPlan | None,
+) -> dict[str, Any]:
+    """Build candidate-visible public plan strictly containing opaque commitments only."""
+    contract = spec.research
+    assert contract is not None
+    task = contract.task
+    if isinstance(task, DiscoveryTask):
+        return {
+            "mode": "A",
+            "source_set_sha": task.source_set_sha,
+            "rubric_sha": task.rubric_sha,
+        }
+    plan_info: dict[str, Any] = {
+        "mode": task.mode,
+        "evaluation_plan_sha": task.evaluation_plan_sha,
+    }
+    if evaluation_plan is not None:
+        plan_info["plan_id"] = evaluation_plan.plan_id
+        plan_info["metric_name"] = evaluation_plan.metric_name
+        plan_info["unit"] = evaluation_plan.unit
+        plan_info["direction"] = evaluation_plan.direction
+        plan_info["scenario_ids"] = [s.scenario_id for s in evaluation_plan.scenarios]
+    return plan_info
+
+
+def _serialize_audit_verdict_payload(audit_res: ResearchAuditResult) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_sha": audit_res.verdict.bundle_sha,
+        "audit_sha": audit_res.verdict.audit_sha,
+        "finding": audit_res.verdict.finding,
+        "rationale": redact_text(audit_res.verdict.rationale),
+        "reusable_patch": audit_res.verdict.reusable_patch,
+        "admissible_actions": list(audit_res.admissible_actions),
+        "integrity_errors": [redact_text(e) for e in audit_res.integrity_errors],
+        "promote_blocked_by_stage_two": audit_res.promote_blocked_by_stage_two,
+    }
+    if audit_res.metric_summary is not None:
+        ms = audit_res.metric_summary
+        payload["metric_summary"] = {
+            "metric_name": ms.metric_name,
+            "unit": ms.unit,
+            "direction": ms.direction,
+            "baseline_mean": ms.baseline_mean,
+            "candidate_mean": ms.candidate_mean,
+            "effect": ms.effect,
+            "ci_low": ms.ci_low,
+            "ci_high": ms.ci_high,
+            "baseline_invocations": ms.baseline_invocations,
+            "candidate_invocations": ms.candidate_invocations,
+            "critical_slice_regressions": list(ms.critical_slice_regressions),
+            "falsifiers_triggered": list(ms.falsifiers_triggered),
+        }
+    return payload
+
+
+class ResearchLaneCoordinator:
+    """Routes opt-in research SPIKEs through reservation-first budget, sandbox, audit & closeout."""
+
+    def __init__(
+        self,
+        runtime: EngineRuntime,
+        *,
+        paths: ResearchPathsContext | None = None,
+        backends: Mapping[str, ResearchBackend] | None = None,
+        backend_factory: ResearchBackendFactory | None = None,
+        evaluation_plans: Mapping[str, ReplayEvaluationPlan] | None = None,
+        evaluation_plan_resolver: EvaluationPlanResolver | None = None,
+        verify_executor: VerifyExecutor | None = None,
+        replay_scorer: ReplayScorer | None = None,
+        discovery_claim_resolver: DiscoveryClaimResolver | None = None,
+        poll_interval_sec: float = _POLL_INTERVAL_SEC,
+    ) -> None:
+        self.runtime = runtime
+        self.paths = paths
+        self._backends: dict[str, ResearchBackend] = dict(backends or {})
+        self._backend_factory = backend_factory
+        self._evaluation_plans: dict[str, ReplayEvaluationPlan] = {
+            k.strip().upper(): v for k, v in (evaluation_plans or {}).items()
+        }
+        self._evaluation_plan_resolver = evaluation_plan_resolver
+        self._verify_executor = verify_executor
+        self._replay_scorer = replay_scorer
+        self._discovery_claim_resolver = discovery_claim_resolver
+        self._poll_interval_sec = max(0.01, float(poll_interval_sec))
+        self._requests_by_attempt: dict[str, ResearchRequest] = {}
+        self._exchanges_by_attempt: dict[str, StagedExchangePaths] = {}
+
+    @property
+    def policy(self) -> ResearchPolicyConfig:
+        return self.runtime.config.research_policy
+
+    def _state_dir(self) -> Path:
+        if self.paths is not None:
+            return self.paths.state_dir
+        return self.runtime.store.db_path.parent
+
+    def _require_docs_context(self) -> ResearchDocsContext:
+        if self.paths is not None:
+            return self.paths
+        raise ResearchCloseoutError(
+            "ResearchPathsContext is not configured on WorkflowEngine (zero cwd fallback); "
+            "wire ResearchPathsContext from factory.py or pass research_paths explicitly."
+        )
+
+    def _allocator(self) -> ResearchBudgetAllocator:
+        return ResearchBudgetAllocator(
+            self.runtime.store,
+            self.policy,
+            project_id=self.runtime.project_id,
+        )
+
+    def _resolve_evaluation_plan(self, spec: SpecContract) -> ReplayEvaluationPlan | None:
+        if spec.id in self._evaluation_plans:
+            return self._evaluation_plans[spec.id]
+        if self._evaluation_plan_resolver is not None:
+            return self._evaluation_plan_resolver(spec)
+        return None
+
+    def _resolve_verify_executor(self) -> VerifyExecutor | None:
+        if self._verify_executor is not None:
+            return self._verify_executor
+        return getattr(self.runtime.sandbox, "verify_executor", None)
+
+    def _resolve_backend(self, backend_name: str) -> ResearchBackend:
+        if backend_name in self._backends:
+            return self._backends[backend_name]
+        if self._backend_factory is not None:
+            adapter = self._backend_factory(backend_name)
+            self._backends[backend_name] = adapter
+            return adapter
+        adapter = create_research_adapter(
+            backend_name=backend_name,
+            policy=self.policy,
+            state_root=self._state_dir() / "research" / "adapters",
+            store=None,
+        )
+        self._backends[backend_name] = adapter
+        return adapter
+
+    def _replay_pairs_for(
+        self, spec: SpecContract, evaluation_plan: ReplayEvaluationPlan | None
+    ) -> int:
+        if spec.research is None:
+            return 0
+        if isinstance(spec.research.task, DiscoveryTask):
+            return 0
+        if evaluation_plan is not None and evaluation_plan.scenarios:
+            return sum(max(1, len(s.seeds)) for s in evaluation_plan.scenarios)
+        return 1
+
+    # ------------------------------------------------------------------
+    # Planning & Claiming
+    # ------------------------------------------------------------------
+
+    def can_plan_research(
+        self,
+        spec: SpecContract,
+        *,
+        latest: RunRecord | None,
+    ) -> bool:
+        """Return True iff `spec` is an eligible opt-in research SPIKE ready to launch."""
+        if not is_research_spike(spec) or spec.is_promotion:
+            return False
+        if not self.policy.enabled:
+            return False
+        if spec.archived or spec.status != SpecStatus.READY:
+            return False
+        if spec.spec_review and not spec.spec_approved:
+            return False
+        # Honor FEAT-079 `hold` before launching!
+        controls = self.runtime.store.get_spec_controls(spec.id)
+        if controls.held or self.runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.HOLD,)
+        ):
+            return False
+        if latest is not None and (
+            latest.phase.is_transient
+            or latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.MERGED, RunPhase.RESEARCH_CLOSED}
+        ):
+            return False
+        return (
+            self.runtime.store.get_active_research_attempt(self.runtime.project_id, spec.id) is None
+        )
+
+    def claim_research_spec(
+        self,
+        spec: SpecContract,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[RunRecord, list[Any]] | None:
+        """Atomically reserve search+replay budget and claim a staging research attempt."""
+        _ = stop_event
+        if not is_research_spike(spec) or spec.is_promotion:
+            return None
+        if not self.policy.enabled:
+            return None
+        if spec.archived or spec.status != SpecStatus.READY:
+            return None
+        if spec.spec_review and not spec.spec_approved:
+            return None
+        controls = self.runtime.store.get_spec_controls(spec.id)
+        if controls.held or self.runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.HOLD,)
+        ):
+            return None
+        contract = spec.research
+        assert contract is not None
+        eval_plan = self._resolve_evaluation_plan(spec)
+        base_oid = self.runtime.resolve_target_branch_sha(spec.target_branch)
+        allocator = self._allocator()
+        try:
+            reserved = allocator.reserve_attempt(
+                spec_id=spec.id,
+                spec_sha=compute_spec_sha(spec),
+                base_oid=base_oid,
+                policy_sha=contract.policy_sha,
+                backend=contract.backend,
+                contract_budget=contract.budget,
+                branch_name=f"fc/research-{spec.id}-{spec.slug}",
+                target_branch=spec.target_branch,
+                executor_host=self.runtime.config.resolved_host_id(),
+                replay_pairs=self._replay_pairs_for(spec, eval_plan),
+            )
+        except ResearchBudgetError:
+            return None
+        if reserved is None:
+            return None
+        run, attempt, _budget_res = reserved
+        self.runtime.sync_specs()
+        self.runtime.store.append_event(
+            "run.started",
+            f"Started research run {run.id} ({attempt.attempt_id}) for {spec.id}.",
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={
+                "project_id": self.runtime.project_id,
+                "owner": redact_text(spec.owner) if spec.owner else None,
+                "spec_id": spec.id,
+                "run_id": run.id,
+                "attempt_id": attempt.attempt_id,
+                "epoch": attempt.epoch,
+                "backend": contract.backend,
+                "research": True,
+            },
+        )
+        return run, []
+
+    # ------------------------------------------------------------------
+    # Execution: Staging -> Prelaunch -> Executing -> Collect -> Audit
+    # ------------------------------------------------------------------
+
+    def _build_and_stage_request(
+        self,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        *,
+        search_budget: Any,
+        evaluation_plan: ReplayEvaluationPlan | None,
+    ) -> tuple[ResearchRequest, StagedExchangePaths, str]:
+        contract = spec.research
+        assert contract is not None
+        program_md = _build_program_markdown(spec)
+        public_plan = _build_public_plan(spec, evaluation_plan)
+
+        exchange_root = self._state_dir() / "research" / "exchanges" / attempt.attempt_id
+        # Stage once with a placeholder request to obtain deterministic snapshot_sha/input_manifest,
+        # then write final canonical ResearchRequest with exact `input_manifest_sha`.
+        placeholder_sha = "0" * 64
+        plan_commitments: dict[str, str] = {}
+        if isinstance(contract.task, (OptimizationTask, FeasibilityTask)):
+            plan_commitments["evaluation_plan_sha"] = contract.task.evaluation_plan_sha
+        elif isinstance(contract.task, DiscoveryTask):
+            plan_commitments["source_set_sha"] = contract.task.source_set_sha
+            plan_commitments["rubric_sha"] = contract.task.rubric_sha
+
+        binding = self.policy.backend_bindings.get(contract.backend)
+        backend_identity: dict[str, str] = {"backend": contract.backend}
+        if binding is not None:
+            backend_identity["isolation_mode"] = binding.isolation_mode.value
+            if binding.image_digest:
+                backend_identity["image_digest"] = binding.image_digest
+
+        tmp_req = ResearchRequest(
+            project_id=attempt.project_id,
+            spec_id=spec.id,
+            run_id=attempt.run_id,
+            attempt_id=attempt.attempt_id,
+            epoch=attempt.epoch,
+            spec_sha=attempt.spec_sha,
+            base_oid=attempt.base_oid,
+            input_manifest_sha=placeholder_sha,
+            effective_budget=search_budget,
+            contract=contract,
+            backend_identity=backend_identity,
+            plan_commitments=plan_commitments,
+        )
+        first_stage = stage_research_exchange(
+            exchange_root,
+            request=tmp_req,
+            repo_root=self.runtime.repo_root,
+            program_md=program_md,
+            public_plan=public_plan,
+            submodules=self.runtime.config.submodules,
+            submodule_mirrors=self.runtime.config.submodule_mirrors,
+            git_bin=getattr(self.runtime.sandbox, "git_bin", "git"),
+            verify_input_manifest=False,
+        )
+        final_input_sha = compute_input_manifest_sha(
+            snapshot_sha=first_stage.snapshot_sha,
+            program_md=program_md,
+            public_plan=public_plan,
+        )
+        final_req = tmp_req.model_copy(update={"input_manifest_sha": final_input_sha})
+        staged = stage_research_exchange(
+            exchange_root,
+            request=final_req,
+            repo_root=self.runtime.repo_root,
+            program_md=program_md,
+            public_plan=public_plan,
+            submodules=self.runtime.config.submodules,
+            submodule_mirrors=self.runtime.config.submodule_mirrors,
+            git_bin=getattr(self.runtime.sandbox, "git_bin", "git"),
+            verify_input_manifest=True,
+        )
+        req_sha = compute_research_request_sha(final_req)
+        self._requests_by_attempt[attempt.attempt_id] = final_req
+        self._exchanges_by_attempt[attempt.attempt_id] = staged
+        return final_req, staged, req_sha
+
+    def _drain_backend_events(
+        self,
+        backend: ResearchBackend,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        job_handle: str,
+    ) -> int:
+        last_seq = attempt.last_seq
+        events = backend.events(job_handle, after_seq=last_seq)
+        for ev in events:
+            if ev.seq <= last_seq:
+                continue
+            if isinstance(ev, ExperimentTrial):
+                seq_hash = compute_event_seq_hash(ev)
+                self.runtime.store.record_research_trial(
+                    attempt_id=attempt.attempt_id,
+                    project_id=attempt.project_id,
+                    spec_id=spec.id,
+                    run_id=attempt.run_id,
+                    trial=ev,
+                    seq_hash=seq_hash,
+                    owner=spec.owner,
+                )
+                last_seq = max(last_seq, ev.seq)
+            elif isinstance(ev, ResearchProgress):
+                self.runtime.store.update_research_attempt(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    last_seq=ev.seq,
+                )
+                last_seq = max(last_seq, ev.seq)
+        return last_seq
+
+    def _collect_and_audit(
+        self,
+        *,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        backend: ResearchBackend,
+        job_handle: str,
+        request: ResearchRequest,
+        staged: StagedExchangePaths | None,
+    ) -> RunRecord:
+        # Fence against concurrent cancellation before collection/audit.
+        live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
+        if live_att is None or live_att.substate == "cancelled":
+            cancelled_run = self.runtime.store.get_run(attempt.run_id)
+            assert cancelled_run is not None
+            return cancelled_run
+
+        self.runtime.store.update_research_attempt(
+            attempt.attempt_id,
+            attempt.epoch,
+            substate="collecting",
+            expected_substates=("launching", "executing", "collecting"),
+        )
+        allocator = self._allocator()
+        t_audit_start = time.monotonic()
+
+        try:
+            collect_sealed_fn = getattr(backend, "collect_sealed", None)
+            if callable(collect_sealed_fn):
+                sealed = collect_sealed_fn(job_handle)
+            else:
+                bundle = backend.collect(job_handle)
+                bundle_sha = compute_research_bundle_sha(bundle)
+                # Build a minimal sealed wrapper for injected test backends.
+                from forgecruise.research.exchange import EventsReadResult
+
+                seq_hashes = {t.seq: compute_event_seq_hash(t) for t in bundle.trials}
+                highest_seq = max(seq_hashes, default=bundle.final_seq)
+                files_map: dict[str, SealedFileRecord] = {}
+                for art in bundle.files:
+                    files_map[art.path] = SealedFileRecord(
+                        rel_path=art.path,
+                        stored_path=self._state_dir() / art.path,
+                        sha256=art.sha256,
+                        size_bytes=art.size_bytes,
+                    )
+                if "events.jsonl" not in files_map:
+                    files_map["events.jsonl"] = SealedFileRecord(
+                        rel_path="events.jsonl",
+                        stored_path=self._state_dir() / "events.jsonl",
+                        sha256=bundle.journal_sha,
+                        size_bytes=0,
+                    )
+                sealed = SealedArtifactBundle(
+                    bundle=bundle,
+                    bundle_sha=bundle_sha,
+                    store_dir=self._state_dir(),
+                    files=files_map,
+                    blob_paths={},
+                    events_result=EventsReadResult(
+                        events=tuple(bundle.trials),
+                        seq_hashes=seq_hashes,
+                        highest_seq=highest_seq,
+                        missing_seqs=(),
+                        has_partial_tail=False,
+                        bytes_read=0,
+                    ),
+                    total_bytes_sealed=sum(f.size_bytes for f in bundle.files),
+                    undeclared_files=(),
+                )
+        except (ExchangeError, ResearchBackendError, OSError, ValueError) as exc:
+            allocator.settle_all_for_attempt(
+                attempt.attempt_id,
+                search_usage=BudgetUsage(
+                    wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                    parallelism=request.effective_budget.parallelism,
+                    source="supervisor",
+                ),
+                replay_usage=None,
+                settlement_suffix="collect_failed",
+            )
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Failed to seal/collect research artifacts for {spec.id}: {exc}",
+            )
+
+        # Persist any trials present in bundle that were not yet streamed.
+        for trial in sealed.bundle.trials:
+            with contextlib.suppress(ValueError):
+                self.runtime.store.record_research_trial(
+                    attempt_id=attempt.attempt_id,
+                    project_id=attempt.project_id,
+                    spec_id=spec.id,
+                    run_id=attempt.run_id,
+                    trial=trial,
+                    seq_hash=compute_event_seq_hash(trial),
+                    owner=spec.owner,
+                )
+
+        # Settle search allocation strictly from supervisor-observed metrics.
+        search_usage = BudgetUsage(
+            wall_seconds=allocator.elapsed_wall_seconds(attempt),
+            trials=len(sealed.bundle.trials),
+            parallelism=request.effective_budget.parallelism,
+            output_bytes=int(sealed.total_bytes_sealed),
+            source="supervisor",
+        )
+        allocator.settle(
+            attempt.attempt_id,
+            allocation_id=search_allocation_id_for(attempt.attempt_id),
+            settlement_id="settle:search",
+            phase="search",
+            usage=search_usage,
+        )
+
+        # Check cancellation again before auditing.
+        live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
+        if live_att is None or live_att.substate == "cancelled":
+            cancelled_run = self.runtime.store.get_run(attempt.run_id)
+            assert cancelled_run is not None
+            return cancelled_run
+
+        self.runtime.store.update_research_attempt(
+            attempt.attempt_id,
+            attempt.epoch,
+            substate="auditing",
+            bundle_sha=sealed.bundle_sha,
+            expected_substates=("collecting", "auditing"),
+        )
+
+        eval_plan = self._resolve_evaluation_plan(spec)
+        discovery_claim = (
+            self._discovery_claim_resolver(spec, sealed)
+            if self._discovery_claim_resolver is not None
+            else None
+        )
+        verify_executor = self._resolve_verify_executor()
+        if not isinstance(self.runtime.sandbox, GitWorktreeSandbox):
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=(
+                    "Research audit requires a GitWorktreeSandbox for detached replay checkouts."
+                ),
+            )
+
+        try:
+            audit_res = audit_research_bundle(
+                request=request,
+                spec=spec,
+                sealed_bundle=sealed,
+                policy=self.policy,
+                sandbox=self.runtime.sandbox,
+                verify_executor=verify_executor,
+                evaluation_plan=eval_plan,
+                scorer=self._replay_scorer,
+                discovery_claim=discovery_claim,
+                source_snapshot_dir=staged.snapshot_dir if staged is not None else None,
+            )
+        except (ResearchAuditInfraError, ReplayIsolationError, WorkspaceError) as exc:
+            replay_elapsed = max(0, int(time.monotonic() - t_audit_start))
+            allocator.settle(
+                attempt.attempt_id,
+                allocation_id=replay_allocation_id_for(attempt.attempt_id),
+                settlement_id="settle:replay_infra_error",
+                phase="replay",
+                usage=BudgetUsage(wall_seconds=replay_elapsed, parallelism=1, source="supervisor"),
+            )
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Research audit infrastructure/isolation error for {spec.id}: {exc}",
+            )
+
+        replay_elapsed = max(0, int(time.monotonic() - t_audit_start))
+        replay_trials = (
+            (
+                audit_res.metric_summary.baseline_invocations
+                + audit_res.metric_summary.candidate_invocations
+            )
+            if audit_res.metric_summary is not None
+            else 0
+        )
+        allocator.settle(
+            attempt.attempt_id,
+            allocation_id=replay_allocation_id_for(attempt.attempt_id),
+            settlement_id="settle:replay",
+            phase="replay",
+            usage=BudgetUsage(
+                wall_seconds=replay_elapsed,
+                trials=replay_trials,
+                parallelism=1,
+                source="supervisor",
+            ),
+        )
+
+        # Final fence against concurrent cancellation before pausing at Gate #5.
+        live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
+        if live_att is None or live_att.substate == "cancelled":
+            cancelled_run = self.runtime.store.get_run(attempt.run_id)
+            assert cancelled_run is not None
+            return cancelled_run
+
+        verdict_payload = _serialize_audit_verdict_payload(audit_res)
+        suggested_cli = (
+            f"forgecruise research preview {spec.id} --action drop{self.runtime.cli_flag}"
+        )
+        paused = self.runtime.store.record_research_audit_and_pause(
+            attempt_id=attempt.attempt_id,
+            epoch=attempt.epoch,
+            run_id=attempt.run_id,
+            project_id=attempt.project_id,
+            spec_id=spec.id,
+            owner=spec.owner,
+            bundle_sha=sealed.bundle_sha,
+            audit_sha=audit_res.verdict.audit_sha,
+            auditor_report_sha=sealed.bundle.report_sha,
+            verdict_payload=verdict_payload,
+            reason=f"Research audit completed (finding={audit_res.verdict.finding}): "
+            f"{audit_res.verdict.rationale}",
+            suggested_cli=suggested_cli,
+            finding=audit_res.verdict.finding,
+            admissible_actions=audit_res.admissible_actions,
+        )
+        if paused is None:
+            latest = self.runtime.store.get_run(attempt.run_id)
+            assert latest is not None
+            return latest
+        return paused[0]
+
+    def _pause_infra_aborted(
+        self,
+        *,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        reason: str,
+        outcome: str = "infra_aborted",
+        new_substate: str | None = "failed",
+    ) -> RunRecord:
+        suggested_cli = (
+            f"forgecruise research cancel {spec.id}{self.runtime.cli_flag}"
+            if outcome == "lookup_uncertain"
+            else f"forgecruise research preview {spec.id} --action drop{self.runtime.cli_flag}"
+        )
+        paused = self.runtime.store.record_research_infra_pause(
+            attempt_id=attempt.attempt_id,
+            epoch=attempt.epoch,
+            run_id=attempt.run_id,
+            spec_id=spec.id,
+            reason=reason,
+            suggested_cli=suggested_cli,
+            outcome=outcome,
+            new_substate=new_substate,
+        )
+        if paused is None:
+            latest = self.runtime.store.get_run(attempt.run_id)
+            assert latest is not None
+            return latest
+        return paused[0]
+
+    def execute_research_spec(
+        self,
+        spec: SpecContract,
+        *,
+        claimed_run: RunRecord | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        """Execute an opt-in research SPIKE end-to-end with fenced two-step prelaunch."""
+        if not is_research_spike(spec) or spec.is_promotion:
+            raise ValueError(f"Spec {spec.id} is not admissible for research execution.")
+        if not self.policy.enabled:
+            raise ValueError(
+                f"Spec {spec.id} is research-enabled but research_policy.enabled is false."
+            )
+        contract = spec.research
+        assert contract is not None
+
+        # Honor FEAT-079 `hold` before launching!
+        controls = self.runtime.store.get_spec_controls(spec.id)
+        if controls.held or self.runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.HOLD,)
+        ):
+            if claimed_run is not None:
+                att = self.runtime.store.get_active_research_attempt(
+                    self.runtime.project_id, spec.id
+                )
+                if att is not None and att.substate == "staging" and att.request_sha is None:
+                    self._allocator().release_all_for_attempt(
+                        att.attempt_id, settlement_suffix="held_before_launch"
+                    )
+                    res = self.runtime.store.cancel_research_attempt_in_store(
+                        attempt_id=att.attempt_id,
+                        epoch=att.epoch,
+                        project_id=att.project_id,
+                        spec_id=spec.id,
+                        owner=spec.owner,
+                        actor=None,
+                        reason=f"Spec {spec.id} is held; released staging research reservation.",
+                    )
+                    if res is not None:
+                        return res[0]
+            raise ValueError(f"Spec {spec.id} is currently held; refusing research launch.")
+
+        run = claimed_run
+        if run is None:
+            claimed = self.claim_research_spec(spec, stop_event=stop_event)
+            if claimed is None:
+                raise ValueError(
+                    f"Unable to claim research attempt for {spec.id} "
+                    "(check approval, active runs, or budget ceilings)."
+                )
+            run = claimed[0]
+
+        attempt = self.runtime.store.get_active_research_attempt(self.runtime.project_id, spec.id)
+        if attempt is None or attempt.run_id != run.id:
+            raise ValueError(f"Active research attempt missing for {spec.id} ({run.id}).")
+
+        allocator = self._allocator()
+
+        # Verify backend allowlist & policy_sha BEFORE spawning.
+        if contract.backend not in self.policy.allowed_backends:
+            allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="policy_reject")
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Research backend {contract.backend!r} is not in allowed_backends.",
+            )
+        try:
+            expected_policy_sha = compute_research_policy_sha(
+                backend=contract.backend,
+                policy=self.policy,
+            )
+        except (ValueError, TypeError) as exc:
+            allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="policy_err")
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Invalid research policy_sha configuration: {exc}",
+            )
+        if contract.policy_sha != expected_policy_sha:
+            allocator.release_all_for_attempt(
+                attempt.attempt_id, settlement_suffix="policy_sha_mismatch"
+            )
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=(
+                    f"Contract policy_sha ({contract.policy_sha}) does not match trusted "
+                    f"policy_sha ({expected_policy_sha}) for backend {contract.backend!r}."
+                ),
+            )
+
+        eval_plan = self._resolve_evaluation_plan(spec)
+        try:
+            split = allocator.plan_budget(
+                contract.budget,
+                replay_pairs=self._replay_pairs_for(spec, eval_plan),
+            )
+            backend = self._resolve_backend(contract.backend)
+            request, staged, req_sha = self._build_and_stage_request(
+                spec,
+                attempt,
+                search_budget=split.search_budget,
+                evaluation_plan=eval_plan,
+            )
+        except (ResearchBudgetError, ResearchBackendError, ExchangeError, WorkspaceError) as exc:
+            allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="stage_failed")
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Research prelaunch preparation failed for {spec.id}: {exc}",
+            )
+
+        reg_fn = getattr(backend, "register_exchange", None)
+        if callable(reg_fn):
+            reg_fn(attempt.attempt_id, staged)
+
+        # Fenced two-step prelaunch: transition `staging` -> `launching` STRICTLY before spawn!
+        prelaunched = self.runtime.store.finalize_research_prelaunch(
+            attempt.attempt_id,
+            attempt.epoch,
+            request_sha=req_sha,
+        )
+        if prelaunched is None:
+            latest_run = self.runtime.store.get_run(attempt.run_id)
+            assert latest_run is not None
+            return latest_run
+        attempt = prelaunched
+
+        try:
+            job = backend.ensure_started(request)
+        except (ResearchBackendError, OSError, ValueError) as exc:
+            allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="launch_failed")
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Research backend launch failed for {spec.id}: {exc}",
+            )
+
+        updated = self.runtime.store.update_research_attempt(
+            attempt.attempt_id,
+            attempt.epoch,
+            substate="executing",
+            job_handle=job.job_handle,
+            expected_substates=("launching", "executing"),
+        )
+        if updated is None:
+            # Concurrent cancel won the race; stop backend job cleanly.
+            with contextlib.suppress(Exception):
+                backend.cancel(job.job_handle, reason="Cancelled concurrently during launch")
+            latest_run = self.runtime.store.get_run(attempt.run_id)
+            assert latest_run is not None
+            return latest_run
+        attempt = updated
+
+        return self._monitor_and_complete(
+            spec=spec,
+            attempt=attempt,
+            backend=backend,
+            job=job,
+            request=request,
+            staged=staged,
+            stop_event=stop_event,
+        )
+
+    def _monitor_and_complete(
+        self,
+        *,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        backend: ResearchBackend,
+        job: ResearchJob,
+        request: ResearchRequest,
+        staged: StagedExchangePaths | None,
+        stop_event: threading.Event | None,
+    ) -> RunRecord:
+        allocator = self._allocator()
+        last_renew = time.monotonic()
+
+        while job.state in {"launching", "running"}:
+            # Fence against concurrent cancellation.
+            live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
+            if live_att is None or live_att.substate == "cancelled":
+                with contextlib.suppress(Exception):
+                    backend.cancel(job.job_handle, reason="Cancelled via research cancel")
+                latest = self.runtime.store.get_run(attempt.run_id)
+                assert latest is not None
+                return latest
+            attempt = live_att
+
+            if stop_event is not None and stop_event.is_set():
+                # Daemon stop/drain: leave job running for crash-safe startup recovery.
+                latest = self.runtime.store.get_run(attempt.run_id)
+                assert latest is not None
+                return latest
+
+            # Drain events incrementally.
+            with contextlib.suppress(ExchangeError, ResearchBackendError):
+                new_seq = self._drain_backend_events(backend, spec, attempt, job.job_handle)
+                if new_seq > attempt.last_seq:
+                    attempt = self.runtime.store.get_research_attempt(attempt.attempt_id) or attempt
+
+            # Renew lease periodically.
+            now_mono = time.monotonic()
+            if now_mono - last_renew >= _LEASE_RENEW_INTERVAL_SEC:
+                self.runtime.store.renew_research_attempt_lease(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    expected_substates=("launching", "executing"),
+                )
+                last_renew = now_mono
+
+            # Enforce supervisor wall-clock deadline across restarts.
+            if attempt.deadline_at and allocator.remaining_wall_seconds(attempt) <= 0:
+                try:
+                    job = backend.cancel(
+                        job.job_handle, reason="Wall-clock budget deadline reached"
+                    )
+                except ResearchCancelError as exc:
+                    allocator.retain_unknown(attempt.attempt_id, settlement_id="unknown:timeout")
+                    return self._pause_infra_aborted(
+                        spec=spec,
+                        attempt=attempt,
+                        reason=f"Research deadline cancel unconfirmed for {spec.id}: {exc}",
+                        outcome="lookup_uncertain",
+                        new_substate=None,
+                    )
+                break
+
+            time.sleep(self._poll_interval_sec)
+            try:
+                job = backend.status(job.job_handle)
+            except ResearchLookupUncertainError as exc:
+                allocator.retain_unknown(attempt.attempt_id, settlement_id="unknown:status")
+                return self._pause_infra_aborted(
+                    spec=spec,
+                    attempt=attempt,
+                    reason=f"Research job status uncertain for {spec.id}: {exc}",
+                    outcome="lookup_uncertain",
+                    new_substate=None,
+                )
+            except ResearchBackendError as exc:
+                allocator.settle_all_for_attempt(
+                    attempt.attempt_id,
+                    search_usage=BudgetUsage(
+                        wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                        parallelism=request.effective_budget.parallelism,
+                        source="supervisor",
+                    ),
+                    settlement_suffix="status_failed",
+                )
+                return self._pause_infra_aborted(
+                    spec=spec,
+                    attempt=attempt,
+                    reason=f"Research backend status error for {spec.id}: {exc}",
+                )
+
+        # Drain any trailing events after exit.
+        with contextlib.suppress(ExchangeError, ResearchBackendError):
+            self._drain_backend_events(backend, spec, attempt, job.job_handle)
+
+        # Re-check fence after loop exit.
+        live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
+        if live_att is None or live_att.substate == "cancelled":
+            latest = self.runtime.store.get_run(attempt.run_id)
+            assert latest is not None
+            return latest
+        attempt = live_att
+
+        if job.state == "cancelled":
+            allocator.settle_all_for_attempt(
+                attempt.attempt_id,
+                search_usage=BudgetUsage(
+                    wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                    parallelism=request.effective_budget.parallelism,
+                    source="supervisor",
+                ),
+                settlement_suffix="cancelled",
+            )
+            res = self.runtime.store.cancel_research_attempt_in_store(
+                attempt_id=attempt.attempt_id,
+                epoch=attempt.epoch,
+                project_id=attempt.project_id,
+                spec_id=spec.id,
+                owner=spec.owner,
+                actor=None,
+                reason=job.detail or "Research backend job cancelled.",
+            )
+            if res is not None:
+                return res[0]
+            latest = self.runtime.store.get_run(attempt.run_id)
+            assert latest is not None
+            return latest
+
+        if job.state == "failed":
+            allocator.settle_all_for_attempt(
+                attempt.attempt_id,
+                search_usage=BudgetUsage(
+                    wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                    parallelism=request.effective_budget.parallelism,
+                    source="supervisor",
+                ),
+                settlement_suffix="backend_failed",
+            )
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=(
+                    f"Research backend job failed for {spec.id} "
+                    f"(exit_code={job.exit_code}): {job.detail or 'backend failed'}"
+                ),
+            )
+
+        return self._collect_and_audit(
+            spec=spec,
+            attempt=attempt,
+            backend=backend,
+            job_handle=job.job_handle,
+            request=request,
+            staged=staged,
+        )
+
+    # ------------------------------------------------------------------
+    # Research-First Startup Crash & Pending-Outbox Recovery
+    # ------------------------------------------------------------------
+
+    def reconcile_research_state(self) -> list[RunRecord]:
+        """Run pending-outbox recovery AND active `research_attempts` recovery FIRST on startup."""
+        recovered: list[RunRecord] = []
+
+        # 1. Startup Pending-Outbox Recovery (independent of `RunPhase` and `policy.enabled`).
+        if self.runtime.store.list_pending_terminal_research_decisions(
+            project_id=self.runtime.project_id
+        ):
+            outbox_results = recover_pending_research_outbox(
+                store=self.runtime.store,
+                spec_store=self.runtime.spec_store,
+                sandbox=self.runtime.sandbox,
+                state_dir=self._state_dir(),
+                project_id=self.runtime.project_id,
+            )
+            for res in outbox_results:
+                run = self.runtime.store.get_run(res.run_id)
+                if run is not None:
+                    recovered.append(run)
+
+        if not self.policy.enabled:
+            return recovered
+
+        # 2. Inspect ALL active `research_attempts` regardless of lease expiry.
+        now_dt = datetime.now(UTC)
+        allocator = self._allocator()
+        for attempt in self.runtime.store.list_active_research_attempts(
+            project_id=self.runtime.project_id
+        ):
+            spec: SpecContract | None = None
+            with contextlib.suppress(Exception):
+                spec = self.runtime.spec_store.get_spec(attempt.spec_id)
+            run = self.runtime.store.get_run(attempt.run_id)
+            if run is None:
+                continue
+
+            # Already audited -> ensure run is at RESEARCH_DECISION_REQUIRED without re-auditing.
+            if attempt.substate == "awaiting_decision" or (
+                attempt.audit_sha is not None and attempt.verdict_json is not None
+            ):
+                if (
+                    run.phase != RunPhase.NEEDS_HUMAN
+                    or run.needs_human_gate != NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+                ):
+                    verdict_meta = json.loads(attempt.verdict_json) if attempt.verdict_json else {}
+                    paused = self.runtime.store.record_research_audit_and_pause(
+                        attempt_id=attempt.attempt_id,
+                        epoch=attempt.epoch,
+                        run_id=attempt.run_id,
+                        project_id=attempt.project_id,
+                        spec_id=attempt.spec_id,
+                        owner=spec.owner if spec else None,
+                        bundle_sha=attempt.bundle_sha or ("0" * 64),
+                        audit_sha=attempt.audit_sha or ("0" * 64),
+                        auditor_report_sha=attempt.auditor_report_sha,
+                        verdict_payload=verdict_meta,
+                        reason=str(
+                            verdict_meta.get("rationale")
+                            or "Recovered already-audited research attempt."
+                        ),
+                        suggested_cli=(
+                            f"forgecruise research preview {attempt.spec_id} "
+                            f"--action drop{self.runtime.cli_flag}"
+                        ),
+                        finding=str(verdict_meta.get("finding") or "inconclusive"),
+                        admissible_actions=verdict_meta.get(
+                            "admissible_actions", ["DROP", "DEFER"]
+                        ),
+                    )
+                    if paused is not None:
+                        recovered.append(paused[0])
+                continue
+
+            # Proven never-launched (`staging` with `request_sha is None`): release cleanly!
+            if attempt.substate == "staging" and attempt.request_sha is None:
+                allocator.release_all_for_attempt(
+                    attempt.attempt_id, settlement_suffix="staging_recovery"
+                )
+                self.runtime.store.update_research_attempt(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    substate="failed",
+                    expected_substates=("staging",),
+                )
+                aborted_run = self.runtime.store.update_run(
+                    run.model_copy(
+                        update={
+                            "phase": RunPhase.ABORTED,
+                            "status_reason": (
+                                "Interrupted during research staging before launch; "
+                                "budget reservation released."
+                            ),
+                            "lease_expires_at": None,
+                            "lease_owner_pid": None,
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                self.runtime.record_step(
+                    run.id,
+                    0,
+                    StepKind.RECOVERY,
+                    StepStatus.PASSED,
+                    "Released never-launched research staging reservation.",
+                    outcome_code=StepOutcomeCode.PASSED.value,
+                    duration_ms=0,
+                    duration_measured=False,
+                )
+                self.runtime.store.append_event(
+                    "run.recovered",
+                    f"Released staging research attempt {attempt.attempt_id} ({attempt.spec_id}).",
+                    spec_id=attempt.spec_id,
+                    run_id=run.id,
+                    payload={
+                        "outcome": "research_staging_released",
+                        "attempt_id": attempt.attempt_id,
+                    },
+                )
+                recovered.append(aborted_run)
+                continue
+
+            # Launched (`launching` / `executing` / `collecting` / `auditing`): lookup backend!
+            try:
+                backend = self._resolve_backend(attempt.backend)
+                job = _call_backend_lookup(
+                    backend,
+                    attempt.attempt_id,
+                    request_sha=attempt.request_sha,
+                    epoch=attempt.epoch,
+                )
+            except ResearchLookupUncertainError as exc:
+                allocator.retain_unknown(attempt.attempt_id, settlement_id="unknown:reconcile")
+                paused_run = self._pause_infra_aborted(
+                    spec=spec
+                    or SpecContract(
+                        id=attempt.spec_id,
+                        slug=attempt.spec_id.lower(),
+                        title=attempt.spec_id,
+                        kind=SpecKind.SPIKE,
+                        status=SpecStatus.READY,
+                        target_branch=run.target_branch,
+                        body_markdown="## Goal\nRecovered research.\n",
+                    ),
+                    attempt=attempt,
+                    reason=f"Research lookup uncertain during recovery: {exc}",
+                    outcome="lookup_uncertain",
+                    new_substate=None,
+                )
+                recovered.append(paused_run)
+                continue
+            except ResearchBackendError as exc:
+                allocator.retain_unknown(attempt.attempt_id, settlement_id="unknown:backend_err")
+                paused_run = self._pause_infra_aborted(
+                    spec=spec
+                    or SpecContract(
+                        id=attempt.spec_id,
+                        slug=attempt.spec_id.lower(),
+                        title=attempt.spec_id,
+                        kind=SpecKind.SPIKE,
+                        status=SpecStatus.READY,
+                        target_branch=run.target_branch,
+                        body_markdown="## Goal\nRecovered research.\n",
+                    ),
+                    attempt=attempt,
+                    reason=f"Research backend lookup error during recovery: {exc}",
+                    outcome="lookup_uncertain",
+                    new_substate=None,
+                )
+                recovered.append(paused_run)
+                continue
+
+            # Confirmed `None` (never spawned / absent): release and mark aborted.
+            if job is None:
+                allocator.release_all_for_attempt(
+                    attempt.attempt_id, settlement_suffix="confirmed_absent"
+                )
+                self.runtime.store.update_research_attempt(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    substate="failed",
+                )
+                aborted_run = self.runtime.store.update_run(
+                    run.model_copy(
+                        update={
+                            "phase": RunPhase.ABORTED,
+                            "status_reason": (
+                                "Research backend confirmed job absent during startup recovery; "
+                                "reservation released."
+                            ),
+                            "lease_expires_at": None,
+                            "lease_owner_pid": None,
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                self.runtime.store.append_event(
+                    "run.recovered",
+                    f"Aborted confirmed-absent research attempt {attempt.attempt_id}.",
+                    spec_id=attempt.spec_id,
+                    run_id=run.id,
+                    payload={
+                        "outcome": "research_absent_aborted",
+                        "attempt_id": attempt.attempt_id,
+                    },
+                )
+                recovered.append(aborted_run)
+                continue
+
+            # Running job: renew valid lease or perform fenced expired-lease takeover!
+            if job.state in {"launching", "running"}:
+                lease_valid = _has_active_attempt_lease(attempt, now_dt=now_dt)
+                renewed = self.runtime.store.renew_research_attempt_lease(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    expected_substates=("launching", "executing"),
+                )
+                if renewed is not None:
+                    self.runtime.store.update_research_attempt(
+                        attempt.attempt_id,
+                        attempt.epoch,
+                        substate="executing",
+                        job_handle=job.job_handle,
+                    )
+                if spec is not None:
+                    with contextlib.suppress(ExchangeError, ResearchBackendError):
+                        self._drain_backend_events(
+                            backend, spec, renewed or attempt, job.job_handle
+                        )
+                if not lease_valid:
+                    self.runtime.store.append_event(
+                        "run.recovered",
+                        f"Performed fenced expired-lease takeover for live research attempt "
+                        f"{attempt.attempt_id} (handle={job.job_handle}).",
+                        spec_id=attempt.spec_id,
+                        run_id=run.id,
+                        payload={
+                            "outcome": "research_lease_takeover",
+                            "attempt_id": attempt.attempt_id,
+                            "job_handle": job.job_handle,
+                        },
+                    )
+                    refreshed_run = self.runtime.store.get_run(run.id)
+                    if refreshed_run is not None:
+                        recovered.append(refreshed_run)
+                continue
+
+            # Cancelled job on backend: settle & mark cancelled.
+            if job.state == "cancelled":
+                allocator.settle_all_for_attempt(
+                    attempt.attempt_id,
+                    search_usage=BudgetUsage(
+                        wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                        parallelism=1,
+                        source="supervisor",
+                    ),
+                    settlement_suffix="recovered_cancel",
+                )
+                cancelled_res = self.runtime.store.cancel_research_attempt_in_store(
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    project_id=attempt.project_id,
+                    spec_id=attempt.spec_id,
+                    owner=spec.owner if spec else None,
+                    actor=None,
+                    reason=job.detail or "Recovered cancelled research job.",
+                )
+                if cancelled_res is not None:
+                    recovered.append(cancelled_res[0])
+                continue
+
+            # Exited (`succeeded` / `failed`): collect + audit (or infra-abort).
+            if job.state == "failed":
+                allocator.settle_all_for_attempt(
+                    attempt.attempt_id,
+                    search_usage=BudgetUsage(
+                        wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                        parallelism=1,
+                        source="supervisor",
+                    ),
+                    settlement_suffix="recovered_failed",
+                )
+                if spec is not None:
+                    recovered.append(
+                        self._pause_infra_aborted(
+                            spec=spec,
+                            attempt=attempt,
+                            reason=(
+                                f"Recovered failed research job {job.job_handle} "
+                                f"(exit_code={job.exit_code}): {job.detail or 'failed'}"
+                            ),
+                        )
+                    )
+                continue
+
+            # `succeeded`: reconstruct request from staged exchange (or cached) & collect+audit.
+            if spec is not None:
+                req = self._load_request_for_recovery(attempt, spec)
+                if req is None:
+                    recovered.append(
+                        self._pause_infra_aborted(
+                            spec=spec,
+                            attempt=attempt,
+                            reason=(
+                                f"Cannot reconstruct ResearchRequest for exited attempt "
+                                f"{attempt.attempt_id} during recovery."
+                            ),
+                        )
+                    )
+                else:
+                    staged = self._exchanges_by_attempt.get(attempt.attempt_id)
+                    recovered.append(
+                        self._collect_and_audit(
+                            spec=spec,
+                            attempt=attempt,
+                            backend=backend,
+                            job_handle=job.job_handle,
+                            request=req,
+                            staged=staged,
+                        )
+                    )
+
+        return recovered
+
+    def _load_request_for_recovery(
+        self,
+        attempt: ResearchAttemptRecord,
+        spec: SpecContract,
+    ) -> ResearchRequest | None:
+        if attempt.attempt_id in self._requests_by_attempt:
+            return self._requests_by_attempt[attempt.attempt_id]
+        exchange_root = self._state_dir() / "research" / "exchanges" / attempt.attempt_id
+        req_path = exchange_root / "in" / "request.json"
+        if req_path.is_file() and not req_path.is_symlink():
+            try:
+                raw = json.loads(req_path.read_text(encoding="utf-8"))
+                req = ResearchRequest.model_validate(raw)
+                if (
+                    attempt.request_sha is None
+                    or compute_research_request_sha(req) == attempt.request_sha
+                ):
+                    snapshot_dir = exchange_root / "in" / "snapshot"
+                    if snapshot_dir.is_dir():
+                        snap_sha = compute_tree_manifest_sha(snapshot_dir)
+                        self._exchanges_by_attempt[attempt.attempt_id] = StagedExchangePaths(
+                            root=exchange_root,
+                            in_dir=exchange_root / "in",
+                            snapshot_dir=snapshot_dir,
+                            scratch_dir=exchange_root / "scratch",
+                            out_dir=exchange_root / "out",
+                            blobs_dir=exchange_root / "out" / "blobs",
+                            request_path=req_path,
+                            program_path=exchange_root / "in" / "program.md",
+                            public_plan_path=exchange_root / "in" / "public_plan.json",
+                            events_path=exchange_root / "out" / "events.jsonl",
+                            bundle_path=exchange_root / "out" / "bundle.json",
+                            request_sha=compute_research_request_sha(req),
+                            snapshot_sha=snap_sha,
+                            input_manifest_sha=req.input_manifest_sha,
+                        )
+                    self._requests_by_attempt[attempt.attempt_id] = req
+                    return req
+            except Exception:
+                return None
+        _ = spec
+        return None
+
+    # ------------------------------------------------------------------
+    # Cancellation & Decision Facades (CLI + Scheduler Intents)
+    # ------------------------------------------------------------------
+
+    def cancel_research_spec(
+        self,
+        spec_id: str,
+        *,
+        attempt_id: str | None = None,
+        epoch: int | None = None,
+        actor: str | None = None,
+        reason: str = "",
+    ) -> ResearchCancelResult:
+        """Confirm backend termination bound to `(attempt_id, epoch)`, settle budget, emit event."""
+        authorized_actor = authorize_control_actor(
+            self.runtime.config, ControlIntentKind.RESEARCH_CANCEL, actor
+        )
+        norm_id = spec_id.strip().upper()
+        spec = self.runtime.spec_store.get_spec(norm_id)
+
+        latest_att = self.runtime.store.get_latest_research_attempt(
+            norm_id, project_id=self.runtime.project_id
+        )
+        if attempt_id is not None:
+            target_att = self.runtime.store.get_research_attempt(attempt_id.strip())
+            if target_att is None or target_att.spec_id != norm_id:
+                raise ResearchCloseoutError(
+                    f"Research attempt {attempt_id!r} not found for Spec {norm_id}."
+                )
+            if epoch is not None and target_att.epoch != int(epoch):
+                raise ResearchCloseoutError(
+                    f"Stale research cancel: attempt {target_att.attempt_id!r} has epoch "
+                    f"{target_att.epoch}, not requested epoch {epoch}."
+                )
+            if latest_att is not None and (
+                latest_att.attempt_id != target_att.attempt_id
+                or latest_att.epoch != target_att.epoch
+            ):
+                raise ResearchCloseoutError(
+                    f"Stale research cancel targeting ({target_att.attempt_id}, epoch="
+                    f"{target_att.epoch}); current attempt is ({latest_att.attempt_id}, "
+                    f"epoch={latest_att.epoch})."
+                )
+        else:
+            target_att = latest_att
+            if target_att is None:
+                raise ResearchCloseoutError(f"Spec {norm_id} has no research attempt to cancel.")
+            if epoch is not None and target_att.epoch != int(epoch):
+                raise ResearchCloseoutError(
+                    f"Stale research cancel: latest attempt {target_att.attempt_id!r} has epoch "
+                    f"{target_att.epoch}, not requested epoch {epoch}."
+                )
+
+        if target_att.substate in {"decided", "closed"}:
+            raise ResearchCloseoutError(
+                f"Cannot cancel {norm_id} ({target_att.attempt_id}): attempt is already "
+                f"{target_att.substate!r}."
+            )
+        if target_att.substate == "cancelled":
+            run = self.runtime.store.get_run(target_att.run_id)
+            return ResearchCancelResult(
+                spec_id=norm_id,
+                run_id=target_att.run_id,
+                attempt_id=target_att.attempt_id,
+                epoch=target_att.epoch,
+                substate="cancelled",
+                run_phase=run.phase.value if run else RunPhase.ABORTED.value,
+                reason=reason.strip() or "Already cancelled.",
+            )
+
+        allocator = self._allocator()
+        never_launched = target_att.substate == "staging" and target_att.request_sha is None
+        if not never_launched and (
+            target_att.job_handle is not None
+            or target_att.substate in {"launching", "executing", "collecting", "auditing"}
+        ):
+            backend = self._resolve_backend(target_att.backend)
+            try:
+                job = _call_backend_lookup(
+                    backend,
+                    target_att.attempt_id,
+                    request_sha=target_att.request_sha,
+                    epoch=target_att.epoch,
+                )
+                if job is not None and job.state not in {"cancelled", "succeeded", "failed"}:
+                    backend.cancel(
+                        job.job_handle,
+                        reason=reason.strip() or f"Cancelled by {authorized_actor or 'operator'}",
+                    )
+                elif job is not None and target_att.job_handle and job.state == "launching":
+                    backend.cancel(
+                        target_att.job_handle,
+                        reason=reason.strip() or f"Cancelled by {authorized_actor or 'operator'}",
+                    )
+            except (ResearchCancelError, ResearchLookupUncertainError) as exc:
+                allocator.retain_unknown(target_att.attempt_id, settlement_id="unknown:cancel")
+                self._pause_infra_aborted(
+                    spec=spec,
+                    attempt=target_att,
+                    reason=f"Cancellation unconfirmed for {norm_id}: {exc}",
+                    outcome="lookup_uncertain",
+                    new_substate=None,
+                )
+                raise ResearchCloseoutError(
+                    f"Cannot confirm cancellation of {norm_id} ({target_att.attempt_id}): {exc}"
+                ) from exc
+
+        if never_launched:
+            allocator.release_all_for_attempt(
+                target_att.attempt_id, settlement_suffix="cancelled_staging", phase="cancel"
+            )
+        else:
+            allocator.settle_all_for_attempt(
+                target_att.attempt_id,
+                search_usage=BudgetUsage(
+                    wall_seconds=allocator.elapsed_wall_seconds(target_att),
+                    parallelism=1,
+                    source="supervisor",
+                ),
+                replay_usage=None,
+                settlement_suffix="cancelled",
+            )
+
+        clean_reason = reason.strip() or "Cancelled via forgecruise research cancel."
+        updated = self.runtime.store.cancel_research_attempt_in_store(
+            attempt_id=target_att.attempt_id,
+            epoch=target_att.epoch,
+            project_id=target_att.project_id,
+            spec_id=norm_id,
+            owner=spec.owner,
+            actor=authorized_actor,
+            reason=clean_reason,
+        )
+        if updated is None:
+            raise ResearchCloseoutError(
+                f"Failed to persist cancellation for {norm_id} ({target_att.attempt_id})."
+            )
+        updated_run, updated_att = updated
+        return ResearchCancelResult(
+            spec_id=norm_id,
+            run_id=updated_run.id,
+            attempt_id=updated_att.attempt_id,
+            epoch=updated_att.epoch,
+            substate=updated_att.substate,
+            run_phase=updated_run.phase.value,
+            reason=clean_reason,
+        )
+
+    def show(self, spec_id: str) -> dict[str, Any]:
+        return show_research_status(
+            store=self.runtime.store,
+            spec_store=self.runtime.spec_store,
+            config=self.runtime.config,
+            project_id=self.runtime.project_id,
+            spec_id=spec_id,
+        )
+
+    def preview(
+        self,
+        spec_id: str,
+        *,
+        action: str,
+        target_kind: SpecKind | str | None = None,
+        reason: str = "",
+        include_adr: bool = False,
+        now_utc: datetime | None = None,
+        pinned_date_override: str | None = None,
+    ) -> ResearchDecisionPreview:
+        return preview_research_decision(
+            store=self.runtime.store,
+            spec_store=self.runtime.spec_store,
+            config=self.runtime.config,
+            docs=self._require_docs_context(),
+            project_id=self.runtime.project_id,
+            spec_id=spec_id,
+            action=action,
+            target_kind=target_kind,
+            reason=reason,
+            include_adr=include_adr,
+            now_utc=now_utc,
+            pinned_date_override=pinned_date_override,
+        )
+
+    def _assert_no_live_job(self, attempt: ResearchAttemptRecord) -> None:
+        if attempt.substate in {"launching", "executing", "collecting", "auditing"}:
+            raise ResearchCloseoutError(
+                f"Research attempt {attempt.attempt_id} is still active ({attempt.substate!r}); "
+                "cancel it first."
+            )
+        if attempt.job_handle and self.policy.enabled and attempt.backend in self._backends:
+            backend = self._backends[attempt.backend]
+            try:
+                job = _call_backend_lookup(
+                    backend,
+                    attempt.attempt_id,
+                    request_sha=attempt.request_sha,
+                    epoch=attempt.epoch,
+                )
+            except ResearchLookupUncertainError as exc:
+                raise ResearchCloseoutError(
+                    f"Cannot verify no live job for {attempt.attempt_id}: {exc}"
+                ) from exc
+            if job is not None and job.state in {"launching", "running"}:
+                raise ResearchCloseoutError(
+                    f"Backend job {job.job_handle!r} is still {job.state!r}; cancel it first."
+                )
+
+    def decide(
+        self,
+        spec_id: str,
+        *,
+        action: str,
+        expected_revision: int,
+        expected_decision_sha: str,
+        target_kind: SpecKind | str | None = None,
+        reason: str = "",
+        actor: str | None = None,
+        include_adr: bool = False,
+        now_utc: datetime | None = None,
+        pinned_date_override: str | None = None,
+    ) -> ResearchDecisionResult:
+        return decide_research_spec(
+            store=self.runtime.store,
+            spec_store=self.runtime.spec_store,
+            config=self.runtime.config,
+            docs=self._require_docs_context(),
+            sandbox=self.runtime.sandbox,
+            project_id=self.runtime.project_id,
+            spec_id=spec_id,
+            action=action,
+            expected_revision=expected_revision,
+            expected_decision_sha=expected_decision_sha,
+            target_kind=target_kind,
+            reason=reason,
+            actor=actor,
+            include_adr=include_adr,
+            now_utc=now_utc,
+            pinned_date_override=pinned_date_override,
+            check_no_live_job=self._assert_no_live_job,
+        )

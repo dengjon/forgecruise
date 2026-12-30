@@ -37,6 +37,7 @@ from forgecruise.engine._tick import resolve_runner_wiring, run_engine_tick
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import WorkPlan, WorkPlanner
+from forgecruise.engine.research_lane import ResearchLaneCoordinator, ResearchPathsContext
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.models import (
     CommandExecutionResult,
@@ -86,6 +87,9 @@ class WorkflowEngine:
         repo_locks: GitRepoLocks | None = None,
         agent_call_semaphore: threading.Semaphore | None = None,
         worktree_observer: WorktreeObserver | None = None,
+        research_paths: ResearchPathsContext | None = None,
+        research_lane: ResearchLaneCoordinator | None = None,
+        **research_kwargs: Any,
     ) -> None:
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store = spec_store, store
@@ -181,6 +185,10 @@ class WorkflowEngine:
             self.runtime, is_promotion_drained=self.promotion.is_promotion_drained
         )
         self.reconciler = SpikeAwareRunReconciler(self.runtime)
+        self.research_lane = research_lane or ResearchLaneCoordinator(
+            self.runtime, paths=research_paths, **research_kwargs
+        )
+        self.runtime.research_lane = self.research_lane
 
     def sync_specs(self) -> list[SpecContract]:
         return self.runtime.sync_specs()
@@ -405,28 +413,8 @@ class WorkflowEngine:
     def approve_pr(self, spec_id: str, **kwargs: Any) -> RunRecord:
         return run_approve_pr(self.runtime, self.merge_queue, spec_id, **kwargs)
 
-    def request_boundary_approval(
-        self,
-        spec_id: str,
-        *,
-        run_id: str | None = None,
-        expected_sha: str,
-        requester: str | None = None,
-        expected_pause_digest: str | None = None,
-        actor: str | None = None,
-        request_id: str | None = None,
-    ) -> ControlIntent:
-        return run_request_boundary_approval(
-            self.runtime,
-            self.promotion,
-            spec_id,
-            run_id=run_id,
-            expected_sha=expected_sha,
-            requester=requester,
-            expected_pause_digest=expected_pause_digest,
-            actor=actor,
-            request_id=request_id,
-        )
+    def request_boundary_approval(self, spec_id: str, **kwargs: Any) -> ControlIntent:
+        return run_request_boundary_approval(self.runtime, self.promotion, spec_id, **kwargs)
 
     def hold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
         return run_hold_spec_checked(self.runtime, spec_id, **kwargs)

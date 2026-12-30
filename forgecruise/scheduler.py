@@ -1551,6 +1551,17 @@ class ConcurrentScheduler:
                 )
                 if renewed is not None:
                     entry.run = renewed
+                if entry.run.phase == RunPhase.RESEARCHING:
+                    att = entry.project.engine.store.get_active_research_attempt(
+                        entry.project.project_id, entry.spec.id
+                    )
+                    if att is not None and att.run_id == entry.run.id:
+                        entry.project.engine.store.renew_research_attempt_lease(
+                            att.attempt_id,
+                            att.epoch,
+                            lease_ttl_sec=self._lease_ttl_sec,
+                            lease_owner_pid=owner_pid,
+                        )
             entry.last_lease_renew_monotonic = now
             renewed_any = True
         if renewed_any:
@@ -1631,6 +1642,17 @@ class ConcurrentScheduler:
             engine.runtime.reconcile_running_steps(entry.run.id, summary_suffix=summary_suffix)
         latest = engine.store.get_run(entry.run.id) or entry.run
         if not latest.phase.is_transient:
+            return latest
+        if latest.phase == RunPhase.RESEARCHING or engine.runtime.is_research_managed(
+            entry.spec.id, entry.spec
+        ):
+            att = engine.store.get_active_research_attempt(entry.project.project_id, entry.spec.id)
+            if att is not None and att.run_id == latest.id:
+                return engine.research_lane._pause_infra_aborted(
+                    spec=entry.spec,
+                    attempt=att,
+                    reason=message,
+                )
             return latest
         h_stage = (
             HandoffStage.DISPATCH if latest.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
@@ -1975,7 +1997,13 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
-        if res_err := research_delivery_control_error(spec, latest, action="abort"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="abort",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return
         if (
@@ -2007,7 +2035,13 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
-        if res_err := research_delivery_control_error(spec, latest, action="retry"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="retry",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return
         if in_flight_entry is not None:
@@ -2049,7 +2083,13 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
-        if res_err := research_delivery_control_error(spec, latest, action="approve boundary for"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="approve boundary for",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return
         if (
@@ -2119,7 +2159,13 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
-        if res_err := research_delivery_control_error(spec, latest, action="hold"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="hold",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return
         raw_reason = intent.payload.get("reason")
@@ -2175,7 +2221,13 @@ class ConcurrentScheduler:
         except ValueError as exc:
             self._fail_intent(proj, intent, str(exc))
             return
-        if res_err := research_delivery_control_error(spec, latest, action="unhold"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="unhold",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return
         if latest is not None and latest.phase == RunPhase.MERGING:
@@ -2213,7 +2265,11 @@ class ConcurrentScheduler:
             self._fail_intent(proj, intent, str(exc))
             return
         if res_err := research_delivery_control_error(
-            spec, latest, action="escalate verify profile for"
+            spec,
+            latest,
+            action="escalate verify profile for",
+            store=proj.engine.store,
+            project_id=proj.project_id,
         ):
             self._fail_intent(proj, intent, res_err)
             return
@@ -2286,7 +2342,13 @@ class ConcurrentScheduler:
         executor: ThreadPoolExecutor,
         notify_done: Callable[[Future[RunRecord | None]], None],
     ) -> int:
-        if res_err := research_delivery_control_error(spec, latest, action="approve PR for"):
+        if res_err := research_delivery_control_error(
+            spec,
+            latest,
+            action="approve PR for",
+            store=proj.engine.store,
+            project_id=proj.project_id,
+        ):
             self._fail_intent(proj, intent, res_err)
             return 0
         if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
@@ -2368,6 +2430,121 @@ class ConcurrentScheduler:
         self._write_heartbeat()
         return 1
 
+    def _handle_research_cancel_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.RESEARCH_CANCEL, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        payload = intent.payload
+        raw_attempt_id = payload.get("attempt_id")
+        raw_epoch = payload.get("epoch")
+        attempt_id = (
+            raw_attempt_id.strip()
+            if isinstance(raw_attempt_id, str) and raw_attempt_id.strip()
+            else None
+        )
+        epoch: int | None = None
+        if raw_epoch is not None:
+            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 1:
+                self._fail_intent(
+                    proj, intent, f"Invalid epoch {raw_epoch!r} in research_cancel intent."
+                )
+                return
+            epoch = raw_epoch
+        reason = str(payload.get("reason") or "")
+
+        if in_flight_entry is not None:
+            # Verify cancel targets the active attempt before signalling cooperative stop.
+            active_att = proj.engine.store.get_active_research_attempt(proj.project_id, spec.id)
+            if (
+                active_att is not None
+                and (attempt_id is None or active_att.attempt_id == attempt_id)
+                and (epoch is None or active_att.epoch == epoch)
+            ):
+                in_flight_entry.abort_event.set()
+        try:
+            proj.engine.research_lane.cancel_research_spec(
+                spec.id,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                actor=authorized_actor,
+                reason=reason,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+        else:
+            self._apply_intent_done(proj, intent)
+
+    def _handle_research_decide_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        in_flight_entry: _InFlightEntry | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.RESEARCH_DECIDE, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if in_flight_entry is not None:
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot decide {spec.id}: an active research worker is still in flight.",
+            )
+            return
+        payload = intent.payload
+        raw_action = payload.get("action")
+        raw_revision = payload.get("revision")
+        raw_decision_sha = payload.get("decision_sha")
+        if (
+            not isinstance(raw_action, str)
+            or not raw_action.strip()
+            or isinstance(raw_revision, bool)
+            or not isinstance(raw_revision, int)
+            or raw_revision < 0
+            or not isinstance(raw_decision_sha, str)
+            or not raw_decision_sha.strip()
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                "Malformed research_decide intent: requires action, revision, and decision_sha.",
+            )
+            return
+        target_kind = payload.get("target_kind")
+        reason = str(payload.get("reason") or "")
+        include_adr = bool(payload.get("include_adr") is True)
+        pinned_date = payload.get("pinned_date")
+        try:
+            proj.engine.research_lane.decide(
+                spec.id,
+                action=raw_action,
+                expected_revision=raw_revision,
+                expected_decision_sha=raw_decision_sha,
+                target_kind=str(target_kind) if isinstance(target_kind, str) else None,
+                reason=reason,
+                actor=authorized_actor,
+                include_adr=include_adr,
+                pinned_date_override=str(pinned_date) if isinstance(pinned_date, str) else None,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+        else:
+            self._apply_intent_done(proj, intent)
+
     def _drain_control_intents(
         self,
         executor: ThreadPoolExecutor,
@@ -2406,12 +2583,20 @@ class ConcurrentScheduler:
                     with contextlib.suppress(Exception):
                         self._fail_intent(proj, intent, str(exc))
 
-        # Pass 2: Non-DRAIN intents in FIFO order per project.
+        # Pass 2: Non-DRAIN intents per project, prioritizing RESEARCH_CANCEL ahead of
+        # RESEARCH_DECIDE and ordinary intents.
         deferred_hold_specs: set[tuple[str, str]] = set()
         for proj, pending in pending_by_project:
-            for intent in pending:
-                if intent.kind == ControlIntentKind.DRAIN:
-                    continue
+            ordered_pending = sorted(
+                (i for i in pending if i.kind != ControlIntentKind.DRAIN),
+                key=lambda i: (
+                    0
+                    if i.kind == ControlIntentKind.RESEARCH_CANCEL
+                    else (1 if i.kind == ControlIntentKind.RESEARCH_DECIDE else 2),
+                    i.id,
+                ),
+            )
+            for intent in ordered_pending:
                 try:
                     if self._is_drain_requested() and intent.kind in {
                         ControlIntentKind.RETRY,
@@ -2444,12 +2629,32 @@ class ConcurrentScheduler:
                         ControlIntentKind.RESEARCH_DECIDE,
                         ControlIntentKind.RESEARCH_CANCEL,
                     }:
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Research lane not yet active: cannot process "
-                            f"{intent.kind.value} for {intent.spec_id}.",
-                        )
+                        if (
+                            not proj.engine.config.research_policy.enabled
+                            and proj.engine.store.has_research_attempts(
+                                intent.spec_id, project_id=proj.project_id
+                            )
+                            is not True
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Research lane not yet active: cannot process "
+                                f"{intent.kind.value} for {intent.spec_id}.",
+                            )
+                            continue
+                        try:
+                            spec = proj.engine.spec_store.get_spec(intent.spec_id)
+                        except Exception as exc:
+                            self._fail_intent(
+                                proj, intent, f"Target Spec {intent.spec_id} not found: {exc}"
+                            )
+                            continue
+                        in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
+                        if intent.kind == ControlIntentKind.RESEARCH_CANCEL:
+                            self._handle_research_cancel_intent(proj, intent, spec, in_flight_entry)
+                        else:
+                            self._handle_research_decide_intent(proj, intent, spec, in_flight_entry)
                         continue
 
                     try:
@@ -2702,6 +2907,35 @@ class ConcurrentScheduler:
             raise pending_exc
         return interrupted, (clean_drained and interrupted == 0)
 
+    def _revisit_expired_research(self, projects: Sequence[ScheduledProject]) -> None:
+        """Periodically revisit pending research outbox rows and expired/uncertain leases."""
+        now_dt = datetime.now(UTC)
+        for proj in projects:
+            in_flight_run_ids = {e.run.id for e in self._in_flight_for_project(proj.project_id)}
+            try:
+                has_outbox = bool(
+                    proj.engine.store.list_pending_terminal_research_decisions(
+                        project_id=proj.project_id
+                    )
+                )
+                has_expired = False
+                if proj.engine.config.research_policy.enabled:
+                    for att in proj.engine.store.list_active_research_attempts(
+                        project_id=proj.project_id
+                    ):
+                        if att.run_id in in_flight_run_ids or att.substate == "awaiting_decision":
+                            continue
+                        exp = parse_iso_utc(att.lease_until) if att.lease_until else None
+                        if exp is None or exp <= now_dt:
+                            has_expired = True
+                            break
+                if has_outbox or has_expired:
+                    proj.engine.research_lane.reconcile_research_state()
+            except Exception as exc:
+                self._report_error(
+                    f"Research revisit error ({proj.project_id}): {exc}", project=proj
+                )
+
     def _dispatch_round_robin(
         self,
         *,
@@ -2800,7 +3034,10 @@ class ConcurrentScheduler:
                             break
                         if candidate.id in in_flight_spec_ids:
                             continue
-                        if isinstance(candidate.research, ResearchContract) or (
+                        if (
+                            isinstance(candidate.research, ResearchContract)
+                            and not proj.engine.config.research_policy.enabled
+                        ) or (
                             isinstance(candidate.seed_binding, ResearchSeedBinding)
                             and not is_seeded_spec_admissible(
                                 candidate,
@@ -3050,6 +3287,8 @@ class ConcurrentScheduler:
                             force_fetch=(full_scan_due or has_webhook_wakeup),
                         )
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
+                    if full_scan_due and not self._is_stop_requested():
+                        self._revisit_expired_research(cycle_projects)
 
                     if not self._is_stop_requested() and not self._is_drain_requested():
                         for proj in cycle_projects:

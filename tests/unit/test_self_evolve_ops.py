@@ -5369,3 +5369,87 @@ def test_brief_lesson_audit_uses_pinned_watch_ref_over_stale_local_checkout_and_
     assert local_brief.stale_active_lesson_ids == []
     assert local_brief.partially_stale_active_lesson_ids == []
     assert local_brief.lesson_audits[0].matched_files_count == 1
+
+
+def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
+    tmp_path: Path,
+) -> None:
+    """proposal_writer reserved-ID materializer is create-only and halts on digest conflict."""
+    from forgecruise.ops.proposal_writer import (
+        SpecProposal,
+        SpecProposalConflictError,
+        apply_reserved_spec_proposal,
+        prepare_reserved_spec_proposal,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+
+    ctx = _make_workspace_context(tmp_path / "ws-prop", target_repo=tmp_path / "repo-prop")
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    source_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="source-research",
+        title="Source research spike",
+        target_branch="main",
+        allowed_paths=["app/algo.py"],
+    )
+
+    proposal = SpecProposal(
+        kind=SpecKind.FEAT,
+        slug="clean-rewrite",
+        title="Clean rewrite from research",
+        target_branch="main",
+        allowed_paths=["app/algo.py"],
+        goal="Implement clean follow-up without patch import.",
+        in_scope=["Rewrite cleanly inside app/algo.py."],
+        acceptance_criteria=["Review and verify pass."],
+        provenance_from=source_spike.id,
+    )
+    prepared = prepare_reserved_spec_proposal(
+        spec_store,
+        proposal,
+        watch_branch="main",
+        reserved_spec_id="FEAT-050",
+    )
+    assert prepared.spec.id == "FEAT-050"
+    assert prepared.spec.status == SpecStatus.REVIEW_REQUIRED
+    assert prepared.spec.spec_approved is False
+    assert prepared.spec.provenance_from == source_spike.id
+    assert not prepared.dest_file.exists()
+
+    dest, created = apply_reserved_spec_proposal(
+        spec_store,
+        state_dir=ctx.state_dir,
+        reserved_spec_id=prepared.spec.id,
+        dest_file=prepared.dest_file,
+        rendered_bytes=prepared.rendered_bytes,
+        expected_digest=prepared.digest,
+        expected_provenance_from=source_spike.id,
+    )
+    assert created is True
+    assert dest.is_file()
+
+    # Exact digest replay adopts existing file without rewriting
+    dest2, created2 = apply_reserved_spec_proposal(
+        spec_store,
+        state_dir=ctx.state_dir,
+        reserved_spec_id=prepared.spec.id,
+        dest_file=prepared.dest_file,
+        rendered_bytes=prepared.rendered_bytes,
+        expected_digest=prepared.digest,
+        expected_provenance_from=source_spike.id,
+    )
+    assert created2 is False
+    assert dest2 == dest
+
+    # Content mismatch halts fail-closed
+    dest.write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(SpecProposalConflictError, match="conflicting digest"):
+        apply_reserved_spec_proposal(
+            spec_store,
+            state_dir=ctx.state_dir,
+            reserved_spec_id=prepared.spec.id,
+            dest_file=prepared.dest_file,
+            rendered_bytes=prepared.rendered_bytes,
+            expected_digest=prepared.digest,
+            expected_provenance_from=source_spike.id,
+        )

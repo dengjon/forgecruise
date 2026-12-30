@@ -127,6 +127,8 @@ class MergeQueue:
         if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
             return pause(reason)
 
+        if self.runtime.is_research_managed(spec.id, spec):
+            raise ValueError(f"Refusing to merge research-managed Spec {spec.id}.")
         if spec.kind == SpecKind.SPIKE:
             spike_reason, spike_cli = format_spike_pause(spec.id, self.runtime.cli_flag)
             return pause_awaiting(

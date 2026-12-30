@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -38,7 +40,13 @@ from forgecruise.runners._protocol import (
     RunnerTimeoutError,
 )
 from forgecruise.scheduler import ProcessFileLock
-from forgecruise.specs import FilesystemSpecStore, SpecValidationError, slugify
+from forgecruise.specs import (
+    FilesystemSpecStore,
+    SpecValidationError,
+    parse_spec_markdown,
+    render_spec_markdown,
+    slugify,
+)
 
 DEFAULT_MAX_PENDING_PROPOSALS = 5
 DEFAULT_MAX_NEW_SPECS_PER_EVAL = 2
@@ -146,6 +154,7 @@ class SpecProposal(BaseModel):
     out_of_scope: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(min_length=1)
     rationale: str = Field(default="")
+    provenance_from: str | None = Field(default=None)
 
     @field_validator("title", "goal", "slug")
     @classmethod
@@ -274,6 +283,8 @@ def _is_duplicate_spec(
 
     for spec in existing_active:
         if spec.status == SpecStatus.CLOSED:
+            continue
+        if proposal.provenance_from and spec.id == proposal.provenance_from:
             continue
         if spec.slug and spec.slug.strip().lower() == clean_slug:
             return f"Duplicates existing active Spec {spec.id} slug ({clean_slug!r})"
@@ -669,6 +680,7 @@ def materialize_review_required_specs(
                     spec_review=True,
                     spec_approved=False,
                     allowed_paths=narrow_paths,
+                    provenance_from=proposal.provenance_from,
                     body_markdown=rendered_body,
                     archived=False,
                 )
@@ -742,3 +754,252 @@ def materialize_review_required_specs(
         planned_specs=planned_specs,
         rejected=rejected,
     )
+
+
+class SpecProposalConflictError(RuntimeError):
+    """Raised when create-only materialization hits a pre-existing file with different bytes."""
+
+
+@dataclass(frozen=True)
+class PreparedSpecProposal:
+    """Deterministically prepared, validated, non-mutating `review_required` Spec proposal."""
+
+    spec: SpecContract
+    dest_file: Path
+    rendered_bytes: bytes
+    digest: str
+
+
+def prepare_reserved_spec_proposal(
+    spec_store: FilesystemSpecStore,
+    proposal: SpecProposal,
+    *,
+    watch_branch: str,
+    reserved_spec_id: str | None = None,
+    extra_occupied_ids: Collection[str] = (),
+    default_target_branch: str | None = None,
+    max_pending_proposals: int | None = None,
+    rationale_heading: str = "## Research Provenance & Rationale",
+    body_sanitizer: Callable[[str], str] | None = None,
+) -> PreparedSpecProposal:
+    """Deterministically validate & render a create-only `review_required` Spec without writing."""
+    all_specs = spec_store.list_specs(include_archived=True)
+    active_specs = [s for s in all_specs if not s.archived]
+    if max_pending_proposals is not None:
+        current_pending = sum(
+            1 for s in active_specs if s.status in {SpecStatus.DRAFT, SpecStatus.REVIEW_REQUIRED}
+        )
+        if current_pending >= max_pending_proposals:
+            raise SpecValidationError(
+                f"Pending Spec proposal quota exceeded (pending={current_pending}, "
+                f"max_pending={max_pending_proposals})."
+            )
+
+    clean_slug = slugify(proposal.slug)
+    narrow_paths = _validate_narrow_allowed_paths(proposal.allowed_paths)
+    target_branch, base_branch = _resolve_proposal_branches(
+        proposal,
+        clean_slug=clean_slug,
+        watch_branch=watch_branch,
+        default_target_branch=default_target_branch,
+    )
+    if (
+        dup_reason := _is_duplicate_spec(proposal, clean_slug, narrow_paths, active_specs)
+    ) is not None:
+        raise SpecValidationError(dup_reason)
+
+    occupied_ids = {s.id for s in all_specs} | {
+        sid.strip().upper() for sid in extra_occupied_ids if sid and sid.strip()
+    }
+    if reserved_spec_id is not None:
+        candidate_id = reserved_spec_id.strip().upper()
+        if candidate_id in occupied_ids:
+            raise SpecValidationError(f"Reserved Spec ID {candidate_id!r} is already occupied.")
+    else:
+        candidate_id = _next_batch_spec_id(spec_store, proposal.kind, occupied_ids)
+
+    depends_on = [dep.strip().upper() for dep in proposal.depends_on if dep.strip()]
+    rendered_body = _render_proposal_spec_body(proposal, rationale_heading=rationale_heading)
+    if body_sanitizer is not None:
+        rendered_body = body_sanitizer(rendered_body)
+    rendered_title = redact_text(proposal.title)[:160]
+    if body_sanitizer is not None:
+        rendered_title = body_sanitizer(rendered_title).strip()[:160]
+        if not rendered_title:
+            raise SpecValidationError(
+                "Spec title became empty after removing forbidden guidance text."
+            )
+
+    try:
+        candidate = SpecContract(
+            id=candidate_id,
+            slug=clean_slug,
+            title=rendered_title,
+            kind=proposal.kind,
+            status=SpecStatus.REVIEW_REQUIRED,
+            target_branch=target_branch,
+            base_branch=base_branch,
+            depends_on=depends_on,
+            spec_review=True,
+            spec_approved=False,
+            allowed_paths=narrow_paths,
+            provenance_from=proposal.provenance_from,
+            body_markdown=rendered_body,
+            archived=False,
+        )
+    except ValidationError as exc:
+        raise SpecValidationError(
+            f"SpecContract validation failed: {redact_text(str(exc))}"
+        ) from exc
+
+    if graph_errors := spec_store.validate_dependency_graph(specs=[*all_specs, candidate]):
+        raise SpecValidationError(
+            "Pre-save dependency graph validation failed: " + redact_text("; ".join(graph_errors))
+        )
+
+    dest_file = spec_store._canonical_spec_file_for(candidate)
+    _validate_state_file_target(dest_file, state_dir=spec_store.specs_root)
+    rendered_text = render_spec_markdown(candidate)
+    rendered_bytes = rendered_text.encode("utf-8")
+    digest = hashlib.sha256(rendered_bytes).hexdigest()
+    return PreparedSpecProposal(
+        spec=candidate,
+        dest_file=dest_file,
+        rendered_bytes=rendered_bytes,
+        digest=digest,
+    )
+
+
+def apply_reserved_spec_proposal(
+    spec_store: FilesystemSpecStore,
+    *,
+    state_dir: Path,
+    reserved_spec_id: str,
+    dest_file: Path,
+    rendered_bytes: bytes,
+    expected_digest: str,
+    expected_provenance_from: str | None = None,
+    lock_mode: str = "research_proposal",
+) -> tuple[Path, bool]:
+    """Create-only locked materializer adopting exact digest matches and halting on conflicts."""
+    actual_digest = hashlib.sha256(rendered_bytes).hexdigest()
+    if actual_digest != expected_digest:
+        raise SpecProposalConflictError(
+            f"Rendered spec bytes digest mismatch for {reserved_spec_id}: "
+            f"expected {expected_digest}, got {actual_digest}."
+        )
+
+    with ProcessFileLock(state_dir / "specs.lock", mode=lock_mode), spec_store.locked():
+        validated_dest = _validate_state_file_target(dest_file, state_dir=spec_store.specs_root)
+        if validated_dest.is_symlink():
+            raise SpecProposalConflictError(
+                f"Refusing to write spec through symlink: {validated_dest}"
+            )
+        if os.path.lexists(validated_dest):
+            if not validated_dest.is_file():
+                raise SpecProposalConflictError(
+                    f"Spec destination exists and is not a regular file: {validated_dest}"
+                )
+            existing_bytes = validated_dest.read_bytes()
+            existing_digest = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_digest == expected_digest:
+                return validated_dest, False
+            raise SpecProposalConflictError(
+                f"Spec file {validated_dest} already exists with conflicting digest "
+                f"({existing_digest} != {expected_digest})."
+            )
+
+        # Parse and validate before writing to disk.
+        slug_part = validated_dest.parent.name
+        parsed = parse_spec_markdown(
+            rendered_bytes.decode("utf-8"),
+            slug=slug_part,
+            file_path=str(validated_dest),
+        )
+        if parsed.id != reserved_spec_id.strip().upper():
+            raise SpecValidationError(
+                f"Parsed Spec ID {parsed.id!r} != reserved_spec_id {reserved_spec_id!r}."
+            )
+        if parsed.status != SpecStatus.REVIEW_REQUIRED or parsed.spec_approved:
+            raise SpecValidationError(
+                f"Materialized Spec {parsed.id} must be review_required with spec_approved=false."
+            )
+        if (
+            expected_provenance_from is not None
+            and parsed.provenance_from != expected_provenance_from.strip().upper()
+        ):
+            raise SpecValidationError(
+                f"Materialized Spec {parsed.id} provenance_from mismatch: "
+                f"expected {expected_provenance_from!r}, got {parsed.provenance_from!r}."
+            )
+
+        all_specs = spec_store.list_specs(include_archived=True)
+        if any(s.id == parsed.id for s in all_specs):
+            raise SpecProposalConflictError(
+                f"Spec ID {parsed.id} already exists in {spec_store.specs_root} at another path."
+            )
+        if graph_errors := spec_store.validate_dependency_graph(specs=[*all_specs, parsed]):
+            raise SpecValidationError(
+                "Pre-save dependency graph validation failed: "
+                + redact_text("; ".join(graph_errors))
+            )
+
+        created_dir = not validated_dest.parent.exists()
+        wrote_file = False
+        try:
+            validated_dest.parent.mkdir(parents=True, exist_ok=True)
+            replace_checked(
+                validated_dest.parent,
+                Path(validated_dest.name),
+                rendered_bytes,
+                fsync=True,
+            )
+            wrote_file = True
+            if post_issues := spec_store.check_spec(parsed.id):
+                raise SpecValidationError("; ".join(post_issues))
+        except Exception:
+            if wrote_file or validated_dest.is_file():
+                _cleanup_created_spec_file(validated_dest, created_dir=created_dir)
+            elif created_dir:
+                with suppress(OSError):
+                    validated_dest.parent.rmdir()
+            raise
+        return validated_dest, True
+
+
+def write_create_only_markdown_artifact(
+    root_dir: Path,
+    *,
+    filename: str,
+    content_bytes: bytes,
+    expected_digest: str,
+) -> tuple[Path, bool]:
+    """Create-only symlink-safe writer adopting exact digest matches and halting on conflict."""
+    actual_digest = hashlib.sha256(content_bytes).hexdigest()
+    if actual_digest != expected_digest:
+        raise SpecProposalConflictError(
+            f"Rendered artifact digest mismatch for {filename!r}: "
+            f"expected {expected_digest}, got {actual_digest}."
+        )
+    safe_dir = Path(root_dir).expanduser()
+    if safe_dir.is_symlink():
+        raise SpecProposalConflictError(f"Refusing symlinked artifact directory: {safe_dir}")
+    safe_dir.mkdir(parents=True, exist_ok=True)
+    target = _validate_state_file_target(safe_dir / filename, state_dir=safe_dir)
+    if target.is_symlink():
+        raise SpecProposalConflictError(f"Refusing symlinked artifact target: {target}")
+    if os.path.lexists(target):
+        if not target.is_file():
+            raise SpecProposalConflictError(
+                f"Artifact destination exists and is not a regular file: {target}"
+            )
+        existing_bytes = target.read_bytes()
+        existing_digest = hashlib.sha256(existing_bytes).hexdigest()
+        if existing_digest == expected_digest:
+            return target, False
+        raise SpecProposalConflictError(
+            f"Artifact {target} already exists with conflicting digest "
+            f"({existing_digest} != {expected_digest})."
+        )
+    replace_checked(target.parent, Path(target.name), content_bytes, fsync=True)
+    return target, True

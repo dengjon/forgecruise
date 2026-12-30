@@ -173,6 +173,7 @@ class PromotionEnvelope:
                 if item.id != spec.id
                 and item.target_branch == source_branch
                 and item.status == SpecStatus.MERGED
+                and not self.runtime.is_research_managed(item.id, item)
             ),
             key=lambda item: item.id,
         )
