@@ -1153,3 +1153,86 @@ def test_docker_run_forwards_idle_timeout_and_preserves_timeout_reason(
     assert res_bad_cleanup.timed_out is True
     assert res_bad_cleanup.timeout_reason == "idle"
     assert "cleanup unconfirmed" in res_bad_cleanup.stderr.lower()
+
+
+def test_docker_run_research_replay_qualification_gate() -> None:
+    """FEAT-084: Isolated replay rejects extra_ro_mounts, cache_mounts, floating tags, & network."""
+    from forgecruise.config import ResearchIsolationMode
+    from forgecruise.verify_executors import (
+        ReplayIsolationError,
+        qualify_research_replay_executor,
+    )
+
+    clean = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_RUN,
+            image=PINNED_IMAGE,
+            network="none",
+            read_only_rootfs=True,
+        )
+    )
+    qual = qualify_research_replay_executor(
+        clean,
+        require_isolated=True,
+        search_isolation=ResearchIsolationMode.ISOLATED_CONTAINER,
+    )
+    assert qual.isolation_mode == ResearchIsolationMode.ISOLATED_CONTAINER
+    assert qual.image == PINNED_IMAGE
+
+    bad_configs = [
+        (
+            "extra_ro_mounts",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+                extra_ro_mounts=[
+                    HostReadOnlyMount(host_path="/opt/data", container_path="/mnt/data")
+                ],
+            ),
+        ),
+        (
+            "cache_mounts",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+                cache_mounts=[VerifyCacheMount(name="pip", target="/cache/pip")],
+            ),
+        ),
+        (
+            "@sha256:",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=FLOATING_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+            ),
+        ),
+        (
+            "network='none'",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="bridge",
+                read_only_rootfs=True,
+            ),
+        ),
+        (
+            "read_only_rootfs=True",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=False,
+            ),
+        ),
+    ]
+    for expected_msg, cfg in bad_configs:
+        with pytest.raises(ReplayIsolationError, match=expected_msg):
+            qualify_research_replay_executor(
+                DockerRunVerifyExecutor(cfg),
+                require_isolated=True,
+            )

@@ -1,0 +1,1013 @@
+"""Unit tests for FEAT-084: bounded filesystem exchange and isolation-qualified runners."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.config import (
+    ResearchBackendBinding,
+    ResearchIsolationMode,
+    ResearchPolicyConfig,
+    SubmoduleMode,
+)
+from forgecruise.ports import ResearchBackend, ResearchLookupUncertainError
+from forgecruise.research.exchange import (
+    ExchangeError,
+    ExchangeQuotaExceededError,
+    ExchangeSeqConflictError,
+    ExchangeValidationError,
+    cleanup_staged_exchange,
+    compute_event_seq_hash,
+    compute_input_manifest_sha,
+    compute_tree_manifest_sha,
+    parse_untrusted_json_bytes,
+    parse_untrusted_json_file,
+    read_events_jsonl,
+    seal_artifact_bundle,
+    stage_research_exchange,
+)
+from forgecruise.research.models import (
+    DiscoveryTask,
+    ExperimentTrial,
+    OptimizationTask,
+    ResearchArtifact,
+    ResearchArtifactBundle,
+    ResearchBudget,
+    ResearchContract,
+    ResearchProgress,
+    ResearchRequest,
+    canonical_json_bytes,
+    compute_research_request_sha,
+)
+from forgecruise.research.process import (
+    ContainerResearchAdapter,
+    LocalProcessResearchAdapter,
+    ResearchBackendError,
+    ResearchCancelError,
+    ResearchIsolationViolationError,
+    ResearchLaunchError,
+    create_research_adapter,
+)
+from forgecruise.workspace import BoundedSubprocessResult
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+DIGEST_C = "c" * 64
+PINNED_IMAGE = f"ghcr.io/example/research-sandbox@sha256:{'d' * 64}"
+IMAGE_ID = f"sha256:{'d' * 64}"
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def score(x):\n    return x + 1\n", encoding="utf-8")
+    (repo / ".env.example").write_text("MODE=dev\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "initial")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_request(
+    base_oid: str,
+    *,
+    attempt_id: str = "att-run-001-e1",
+    epoch: int = 1,
+    wall_seconds: int = 60,
+    output_bytes: int = 1024 * 1024,
+    mode: str = "B",
+    input_manifest_sha: str = DIGEST_C,
+) -> ResearchRequest:
+    task: Any
+    if mode == "A":
+        task = DiscoveryTask(
+            decision_blocked="Choose parser architecture",
+            source_set_sha=DIGEST_A,
+            rubric_sha=DIGEST_B,
+        )
+    else:
+        task = OptimizationTask(
+            metric_name="accuracy",
+            unit="ratio",
+            direction="maximize",
+            min_effect=0.05,
+            evaluation_plan_sha=DIGEST_A,
+        )
+    budget = ResearchBudget(wall_seconds=wall_seconds, output_bytes=output_bytes)
+    contract = ResearchContract(
+        question="Improve accuracy cleanly",
+        backend="sandbox-runner",
+        policy_sha=DIGEST_B,
+        budget=budget,
+        task=task,
+    )
+    return ResearchRequest(
+        project_id="demo",
+        spec_id="SPIKE-001",
+        run_id="run-001",
+        attempt_id=attempt_id,
+        epoch=epoch,
+        spec_sha=DIGEST_A,
+        base_oid=base_oid,
+        input_manifest_sha=input_manifest_sha,
+        effective_budget=budget,
+        contract=contract,
+    )
+
+
+def _write_valid_out_dir(
+    out_dir: Path,
+    *,
+    request_sha: str,
+    report_text: str = "# Research Report\nClean evidence.\n",
+    patch_text: str | None = None,
+    trials: list[ExperimentTrial] | None = None,
+    extra_events: list[ResearchProgress | ExperimentTrial] | None = None,
+    extra_files: dict[str, bytes] | None = None,
+) -> tuple[ResearchArtifactBundle, dict[int, str]]:
+    blobs = out_dir / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    report_bytes = report_text.encode("utf-8")
+    report_path = blobs / "report.md"
+    report_path.write_bytes(report_bytes)
+    report_sha = hashlib.sha256(report_bytes).hexdigest()
+
+    artifacts: list[ResearchArtifact] = [
+        ResearchArtifact(
+            path="blobs/report.md",
+            sha256=report_sha,
+            size_bytes=len(report_bytes),
+            media_type="text/markdown",
+            role="report",
+        )
+    ]
+
+    finalist_patch_sha: str | None = None
+    if patch_text is not None:
+        patch_bytes = patch_text.encode("utf-8")
+        patch_path = blobs / "finalist.patch"
+        patch_path.write_bytes(patch_bytes)
+        finalist_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+        artifacts.append(
+            ResearchArtifact(
+                path="blobs/finalist.patch",
+                sha256=finalist_patch_sha,
+                size_bytes=len(patch_bytes),
+                media_type="text/x-diff",
+                role="patch",
+            )
+        )
+
+    trial_list = (
+        trials
+        if trials is not None
+        else [
+            ExperimentTrial(
+                trial_id="t-1",
+                seq=1,
+                state="completed",
+                claimed_score=0.91,
+                scenario_ids=("s1",),
+            )
+        ]
+    )
+    events_to_write: list[ResearchProgress | ExperimentTrial] = (
+        list(extra_events) if extra_events is not None else list(trial_list)
+    )
+    seq_hashes: dict[int, str] = {}
+    lines: list[bytes] = []
+    for ev in events_to_write:
+        seq_hashes[ev.seq] = compute_event_seq_hash(ev)
+        lines.append(canonical_json_bytes(ev) + b"\n")
+    events_bytes = b"".join(lines)
+    (out_dir / "events.jsonl").write_bytes(events_bytes)
+    journal_sha = hashlib.sha256(events_bytes).hexdigest()
+    final_seq = max(seq_hashes.keys(), default=0)
+
+    bundle = ResearchArtifactBundle(
+        request_sha=request_sha,
+        journal_sha=journal_sha,
+        final_seq=final_seq,
+        files=tuple(artifacts),
+        trials=tuple(trial_list),
+        report_sha=report_sha,
+        finalist_patch_sha=finalist_patch_sha,
+    )
+    (out_dir / "bundle.json").write_bytes(canonical_json_bytes(bundle))
+
+    if extra_files:
+        for rel, data in extra_files.items():
+            dest = out_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+
+    return bundle, seq_hashes
+
+
+def _is_pid_dead_or_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 1 :].strip().split()
+            if fields and fields[0] == "Z":
+                return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+# ----------------------------------------------------------------------
+# 1. Strict Untrusted JSON Parser & Staging Tests
+# ----------------------------------------------------------------------
+
+
+def test_parse_untrusted_json_rejects_duplicates_nan_inf_depth_and_cap(tmp_path: Path) -> None:
+    with pytest.raises(ExchangeValidationError, match="Duplicate JSON object key"):
+        parse_untrusted_json_bytes(b'{"a": 1, "a": 2}')
+
+    for bad in (b'{"v": NaN}', b'{"v": Infinity}', b'{"v": -Infinity}'):
+        with pytest.raises(ExchangeValidationError, match="Non-finite JSON constant"):
+            parse_untrusted_json_bytes(bad)
+
+    deep_ok = ("[" * 16 + "1" + "]" * 16).encode("utf-8")
+    assert parse_untrusted_json_bytes(deep_ok, max_depth=16) is not None
+
+    deep_bad = ("[" * 17 + "1" + "]" * 17).encode("utf-8")
+    with pytest.raises(ExchangeValidationError, match="nesting depth"):
+        parse_untrusted_json_bytes(deep_bad, max_depth=16)
+
+    oversized = tmp_path / "big.json"
+    oversized.write_bytes(b'{"x": "' + (b"a" * 512) + b'"}')
+    with pytest.raises(ExchangeQuotaExceededError, match="exceeds max_bytes"):
+        parse_untrusted_json_file(oversized, max_bytes=128)
+
+
+def test_stage_research_exchange_readonly_in_no_git_and_rejects_holdout_labels(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid)
+
+    # Holdout labels in public_plan must be rejected fail-closed.
+    with pytest.raises(ExchangeValidationError, match="holdout_labels"):
+        stage_research_exchange(
+            tmp_path / "ex-bad",
+            request=req,
+            repo_root=repo,
+            program_md="# Program\n",
+            public_plan={"scenarios": ["s1"], "holdout_labels": {"q1": "yes"}},
+        )
+
+    staged = stage_research_exchange(
+        tmp_path / "ex-ok",
+        request=req,
+        repo_root=repo,
+        program_md="# Program\nOptimize score.\n",
+        public_plan={"scenarios": ["s1"], "holdout_commitment_sha": DIGEST_A},
+    )
+    try:
+        assert staged.request_sha == compute_research_request_sha(req)
+        assert not (staged.snapshot_dir / ".git").exists()
+        assert (staged.snapshot_dir / "src" / "app.py").is_file()
+        assert (staged.snapshot_dir / ".env.example").is_file()
+        assert stat.S_IMODE(staged.in_dir.stat().st_mode) == 0o555
+        assert stat.S_IMODE(staged.request_path.stat().st_mode) == 0o444
+        assert (
+            compute_input_manifest_sha(
+                snapshot_sha=compute_tree_manifest_sha(staged.snapshot_dir),
+                program_md="# Program\nOptimize score.\n",
+                public_plan={"scenarios": ["s1"], "holdout_commitment_sha": DIGEST_A},
+            )
+            == staged.input_manifest_sha
+        )
+    finally:
+        cleanup_staged_exchange(staged.root)
+
+
+def test_stage_research_exchange_fails_closed_on_unresolvable_submodule_gitlink(
+    tmp_path: Path,
+) -> None:
+    sub_repo = tmp_path / "sub"
+    sub_oid = _init_repo(sub_repo)
+    parent_repo = tmp_path / "parent"
+    _init_repo(parent_repo)
+    # Record a 160000 gitlink commit entry directly in the index without needing network fetch.
+    _git(
+        parent_repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"160000,{sub_oid},libs/vendor",
+    )
+    _git(parent_repo, "commit", "-m", "add gitlink")
+    base_oid = _git(parent_repo, "rev-parse", "HEAD")
+    req = _make_request(base_oid)
+
+    with pytest.raises(ExchangeError, match="unresolvable submodule gitlink"):
+        stage_research_exchange(
+            tmp_path / "ex-missing-mirror",
+            request=req,
+            repo_root=parent_repo,
+            program_md="# Program\n",
+            public_plan={"scenarios": ["s1"]},
+        )
+
+    staged = stage_research_exchange(
+        tmp_path / "ex-with-mirror",
+        request=req,
+        repo_root=parent_repo,
+        program_md="# Program\n",
+        public_plan={"scenarios": ["s1"]},
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"libs/vendor": str(sub_repo)},
+    )
+    try:
+        assert (staged.snapshot_dir / "libs" / "vendor" / "src" / "app.py").is_file()
+        assert not (staged.snapshot_dir / "libs" / "vendor" / ".git").exists()
+    finally:
+        cleanup_staged_exchange(staged.root)
+
+
+# ----------------------------------------------------------------------
+# 2. Per-Sequence Hashed `events.jsonl` & Streaming Sealing Tests
+# ----------------------------------------------------------------------
+
+
+def test_read_events_jsonl_historical_seq_conflict_dedup_partial_and_gaps(tmp_path: Path) -> None:
+    events_path = tmp_path / "events.jsonl"
+    t1 = ExperimentTrial(trial_id="t-1", seq=1, state="completed", claimed_score=0.5)
+    t2 = ExperimentTrial(trial_id="t-2", seq=2, state="completed", claimed_score=0.7)
+    t1_hash = compute_event_seq_hash(t1)
+    t2_hash = compute_event_seq_hash(t2)
+
+    # Identical duplicate seq=1 + complete seq=2 + partial trailing line (ignored when streaming).
+    raw = (
+        canonical_json_bytes(t1)
+        + b"\n"
+        + canonical_json_bytes(t1)
+        + b"\n"
+        + canonical_json_bytes(t2)
+        + b"\n"
+        + b'{"trial_id": "t-3", "seq": 3'
+    )
+    events_path.write_bytes(raw)
+
+    res = read_events_jsonl(events_path, after_seq=1, prior_seq_hashes={1: t1_hash})
+    assert [e.seq for e in res.events] == [2]
+    assert res.seq_hashes == {1: t1_hash, 2: t2_hash}
+    assert res.has_partial_tail is True
+    assert res.missing_seqs == ()
+
+    with pytest.raises(ExchangeValidationError, match="incomplete"):
+        read_events_jsonl(events_path, after_seq=0, require_complete=True)
+
+    # Historical conflicting replay BEFORE `after_seq` must raise ExchangeSeqConflictError.
+    t1_tampered = ExperimentTrial(trial_id="t-1", seq=1, state="completed", claimed_score=0.99)
+    events_path.write_bytes(
+        canonical_json_bytes(t1_tampered) + b"\n" + canonical_json_bytes(t2) + b"\n"
+    )
+    with pytest.raises(ExchangeSeqConflictError, match="Historical replay conflict at seq=1"):
+        read_events_jsonl(events_path, after_seq=1, prior_seq_hashes={1: t1_hash})
+
+    # Sequence gap reconciliation before bundle acceptance.
+    t4 = ExperimentTrial(trial_id="t-4", seq=4, state="completed", claimed_score=0.8)
+    events_path.write_bytes(canonical_json_bytes(t1) + b"\n" + canonical_json_bytes(t4) + b"\n")
+    gap_res = read_events_jsonl(events_path, after_seq=0, require_no_gaps=False)
+    assert gap_res.missing_seqs == (2, 3)
+    with pytest.raises(ExchangeValidationError, match="missing sequence gap"):
+        read_events_jsonl(events_path, after_seq=0, require_no_gaps=True)
+
+
+def test_seal_artifact_bundle_enforces_preallocation_byte_cap_including_logs_and_undeclared(
+    tmp_path: Path,
+) -> None:
+    req = _make_request("1" * 40)
+    req_sha = compute_research_request_sha(req)
+    out_dir = tmp_path / "out"
+    _write_valid_out_dir(
+        out_dir,
+        request_sha=req_sha,
+        extra_files={
+            "logs/runner.log": b"L" * 4096,
+            "undeclared_dump.bin": b"U" * 4096,
+        },
+    )
+
+    # Budget smaller than total (declared + logs + undeclared) must fail pre-allocation check.
+    with pytest.raises(ExchangeQuotaExceededError, match="budget exceeded"):
+        seal_artifact_bundle(
+            out_dir,
+            tmp_path / "store-small",
+            expected_request_sha=req_sha,
+            max_output_bytes=4096,
+        )
+
+    sealed = seal_artifact_bundle(
+        out_dir,
+        tmp_path / "store-ok",
+        expected_request_sha=req_sha,
+        max_output_bytes=64 * 1024,
+    )
+    assert sealed.bundle.request_sha == req_sha
+    assert "logs/runner.log" in sealed.undeclared_files
+    assert "undeclared_dump.bin" in sealed.undeclared_files
+    assert sealed.total_bytes_sealed > 8192
+    assert (sealed.store_dir / "sealed_bundle.json").is_file()
+
+
+def test_seal_artifact_bundle_rejects_symlink_hardlink_fifo_archive_and_cyclic_lineage(
+    tmp_path: Path,
+) -> None:
+    req = _make_request("1" * 40)
+    req_sha = compute_research_request_sha(req)
+
+    # 1. Symlink inside out/
+    out_sym = tmp_path / "out-sym"
+    _write_valid_out_dir(out_sym, request_sha=req_sha)
+    secret = tmp_path / "host-secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    os.symlink(secret, out_sym / "blobs" / "leak.txt")
+    with pytest.raises(ExchangeValidationError, match="Symlink forbidden"):
+        seal_artifact_bundle(
+            out_sym, tmp_path / "st-sym", expected_request_sha=req_sha, max_output_bytes=10**6
+        )
+
+    # 2. Hardlink (st_nlink > 1) inside out/
+    out_hl = tmp_path / "out-hl"
+    _write_valid_out_dir(out_hl, request_sha=req_sha)
+    os.link(secret, out_hl / "blobs" / "hardlinked.txt")
+    with pytest.raises(ExchangeValidationError, match="Hardlinked file"):
+        seal_artifact_bundle(
+            out_hl, tmp_path / "st-hl", expected_request_sha=req_sha, max_output_bytes=10**6
+        )
+
+    # 3. FIFO inside out/
+    out_fifo = tmp_path / "out-fifo"
+    _write_valid_out_dir(out_fifo, request_sha=req_sha)
+    os.mkfifo(out_fifo / "pipe.fifo")
+    with pytest.raises(ExchangeValidationError, match="Non-regular file"):
+        seal_artifact_bundle(
+            out_fifo, tmp_path / "st-fifo", expected_request_sha=req_sha, max_output_bytes=10**6
+        )
+
+    # 4. Disguised ZIP archive (magic header without .zip extension)
+    out_arc = tmp_path / "out-arc"
+    _write_valid_out_dir(
+        out_arc,
+        request_sha=req_sha,
+        extra_files={"blobs/smuggled.dat": b"PK\x03\x04fake-zip-payload"},
+    )
+    with pytest.raises(ExchangeValidationError, match="archive magic header"):
+        seal_artifact_bundle(
+            out_arc, tmp_path / "st-arc", expected_request_sha=req_sha, max_output_bytes=10**6
+        )
+
+    # 5. Cyclic trial parent_trial_id lineage
+    out_cyc = tmp_path / "out-cyc"
+    t1 = ExperimentTrial(trial_id="t-1", parent_trial_id="t-2", seq=1, state="completed")
+    t2 = ExperimentTrial(trial_id="t-2", parent_trial_id="t-1", seq=2, state="completed")
+    _write_valid_out_dir(out_cyc, request_sha=req_sha, trials=[t1, t2])
+    with pytest.raises(ExchangeValidationError, match="Cyclic parent_trial_id"):
+        seal_artifact_bundle(
+            out_cyc, tmp_path / "st-cyc", expected_request_sha=req_sha, max_output_bytes=10**6
+        )
+
+    # 6. Type A forbids finalist_patch_sha
+    out_type_a = tmp_path / "out-type-a"
+    _write_valid_out_dir(
+        out_type_a,
+        request_sha=req_sha,
+        patch_text="diff --git a/x b/x\n",
+    )
+    with pytest.raises(ExchangeValidationError, match="Type A"):
+        seal_artifact_bundle(
+            out_type_a,
+            tmp_path / "st-a",
+            expected_request_sha=req_sha,
+            max_output_bytes=10**6,
+            task_mode="A",
+        )
+
+
+# ----------------------------------------------------------------------
+# 3. Honest Isolation Qualification, Crash Recovery, & Subreaper Tests
+# ----------------------------------------------------------------------
+
+
+def test_trusted_local_refused_fail_closed_when_isolation_required(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid)
+
+    script = tmp_path / "noop.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(script),
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=True,
+        backend_bindings={"sandbox-runner": binding},
+    )
+
+    with pytest.raises(ResearchIsolationViolationError, match="trusted_local"):
+        create_research_adapter(
+            backend_name="sandbox-runner",
+            policy=policy,
+            state_root=tmp_path / "state",
+            executes_untrusted_code=True,
+        )
+
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=tmp_path / "state2",
+        executes_untrusted_code=True,
+    )
+    assert isinstance(adapter, ResearchBackend)
+    assert adapter.isolation_capability == ResearchIsolationMode.TRUSTED_LOCAL
+    with pytest.raises(ResearchIsolationViolationError, match="require_isolated_for_untrusted"):
+        adapter.ensure_started(req)
+
+
+def test_local_adapter_launch_intent_before_spawn_crash_recovery_and_uncertain_lookup(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid)
+    req_sha = compute_research_request_sha(req)
+
+    script = tmp_path / "runner.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    staged = stage_research_exchange(
+        tmp_path / "ex",
+        request=req,
+        repo_root=repo,
+        program_md="# Program\n",
+        public_plan={"scenarios": ["s1"]},
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(script),
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": binding},
+    )
+    state_root = tmp_path / "state"
+
+    def _simulate_crash(_job: Any) -> None:
+        raise RuntimeError("simulated power loss after launch intent persisted")
+
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=state_root,
+        exchange_paths={req.attempt_id: staged},
+        on_launch_intent_persisted=_simulate_crash,
+    )
+
+    # Confirmed absence returns None before launch.
+    assert adapter.lookup(req.attempt_id) is None
+
+    with pytest.raises(RuntimeError, match="simulated power loss"):
+        adapter.ensure_started(req)
+
+    # Fresh adapter instance recovers persisted launching intent instead of returning None!
+    recovered = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=state_root,
+        exchange_paths={req.attempt_id: staged},
+    )
+    found = recovered.lookup(req.attempt_id, request_sha=req_sha, epoch=req.epoch)
+    assert found is not None
+    assert found.state == "launching"
+    assert found.request_sha == req_sha
+
+    # Blind relaunch over an unresolved launching intent is refused fail-closed.
+    with pytest.raises(ResearchLaunchError, match="Existing launching intent"):
+        recovered.ensure_started(req)
+
+    # Repeatable cancel reconciles crashed launching intent cleanly.
+    cancelled = recovered.cancel(found.job_handle, reason="reconcile crashed launch")
+    assert cancelled.state == "cancelled"
+    assert recovered.cancel(found.job_handle).state == "cancelled"
+
+    # Corrupt metadata must raise ResearchLookupUncertainError (never None!).
+    corrupt_path = state_root / "jobs" / "att-corrupt.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ResearchLookupUncertainError):
+        recovered.lookup("att-corrupt")
+
+    cleanup_staged_exchange(staged.root)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_CHILD_SUBREAPER test")
+def test_local_adapter_supervise_reaps_detached_grandchild_and_sanitizes_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid, wall_seconds=30)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_must_not_leak")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk_must_not_leak")
+
+    pid_file = tmp_path / "grandchild.pid"
+    env_dump = tmp_path / "env_dump.json"
+    worker_py = tmp_path / "worker.py"
+    worker_py.write_text(
+        f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_file)!r}).write_text(str(gc.pid), encoding="utf-8")
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    worker_py.chmod(0o755)
+
+    staged = stage_research_exchange(
+        tmp_path / "ex-gc",
+        request=req,
+        repo_root=repo,
+        program_md="# Program\n",
+        public_plan={"scenarios": ["s1"]},
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(worker_py),
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": binding},
+    )
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=tmp_path / "state-gc",
+        exchange_paths={req.attempt_id: staged},
+        cancel_grace_sec=1.5,
+    )
+
+    job = adapter.ensure_started(req)
+    assert job.state == "running"
+
+    # Wait for detached grandchild PID file.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not pid_file.exists():
+        time.sleep(0.05)
+    assert pid_file.exists(), "Worker failed to launch detached grandchild"
+    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert not _is_pid_dead_or_zombie(gc_pid)
+
+    # Verify sanitized env stripped host secrets & isolated HOME/TMPDIR into scratch/.
+    seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "GITHUB_TOKEN" not in seen_env
+    assert "OPENAI_API_KEY" not in seen_env
+    assert seen_env["HOME"].startswith(str(staged.scratch_dir))
+    assert seen_env["TMPDIR"].startswith(str(staged.scratch_dir))
+
+    # Collect while still running must be refused.
+    try:
+        with pytest.raises(ResearchBackendError, match="wait for writer termination"):
+            adapter.collect(job.job_handle)
+
+        cancelled = adapter.cancel(job.job_handle, reason="stop test")
+        assert cancelled.state == "cancelled"
+
+        # Wait briefly and verify detached grandchild was reaped by _supervise.py subreaper.
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline and not _is_pid_dead_or_zombie(gc_pid):
+            time.sleep(0.05)
+        assert _is_pid_dead_or_zombie(gc_pid), f"Detached grandchild {gc_pid} survived cancel()"
+    finally:
+        adapter.cancel(job.job_handle, reason="cleanup")
+        cleanup_staged_exchange(staged.root)
+
+
+def test_local_adapter_end_to_end_store_prelaunch_events_and_collect(tmp_path: Path) -> None:
+    """Verify SQLite v9 prelaunch CAS, streaming events(), and post-exit sealed collect()."""
+    from forgecruise.store import RuntimeStore
+
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    store = RuntimeStore(tmp_path / "runtime.db")
+    try:
+        budget = ResearchBudget(wall_seconds=30, output_bytes=1024 * 1024)
+        claimed = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-001",
+            spec_sha=DIGEST_A,
+            base_oid=base_oid,
+            policy_sha=DIGEST_B,
+            backend="sandbox-runner",
+            budget=budget,
+            branch_name="fc/SPIKE-001",
+            target_branch="main",
+        )
+        assert claimed is not None
+        _run, attempt = claimed
+        assert attempt.substate == "staging"
+
+        req = _make_request(
+            base_oid, attempt_id=attempt.attempt_id, epoch=attempt.epoch, wall_seconds=30
+        )
+        req_sha = compute_research_request_sha(req)
+
+        worker = tmp_path / "ok_worker.py"
+        worker.write_text(
+            f"""#!{sys.executable}
+import hashlib, json, os
+from pathlib import Path
+
+out_dir = Path(os.environ["FORGECRUISE_RESEARCH_OUT_DIR"])
+req_sha = os.environ["FORGECRUISE_RESEARCH_REQUEST_SHA"]
+blobs = out_dir / "blobs"
+blobs.mkdir(parents=True, exist_ok=True)
+report = b"# Clean Report\\nAll checks passed.\\n"
+(blobs / "report.md").write_bytes(report)
+report_sha = hashlib.sha256(report).hexdigest()
+
+trial = {{
+    "trial_id": "t-1",
+    "parent_trial_id": None,
+    "seq": 1,
+    "candidate_sha": None,
+    "seed": 0,
+    "scenario_ids": ["s1"],
+    "claimed_score": 0.88,
+    "state": "completed",
+    "evidence_digests": [],
+}}
+ev_line = json.dumps(trial, sort_keys=True, separators=(",", ":")) + "\\n"
+ev_bytes = ev_line.encode("utf-8")
+(out_dir / "events.jsonl").write_bytes(ev_bytes)
+journal_sha = hashlib.sha256(ev_bytes).hexdigest()
+
+bundle = {{
+    "request_sha": req_sha,
+    "journal_sha": journal_sha,
+    "final_seq": 1,
+    "files": [{{
+        "path": "blobs/report.md",
+        "sha256": report_sha,
+        "size_bytes": len(report),
+        "media_type": "text/markdown",
+        "role": "report",
+    }}],
+    "trials": [trial],
+    "report_sha": report_sha,
+    "finalist_patch_sha": None,
+}}
+(out_dir / "bundle.json").write_text(
+    json.dumps(bundle, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+)
+""",
+            encoding="utf-8",
+        )
+        worker.chmod(0o755)
+
+        staged = stage_research_exchange(
+            tmp_path / "ex-e2e",
+            request=req,
+            repo_root=repo,
+            program_md="# Program\n",
+            public_plan={"scenarios": ["s1"]},
+        )
+        binding = ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+            executable=str(worker),
+        )
+        policy = ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-runner"],
+            require_isolated_for_untrusted=False,
+            backend_bindings={"sandbox-runner": binding},
+        )
+        adapter = LocalProcessResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=binding,
+            policy=policy,
+            state_root=tmp_path / "state-e2e",
+            store=store,
+            exchange_paths={req.attempt_id: staged},
+        )
+
+        job = adapter.ensure_started(req)
+        persisted = store.get_research_attempt(attempt.attempt_id)
+        assert persisted is not None
+        assert persisted.substate == "launching"
+        assert persisted.request_sha == req_sha
+        assert persisted.job_handle == job.job_handle
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = adapter.status(job.job_handle)
+            if st.state == "succeeded":
+                break
+            time.sleep(0.05)
+        final_status = adapter.status(job.job_handle)
+        assert final_status.state == "succeeded"
+        assert final_status.exit_code == 0
+
+        streamed = adapter.events(job.job_handle, after_seq=0)
+        assert len(streamed) == 1
+        assert streamed[0].seq == 1
+
+        bundle = adapter.collect(job.job_handle)
+        assert bundle.request_sha == req_sha
+        assert bundle.final_seq == 1
+        cleanup_staged_exchange(staged.root)
+    finally:
+        store.close()
+
+
+def test_container_adapter_capabilities_hardened_argv_uncertain_lookup_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid)
+    req_sha = compute_research_request_sha(req)
+
+    staged = stage_research_exchange(
+        tmp_path / "ex-docker",
+        request=req,
+        repo_root=repo,
+        program_md="# Program\n",
+        public_plan={"scenarios": ["s1"]},
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+        image_digest=PINNED_IMAGE,
+        fixed_argv=["python3", "/opt/runner.py"],
+        resource_limits={"cpus": 2, "memory": "2g", "pids_limit": 128},
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=True,
+        backend_bindings={"sandbox-runner": binding},
+    )
+    adapter = ContainerResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=policy,
+        state_root=tmp_path / "state-docker",
+        exchange_paths={req.attempt_id: staged},
+    )
+    assert adapter.isolation_capability == ResearchIsolationMode.ISOLATED_CONTAINER
+
+    # Fail closed when docker binary is unavailable (never downgrade to trusted_local).
+    monkeypatch.setattr("forgecruise.research.process.resolve_docker_bin", lambda _b=None: None)
+    with pytest.raises(ResearchIsolationViolationError, match="without downgrading"):
+        adapter.validate_container_capabilities()
+
+    # Fail closed when pinned image is absent locally (--pull=never).
+    monkeypatch.setattr(
+        "forgecruise.research.process.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+    )
+    monkeypatch.setattr(
+        "forgecruise.research.process.inspect_docker_image_id",
+        lambda *_a, **_kw: (None, "No such image", False),
+    )
+    with pytest.raises(ResearchIsolationViolationError, match="--pull=never"):
+        adapter.validate_container_capabilities()
+
+    # Verify hardened argv when image resolves cleanly.
+    monkeypatch.setattr(
+        "forgecruise.research.process.inspect_docker_image_id",
+        lambda *_a, **_kw: (IMAGE_ID, None, False),
+    )
+    docker_bin, img_id, limits = adapter.validate_container_capabilities()
+    env_file = tmp_path / "test.env"
+    env_file.write_text("LANG=C.UTF-8\n", encoding="utf-8")
+    argv = adapter.build_docker_run_argv(
+        docker_bin=docker_bin,
+        image_id=img_id,
+        container_name="fc-res-test",
+        request=req,
+        request_sha=req_sha,
+        staged=staged,
+        env_file=env_file,
+        limits=limits,
+    )
+    assert "--rm" in argv
+    assert "--init" in argv
+    assert "--pull=never" in argv
+    assert "--cap-drop=ALL" in argv
+    assert "--security-opt=no-new-privileges:true" in argv
+    assert "--read-only" in argv
+    assert argv[argv.index("--network") + 1] == "none"
+    assert argv[argv.index("--cpus") + 1] == "2.0"
+    assert argv[argv.index("--memory") + 1] == "2g"
+    assert argv[argv.index("--pids-limit") + 1] == "128"
+    assert f"{staged.in_dir.resolve()}:/research/in:ro" in argv
+    assert f"{staged.scratch_dir.resolve()}:/research/scratch:rw" in argv
+    assert f"{staged.out_dir.resolve()}:/research/out:rw" in argv
+    assert not any("docker.sock" in tok for tok in argv)
+
+    # Simulate persisted running container record + daemon transport error -> UncertainError.
+    rec = adapter._persist_launch_intent(
+        request=req,
+        request_sha=req_sha,
+        job_handle=f"docker:{req.attempt_id}:e1:{req_sha[:12]}",
+        staged=staged,
+        extra={"container_name": "fc-res-test", "image_id": IMAGE_ID, "docker_bin": docker_bin},
+    )
+    rec["state"] = "running"
+    adapter._write_record(rec)
+
+    def _daemon_down(cmd: list[str], **_kw: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(
+                returncode=1,
+                stdout="",
+                stderr="Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+                duration_ms=5,
+            )
+        return BoundedSubprocessResult(returncode=1, stdout="", stderr="daemon down", duration_ms=5)
+
+    monkeypatch.setattr("forgecruise.research.process.run_subprocess_bounded", _daemon_down)
+    with pytest.raises(ResearchLookupUncertainError, match="Cannot connect to the Docker daemon"):
+        adapter.lookup(req.attempt_id)
+    with pytest.raises(ResearchCancelError, match="cancellation unconfirmed"):
+        adapter.cancel(rec["job_handle"])
+
+    # Confirmed absence after docker rm -f succeeds cleanly and is idempotent.
+    def _rm_and_absent(cmd: list[str], **_kw: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "rm":
+            return BoundedSubprocessResult(
+                returncode=0, stdout="fc-res-test\n", stderr="", duration_ms=5
+            )
+        return BoundedSubprocessResult(
+            returncode=1,
+            stdout="",
+            stderr="Error: No such object: fc-res-test",
+            duration_ms=5,
+        )
+
+    monkeypatch.setattr("forgecruise.research.process.run_subprocess_bounded", _rm_and_absent)
+    cancelled = adapter.cancel(rec["job_handle"], reason="budget done")
+    assert cancelled.state == "cancelled"
+    assert adapter.cancel(rec["job_handle"]).state == "cancelled"
+    cleanup_staged_exchange(staged.root)

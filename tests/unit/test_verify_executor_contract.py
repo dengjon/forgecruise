@@ -1557,3 +1557,58 @@ def test_verify_env_equivalence_snapshot_excludes_manifest_and_host_executor_del
     run = engine.tick(spec_id=spec.id)[0]
     assert run.phase == RunPhase.MERGED, run.status_reason
     assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1
+
+
+def test_qualify_research_replay_executor_and_credential_stripping() -> None:
+    """FEAT-084: Pre-invocation replay isolation gate enforces trusted_local vs container."""
+    from forgecruise.config import ResearchIsolationMode
+    from forgecruise.verify_executors import (
+        ReplayIsolationError,
+        qualify_research_replay_executor,
+        strip_host_credentials_for_replay_env,
+    )
+
+    host_exec = HostVerifyExecutor()
+    # Trusted local replay allowed ONLY when isolation is neither required nor used during search.
+    qual_local = qualify_research_replay_executor(
+        host_exec,
+        require_isolated=False,
+        search_isolation=ResearchIsolationMode.TRUSTED_LOCAL,
+    )
+    assert qual_local.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL
+
+    # Refused whenever require_isolated=True OR search ran in isolated_container.
+    with pytest.raises(ReplayIsolationError, match="HostVerifyExecutor"):
+        qualify_research_replay_executor(host_exec, require_isolated=True)
+    with pytest.raises(ReplayIsolationError, match="HostVerifyExecutor"):
+        qualify_research_replay_executor(
+            host_exec,
+            require_isolated=False,
+            search_isolation=ResearchIsolationMode.ISOLATED_CONTAINER,
+        )
+
+    # DockerExecVerifyExecutor is always refused for isolated zero-reuse replay.
+    de = DockerExecVerifyExecutor(
+        VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_EXEC,
+            container="dev-c",
+            mount_mappings=[
+                ContainerMountMapping(host_prefix="/data/work", container_prefix="/work")
+            ],
+        )
+    )
+    with pytest.raises(ReplayIsolationError, match="DockerExecVerifyExecutor"):
+        qualify_research_replay_executor(de, require_isolated=False)
+
+    # Host credentials are stripped deterministically from replay env.
+    stripped = strip_host_credentials_for_replay_env(
+        {
+            "LANG": "C.UTF-8",
+            "FORGECRUISE_REPLAY_ROLE": "candidate",
+            "GITHUB_TOKEN": "ghp_secret",
+            "CUSTOM_API_KEY": "sk_secret",
+            "AWS_SECRET_ACCESS_KEY": "aws_secret",
+            "SSH_AUTH_SOCK": "/tmp/sock",
+        }
+    )
+    assert stripped == {"LANG": "C.UTF-8", "FORGECRUISE_REPLAY_ROLE": "candidate"}

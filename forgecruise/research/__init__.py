@@ -1,4 +1,9 @@
-"""Foundational research contracts, canonical digest helpers, and seed admission guard."""
+"""Research contracts, bounded exchange sandbox, isolation-qualified runners, and replay audit."""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
 
 from forgecruise.research.models import (
     DIGEST_RE,
@@ -47,7 +52,115 @@ from forgecruise.research.models import (
 )
 from forgecruise.research.seed import is_seeded_spec_admissible
 
+if TYPE_CHECKING:
+    from forgecruise.research.audit import (
+        DiscoveryCitation,
+        DiscoveryClaim,
+        JsonMetricReplayScorer,
+        PairedScenarioResult,
+        ReplayEvaluationPlan,
+        ReplayMetricSummary,
+        ReplayScorer,
+        ResearchAuditInfraError,
+        ResearchAuditResult,
+        ScenarioFixture,
+        ScenarioScore,
+        audit_research_bundle,
+    )
+    from forgecruise.research.exchange import (
+        DEFAULT_MAX_EVENTS_BYTES,
+        DEFAULT_MAX_JSON_BYTES,
+        DEFAULT_MAX_JSON_DEPTH,
+        EventsReadResult,
+        ExchangeError,
+        ExchangeQuotaExceededError,
+        ExchangeSeqConflictError,
+        ExchangeValidationError,
+        SealedArtifactBundle,
+        SealedFileRecord,
+        StagedExchangePaths,
+        cleanup_staged_exchange,
+        compute_event_seq_hash,
+        compute_input_manifest_sha,
+        compute_tree_manifest_sha,
+        parse_untrusted_json_bytes,
+        parse_untrusted_json_file,
+        read_events_jsonl,
+        seal_artifact_bundle,
+        stage_research_exchange,
+    )
+    from forgecruise.research.process import (
+        ContainerResearchAdapter,
+        LocalProcessResearchAdapter,
+        ResearchBackendError,
+        ResearchCancelError,
+        ResearchIsolationViolationError,
+        ResearchLaunchError,
+        create_research_adapter,
+        validate_research_dispatch_isolation,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    # exchange.py
+    "DEFAULT_MAX_EVENTS_BYTES": "forgecruise.research.exchange",
+    "DEFAULT_MAX_JSON_BYTES": "forgecruise.research.exchange",
+    "DEFAULT_MAX_JSON_DEPTH": "forgecruise.research.exchange",
+    "EventsReadResult": "forgecruise.research.exchange",
+    "ExchangeError": "forgecruise.research.exchange",
+    "ExchangeQuotaExceededError": "forgecruise.research.exchange",
+    "ExchangeSeqConflictError": "forgecruise.research.exchange",
+    "ExchangeValidationError": "forgecruise.research.exchange",
+    "SealedArtifactBundle": "forgecruise.research.exchange",
+    "SealedFileRecord": "forgecruise.research.exchange",
+    "StagedExchangePaths": "forgecruise.research.exchange",
+    "cleanup_staged_exchange": "forgecruise.research.exchange",
+    "compute_event_seq_hash": "forgecruise.research.exchange",
+    "compute_input_manifest_sha": "forgecruise.research.exchange",
+    "compute_tree_manifest_sha": "forgecruise.research.exchange",
+    "parse_untrusted_json_bytes": "forgecruise.research.exchange",
+    "parse_untrusted_json_file": "forgecruise.research.exchange",
+    "read_events_jsonl": "forgecruise.research.exchange",
+    "seal_artifact_bundle": "forgecruise.research.exchange",
+    "stage_research_exchange": "forgecruise.research.exchange",
+    # process.py
+    "ContainerResearchAdapter": "forgecruise.research.process",
+    "LocalProcessResearchAdapter": "forgecruise.research.process",
+    "ResearchBackendError": "forgecruise.research.process",
+    "ResearchCancelError": "forgecruise.research.process",
+    "ResearchIsolationViolationError": "forgecruise.research.process",
+    "ResearchLaunchError": "forgecruise.research.process",
+    "create_research_adapter": "forgecruise.research.process",
+    "validate_research_dispatch_isolation": "forgecruise.research.process",
+    # audit.py
+    "DiscoveryCitation": "forgecruise.research.audit",
+    "DiscoveryClaim": "forgecruise.research.audit",
+    "JsonMetricReplayScorer": "forgecruise.research.audit",
+    "PairedScenarioResult": "forgecruise.research.audit",
+    "ReplayEvaluationPlan": "forgecruise.research.audit",
+    "ReplayMetricSummary": "forgecruise.research.audit",
+    "ReplayScorer": "forgecruise.research.audit",
+    "ResearchAuditInfraError": "forgecruise.research.audit",
+    "ResearchAuditResult": "forgecruise.research.audit",
+    "ScenarioFixture": "forgecruise.research.audit",
+    "ScenarioScore": "forgecruise.research.audit",
+    "audit_research_bundle": "forgecruise.research.audit",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
 __all__ = [
+    "DEFAULT_MAX_EVENTS_BYTES",
+    "DEFAULT_MAX_JSON_BYTES",
+    "DEFAULT_MAX_JSON_DEPTH",
     "DIGEST_RE",
     "GIT_OID_RE",
     "KEY_RE",
@@ -60,36 +173,73 @@ __all__ = [
     "MAX_TEXT_LENGTH",
     "SELF_HASH_EXCLUDED_FIELDS",
     "TERMINAL_RESEARCH_SUBSTATES",
+    "ContainerResearchAdapter",
     "Count",
     "Digest",
+    "DiscoveryCitation",
+    "DiscoveryClaim",
     "DiscoveryTask",
+    "EventsReadResult",
+    "ExchangeError",
+    "ExchangeQuotaExceededError",
+    "ExchangeSeqConflictError",
+    "ExchangeValidationError",
     "ExperimentTrial",
     "FeasibilityTask",
     "FiniteFloat",
     "GitOid",
+    "JsonMetricReplayScorer",
     "Key",
+    "LocalProcessResearchAdapter",
     "OptimizationTask",
+    "PairedScenarioResult",
     "Positive",
+    "ReplayEvaluationPlan",
+    "ReplayMetricSummary",
+    "ReplayScorer",
     "ResearchArtifact",
     "ResearchArtifactBundle",
     "ResearchAttemptSubstate",
+    "ResearchAuditInfraError",
+    "ResearchAuditResult",
+    "ResearchBackendError",
     "ResearchBudget",
+    "ResearchCancelError",
     "ResearchContract",
+    "ResearchIsolationViolationError",
     "ResearchJob",
+    "ResearchLaunchError",
     "ResearchProgress",
     "ResearchRequest",
     "ResearchSeedBinding",
     "ResearchTask",
     "ResearchVerdict",
+    "ScenarioFixture",
+    "ScenarioScore",
+    "SealedArtifactBundle",
+    "SealedFileRecord",
+    "StagedExchangePaths",
     "SynthesisDecision",
     "Text",
     "WireModel",
+    "audit_research_bundle",
     "canonical_json_bytes",
     "canonical_json_str",
+    "cleanup_staged_exchange",
+    "compute_event_seq_hash",
+    "compute_input_manifest_sha",
     "compute_research_bundle_sha",
     "compute_research_decision_sha",
     "compute_research_policy_sha",
     "compute_research_request_sha",
+    "compute_tree_manifest_sha",
+    "create_research_adapter",
     "is_seeded_spec_admissible",
+    "parse_untrusted_json_bytes",
+    "parse_untrusted_json_file",
+    "read_events_jsonl",
+    "seal_artifact_bundle",
     "sha256_canonical_json",
+    "stage_research_exchange",
+    "validate_research_dispatch_isolation",
 ]
