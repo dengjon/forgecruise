@@ -5848,8 +5848,11 @@ def test_inflight_verify_profile_escalation_rejects_stale_result_before_status_a
     )
 
 
+@pytest.mark.parametrize(
+    "enqueue_at", [0, 1, 2, 3], ids=["before-land", "pre-trial", "post-trial", "reservation"]
+)
 def test_merge_queue_blocks_pending_set_verify_profile_before_merging_and_cleanup(
-    temp_repo: Path, runtime_store: RuntimeStore
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, enqueue_at: int
 ) -> None:
     """MergeQueue.land() blocks pending SET_VERIFY_PROFILE before MERGING and cleanup_worktrees."""
     from forgecruise.config import VerifyProfileRule
@@ -5858,6 +5861,7 @@ def test_merge_queue_blocks_pending_set_verify_profile_before_merging_and_cleanu
         temp_repo,
         protected_branches=["main"],
         default_verify_cmd="true",
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
         verify_profiles=[
             VerifyProfileRule(
                 name="strict",
@@ -5897,13 +5901,30 @@ def test_merge_queue_blocks_pending_set_verify_profile_before_merging_and_cleanu
     pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
     assert pr is not None
 
-    # Enqueue a PENDING SET_VERIFY_PROFILE intent before MergeQueue.land() runs.
-    runtime_store.enqueue_intent(
-        kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
-        spec_id=spec.id,
-        payload={"profile": "strict"},
-        actor="ops",
-    )
+    def enqueue_profile() -> None:
+        runtime_store.enqueue_intent(
+            kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            actor="ops",
+        )
+
+    if enqueue_at == 0:
+        enqueue_profile()
+    else:
+        # Force a trial merge, then race each of the three landing approval checks.
+        _commit_on_branch(temp_repo, "main", "app/drift.py", "D = 1\n", "feat: drift")
+        approval_error = engine.runtime.approval_error
+        checks = 0
+
+        def check_approval(*args: Any, **kwargs: Any) -> str | None:
+            nonlocal checks
+            checks += 1
+            if checks == enqueue_at:
+                enqueue_profile()
+            return approval_error(*args, **kwargs)
+
+        monkeypatch.setattr(engine.runtime, "approval_error", check_approval)
 
     outcome = engine.merge_queue.land(spec, paused, pr, worktree_path=wt_path)
     assert outcome.merged is False

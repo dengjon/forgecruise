@@ -3557,6 +3557,8 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
 
     orca_wt_root = tmp_path / "orca-wts"
     orca_wt_root.mkdir()
+    listed_root = tmp_path / "linked-wts"
+    listed_root.symlink_to(orca_wt_root, target_is_directory=True)
     created_wts: dict[str, Path] = {}
 
     class _SubmoduleFakeOrcaClient(OrcaCLIClient):
@@ -3578,7 +3580,7 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
                         {
                             "id": wt_id,
                             "repoId": "repo_sub",
-                            "path": str(wt_path),
+                            "path": str(listed_root / wt_path.name),
                             "branch": br,
                         }
                     )
@@ -3662,6 +3664,8 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
     # 2. checkout_existing_branch -> oid_v2
     wt2, _ = sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
     try:
+        reused, _ = sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
+        assert reused.samefile(wt2)
         assert (wt2 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v2\n"
         assert _git(wt2 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
         _git(wt2, "config", "diff.ignoreSubmodules", "all")
@@ -3679,8 +3683,18 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
     # 3. prepare_promotion_worktree -> oid_v2
     wt3, _, _ = sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
     try:
+        with monkeypatch.context() as patch:
+            patch.setenv("HOME", str(tmp_path))
+            listed_root = Path("~/linked-wts")
+            reused, _, _ = sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
+            assert reused.samefile(wt3)
+        listed_root = tmp_path / "linked-wts"
         assert (wt3 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v2\n"
         assert _git(wt3 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
+        (wt3 / "vendor").rename(wt3 / "real-vendor")
+        (wt3 / "vendor").symlink_to("real-vendor", target_is_directory=True)
+        with pytest.raises(WorkspaceError, match="Refusing symlinked submodule"):
+            sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
     finally:
         sb.cleanup_worktree(wt3)
 

@@ -123,6 +123,9 @@ from forgecruise.workspace import (
 )
 
 _CLAIM_RENEW_INTERVAL_SEC = DEFAULT_CLAIM_STALE_AFTER_SEC / 4
+PENDING_VERIFY_PROFILE_ERROR = (
+    "Verification profile escalation pending; retry after re-verification"
+)
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _logger = logging.getLogger(__name__)
 
@@ -1833,7 +1836,7 @@ class EngineRuntime:
         if self.store.has_pending_control_intent(
             current.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
         ):
-            return "Verification profile escalation pending; retry after re-verification"
+            return PENDING_VERIFY_PROFILE_ERROR
         try:
             expected_fp = self.verification_fingerprint(
                 current, run.head_sha, boundary_approval=run.boundary_approval

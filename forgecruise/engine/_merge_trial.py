@@ -25,7 +25,7 @@ from forgecruise.engine._helpers import (
     run_verify_commands_supervised,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._runtime import EngineRuntime, MergeTrial
+from forgecruise.engine._runtime import PENDING_VERIFY_PROFILE_ERROR, EngineRuntime, MergeTrial
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
@@ -686,12 +686,14 @@ def evaluate_branch_freshness_in_lock(
         )
     if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
         if reason := runtime.approval_error(spec, run):
+            pending = reason == PENDING_VERIFY_PROFILE_ERROR
             return BranchFreshnessResult(
                 run=run,
                 cur_target_sha=cur_target_sha,
                 in_lock_pr=in_lock_pr,
                 trial=trial,
-                in_lock_pr_error=reason,
+                pending_verify_profile=pending,
+                in_lock_pr_error=None if pending else reason,
             )
         pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
         try:
@@ -873,6 +875,24 @@ def pause_run_for_control_gate(
     )
 
 
+def pause_on_landing_approval_error(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    reason = runtime.approval_error(spec, run)
+    if reason == PENDING_VERIFY_PROFILE_ERROR:
+        # Honor the observed intent even if it drains before the pause is recorded.
+        return pause_run_if_pending_verify_profile(
+            runtime, spec, run, handoff_stage=handoff_stage, force=True
+        )
+    if reason:
+        return runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
+    return None
+
+
 def reserve_merge_or_pause(
     runtime: EngineRuntime,
     spec: SpecContract,
@@ -884,8 +904,8 @@ def reserve_merge_or_pause(
     expected_profile = runtime.get_forced_verify_profile(spec.id)
     if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
         return paused
-    if reason := runtime.approval_error(spec, run):
-        return runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
+    if paused := pause_on_landing_approval_error(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
     reserved = runtime.store.reserve_merge(run, expected_profile=expected_profile)
     if reserved is not None:
         runtime.record_phase_change(reserved)

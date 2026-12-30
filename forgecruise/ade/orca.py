@@ -1763,9 +1763,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             item_repo_id = _extract_item_repo_id(item, clean_id)
             if expected_repo_id and item_repo_id and item_repo_id != expected_repo_id:
                 continue
-            candidate_path = Path(raw_path)
             try:
-                resolved_candidate = candidate_path.expanduser().resolve()
+                resolved_candidate = Path(raw_path).expanduser().resolve()
             except OSError:
                 continue
             if not (
@@ -1791,7 +1790,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 )
             if target_branch is not None:
                 linked_info = linked_worktrees.get(resolved_candidate)
-                if linked_info is None or not linked_info[1] or not candidate_path.is_dir():
+                if linked_info is None or not linked_info[1] or not resolved_candidate.is_dir():
                     raise WorkspaceError(
                         f"Orca worktree {clean_id!r} ({resolved_candidate}) is not an existing "
                         f"linked Git worktree of {main_root}; refusing to reuse."
@@ -1808,7 +1807,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                         f"{target_branch!r} is not verified as ForgeCruise-owned; refusing to "
                         "reuse or reset."
                     )
-            matches.append((clean_id, candidate_path))
+            matches.append((clean_id, resolved_candidate))
 
         if len(matches) > 1:
             raise WorkspaceError(
@@ -1818,7 +1817,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         if len(matches) == 1:
             clean_id, matched = matches[0]
             if target_branch is not None:
-                actual = linked_worktrees[matched.expanduser().resolve()][0]
+                actual = linked_worktrees[matched][0]
                 if actual != target_branch:
                     raise WorkspaceError(
                         f"Orca worktree {clean_id!r} has Git branch {actual!r}, "
@@ -2090,7 +2089,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             if not newly_created and not reset_if_on_branch:
                 for entry in submodule_plan:
                     nested = wt_path / entry.rel_path
-                    if nested.resolve() != nested.absolute():
+                    if nested.resolve() != nested:
                         raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
                     if not nested.is_dir() or not any(nested.iterdir()):
                         continue

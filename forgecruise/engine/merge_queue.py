@@ -22,6 +22,7 @@ from forgecruise.engine._merge_trial import (
     execute_merge_step_in_lock,
     format_trial_merge_pause_reason,
     is_pr_checks_and_approval_ready,
+    pause_on_landing_approval_error,
     reserve_merge_or_pause,
     resolve_in_lock_control_gate,
 )
@@ -346,8 +347,10 @@ class MergeQueue:
                     return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
                 if reason := pre_merge_error(self.runtime, spec, run, live_pr.number, final_pr):
                     return pause(reason)
-                if reason := self.runtime.approval_error(spec, run):
-                    return pause(reason)
+                if paused := pause_on_landing_approval_error(
+                    self.runtime, spec, run, handoff_stage=handoff_stage
+                ):
+                    return MergeOutcome(run=paused)
                 if (
                     not isinstance(self.runtime.host, LocalGitAdapter)
                     or self.runtime.handoff_enabled()
