@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -23,6 +25,7 @@ from forgecruise.config import (
     HostKind,
     OrcaConfig,
     ProjectConfig,
+    ResearchIsolationMode,
     RunnerKind,
     SandboxKind,
     SubmoduleMode,
@@ -30,6 +33,7 @@ from forgecruise.config import (
     WorkspaceContext,
     _clean_git_env,
     is_engine_version_compatible,
+    resolve_research_docs_paths,
     resolve_workspace,
     validate_orca_surface_compatibility,
     validate_submodule_mirror_path,
@@ -42,7 +46,7 @@ from forgecruise.engine._helpers import (
     resolve_effective_runner_identity,
     resolve_stage_runner_config,
 )
-from forgecruise.factory import _default_headless_review_kind
+from forgecruise.factory import _default_headless_review_kind, build_verify_executor
 from forgecruise.harness.diagnostics import collect_review_and_coverage_advisories
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubAppVerification
 from forgecruise.models import ReviewFinding, RunRecord, RuntimeEvent
@@ -51,8 +55,16 @@ from forgecruise.projections import (
     open_readonly_runtime_store,
     redact_text,
 )
+from forgecruise.research.adapters import (
+    resolve_adapter_kind,
+    validate_registered_backend_binding,
+)
+from forgecruise.research.models import ResearchContract
+from forgecruise.research.process import ResearchBackendError
+from forgecruise.specs import FilesystemSpecStore
 from forgecruise.verify_executors import (
     DockerContainerInspectInfo,
+    ReplayIsolationError,
     inspect_docker_container,
     inspect_docker_image_id,
     is_digest_pinned_image,
@@ -917,6 +929,332 @@ def _evaluate_submodule_readiness(
     }
 
 
+def _check_non_world_writable_path(path: Path, *, label: str) -> str | None:
+    """Return an error string if `path` (or non-sticky parent dir) is world-writable."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return f"Unable to inspect {label} ({path}): {exc}"
+    if st.st_mode & stat.S_IWOTH:
+        return f"Insecure world-writable {label} (mode={oct(st.st_mode & 0o777)}): {path}"
+    try:
+        parent_st = os.stat(path.parent)
+    except OSError:
+        return None
+    if (parent_st.st_mode & stat.S_IWOTH) and not (parent_st.st_mode & stat.S_ISVTX):
+        return f"Insecure non-sticky world-writable parent directory for {label}: {path.parent}"
+    return None
+
+
+def _evaluate_research_readiness(
+    ctx: WorkspaceContext | None,
+    cfg: ProjectConfig | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Validate opt-in research backend bindings & external docs root (zero overhead when off)."""
+    if cfg is None:
+        return True, None
+    rp = cfg.research_policy
+    if not rp.enabled:
+        return True, {
+            "enabled": False,
+            "ok": True,
+            "ready": True,
+            "checked": False,
+            "docs_paths": None,
+            "backends": [],
+            "warnings": [],
+            "errors": [],
+        }
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if rp.max_budget is None:
+        errors.append(
+            "research_policy.max_budget must be configured when research_policy.enabled is true."
+        )
+
+    # 1. Validate external experiments_docs_root & docs subdirectories via config.py resolver.
+    docs_report: dict[str, Any] | None = None
+    docs_ok = True
+    if ctx is not None:
+        try:
+            docs = resolve_research_docs_paths(ctx, cfg)
+            docs_err: str | None = None
+            if not docs.root.exists():
+                docs_ok = False
+                docs_err = f"Research docs root does not exist: {docs.root}"
+            elif not docs.root.is_dir():
+                docs_ok = False
+                docs_err = f"Research docs root is not a directory: {docs.root}"
+            elif not os.access(docs.root, os.R_OK | os.W_OK | os.X_OK):
+                docs_ok = False
+                docs_err = f"Research docs root is not readable/writable: {docs.root}"
+            else:
+                perm_err = _check_non_world_writable_path(docs.root, label="research docs root")
+                if perm_err is not None:
+                    docs_ok = False
+                    docs_err = perm_err
+                else:
+                    for sub_label, sub_dir in (
+                        ("experiments_docs_subdir", docs.experiments_dir),
+                        ("adr_docs_subdir", docs.adr_dir),
+                    ):
+                        if sub_dir.exists():
+                            if not sub_dir.is_dir():
+                                docs_ok = False
+                                docs_err = f"Research {sub_label} is not a directory: {sub_dir}"
+                                break
+                            if not os.access(sub_dir, os.R_OK | os.W_OK | os.X_OK):
+                                docs_ok = False
+                                docs_err = f"Research {sub_label} is not accessible: {sub_dir}"
+                                break
+                            sub_perm_err = _check_non_world_writable_path(
+                                sub_dir, label=f"research {sub_label}"
+                            )
+                            if sub_perm_err is not None:
+                                docs_ok = False
+                                docs_err = sub_perm_err
+                                break
+            if docs_err is not None:
+                errors.append(redact_text(docs_err))
+            docs_report = {
+                "root": str(docs.root),
+                "experiments_dir": str(docs.experiments_dir),
+                "adr_dir": str(docs.adr_dir),
+                "ok": docs_ok,
+                "error": redact_text(docs_err) if docs_err else None,
+            }
+        except ConfigError as exc:
+            docs_ok = False
+            msg = redact_text(str(exc))
+            errors.append(msg)
+            docs_report = {
+                "root": rp.experiments_docs_root,
+                "experiments_dir": None,
+                "adr_dir": None,
+                "ok": False,
+                "error": msg,
+            }
+
+    # Collect active research specs once (read-only) for policy_sha drift checks.
+    active_spec_policy_shas: dict[str, list[tuple[str, str]]] = {}
+    if ctx is not None and (ctx.specs_root / "active").is_dir():
+        with contextlib.suppress(Exception):
+            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            for spec in spec_store.list_specs(include_archived=False):
+                if isinstance(spec.research, ResearchContract):
+                    active_spec_policy_shas.setdefault(spec.research.backend, []).append(
+                        (spec.id, spec.research.policy_sha)
+                    )
+
+    # Construct verify_executor once for paired replay isolation checks.
+    verify_exec = None
+    if ctx is not None:
+        with contextlib.suppress(ConfigError):
+            verify_exec = build_verify_executor(ctx)
+
+    # Lazy Docker daemon check (probed at most once if any isolated_container binding exists).
+    docker_probed = False
+    docker_bin: str | None = None
+    docker_daemon_ok = False
+    docker_daemon_err: str | None = None
+
+    def _ensure_docker_probed() -> None:
+        nonlocal docker_probed, docker_bin, docker_daemon_ok, docker_daemon_err
+        if docker_probed:
+            return
+        docker_probed = True
+        docker_bin = resolve_docker_bin(cfg.verify_executor.docker_bin)
+        if docker_bin is None:
+            docker_daemon_ok = False
+            docker_daemon_err = (
+                f"Docker executable not found: {cfg.verify_executor.docker_bin or 'docker'}"
+            )
+            return
+        ver, ver_err = probe_docker_daemon_version(docker_bin)
+        if ver is not None:
+            docker_daemon_ok = True
+        else:
+            docker_daemon_ok = False
+            docker_daemon_err = redact_text(ver_err or "Docker daemon unreachable")
+
+    backend_names = sorted(set(rp.allowed_backends) | set(rp.backend_bindings.keys()))
+    if not backend_names:
+        warnings.append(
+            "research_policy.enabled is true but no backends are listed in allowed_backends."
+        )
+
+    backend_checks: list[dict[str, Any]] = []
+    for name in backend_names:
+        allowed = name in rp.allowed_backends
+        binding = rp.backend_bindings.get(name)
+        b_errors: list[str] = []
+        b_warnings: list[str] = []
+        adapter_kind: str | None = None
+        computed_policy_sha: str | None = None
+        isolation_mode: str | None = binding.isolation_mode.value if binding is not None else None
+        pin_ok = False
+        permissions_ok = True
+        isolation_ok = False
+        policy_digest_ok = False
+        replay_isolation_ok = True
+
+        if not allowed:
+            b_warnings.append(
+                f"Backend {name!r} has a local.yaml binding but is not in allowed_backends."
+            )
+        if binding is None:
+            b_errors.append(
+                f"Allowed research backend {name!r} has no machine-local binding in "
+                "local.yaml research_policy.backend_bindings."
+            )
+        else:
+            try:
+                adapter_kind = resolve_adapter_kind(name, binding)
+            except ResearchBackendError as exc:
+                b_errors.append(redact_text(str(exc)))
+
+            expected_pin = binding.resource_limits.get("expected_policy_sha")
+            if expected_pin is None:
+                expected_pin = binding.resource_limits.get("policy_sha")
+            expected_pin_str = str(expected_pin).strip() if expected_pin is not None else None
+
+            # Validate isolation capability match, preset pins, policy_sha, and paired replay.
+            if allowed:
+                try:
+                    adapter_kind, _b, computed_policy_sha = validate_registered_backend_binding(
+                        backend_name=name,
+                        policy=rp,
+                        verify_executor=verify_exec,
+                        expected_policy_sha=expected_pin_str,
+                    )
+                    isolation_ok = True
+                    policy_digest_ok = True
+                except ReplayIsolationError as exc:
+                    isolation_ok = True
+                    replay_isolation_ok = False
+                    b_errors.append(redact_text(str(exc)))
+                    with contextlib.suppress(Exception):
+                        _, _, computed_policy_sha = validate_registered_backend_binding(
+                            backend_name=name,
+                            policy=rp,
+                            verify_executor=None,
+                            expected_policy_sha=expected_pin_str,
+                        )
+                        policy_digest_ok = True
+                except ResearchBackendError as exc:
+                    b_errors.append(redact_text(str(exc)))
+
+            # Check active research specs referencing this backend for policy_sha drift.
+            if computed_policy_sha is not None and name in active_spec_policy_shas:
+                for spec_id, spec_policy_sha in active_spec_policy_shas[name]:
+                    if spec_policy_sha != computed_policy_sha:
+                        policy_digest_ok = False
+                        b_errors.append(
+                            f"Active Spec {spec_id} pins policy_sha={spec_policy_sha[:12]}... "
+                            f"which does not match computed {computed_policy_sha[:12]}... "
+                            f"for backend {name!r}."
+                        )
+
+            # Validate binary or digest-pinned container image & non-world-writable permissions.
+            if binding.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL:
+                if not binding.executable:
+                    b_errors.append(
+                        f"trusted_local backend {name!r} requires an absolute 'executable'."
+                    )
+                else:
+                    exe_path = Path(binding.executable)
+                    if not exe_path.is_file() or not os.access(exe_path, os.X_OK):
+                        b_errors.append(
+                            f"Backend {name!r} executable missing or not executable: {exe_path}"
+                        )
+                    else:
+                        perm_err = _check_non_world_writable_path(
+                            exe_path, label=f"backend {name!r} executable"
+                        )
+                        if perm_err is not None:
+                            permissions_ok = False
+                            b_errors.append(redact_text(perm_err))
+                        else:
+                            pin_ok = True
+            elif binding.isolation_mode == ResearchIsolationMode.ISOLATED_CONTAINER:
+                image = binding.image_digest or ""
+                if not is_digest_pinned_image(image):
+                    b_errors.append(
+                        f"isolated_container backend {name!r} requires '@sha256:' digest-pinned "
+                        f"image_digest, got {image!r}."
+                    )
+                else:
+                    _ensure_docker_probed()
+                    if not docker_daemon_ok or docker_bin is None:
+                        b_errors.append(
+                            f"Docker unavailable to verify backend {name!r} image {image!r}: "
+                            f"{docker_daemon_err}"
+                        )
+                    else:
+                        image_id, inspect_err, _cancelled = inspect_docker_image_id(
+                            docker_bin, image
+                        )
+                        if image_id is not None:
+                            pin_ok = True
+                        else:
+                            b_errors.append(
+                                f"Pinned research image {image!r} for {name!r} not found locally "
+                                f"(doctor never pulls): {redact_text(inspect_err or 'missing')}"
+                            )
+                for ro_entry in binding.read_only_mounts:
+                    host_str = ro_entry.split(":", 1)[0]
+                    host_p = Path(host_str)
+                    if host_p.is_symlink() or not host_p.exists():
+                        b_errors.append(
+                            f"Backend {name!r} read_only_mount missing or symlinked: {host_str}"
+                        )
+                    else:
+                        ro_perm_err = _check_non_world_writable_path(
+                            host_p, label=f"backend {name!r} read_only_mount"
+                        )
+                        if ro_perm_err is not None:
+                            permissions_ok = False
+                            b_errors.append(redact_text(ro_perm_err))
+
+        entry_ok = (not b_errors) if allowed else True
+        if allowed and b_errors:
+            errors.extend(b_errors)
+        warnings.extend(b_warnings)
+        backend_checks.append(
+            {
+                "name": name,
+                "allowed": allowed,
+                "bound": binding is not None,
+                "adapter_kind": adapter_kind,
+                "isolation_mode": isolation_mode,
+                "pin_ok": pin_ok,
+                "isolation_ok": isolation_ok,
+                "replay_isolation_ok": replay_isolation_ok,
+                "policy_digest_ok": policy_digest_ok,
+                "policy_sha": computed_policy_sha,
+                "permissions_ok": permissions_ok,
+                "ok": entry_ok,
+                "warnings": b_warnings,
+                "errors": b_errors,
+            }
+        )
+
+    ok = docs_ok and not errors
+    return ok, {
+        "enabled": True,
+        "ok": ok,
+        "ready": ok,
+        "checked": True,
+        "require_isolated_for_untrusted": rp.require_isolated_for_untrusted,
+        "docs_paths": docs_report,
+        "backends": backend_checks,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
     """Compute effective `(runner, model, effort, identity_certainty, source)` across 4 stages."""
     summary: dict[str, dict[str, str | None]] = {}
@@ -1314,6 +1652,7 @@ def run_doctor(
 
     verify_executor_ok, verify_executor_report = _evaluate_verify_executor_readiness(ctx, cfg)
     submodules_ok, submodules_report = _evaluate_submodule_readiness(cfg, git_bin=git_bin)
+    research_ok, research_report = _evaluate_research_readiness(ctx, cfg)
 
     healthy = (
         py_ok
@@ -1329,6 +1668,7 @@ def run_doctor(
         and orca_ok
         and verify_executor_ok
         and submodules_ok
+        and research_ok
         and host_bin_ok
         and host_auth_ok
         and github_app_key_ok
@@ -1396,6 +1736,8 @@ def run_doctor(
         "verify_executor": verify_executor_report,
         "submodules_ok": submodules_ok,
         "submodules": submodules_report,
+        "research_ok": research_ok,
+        "research": research_report,
         "effective_runners": effective_runners,
         "coding_review_relation": coding_review_relation,
         "review_skeptic_relation": review_skeptic_relation,
@@ -1713,6 +2055,37 @@ def render_doctor_table(
             )
             sub_cell = f"FAIL (mode={sub_mode}: {err_detail})"
         table.add_row("Submodules", rich_escape(sub_cell))
+
+    res_info = rep.get("research")
+    if isinstance(res_info, dict) and res_info.get("checked"):
+        docs_info = res_info.get("docs_paths")
+        if isinstance(docs_info, dict):
+            if docs_info.get("ok"):
+                docs_cell = f"OK ({docs_info.get('root')})"
+            else:
+                docs_cell = f"FAIL ({docs_info.get('error') or 'invalid docs root'})"
+            table.add_row("Research Docs Root", rich_escape(docs_cell))
+        backends_list = res_info.get("backends")
+        if isinstance(backends_list, list):
+            for b_item in backends_list:
+                if not isinstance(b_item, dict):
+                    continue
+                b_name = str(b_item.get("name") or "unknown")
+                b_kind = str(b_item.get("adapter_kind") or "unregistered")
+                b_iso = str(b_item.get("isolation_mode") or "unbound")
+                b_sha = str(b_item.get("policy_sha") or "")
+                sha_note = f", policy_sha={b_sha[:12]}" if b_sha else ""
+                if b_item.get("ok"):
+                    b_cell = f"OK (adapter={b_kind}, isolation={b_iso}{sha_note})"
+                else:
+                    b_errs = b_item.get("errors")
+                    err_txt = (
+                        "; ".join(str(e) for e in b_errs)
+                        if isinstance(b_errs, list) and b_errs
+                        else "unavailable"
+                    )
+                    b_cell = f"FAIL (adapter={b_kind}, isolation={b_iso}: {err_txt})"
+                table.add_row(f"Research Backend ({rich_escape(b_name)})", rich_escape(b_cell))
 
     advisories = rep.get("advisories")
     if isinstance(advisories, list) and advisories:

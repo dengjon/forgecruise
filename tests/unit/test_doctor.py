@@ -15,6 +15,7 @@ from forgecruise.ade.orca import OrcaCLIClient
 from forgecruise.config import (
     HostKind,
     ProjectConfig,
+    ResearchPolicyConfig,
     RunnerKind,
     SandboxKind,
     VerifyCacheMount,
@@ -24,6 +25,13 @@ from forgecruise.config import (
     save_config,
 )
 from forgecruise.doctor import render_doctor_table, run_doctor
+from forgecruise.models import SpecContract, SpecKind, SpecStatus
+from forgecruise.research.models import (
+    OptimizationTask,
+    ResearchBudget,
+    ResearchContract,
+)
+from forgecruise.specs import FilesystemSpecStore
 from rich.console import Console
 
 PINNED_ID = "sha256:" + "a" * 64
@@ -739,3 +747,281 @@ def test_doctor_submodule_mirror_validation_and_zero_overhead_when_none(
     rendered_bad = buf_bad.getvalue()
     assert "Submodules" in rendered_bad
     assert "FAIL" in rendered_bad
+
+
+def test_doctor_research_disabled_is_zero_overhead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `research_policy.enabled` is False, doctor skips docs resolution and probes."""
+    repo = _init_git_repo(tmp_path / "res-off-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="res-off",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    def _forbid_docs(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "resolve_research_docs_paths must not be called when research_policy.enabled=False"
+        )
+
+    monkeypatch.setattr("forgecruise.doctor.resolve_research_docs_paths", _forbid_docs)
+
+    res = run_doctor(repo)
+    assert res.exit_code == 0, res.report
+    assert res.report["ok"] is True
+    assert res.report["research_ok"] is True
+    assert res.report["research"]["enabled"] is False
+    assert res.report["research"]["checked"] is False
+
+    buf = io.StringIO()
+    render_doctor_table(res, Console(file=buf, width=140, force_terminal=False))
+    assert "Research Docs Root" not in buf.getvalue()
+    assert "Research Backend" not in buf.getvalue()
+
+
+def test_doctor_research_enabled_healthy_and_fail_closed_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`doctor` validates research bindings, pins, permissions, policy_sha, replay & docs root."""
+    import hashlib
+
+    repo = _init_git_repo(tmp_path / "res-on-repo")
+    ext_docs = tmp_path / "external-research-docs"
+    ext_docs.mkdir(mode=0o755)
+    preset = tmp_path / "openevolve-preset.yaml"
+    preset_bytes = b"islands: 2\npopulation: 8\n"
+    preset.write_bytes(preset_bytes)
+    preset.chmod(0o644)
+    preset_sha = hashlib.sha256(preset_bytes).hexdigest()
+
+    fake_docker = _write_fake_docker(
+        tmp_path,
+        version_out="28.2.0",
+        inspect_map={
+            PINNED_IMAGE: (0, PINNED_ID, ""),
+        },
+    )
+
+    # 1. Healthy isolated_container setup (autoresearch + openevolve + discovery + docker_run)
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="res-healthy",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+            ),
+            research_policy=ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["autoresearch", "openevolve", "discovery"],
+                max_budget=ResearchBudget(wall_seconds=300, trials=20, parallelism=4),
+                require_isolated_for_untrusted=True,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_executor": {"docker_bin": str(fake_docker)},
+                "research_policy": {
+                    "experiments_docs_root": str(ext_docs),
+                    "backend_bindings": {
+                        "autoresearch": {
+                            "isolation_mode": "isolated_container",
+                            "image_digest": PINNED_IMAGE,
+                        },
+                        "openevolve": {
+                            "isolation_mode": "isolated_container",
+                            "image_digest": PINNED_IMAGE,
+                            "resource_limits": {
+                                "preset": str(preset),
+                                "preset_sha256": preset_sha,
+                                "max_workers": 2,
+                            },
+                        },
+                        "discovery": {
+                            "isolation_mode": "isolated_container",
+                            "image_digest": PINNED_IMAGE,
+                        },
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    res_ok = run_doctor(repo)
+    assert res_ok.exit_code == 0, res_ok.report
+    assert res_ok.report["ok"] is True
+    assert res_ok.report["research_ok"] is True
+    research_rep = res_ok.report["research"]
+    assert research_rep["checked"] is True
+    assert research_rep["docs_paths"]["ok"] is True
+    assert research_rep["docs_paths"]["root"] == str(ext_docs)
+    by_name = {b["name"]: b for b in research_rep["backends"]}
+    assert set(by_name) == {"autoresearch", "openevolve", "discovery"}
+    for item in by_name.values():
+        assert item["ok"] is True
+        assert item["pin_ok"] is True
+        assert item["isolation_ok"] is True
+        assert item["replay_isolation_ok"] is True
+        assert item["policy_digest_ok"] is True
+        assert item["permissions_ok"] is True
+        assert isinstance(item["policy_sha"], str) and len(item["policy_sha"]) == 64
+
+    buf_ok = io.StringIO()
+    render_doctor_table(res_ok, Console(file=buf_ok, width=160, force_terminal=False))
+    rendered_ok = buf_ok.getvalue()
+    assert "Research Docs Root" in rendered_ok
+    assert "Research Backend (autoresearch)" in rendered_ok
+    assert "Research Backend (openevolve)" in rendered_ok
+    assert "Research Backend (discovery)" in rendered_ok
+
+    # 2. Active research Spec with stale policy_sha fails closed!
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.save_spec(
+        SpecContract(
+            id="SPIKE-777",
+            slug="stale-policy-sha",
+            title="Stale policy digest check",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            spec_review=True,
+            spec_approved=True,
+            research=ResearchContract(
+                question="Check stale policy_sha",
+                backend="autoresearch",
+                policy_sha="0" * 64,
+                budget=ResearchBudget(wall_seconds=60, trials=4),
+                task=OptimizationTask(
+                    metric_name="val_bpb",
+                    unit="bpb",
+                    direction="minimize",
+                    min_effect=0.05,
+                    evaluation_plan_sha="1" * 64,
+                ),
+            ),
+        )
+    )
+    res_drift = run_doctor(repo)
+    assert res_drift.exit_code == 1
+    assert res_drift.report["research_ok"] is False
+    ar_drift = next(
+        b for b in res_drift.report["research"]["backends"] if b["name"] == "autoresearch"
+    )
+    assert ar_drift["policy_digest_ok"] is False
+    assert any("SPIKE-777" in err for err in ar_drift["errors"])
+
+    # Remove spec for remaining failure-mode checks
+    (repo / "specs" / "active" / "SPIKE-777-stale-policy-sha" / "spec.md").unlink()
+
+    # 3. World-writable executable & world-writable docs root fail closed
+    ww_exe = tmp_path / "ww_runner.sh"
+    ww_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ww_exe.chmod(0o777)
+    ww_docs = tmp_path / "ww-docs"
+    ww_docs.mkdir()
+    ww_docs.chmod(0o777)
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="res-ww",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(mode=VerifyExecutorMode.HOST),
+            research_policy=ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["autoresearch", "missing-backend"],
+                max_budget=ResearchBudget(wall_seconds=120, trials=10),
+                require_isolated_for_untrusted=False,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "experiments_docs_root": str(ww_docs),
+                    "backend_bindings": {
+                        "autoresearch": {
+                            "isolation_mode": "trusted_local",
+                            "executable": str(ww_exe),
+                        },
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_ww = run_doctor(repo)
+    assert res_ww.exit_code == 1
+    assert res_ww.report["research_ok"] is False
+    assert res_ww.report["research"]["docs_paths"]["ok"] is False
+    assert "world-writable" in (res_ww.report["research"]["docs_paths"]["error"] or "")
+    by_name_ww = {b["name"]: b for b in res_ww.report["research"]["backends"]}
+    assert by_name_ww["autoresearch"]["permissions_ok"] is False
+    assert by_name_ww["missing-backend"]["bound"] is False
+    assert by_name_ww["missing-backend"]["ok"] is False
+
+    buf_ww = io.StringIO()
+    render_doctor_table(res_ww, Console(file=buf_ww, width=160, force_terminal=False))
+    assert "FAIL" in buf_ww.getvalue()
+
+    # 4. Unisolated replay executor (`host`) paired with `require_isolated_for_untrusted=True` fails
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="res-uniso-replay",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(mode=VerifyExecutorMode.HOST),
+            research_policy=ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["autoresearch"],
+                max_budget=ResearchBudget(wall_seconds=120, trials=10),
+                require_isolated_for_untrusted=True,
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "experiments_docs_root": str(ext_docs),
+                    "backend_bindings": {
+                        "autoresearch": {
+                            "isolation_mode": "isolated_container",
+                            "image_digest": PINNED_IMAGE,
+                        },
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("forgecruise.doctor.resolve_docker_bin", lambda _b=None: str(fake_docker))
+    res_uniso = run_doctor(repo)
+    assert res_uniso.exit_code == 1
+    assert res_uniso.report["research_ok"] is False
+    ar_uniso = res_uniso.report["research"]["backends"][0]
+    assert ar_uniso["replay_isolation_ok"] is False
+    assert ar_uniso["ok"] is False
+    # Clean up world-writable perms before tmp_path teardown
+    ww_exe.chmod(0o755)
+    ww_docs.chmod(0o755)

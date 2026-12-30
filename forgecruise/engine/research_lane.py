@@ -8,7 +8,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -30,6 +30,10 @@ from forgecruise.models import (
 )
 from forgecruise.ports import ResearchBackend, ResearchLookupUncertainError, VerifyExecutor
 from forgecruise.projections import parse_iso_utc, redact_text
+from forgecruise.research.adapters import (
+    create_registered_research_adapter,
+    extract_discovery_claim_from_bundle,
+)
 from forgecruise.research.audit import (
     DiscoveryClaim,
     ReplayEvaluationPlan,
@@ -85,10 +89,9 @@ from forgecruise.research.models import (
 from forgecruise.research.process import (
     ResearchBackendError,
     ResearchCancelError,
-    create_research_adapter,
 )
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, ResearchAttemptRecord
-from forgecruise.verify_executors import ReplayIsolationError
+from forgecruise.verify_executors import ReplayIsolationError, qualify_research_replay_executor
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
 
 if TYPE_CHECKING:
@@ -335,11 +338,12 @@ class ResearchLaneCoordinator:
             adapter = self._backend_factory(backend_name)
             self._backends[backend_name] = adapter
             return adapter
-        adapter = create_research_adapter(
+        adapter = create_registered_research_adapter(
             backend_name=backend_name,
             policy=self.policy,
             state_root=self._state_dir() / "research" / "adapters",
             store=self.runtime.store,
+            verify_executor=self._resolve_verify_executor(),
         )
         self._backends[backend_name] = adapter
         return adapter
@@ -798,10 +802,38 @@ class ResearchLaneCoordinator:
             )
 
         # Settle search allocation strictly from supervisor-observed metrics.
+        observed_workers = request.effective_budget.parallelism
+        observed_fn = getattr(backend, "observed_parallelism", None)
+        if callable(observed_fn):
+            try:
+                raw_workers = int(observed_fn(job_handle))
+                observed_workers = allocator.validate_worker_parallelism(
+                    attempt.attempt_id,
+                    requested_workers=max(1, raw_workers),
+                )
+            except (ResearchBudgetError, ResearchBackendError, ValueError) as exc:
+                allocator.settle_all_for_attempt(
+                    attempt.attempt_id,
+                    search_usage=BudgetUsage(
+                        wall_seconds=allocator.elapsed_wall_seconds(attempt),
+                        trials=len(sealed.bundle.trials),
+                        parallelism=request.effective_budget.parallelism,
+                        output_bytes=int(sealed.total_bytes_sealed),
+                        source="supervisor",
+                    ),
+                    replay_usage=None,
+                    settlement_suffix="parallelism_violation",
+                )
+                return self._pause_infra_aborted(
+                    spec=spec,
+                    attempt=attempt,
+                    reason=f"Research worker parallelism violation for {spec.id}: {exc}",
+                )
+
         search_usage = BudgetUsage(
             wall_seconds=allocator.elapsed_wall_seconds(attempt),
             trials=len(sealed.bundle.trials),
-            parallelism=request.effective_budget.parallelism,
+            parallelism=observed_workers,
             output_bytes=int(sealed.total_bytes_sealed),
             source="supervisor",
         )
@@ -839,11 +871,40 @@ class ResearchLaneCoordinator:
         attempt = auditing_att
 
         eval_plan = self._resolve_evaluation_plan(spec)
-        discovery_claim = (
-            self._discovery_claim_resolver(spec, sealed)
-            if self._discovery_claim_resolver is not None
-            else None
-        )
+        if eval_plan is not None and attempt.deadline_at:
+            try:
+                bounded_scenarios = []
+                for scen in eval_plan.scenarios:
+                    bounded = allocator.compute_subprocess_timeouts(
+                        attempt,
+                        requested_timeout_sec=scen.timeout_sec,
+                        idle_timeout_sec=float(self.runtime.config.verify_idle_timeout_sec),
+                    )
+                    bounded_scenarios.append(replace(scen, timeout_sec=bounded.timeout_sec))
+                eval_plan = replace(eval_plan, scenarios=tuple(bounded_scenarios))
+            except ResearchBudgetError as exc:
+                allocator.settle(
+                    attempt.attempt_id,
+                    allocation_id=replay_allocation_id_for(attempt.attempt_id),
+                    settlement_id="settle:replay_deadline_expired",
+                    phase="replay",
+                    usage=BudgetUsage(wall_seconds=0, parallelism=1, source="supervisor"),
+                )
+                return self._pause_infra_aborted(
+                    spec=spec,
+                    attempt=attempt,
+                    reason=(
+                        f"Research absolute deadline expired before confirmation replay for "
+                        f"{spec.id}: {exc}"
+                    ),
+                )
+
+        if self._discovery_claim_resolver is not None:
+            discovery_claim = self._discovery_claim_resolver(spec, sealed)
+        elif isinstance(request.contract.task, DiscoveryTask):
+            discovery_claim = extract_discovery_claim_from_bundle(sealed)
+        else:
+            discovery_claim = None
         verify_executor = self._resolve_verify_executor()
         if not isinstance(self.runtime.sandbox, GitWorktreeSandbox):
             allocator.release_all_for_attempt(
@@ -1083,13 +1144,39 @@ class ResearchLaneCoordinator:
                 replay_pairs=self._replay_pairs_for(spec, eval_plan),
             )
             backend = self._resolve_backend(contract.backend)
+            if isinstance(contract.task, (OptimizationTask, FeasibilityTask)):
+                verify_executor = self._resolve_verify_executor()
+                if verify_executor is None:
+                    if self.policy.require_isolated_for_untrusted:
+                        raise ReplayIsolationError(
+                            "Type B/C research requires a qualified isolated VerifyExecutor "
+                            "before search invocation."
+                        )
+                else:
+                    binding = self.policy.backend_bindings.get(contract.backend)
+                    search_iso = (
+                        binding.isolation_mode
+                        if binding is not None
+                        else getattr(backend, "isolation_capability", None)
+                    )
+                    qualify_research_replay_executor(
+                        verify_executor,
+                        require_isolated=self.policy.require_isolated_for_untrusted,
+                        search_isolation=search_iso,
+                    )
             request, staged, req_sha = self._build_and_stage_request(
                 spec,
                 attempt,
                 search_budget=split.search_budget,
                 evaluation_plan=eval_plan,
             )
-        except (ResearchBudgetError, ResearchBackendError, ExchangeError, WorkspaceError) as exc:
+        except (
+            ResearchBudgetError,
+            ResearchBackendError,
+            ReplayIsolationError,
+            ExchangeError,
+            WorkspaceError,
+        ) as exc:
             allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="stage_failed")
             return self._pause_infra_aborted(
                 spec=spec,

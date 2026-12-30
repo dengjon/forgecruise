@@ -702,6 +702,36 @@ forgecruise run abort <ID> [--path .] [--json]
 > **Machine-Local `webhook_trigger` Wakeup Hints & Owner-Aware `notifications`**: Configured strictly in gitignored `.forgecruise/local.yaml` (never in tracked configs). `webhook_trigger` (optionally overridden via `--webhook-listen <host:port>`) verifies raw-byte signatures and wakeable events across GitHub, GitLab, Bitbucket Server (`pr:*`/`repo:*`; `pr:comment` excluded), and Bitbucket Cloud, then extracts `file://`-safe `WebhookWakeupHint` repository hints (stripping credentials and normalizing ports and `/scm/` prefixes) so `--all-projects` daemons fetch and tick matched project(s) immediately while keeping periodic full-workspace scans on an independent monotonic clock, retaining stall timers for unsampled quiet projects, draining global `control_intents` on every tick, and collapsing malformed JSON, ambiguity, partial mismatches, or cap-64 overflow cleanly to a full-workspace tick. Outbound `notifications` (`WebhookSink` HTTP JSON and `CommandSink` stdin JSON) include optional sanitized `"spec_owner"` (resolved per-event from SQLite `specs_index`, degrading cleanly to `null` when missing or on lookup error) so external routers can direct alerts to the owning engineer without embedding team directories in ForgeCruise (`OrcaBotSink` routing is unchanged).
 >
 > **Trust-Split `research_policy` & `control_policy` Research Actors**: Tracked `.forgecruise/config.yaml` / `.forgecruise/workspace.yaml` may configure `research_policy` (`enabled`, `allowed_backends`, `max_budget`, `require_isolated_for_untrusted`, `experiments_docs_subdir`, `adr_docs_subdir`) and `control_policy` (`research_deciders`, `research_operators`, enforcing `require_actor` fail-closed semantics and rejecting `approval_policy.bot_accounts`). Machine-local execution bindings (`research_policy.backend_bindings`) and external docs base override (`research_policy.experiments_docs_root`) are strictly `local.yaml`-only and rejected in tracked configs. Append-only experiment/ADR docs default to the external control-plane root and never overlap the ForgeCruise tool checkout, worktrees, or `.forgecruise/state/`.
+>
+> **Registered Research Adapters, Multi-Worker Accounting & `doctor` Readiness**: `forgecruise/factory.py` registers `local_process`, `container`, `autoresearch`, `openevolve`, `shinkaevolve`, and `discovery` adapters resolved strictly from `local.yaml` `research_policy.backend_bindings` (aliased names may set `resource_limits.adapter`). Evolutionary adapters (`openevolve`, `shinkaevolve`) require reviewed preset pins (`resource_limits.preset` + 64-hex `preset_sha256`), reject arbitrary overrides or unmanaged child schedulers, and charge aggregate concurrent workers together against the attempt's reserved `parallelism` ceiling. `discovery` enforces Type A read-only execution, verified citation normalization, `finalist_patch_sha is None`, and default-denied egress (`--network none` / `isolated_container`). For all Type B/C research, both the search backend and paired confirmation replay `VerifyExecutor` are isolation-qualified fail-closed before dispatch, and an attempt's absolute `deadline_at` strictly dominates `PROMOTE-018` idle-timeout extensions. When `research_policy.enabled: true`, `forgecruise doctor` (Rich table and `--json`, zero overhead when disabled) validates configured bindings (binary/`@sha256:` image digest pin, isolation & paired replay capability match, `policy_sha` consistency, non-world-writable permissions) and external `experiments_docs_root` accessibility via `resolve_research_docs_paths`.
+
+Example machine-local `.forgecruise/local.yaml` research bindings:
+
+```yaml
+research_policy:
+  experiments_docs_root: /abs/path/to/external-research-docs
+  backend_bindings:
+    autoresearch:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/autoresearch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      fixed_argv: ["python3", "/opt/autoresearch/run.py"]
+      resource_limits:
+        cpus: "4"
+        memory: "8g"
+        pids_limit: 256
+    openevolve:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/openevolve@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      fixed_argv: ["openevolve-run.py"]
+      resource_limits:
+        preset: reviewed/openevolve-v1.yaml
+        preset_sha256: 1111111111111111111111111111111111111111111111111111111111111111
+        max_workers: 4
+    discovery:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/scholar-readonly@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      fixed_argv: ["scholar-cli", "--readonly"]
+```
 
 ### Pull Request Approval Gate
 
