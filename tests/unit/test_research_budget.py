@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from forgecruise.config import ResearchPolicyConfig
 from forgecruise.research.budget import (
+    BUDGET_DIMENSIONS,
     BudgetExceededError,
     BudgetUsage,
     ResearchBudgetAllocator,
@@ -74,10 +75,10 @@ def test_clamp_research_budget_fail_closed_and_unmeterable_rejection() -> None:
     # Disallowed optional dimension (policy sets 0 while contract requests > 0) fails closed
     req_gpu = req.model_copy(update={"gpu_seconds": 30})
     with pytest.raises(UnmeterableBudgetError, match="gpu_seconds"):
-        clamp_research_budget(req_gpu, _policy(cap))
+        clamp_research_budget(req_gpu, _policy(cap), meterable_dimensions=BUDGET_DIMENSIONS)
 
     # Valid clamping takes min(contract, policy)
-    clamped = clamp_research_budget(req, _policy(cap))
+    clamped = clamp_research_budget(req, _policy(cap), meterable_dimensions=BUDGET_DIMENSIONS)
     assert clamped == cap
 
 
@@ -138,7 +139,9 @@ def test_simultaneous_claims_aggregate_ceiling_settlement_unknown_retention_and_
     pol = _policy(ceiling)
 
     with RuntimeStore(tmp_path / "budget.db") as store:
-        allocator = ResearchBudgetAllocator(store, pol, project_id="demo")
+        allocator = ResearchBudgetAllocator(
+            store, pol, project_id="demo", meterable_dimensions=BUDGET_DIMENSIONS
+        )
 
         # Claim #1 succeeds and creates split search + replay reservations
         t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
@@ -364,3 +367,14 @@ def test_closed_allocation_rejects_second_settlement_or_release_across_distinct_
         ]
         assert len(search_terminals) == 1
         assert len(replay_terminals) == 1
+
+
+@pytest.mark.parametrize("dimension", ["cpu_seconds", "gpu_seconds", "tokens"])
+def test_local_supervisor_rejects_unmetered_budget_even_with_policy_capacity(
+    dimension: str,
+) -> None:
+    requested = ResearchBudget(wall_seconds=60, trials=6, parallelism=1).model_copy(
+        update={dimension: 1}
+    )
+    with pytest.raises(UnmeterableBudgetError, match=dimension):
+        clamp_research_budget(requested, _policy(requested))

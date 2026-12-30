@@ -688,6 +688,7 @@ class _InFlightEntry:
     abort_event: threading.Event
     kind: Literal["spec", "approve_pr"] = "spec"
     intent_id: int | None = None
+    research_lease_generation: int = 0
     last_lease_renew_monotonic: float = field(default_factory=time.monotonic)
 
 
@@ -1544,13 +1545,6 @@ class ConcurrentScheduler:
             if (now - entry.last_lease_renew_monotonic) < self._lease_renew_interval_sec:
                 continue
             with contextlib.suppress(Exception):
-                renewed = entry.project.engine.store.renew_run_lease(
-                    entry.run.id,
-                    ttl_sec=self._lease_ttl_sec,
-                    owner_pid=owner_pid,
-                )
-                if renewed is not None:
-                    entry.run = renewed
                 if entry.run.phase == RunPhase.RESEARCHING:
                     att = entry.project.engine.store.get_active_research_attempt(
                         entry.project.project_id, entry.spec.id
@@ -1559,6 +1553,7 @@ class ConcurrentScheduler:
                         entry.project.engine.store.renew_research_attempt_lease(
                             att.attempt_id,
                             att.epoch,
+                            lease_generation=entry.research_lease_generation,
                             lease_ttl_sec=self._lease_ttl_sec,
                             lease_owner_pid=owner_pid,
                             expected_substates=(
@@ -1569,6 +1564,14 @@ class ConcurrentScheduler:
                                 "auditing",
                             ),
                         )
+                else:
+                    renewed = entry.project.engine.store.renew_run_lease(
+                        entry.run.id,
+                        ttl_sec=self._lease_ttl_sec,
+                        owner_pid=owner_pid,
+                    )
+                    if renewed is not None:
+                        entry.run = renewed
             entry.last_lease_renew_monotonic = now
             renewed_any = True
         if renewed_any:
@@ -1655,7 +1658,9 @@ class ConcurrentScheduler:
         ):
             att = engine.store.get_active_research_attempt(entry.project.project_id, entry.spec.id)
             if att is not None and att.run_id == latest.id:
-                allocator = engine.research_lane._allocator()
+                if att.lease_generation != entry.research_lease_generation:
+                    return latest
+                allocator = engine.research_lane._allocator(att)
                 if att.substate == "staging" and att.request_sha is None:
                     allocator.release_all_for_attempt(
                         att.attempt_id, settlement_suffix="worker_crash_staging"
@@ -2982,7 +2987,12 @@ class ConcurrentScheduler:
                             continue
                         exp = parse_iso_utc(att.lease_until) if att.lease_until else None
                         ddl = parse_iso_utc(att.deadline_at) if att.deadline_at else None
-                        if exp is None or exp <= now_dt or (ddl is not None and ddl <= now_dt):
+                        if (
+                            att.lookup_uncertain
+                            or exp is None
+                            or exp <= now_dt
+                            or (ddl is not None and ddl <= now_dt)
+                        ):
                             needs_reconcile = True
                             break
                 if has_outbox or needs_reconcile:
@@ -3027,6 +3037,7 @@ class ConcurrentScheduler:
                             project=proj,
                             spec=spec,
                             run=run,
+                            research_lease_generation=att.lease_generation,
                             future=fut,
                             abort_event=spec_abort,
                             kind="spec",

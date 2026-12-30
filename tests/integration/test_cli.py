@@ -5964,6 +5964,80 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
     assert bad_promote.exit_code == 1
     assert "FEAT-087" in bad_promote.stdout or "FEAT-087" in bad_promote.stderr
 
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus
+    from forgecruise.scheduler import ProcessFileLock
+
+    state = temp_repo / ".forgecruise" / "state"
+    with RuntimeStore(state / "runtime.db") as store:
+        pending = store.enqueue_intent(
+            kind=ControlIntentKind.RESEARCH_CANCEL,
+            spec_id=spike.id,
+            payload={"attempt_id": "original", "epoch": 42},
+            request_id="pending-cancel",
+            actor="bob",
+        )
+        failed = store.enqueue_intent(
+            kind=ControlIntentKind.RESEARCH_DECIDE,
+            spec_id=spike.id,
+            payload={"action": "DEFER", "decision_sha": prev_data["decision_sha"]},
+            request_id="failed-defer",
+            actor="alice",
+        )
+        store.complete_intent(failed.id, status=ControlIntentStatus.FAILED, error="already failed")
+
+    def assert_replayed() -> None:
+        replay = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "cancel",
+                spike.id,
+                "--request-id",
+                "pending-cancel",
+                "--actor",
+                "bob",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert replay.exit_code == 0
+        payload = json.loads(replay.stdout)
+        assert (
+            payload["intent_id"],
+            payload["status"],
+            payload["attempt_id"],
+            payload["epoch"],
+        ) == (pending.id, "pending", "original", 42)
+        failure = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "decide",
+                spike.id,
+                "--action",
+                "defer",
+                "--revision",
+                "0",
+                "--decision-sha",
+                prev_data["decision_sha"],
+                "--actor",
+                "alice",
+                "--request-id",
+                "failed-defer",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert failure.exit_code == 1
+        assert json.loads(failure.stdout)["error"] == "already failed"
+
+    assert_replayed()
+    with ProcessFileLock(state / "orchestrator.lock", mode="daemon"):
+        assert_replayed()
+    with RuntimeStore(state / "runtime.db") as store:
+        assert store.get_research_attempt(att.attempt_id).substate == "awaiting_decision"
+        store.complete_intent(pending.id, status=ControlIntentStatus.FAILED, error="stale")
+
     # 6. `research cancel` enforces research_operators (`bob`) and rejects `alice`
     bad_cancel = cli_runner.invoke(
         app, ["research", "cancel", spike.id, "--actor", "alice", *p_args, "--json"]

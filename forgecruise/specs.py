@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -279,6 +279,7 @@ class FilesystemSpecStore:
         self.archive_dir = self.specs_root / "archive"
         self.lessons_dir = self.specs_root / "lessons"
         self._lock = threading.RLock()
+        self.research_managed_ids: Callable[[], set[str]] = set
         self._guarded_specs: dict[Path, list[tuple[object, SpecContract]]] = {}
 
     @contextmanager
@@ -894,6 +895,7 @@ class FilesystemSpecStore:
 
         with self._lock:
             existing_specs = self.list_specs(include_archived=True)
+            managed_ids = self.research_managed_ids()
             if depends_on is None:
                 resolved_depends_on = sorted(
                     item.id
@@ -901,6 +903,7 @@ class FilesystemSpecStore:
                     if item.target_branch == clean_promote_from
                     and item.status != SpecStatus.CLOSED
                     and item.research is None
+                    and item.id not in managed_ids
                 )
             else:
                 resolved_depends_on = list(depends_on)
@@ -1089,6 +1092,7 @@ class FilesystemSpecStore:
             return False
 
         # 4. Validate depends_on, merge_after, backport_of, and implicit promotion deadlocks
+        managed_ids = self.research_managed_ids() if active_promos_by_source else set()
         errors.extend(validate_research_dependency_edges(all_specs))
         for spec in all_specs:
             spec_is_terminal = spec.archived or spec.status in {
@@ -1108,6 +1112,8 @@ class FilesystemSpecStore:
                     continue
                 if (
                     dep.is_promotion
+                    and spec.research is None
+                    and spec.id not in managed_ids
                     and dep.wait_for_branch_specs
                     and dep.promote_from == spec.target_branch
                     and not dep.archived
@@ -1150,6 +1156,8 @@ class FilesystemSpecStore:
                     continue
                 if (
                     ma_spec.is_promotion
+                    and spec.research is None
+                    and spec.id not in managed_ids
                     and ma_spec.wait_for_branch_specs
                     and ma_spec.promote_from == spec.target_branch
                     and not ma_spec.archived
@@ -1175,6 +1183,7 @@ class FilesystemSpecStore:
                 not spec.archived
                 and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
                 and spec.research is None
+                and spec.id not in managed_ids
             ):
                 active_members_by_branch.setdefault(spec.target_branch, []).append(spec.id)
         for spec in all_specs:

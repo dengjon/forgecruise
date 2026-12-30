@@ -36,6 +36,7 @@ class ConvergenceLoop:
         self.coding_executor = coding_executor
 
     def run_convergent_review(self, **kwargs: Any) -> _m.ReviewResult:
+        self.runtime.require_delivery_spec(kwargs["spec"])
         return _rev_ops.run_convergent_review(self.runtime, **kwargs)
 
     def run(
@@ -61,7 +62,7 @@ class ConvergenceLoop:
         same_run_dispatch_proof: SameRunDispatchProof | None = None,
         stop_event: threading.Event | None = None,
     ) -> ConvergenceOutcome:
-        """Execute bounded convergence loop cleanly without post-verify commits."""
+        self.runtime.require_delivery_spec(spec)
         eval_spec, round_num = boundary_spec or spec, initial_round
         council_plan = self.runtime.resolve_council_plan(
             spec, stage=cfg.stage, review_runner=cfg.review_runner, skip_review=cfg.skip_review
@@ -444,6 +445,6 @@ class ConvergenceLoop:
                 cfg = replace(cfg, sync_pr=True, skip_initial_local_checks=False)
 
     def run_autofix_round(self, *args: Any, **kwargs: Any) -> tuple[_m.RunRecord, bool]:
-        """Delegate one Auto-Fix round with optional stagnation guard."""
         bound = {**dict(zip(_ops.AUTOFIX_ROUND_ARG_NAMES, args, strict=False)), **kwargs}
+        self.runtime.require_delivery_spec(bound["spec"])
         return _ops.execute_autofix_round(self.runtime, self.coding_executor, **bound)

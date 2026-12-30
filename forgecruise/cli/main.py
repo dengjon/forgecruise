@@ -336,6 +336,14 @@ def _load_workspace(
         raise AssertionError("unreachable") from exc
 
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+
+    def research_managed_ids() -> set[str]:
+        with RuntimeStore.for_inspection(ctx.runtime_db) as store:
+            return store.list_research_managed_spec_ids(
+                project_id=ctx.project_id or ctx.config.project_name
+            )
+
+    spec_store.research_managed_ids = research_managed_ids
     lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
     return ctx, spec_store, lesson_store
 
@@ -4345,7 +4353,13 @@ def cmd_run_hold(
                     latest = store.get_latest_run_for_spec(spec.id)
                     from forgecruise.engine._controls import research_delivery_control_error
 
-                    if res_err := research_delivery_control_error(spec, latest, action="hold"):
+                    if res_err := research_delivery_control_error(
+                        spec,
+                        latest,
+                        action="hold",
+                        store=store,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                    ):
                         raise ValueError(res_err)
                     if (
                         spec.archived
@@ -4553,7 +4567,13 @@ def cmd_run_unhold(
                     latest = store.get_latest_run_for_spec(spec.id)
                     from forgecruise.engine._controls import research_delivery_control_error
 
-                    if res_err := research_delivery_control_error(spec, latest, action="unhold"):
+                    if res_err := research_delivery_control_error(
+                        spec,
+                        latest,
+                        action="unhold",
+                        store=store,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                    ):
                         raise ValueError(res_err)
                     intent = store.enqueue_intent(
                         kind=ControlIntentKind.UNHOLD,
@@ -4788,7 +4808,11 @@ def cmd_run_set_verify_profile(
                     from forgecruise.engine._controls import research_delivery_control_error
 
                     if res_err := research_delivery_control_error(
-                        spec, latest, action="escalate verify profile for"
+                        spec,
+                        latest,
+                        action="escalate verify profile for",
+                        store=store,
+                        project_id=ctx.project_id or ctx.config.project_name,
                     ):
                         raise ValueError(res_err)
                     if (
@@ -7052,6 +7076,54 @@ def cmd_research_preview(
             console.print(f"  file: {rich_escape(target_path)} ({rich_escape(digest[:12])})")
 
 
+def _replay_research_intent(
+    ctx: WorkspaceContext,
+    kind: ControlIntentKind,
+    spec_id: str,
+    request_id: str | None,
+    wait: float,
+    json_mode: bool,
+) -> bool:
+    """Resolve a retry before recapturing an attempt or rendering another decision."""
+    if request_id is None:
+        return False
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            prior = store.find_intent_by_request_id_immediate(kind, spec_id, request_id)
+            if prior is None:
+                return False
+            if wait and prior.status == ControlIntentStatus.PENDING:
+                prior, _ = _poll_intent_until_settled(store, prior, wait)
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode)
+        return True
+    failed = prior.status == ControlIntentStatus.FAILED
+    if json_mode:
+        result: dict[str, Any] = {
+            "ok": not failed,
+            "replayed": True,
+            "spec_id": spec_id,
+            "intent_id": prior.id,
+            "kind": kind.value,
+            "status": prior.status.value,
+            "accepted": not failed,
+            "completed": prior.status == ControlIntentStatus.APPLIED,
+        }
+        for key in ("attempt_id", "epoch", "action", "decision_sha"):
+            if key in prior.payload:
+                result[key] = prior.payload[key]
+        if failed:
+            result["error"] = redact_text(prior.error or "Research intent failed.")
+        _emit_json(result)
+    elif failed:
+        _fail(prior.error or "Research intent failed.", json_mode=False)
+    else:
+        console.print(f"Replayed {kind.value} intent #{prior.id} ({prior.status.value}).")
+    if failed:
+        raise typer.Exit(code=1)
+    return True
+
+
 @research_app.command("cancel")
 def cmd_research_cancel(
     spec_id: str,
@@ -7103,30 +7175,18 @@ def cmd_research_cancel(
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if _replay_research_intent(
+            ctx,
+            ControlIntentKind.RESEARCH_CANCEL,
+            norm_id,
+            request_id,
+            wait if lock.skipped else 0,
+            json_mode,
+        ):
+            return
         if not lock.skipped:
             try:
                 with RuntimeStore(ctx.runtime_db) as store:
-                    if request_id is not None:
-                        existing = store.find_intent_by_request_id_immediate(
-                            ControlIntentKind.RESEARCH_CANCEL, norm_id, request_id
-                        )
-                        if existing is not None and existing.status == ControlIntentStatus.APPLIED:
-                            resp_replay = {
-                                "ok": True,
-                                "replayed": True,
-                                "spec_id": norm_id,
-                                "intent_id": existing.id,
-                                "status": existing.status.value,
-                            }
-                            if json_mode:
-                                _emit_json(resp_replay)
-                            else:
-                                console.print(
-                                    f"[yellow]Replayed research cancel[/yellow] for "
-                                    f"{rich_escape(norm_id)} "
-                                    f"(request_id={rich_escape(request_id)})."
-                                )
-                            return
                     engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
                     result = engine.research_lane.cancel_research_spec(
                         norm_id,
@@ -7283,8 +7343,8 @@ def cmd_research_cancel(
         "intent_id": intent.id,
         "kind": intent.kind.value,
         "spec_id": intent.spec_id,
-        "attempt_id": captured_attempt_id,
-        "epoch": captured_epoch,
+        "attempt_id": intent.payload["attempt_id"],
+        "epoch": intent.payload["epoch"],
         "status": intent.status.value,
         "completed": intent.status == ControlIntentStatus.APPLIED,
     }
@@ -7394,31 +7454,18 @@ def cmd_research_decide(
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if _replay_research_intent(
+            ctx,
+            ControlIntentKind.RESEARCH_DECIDE,
+            norm_id,
+            request_id,
+            wait if lock.skipped else 0,
+            json_mode,
+        ):
+            return
         if not lock.skipped:
             try:
                 with RuntimeStore(ctx.runtime_db) as store:
-                    if request_id is not None:
-                        existing = store.find_intent_by_request_id_immediate(
-                            ControlIntentKind.RESEARCH_DECIDE, norm_id, request_id
-                        )
-                        if existing is not None and existing.status == ControlIntentStatus.APPLIED:
-                            replay_out = {
-                                "ok": True,
-                                "replayed": True,
-                                "spec_id": norm_id,
-                                "intent_id": existing.id,
-                                "status": existing.status.value,
-                                "decision_sha": existing.payload.get("decision_sha"),
-                            }
-                            if json_mode:
-                                _emit_json(replay_out)
-                            else:
-                                console.print(
-                                    f"[green]Replayed research decision[/green] for "
-                                    f"{rich_escape(norm_id)} "
-                                    f"(request_id={rich_escape(request_id)})."
-                                )
-                            return
                     engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
                     if engine.research_lane.paths is None:
                         engine.research_lane.paths = _resolve_cli_research_docs(ctx)
@@ -7584,8 +7631,8 @@ def cmd_research_decide(
         "intent_id": intent.id,
         "kind": intent.kind.value,
         "spec_id": intent.spec_id,
-        "action": clean_action,
-        "decision_sha": decision_sha.strip().lower(),
+        "action": intent.payload["action"],
+        "decision_sha": intent.payload["decision_sha"],
         "status": intent.status.value,
         "completed": intent.status == ControlIntentStatus.APPLIED,
     }

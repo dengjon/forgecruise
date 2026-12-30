@@ -33,8 +33,9 @@ from forgecruise.research.models import (
     OptimizationTask,
     sha256_canonical_json,
 )
-from forgecruise.specs import FilesystemSpecStore, slugify
+from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, slugify
 from forgecruise.store import ResearchAttemptRecord, RuntimeStore
+from forgecruise.workspace import WorkspaceError
 
 CLOSEOUT_TEMPLATE_VERSION = 1
 _ADR_FILE_RE = re.compile(r"^(\d{4})-.*\.md$")
@@ -253,6 +254,22 @@ def _classify_attempt_outcome(
         f"gate={run.needs_human_gate.value if run and run.needs_human_gate else None!r}) "
         "is not eligible for synthesis decisions."
     )
+
+
+def _checked_artifact_path(path: Path) -> Path:
+    """Pin the lexical path so a later symlink swap is still visible to the writer."""
+    from forgecruise.ops.proposal_writer import (
+        SpecProposalConflictError,
+        _assert_no_symlink_ancestors,
+    )
+
+    if not path.is_absolute():
+        raise ResearchDecisionConflictError(f"Research artifact path must be absolute: {path}")
+    try:
+        _assert_no_symlink_ancestors(path, label="research artifact")
+    except SpecProposalConflictError as exc:
+        raise ResearchDecisionConflictError(str(exc)) from exc
+    return path
 
 
 def _next_adr_number(adr_dir: Path, *, occupied_targets: set[str]) -> int:
@@ -702,7 +719,7 @@ def preview_research_decision(
 
         # 1. Companion experiment report (ALWAYS written BEFORE spec.md!)
         report_filename = f"{pinned_date}-{spec.id}-{safe_spec_slug}.md"
-        report_path = (docs.experiments_docs_dir / report_filename).resolve(strict=False)
+        report_path = _checked_artifact_path(docs.experiments_docs_dir / report_filename)
         report_text = _render_experiment_report(
             spec=spec,
             attempt=attempt,
@@ -728,7 +745,7 @@ def preview_research_decision(
                 "reserved_spec_id": None,
                 "expected_digest": report_digest,
                 "payload": {
-                    "dir": str(docs.experiments_docs_dir.resolve(strict=False)),
+                    "dir": str(report_path.parent),
                     "filename": report_filename,
                     "content": report_text,
                     "pinned_date": pinned_date,
@@ -738,9 +755,11 @@ def preview_research_decision(
 
         # 2. Optional companion proposed ADR (written BEFORE spec.md!)
         if clean_action == "REWRITE" and include_adr and reserved_spec_id is not None:
-            adr_num = _next_adr_number(docs.adr_docs_dir, occupied_targets=occupied_targets)
+            adr_num = _next_adr_number(
+                _checked_artifact_path(docs.adr_docs_dir), occupied_targets=occupied_targets
+            )
             adr_filename = f"{adr_num:04d}-{safe_spec_slug}.md"
-            adr_path = (docs.adr_docs_dir / adr_filename).resolve(strict=False)
+            adr_path = _checked_artifact_path(docs.adr_docs_dir / adr_filename)
             adr_text = _render_proposed_adr(
                 adr_num=adr_num,
                 spec=spec,
@@ -762,7 +781,7 @@ def preview_research_decision(
                     "reserved_spec_id": None,
                     "expected_digest": adr_digest,
                     "payload": {
-                        "dir": str(docs.adr_docs_dir.resolve(strict=False)),
+                        "dir": str(adr_path.parent),
                         "filename": adr_filename,
                         "content": adr_text,
                     },
@@ -771,7 +790,7 @@ def preview_research_decision(
 
         # 3. Follow-up Spec proposal (effect_key '99_spec_proposal' strictly AFTER companions!)
         if prepared_spec is not None:
-            spec_canonical = str(prepared_spec.dest_file.resolve(strict=False))
+            spec_canonical = str(_checked_artifact_path(prepared_spec.dest_file))
             spec_text = prepared_spec.rendered_bytes.decode("utf-8")
             rendered_files[spec_canonical] = spec_text
             rendered_digests[spec_canonical] = prepared_spec.digest
@@ -866,11 +885,13 @@ def finalize_terminal_research_close(
     run = store.get_run(attempt.run_id)
     if sandbox is not None and run is not None and run.worktree_path:
         wt_path = Path(run.worktree_path)
-        if wt_path.exists():
+        if wt_path.exists() or wt_path.is_symlink():
             safe_clean = getattr(sandbox, "safe_cleanup_worktree", None)
-            worktrees_root = getattr(sandbox, "worktrees_root", None)
-            if callable(safe_clean) and worktrees_root is not None and run.head_sha:
-                with suppress(Exception):
+            if callable(safe_clean):
+                worktrees_root = getattr(sandbox, "worktrees_root", None)
+                if worktrees_root is None or not run.head_sha:
+                    raise ResearchDecisionConflictError("Missing trusted worktree cleanup metadata")
+                try:
                     safe_clean(
                         wt_path,
                         expected_root=worktrees_root,
@@ -878,9 +899,10 @@ def finalize_terminal_research_close(
                         expected_head_sha=run.head_sha,
                         allow_dirty=True,
                     )
-            if wt_path.exists():
-                with suppress(Exception):
-                    sandbox.cleanup_worktree(wt_path)
+                except WorkspaceError as exc:
+                    raise ResearchDecisionConflictError(str(exc)) from exc
+            else:
+                sandbox.cleanup_worktree(wt_path)
 
     staged_dir = state_dir / "research" / "exchanges" / attempt.attempt_id
     if staged_dir.exists() and not staged_dir.is_symlink():
@@ -1046,25 +1068,14 @@ def recover_pending_research_outbox(
                 attempt=attempt,
                 owner=owner,
             )
-        except ResearchDecisionConflictError as exc:
-            with suppress(Exception):
-                store.append_event(
-                    "research.outbox_conflict",
-                    redact_text(
-                        f"Halted pending research outbox recovery for {attempt.spec_id} "
-                        f"({dec['decision_sha']}): {exc}"
-                    ),
-                    spec_id=attempt.spec_id,
-                    run_id=attempt.run_id,
-                    payload={
-                        "project_id": attempt.project_id,
-                        "spec_id": attempt.spec_id,
-                        "run_id": attempt.run_id,
-                        "attempt_id": attempt.attempt_id,
-                        "decision_sha": str(dec["decision_sha"]),
-                        "error": redact_text(str(exc)),
-                    },
-                )
+        except (
+            ResearchCloseoutError,
+            ValueError,
+            WorkspaceError,
+            OSError,
+            SpecNotFoundError,
+        ) as exc:
+            store.halt_research_outbox(attempt, str(dec["decision_sha"]), str(exc))
             continue
         results.append(res)
     return results

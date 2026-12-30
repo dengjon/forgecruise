@@ -956,7 +956,15 @@ def dispatch_claimed_spec(
     """Route a claimed run to boundary-resume, promotion, dispatch, converge, or full."""
     role = _normalize_worker_role(worker_role, engine.config.worker_role)
     p = plan if plan is not None else engine.planner.consume_claimed_plan(run.id)
-    if p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL:
+    resume_boundary = p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL
+    if run.phase == RunPhase.RESEARCHING or (spec.research is not None and not spec.is_promotion):
+        if resume_boundary:
+            raise ValueError(f"Refusing boundary resume for research-managed Spec {spec.id}.")
+        return engine.research_lane.execute_research_spec(
+            spec, claimed_run=run, stop_event=stop_event
+        )
+    engine.runtime.require_delivery_spec(spec)
+    if resume_boundary:
         return run_boundary_resumed_spec(
             engine.runtime,
             engine.coding_executor,
@@ -967,10 +975,6 @@ def dispatch_claimed_spec(
             run=run,
             active_lessons=active_lessons,
             stop_event=stop_event,
-        )
-    if run.phase == RunPhase.RESEARCHING or (spec.research is not None and not spec.is_promotion):
-        return engine.research_lane.execute_research_spec(
-            spec, claimed_run=run, stop_event=stop_event
         )
     if spec.is_promotion:
         return engine.execute_promotion(spec, claimed_run=run, stop_event=stop_event)
@@ -1563,6 +1567,7 @@ def run_boundary_resumed_spec(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Resume a Gate #2 boundary-approved run directly into `ConvergenceLoop` (no re-coding)."""
+    runtime.require_delivery_spec(spec)
     h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
     try:
         live_spec = runtime.spec_store.get_spec(spec.id)
@@ -1573,6 +1578,7 @@ def run_boundary_resumed_spec(
             f"Cannot resume boundary approval: failed to load Spec {spec.id}: {exc}",
             handoff_stage=h_stage,
         )
+    runtime.require_delivery_spec(live_spec)
     if (
         live_spec.archived
         or live_spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}

@@ -36,7 +36,9 @@ OPTIONAL_METERED_DIMENSIONS: frozenset[str] = frozenset(
     {"cpu_seconds", "gpu_seconds", "tokens", "trials"}
 )
 
-DEFAULT_METERING_DIMENSIONS: frozenset[str] = frozenset(BUDGET_DIMENSIONS)
+DEFAULT_METERING_DIMENSIONS: frozenset[str] = frozenset(
+    {"wall_seconds", "trials", "parallelism", "output_bytes"}
+)
 
 
 class ResearchBudgetError(RuntimeError):
@@ -288,8 +290,10 @@ class ResearchBudgetAllocator:
         *,
         project_id: str,
         meterable_dimensions: Collection[str] | None = None,
+        lease_generation: int = 0,
     ) -> None:
         self.store = store
+        self.lease_generation = lease_generation
         self.policy = policy
         self.project_id = project_id.strip()
         if not self.project_id:
@@ -404,6 +408,7 @@ class ResearchBudgetAllocator:
     ) -> bool:
         """Idempotently settle supervisor/provider usage for `(allocation_id, settlement_id)`."""
         return self.store.record_research_budget_settlement(
+            lease_generation=self.lease_generation,
             attempt_id=attempt_id,
             allocation_id=allocation_id,
             settlement_id=settlement_id,
@@ -422,6 +427,7 @@ class ResearchBudgetAllocator:
     ) -> bool:
         """Idempotently release an unused reservation (0 actual usage)."""
         return self.store.record_research_budget_settlement(
+            lease_generation=self.lease_generation,
             attempt_id=attempt_id,
             allocation_id=allocation_id,
             settlement_id=settlement_id,
@@ -546,6 +552,7 @@ class ResearchBudgetAllocator:
             if reserve_row is None:
                 continue
             self.store.record_research_budget_settlement(
+                lease_generation=self.lease_generation,
                 attempt_id=attempt_id,
                 allocation_id=alloc_id,
                 settlement_id=settlement_id,

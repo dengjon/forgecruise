@@ -173,6 +173,17 @@ class ResearchAttemptRecord:
     active_revision: int
     created_at: str
     updated_at: str
+    lease_generation: int = 0
+
+    @property
+    def lookup_uncertain(self) -> bool:
+        if self.audit_sha or not self.verdict_json:
+            return False
+        try:
+            meta = json.loads(self.verdict_json)
+        except ValueError:
+            return False
+        return isinstance(meta, dict) and meta.get("outcome") == "lookup_uncertain"
 
 
 def _escape_like_prefix(prefix: str) -> str:
@@ -565,6 +576,7 @@ _V9_DDL_STATEMENTS: tuple[str, ...] = (
         job_handle TEXT,
         substate TEXT NOT NULL DEFAULT 'staging',
         lease_until TEXT,
+        lease_generation INTEGER NOT NULL DEFAULT 0,
         last_seq INTEGER NOT NULL DEFAULT 0,
         deadline_at TEXT,
         bundle_sha TEXT,
@@ -739,6 +751,17 @@ class RuntimeStore:
                 self._conn.row_factory = sqlite3.Row
                 self._configure_connection()
                 self._migrate_schema()
+                # Older v9 databases predate the local worker fence. Keep read-only
+                # access compatible and avoid taking a writer lock on subsequent opens.
+                if not any(
+                    row["name"] == "lease_generation"
+                    for row in self._conn.execute("PRAGMA table_info(research_attempts)")
+                ):
+                    with self._write_tx():
+                        self._ensure_columns(
+                            "research_attempts",
+                            (("lease_generation", "INTEGER NOT NULL DEFAULT 0"),),
+                        )
             except BaseException:
                 self._conn.close()
                 raise
@@ -3771,6 +3794,9 @@ class RuntimeStore:
             job_handle=row["job_handle"],
             substate=str(row["substate"]),
             lease_until=row["lease_until"],
+            lease_generation=int(row["lease_generation"])
+            if "lease_generation" in set(row.keys())
+            else 0,
             last_seq=int(row["last_seq"]),
             deadline_at=row["deadline_at"],
             bundle_sha=row["bundle_sha"],
@@ -4195,6 +4221,7 @@ class RuntimeStore:
     def record_research_budget_settlement(
         self,
         *,
+        lease_generation: int = 0,
         attempt_id: str,
         allocation_id: str,
         settlement_id: str,
@@ -4207,6 +4234,9 @@ class RuntimeStore:
             raise ValueError(f"Unsupported budget entry_kind: {entry_kind!r}")
         now = utc_now_iso()
         with self._write_tx():
+            att = self.get_research_attempt(attempt_id)
+            if att is None or att.lease_generation != lease_generation:
+                return False
             existing = self._conn.execute(
                 """
                 SELECT * FROM research_budget_ledger
@@ -4366,6 +4396,7 @@ class RuntimeStore:
         attempt_id: str,
         epoch: int,
         *,
+        lease_generation: int = 0,
         substate: str | None = None,
         job_handle: str | None = None,
         lease_until: str | None = None,
@@ -4413,8 +4444,8 @@ class RuntimeStore:
             sets.append("verdict_json = ?")
             params.append(verdict_json)
 
-        where = ["attempt_id = ?", "epoch = ?"]
-        params.extend([attempt_id, int(epoch)])
+        where = ["attempt_id = ?", "epoch = ?", "lease_generation = ?"]
+        params.extend([attempt_id, int(epoch), lease_generation])
         if expected_substates is not None:
             clean_subs = list(expected_substates)
             if not clean_subs:
@@ -4441,6 +4472,8 @@ class RuntimeStore:
         attempt_id: str,
         epoch: int,
         *,
+        lease_generation: int = 0,
+        recovered_handle: str | None = None,
         lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
         lease_owner_pid: int | None = None,
         expected_substates: Sequence[str] | None = None,
@@ -4451,50 +4484,76 @@ class RuntimeStore:
         lease_until = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
         owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
 
-        where = [
-            "attempt_id = ?",
-            "epoch = ?",
-            "substate NOT IN ('decided', 'cancelled', 'failed', 'closed', 'awaiting_decision')",
-        ]
-        params: list[Any] = [lease_until, now, attempt_id, int(epoch)]
-        if expected_substates is not None:
-            clean_subs = list(expected_substates)
-            if not clean_subs:
-                return None
-            placeholders = ",".join("?" for _ in clean_subs)
-            where.append(f"substate IN ({placeholders})")
-            params.extend(clean_subs)
-
         with self._write_tx():
-            cur = self._conn.execute(
-                f"""
-                UPDATE research_attempts
-                SET lease_until = ?, updated_at = ?
-                WHERE {" AND ".join(where)}
-                """,
-                params,
-            )
-            if cur.rowcount != 1:
+            att = self.get_research_attempt(attempt_id)
+            if (
+                att is None
+                or att.epoch != epoch
+                or att.lease_generation != lease_generation
+                or att.substate
+                not in {"staging", "launching", "executing", "collecting", "auditing"}
+                or (expected_substates is not None and att.substate not in expected_substates)
+            ):
                 return None
-            row = self._conn.execute(
-                "SELECT * FROM research_attempts WHERE attempt_id = ?",
-                (attempt_id,),
-            ).fetchone()
-            if row is None:
+            run = self.get_run(att.run_id)
+            if run is None:
+                return None
+            recovering = recovered_handle is not None
+            uncertain = (
+                run.phase == RunPhase.NEEDS_HUMAN
+                and run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+                and att.lookup_uncertain
+            )
+            if run.phase != RunPhase.RESEARCHING and not (recovering and uncertain):
+                return None
+            if recovering and att.job_handle and att.job_handle != recovered_handle:
+                return None
+            expiry = parse_iso_utc(att.lease_until) if att.lease_until else None
+            expired = uncertain or expiry is None or expiry <= now_dt
+            if expired and not recovering:
                 return None
             self._conn.execute(
                 """
-                UPDATE runs
-                SET lease_expires_at = ?, lease_owner_pid = ?, updated_at = ?
-                WHERE id = ? AND phase = 'researching'
+                UPDATE research_attempts
+                SET lease_until = ?, updated_at = ?, lease_generation = lease_generation + ?,
+                    job_handle = COALESCE(?, job_handle),
+                    substate = CASE WHEN ? THEN 'executing' ELSE substate END,
+                    verdict_json = CASE WHEN ? THEN NULL ELSE verdict_json END
+                WHERE attempt_id = ? AND epoch = ? AND lease_generation = ?
                 """,
-                (lease_until, owner_pid, now, str(row["run_id"])),
+                (
+                    lease_until,
+                    now,
+                    int(expired),
+                    recovered_handle,
+                    recovering,
+                    uncertain,
+                    attempt_id,
+                    epoch,
+                    lease_generation,
+                ),
             )
-            return self._row_to_research_attempt(row)
+            if uncertain:
+                run = run.model_copy(
+                    update={
+                        "phase": RunPhase.RESEARCHING,
+                        "needs_human_gate": None,
+                        "status_reason": "",
+                        "suggested_cli": None,
+                    }
+                )
+            self.update_run(
+                run.model_copy(
+                    update={"lease_expires_at": lease_until, "lease_owner_pid": owner_pid}
+                ),
+                preserve_newer_lease=False,
+            )
+            return self.get_research_attempt(attempt_id)
 
     def record_research_trial(
         self,
         *,
+        lease_generation: int = 0,
         attempt_id: str,
         project_id: str,
         spec_id: str,
@@ -4507,15 +4566,27 @@ class RuntimeStore:
         now = utc_now_iso()
         evidence_json = json.dumps(list(trial.evidence_digests))
         with self._write_tx():
+            att = self.get_research_attempt(attempt_id)
+            if (
+                att is None
+                or att.run_id != run_id
+                or att.lease_generation != lease_generation
+                or att.substate in {"failed", "awaiting_decision", "cancelled", "closed", "decided"}
+            ):
+                return False
             existing = self._conn.execute(
                 """
-                SELECT seq, seq_hash FROM research_trials
-                WHERE attempt_id = ? AND trial_id = ?
+                SELECT trial_id, seq, seq_hash FROM research_trials
+                WHERE attempt_id = ? AND (trial_id = ? OR seq = ?)
                 """,
-                (attempt_id, trial.trial_id),
+                (attempt_id, trial.trial_id, trial.seq),
             ).fetchone()
             if existing is not None:
-                if int(existing["seq"]) != trial.seq or str(existing["seq_hash"]) != seq_hash:
+                if (
+                    existing["trial_id"] != trial.trial_id
+                    or int(existing["seq"]) != trial.seq
+                    or str(existing["seq_hash"]) != seq_hash
+                ):
                     raise ValueError(
                         f"Conflicting replay for trial {trial.trial_id!r} on {attempt_id!r}"
                     )
@@ -4596,6 +4667,7 @@ class RuntimeStore:
     def record_research_audit_and_pause(
         self,
         *,
+        lease_generation: int = 0,
         attempt_id: str,
         epoch: int,
         run_id: str,
@@ -4618,6 +4690,21 @@ class RuntimeStore:
             redact_payload(dict(verdict_payload)), sort_keys=True, ensure_ascii=False
         )
         with self._write_tx():
+            run = self.get_run(run_id)
+            current = self.get_research_attempt(attempt_id)
+            if (
+                run is None
+                or run.spec_id != spec_id
+                or current is None
+                or current.run_id != run_id
+                or current.spec_id != spec_id
+                or current.epoch != epoch
+                or current.lease_generation != lease_generation
+                or run.phase in {RunPhase.ABORTED, RunPhase.RESEARCH_CLOSED}
+            ):
+                return None
+            if current.project_id != project_id or current.substate == "failed":
+                return None
             cur = self._conn.execute(
                 """
                 UPDATE research_attempts
@@ -4642,9 +4729,6 @@ class RuntimeStore:
                 ),
             )
             if cur.rowcount != 1:
-                return None
-            run = self.get_run(run_id)
-            if run is None:
                 return None
             paused_run = self.update_run(
                 run.model_copy(
@@ -4711,6 +4795,7 @@ class RuntimeStore:
     def record_research_infra_pause(
         self,
         *,
+        lease_generation: int = 0,
         attempt_id: str,
         epoch: int,
         run_id: str,
@@ -4729,39 +4814,42 @@ class RuntimeStore:
             ensure_ascii=False,
         )
         with self._write_tx():
-            if new_substate is not None:
-                cur = self._conn.execute(
-                    """
-                    UPDATE research_attempts
-                    SET substate = ?,
-                        verdict_json = CASE
-                            WHEN audit_sha IS NULL THEN ?
-                            ELSE COALESCE(verdict_json, ?)
-                        END,
-                        updated_at = ?
-                    WHERE attempt_id = ?
-                      AND epoch = ?
-                      AND substate NOT IN ('decided', 'cancelled', 'closed')
-                    """,
-                    (new_substate, meta_json, meta_json, now, attempt_id, int(epoch)),
-                )
-            else:
-                cur = self._conn.execute(
-                    """
-                    UPDATE research_attempts
-                    SET verdict_json = ?,
-                        updated_at = ?
-                    WHERE attempt_id = ?
-                      AND epoch = ?
-                      AND substate NOT IN ('decided', 'cancelled', 'closed')
-                    """,
-                    (meta_json, now, attempt_id, int(epoch)),
-                )
-            if cur.rowcount != 1:
-                return None
             run = self.get_run(run_id)
-            if run is None:
+            current = self.get_research_attempt(attempt_id)
+            if (
+                run is None
+                or run.spec_id != spec_id
+                or current is None
+                or current.run_id != run_id
+                or current.spec_id != spec_id
+                or current.epoch != epoch
+                or current.lease_generation != lease_generation
+                or run.phase in {RunPhase.ABORTED, RunPhase.RESEARCH_CLOSED}
+            ):
                 return None
+            if current.audit_sha or current.substate in {
+                "awaiting_decision",
+                "decided",
+                "cancelled",
+                "closed",
+                "failed",
+            }:
+                return None
+            if (
+                new_substate is None
+                and current.lookup_uncertain
+                and run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            ):
+                return run, current
+            self._conn.execute(
+                """
+                UPDATE research_attempts
+                SET substate = COALESCE(?, substate), verdict_json = ?,
+                    lease_until = NULL, updated_at = ?
+                WHERE attempt_id = ? AND epoch = ?
+                """,
+                (new_substate, meta_json, now, attempt_id, epoch),
+            )
             paused_run = self.update_run(
                 run.model_copy(
                     update={
@@ -5127,6 +5215,36 @@ class RuntimeStore:
                 raise
         return [dict(row) for row in rows]
 
+    def halt_research_outbox(
+        self, attempt: ResearchAttemptRecord, decision_sha: str, error: str
+    ) -> None:
+        """Stop automatic replay on conflict. Explicit replay of this SHA remains possible."""
+        with self._write_tx():
+            changed = self._conn.execute(
+                "UPDATE research_decisions SET status = 'conflict' "
+                "WHERE decision_sha = ? AND attempt_id = ? AND status = 'pending'",
+                (decision_sha, attempt.attempt_id),
+            )
+            if not changed.rowcount:
+                return
+            detail = _bound_redacted_excerpt(error, 600)
+            event = self._insert_event(
+                "research.outbox_conflict",
+                f"Halted pending research outbox recovery for {attempt.spec_id}: {detail}",
+                attempt.spec_id,
+                attempt.run_id,
+                {
+                    "project_id": attempt.project_id,
+                    "spec_id": attempt.spec_id,
+                    "run_id": attempt.run_id,
+                    "attempt_id": attempt.attempt_id,
+                    "decision_sha": decision_sha,
+                    "error": detail,
+                },
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+
     def mark_research_outbox_applied(
         self,
         decision_sha: str,
@@ -5169,6 +5287,13 @@ class RuntimeStore:
         subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
 
         with self._write_tx():
+            decision = self._conn.execute(
+                "SELECT 1 FROM research_decisions WHERE decision_sha = ? AND attempt_id = ? "
+                "AND revision = ? AND action = ? AND action != 'DEFER'",
+                (decision_sha, attempt_id, revision, action),
+            ).fetchone()
+            if decision is None:
+                raise ValueError("Terminal research decision mismatch")
             dec_cur = self._conn.execute(
                 """
                 UPDATE research_decisions
@@ -5177,14 +5302,17 @@ class RuntimeStore:
                 """,
                 (now, decision_sha),
             )
-            self._conn.execute(
+            att_cur = self._conn.execute(
                 """
                 UPDATE research_attempts
                 SET substate = 'closed', lease_until = NULL, updated_at = ?
-                WHERE attempt_id = ? AND epoch = ?
+                WHERE attempt_id = ? AND epoch = ? AND run_id = ? AND project_id = ? AND spec_id = ?
+                  AND active_revision = ? AND substate IN ('decided','closed')
                 """,
-                (now, attempt_id, int(epoch)),
+                (now, attempt_id, int(epoch), run_id, project_id, spec_id, revision),
             )
+            if att_cur.rowcount != 1:
+                raise ValueError("Stale terminal research attempt or epoch")
             run = self.get_run(run_id)
             if run is None:
                 raise ValueError(f"Run {run_id!r} not found during terminal research close")
@@ -5252,15 +5380,64 @@ class RuntimeStore:
             self._broadcast_event(subscribers, event_to_broadcast)
         return closed_run, att
 
+    def abort_absent_research_attempt(
+        self, attempt: ResearchAttemptRecord, *, reason: str, release: Callable[[], None]
+    ) -> RunRecord | None:
+        """Abort only the observed staging/confirmed-absent attempt, without a CANCEL decision."""
+        with self._write_tx():
+            current = self.get_research_attempt(attempt.attempt_id)
+            run = self.get_run(attempt.run_id)
+            if (
+                current is None
+                or run is None
+                or current.run_id != run.id
+                or current.substate != attempt.substate
+                or current.request_sha != attempt.request_sha
+                or current.job_handle != attempt.job_handle
+                or (current.substate == "staging" and (current.request_sha or current.job_handle))
+                or current.substate
+                not in {"staging", "launching", "executing", "collecting", "auditing"}
+            ):
+                return None
+            if (
+                self.update_research_attempt(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    lease_generation=attempt.lease_generation,
+                    substate="failed",
+                    expected_substates=(attempt.substate,),
+                )
+                is None
+            ):
+                return None
+            release()
+            return self.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.ABORTED,
+                        "needs_human_gate": None,
+                        "suggested_cli": None,
+                        "status_reason": reason,
+                        "lease_expires_at": None,
+                        "lease_owner_pid": None,
+                        "finished_at": utc_now_iso(),
+                    }
+                ),
+                preserve_newer_lease=False,
+            )
+
     def cancel_research_attempt_in_store(
         self,
         *,
+        lease_generation: int = 0,
         attempt_id: str,
         epoch: int,
         project_id: str,
         spec_id: str,
         owner: str | None,
         actor: str | None,
+        staging_only: bool = False,
+        settle: Callable[[], None] | None = None,
         reason: str,
     ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
         """Atomically transition a confirmed-cancelled attempt to `cancelled` + `ABORTED`."""
@@ -5276,6 +5453,23 @@ class RuntimeStore:
             ).fetchone()
             if att_row is None or int(att_row["epoch"]) != int(epoch):
                 return None
+            run_id = str(att_row["run_id"])
+            run = self.get_run(run_id)
+            if run is None:
+                return None
+            if (
+                run.spec_id != spec_id
+                or att_row["spec_id"] != spec_id
+                or att_row["project_id"] != project_id
+                or att_row["lease_generation"] != lease_generation
+            ):
+                return None
+            if staging_only and (
+                att_row["substate"] != "staging"
+                or att_row["request_sha"] is not None
+                or att_row["job_handle"] is not None
+            ):
+                return None
             substate = str(att_row["substate"])
             if substate in {"decided", "closed"}:
                 return None
@@ -5288,10 +5482,8 @@ class RuntimeStore:
                 """,
                 (now, attempt_id, int(epoch)),
             )
-            run_id = str(att_row["run_id"])
-            run = self.get_run(run_id)
-            if run is None:
-                return None
+            if settle is not None:
+                settle()
             updated_run = self.update_run(
                 run.model_copy(
                     update={

@@ -260,7 +260,6 @@ def _setup_research_env(
             policy_sha=policy_sha,
             budget=ResearchBudget(
                 wall_seconds=60,
-                cpu_seconds=60,
                 trials=8,
                 parallelism=1,
                 output_bytes=4 * 1024 * 1024,
@@ -331,6 +330,13 @@ def test_research_spike_zero_pr_and_alternate_control_guards(
         tmp_path, temp_repo, handoff_mode=HandoffMode.GIT_STATE
     )
     try:
+        assert spec.research is not None
+        unmetered = spec.research.model_copy(
+            update={"budget": spec.research.budget.model_copy(update={"cpu_seconds": 60})}
+        )
+        assert engine.claim_spec_run(spec.model_copy(update={"research": unmetered})) is None
+        assert store.get_latest_research_attempt(spec.id) is None
+
         # Honor FEAT-079 `hold` before launching
         store.apply_spec_hold(
             spec_id=spec.id, held=True, reason="maintenance freeze", actor="alice"
@@ -414,6 +420,29 @@ def test_research_spike_zero_pr_and_alternate_control_guards(
             )
         with pytest.raises(ValueError, match="durable research attempts"):
             engine.retry_spec(spec.id)
+        from forgecruise.engine._stages import dispatch_claimed_spec
+        from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
+
+        wrong_branch = fake_pr.model_copy(update={"branch_name": "wrong"})
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.merge_queue.land(stripped, run, wrong_branch)
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.promotion.resume_promotion_after_boundary_approval(stripped, run)
+        with pytest.raises(ValueError, match="research-managed"):
+            engine.convergence.run_convergent_review(spec=stripped)
+        with pytest.raises(ValueError, match="research-managed"):
+            dispatch_claimed_spec(
+                engine,
+                stripped,
+                run,
+                plan=WorkPlan(
+                    spec=stripped,
+                    stage=run.stage,
+                    action=RESUME_AFTER_BOUNDARY_APPROVAL,
+                    reason="stale",
+                ),
+            )
+        assert store.get_run(run.id) == run
         # Restore original contract
         spec_store.save_spec(spec)
 
@@ -495,6 +524,22 @@ def test_research_outbox_crash_recovery_idempotent_single_spec(
         assert created is True
         assert dec_row["status"] == "pending"
         assert len(outbox_rows) == 3
+        with pytest.raises(ValueError, match="epoch"):
+            store.finalize_terminal_research_close_in_store(
+                attempt_id=attempt.attempt_id,
+                epoch=attempt.epoch + 1,
+                run_id=attempt.run_id,
+                decision_sha=preview.decision_sha,
+                action=preview.action,
+                project_id="demo",
+                spec_id=spec.id,
+                owner=None,
+                revision=1,
+                actor="alice",
+                reason="stale epoch",
+            )
+        assert store.list_research_decisions()[0]["status"] == "pending"
+        assert store.get_run(attempt.run_id).phase == RunPhase.NEEDS_HUMAN
 
         # Conflicting second decision from a SECOND awaiting attempt on the SAME target
         # MUST fail closed specifically via SQLite unique index (`sqlite3.IntegrityError`)!
@@ -911,6 +956,19 @@ def test_crash_recovery_staging_launching_takeover_uncertain_and_stale_cancel(
         refreshed3 = store.get_research_attempt(att3.attempt_id)
         assert refreshed3 is not None
         assert refreshed3.lease_until != "2020-01-01T00:00:00Z"
+        assert refreshed3.lease_generation == att3.lease_generation + 1
+        assert (
+            store.update_research_attempt(
+                att3.attempt_id,
+                att3.epoch,
+                lease_generation=att3.lease_generation,
+                substate="failed",
+            )
+            is None
+        )
+        assert store.renew_research_attempt_lease(att3.attempt_id, att3.epoch) is None
+        allocator.release_all_for_attempt(att3.attempt_id)
+        assert allocator.outstanding_usage()["wall_seconds"] > 0
         assert refreshed3.last_seq == 1
         assert len(store.list_research_trials(att3.attempt_id)) == 1
 
@@ -923,6 +981,17 @@ def test_crash_recovery_staging_launching_takeover_uncertain_and_stale_cancel(
         )
         # Budget reservation MUST still be retained!
         assert allocator.outstanding_usage()["wall_seconds"] > 0
+
+        assert store.get_research_attempt(att3.attempt_id).lease_until is None
+        engine.reconcile_interrupted_runs()
+        assert len(store.list_events_by_types(["run.needs_human"], run_ids=[run3.id])) == 1
+        stub.mode = "running"
+        engine.reconcile_interrupted_runs()
+        restored = store.get_run(run3.id)
+        assert restored.phase == RunPhase.RESEARCHING and restored.needs_human_gate is None
+        resumed = store.get_research_attempt(att3.attempt_id)
+        assert restored.lease_expires_at == resumed.lease_until and resumed.lease_until
+        assert resumed.verdict_json is None
 
         # Stale cancel targeting old epoch 2 MUST be rejected against current epoch 3!
         with pytest.raises(ResearchCloseoutError, match="Stale research cancel"):
@@ -1395,6 +1464,10 @@ def test_round1_outbox_isolation_rewrite_clamp_path_hardening_and_projections(
         conflict_evs = store.list_events_by_types(["research.outbox_conflict"], run_ids=[r1.id])
         assert len(conflict_evs) == 1
 
+        assert not store.list_pending_terminal_research_decisions(project_id="demo")
+        engine.reconcile_interrupted_runs()
+        assert len(store.list_events_by_types(["research.outbox_conflict"], run_ids=[r1.id])) == 1
+
         # f18 & f19: Durable attempts excluded from promotion draining/projections & Gate #5 CLI
         spike_stripped = spec_store.create_spec(
             kind=SpecKind.SPIKE,
@@ -1435,6 +1508,10 @@ def test_round1_outbox_isolation_rewrite_clamp_path_hardening_and_projections(
             title="Promote integration",
         )
         all_specs = spec_store.list_specs(include_archived=True)
+        assert spike_stripped.id not in promo.depends_on
+        # No implicit promotion edge back to a research-only member.
+        with_dependency = spike_stripped.model_copy(update={"depends_on": [promo.id]})
+        assert not spec_store.validate_dependency_graph([with_dependency, promo])
         # Durable research attempt MUST NOT block promotion draining!
         assert promotion_members_ready_for_runtime(engine.runtime, promo, all_specs) is True
         views = {v.id: v for v in build_spec_views(store, all_specs)}
@@ -1712,3 +1789,209 @@ def test_round2_spawn_failure_lookup_uncertain_recovery_resume_and_missing_spec_
         assert allocator.outstanding_usage()["wall_seconds"] == 0
     finally:
         store.close()
+
+
+def test_staging_hold_releases_without_cancel_and_stale_cancel_cannot_release(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+        run, _ = lane.claim_research_spec(spec)
+        att = store.get_active_research_attempt("demo", spec.id)
+        assert att is not None
+        store.apply_spec_hold(spec_id=spec.id, held=True, reason="freeze", actor="alice")
+        assert lane.execute_research_spec(spec, claimed_run=run).phase == RunPhase.ABORTED
+        assert not store.list_events_by_types(["research.decided"], run_ids=[run.id])
+        assert not any(store.get_outstanding_research_budget().values())
+        store.apply_spec_hold(spec_id=spec.id, held=False, reason=None, actor="alice")
+        new_run, _ = lane.claim_research_spec(spec)
+        new_att = store.get_active_research_attempt("demo", spec.id)
+        assert new_att is not None
+        assert lane.execute_research_spec(spec, claimed_run=run).phase == RunPhase.ABORTED
+        assert store.get_research_attempt(new_att.attempt_id) == new_att
+        assert store.finalize_research_prelaunch(
+            new_att.attempt_id, new_att.epoch, request_sha=DIGEST_A
+        )
+        assert (
+            store.cancel_research_attempt_in_store(
+                attempt_id=new_att.attempt_id,
+                epoch=new_att.epoch,
+                project_id="demo",
+                spec_id=spec.id,
+                owner=None,
+                actor="bob",
+                reason="stale staging snapshot",
+                staging_only=True,
+                settle=lambda: pytest.fail("must not release"),
+            )
+            is None
+        )
+        store.apply_spec_hold(spec_id=spec.id, held=True, reason="after intent", actor="alice")
+        with pytest.raises(ValueError, match="no longer staging"):
+            lane.execute_research_spec(spec, claimed_run=new_run)
+        assert store.get_run(new_run.id).phase == RunPhase.RESEARCHING
+        assert store.get_outstanding_research_budget()["wall_seconds"] > 0
+        assert (
+            store.record_research_infra_pause(
+                attempt_id=att.attempt_id,
+                epoch=att.epoch,
+                run_id=run.id,
+                spec_id=spec.id,
+                reason="late failure",
+                suggested_cli="",
+                new_substate=None,
+            )
+            is None
+        )
+        assert store.get_run(run.id).phase == RunPhase.ABORTED
+        assert (
+            store.record_research_infra_pause(
+                attempt_id=new_att.attempt_id,
+                epoch=new_att.epoch,
+                run_id="missing",
+                spec_id=spec.id,
+                reason="wrong run",
+                suggested_cli="",
+            )
+            is None
+        )
+        assert store.get_research_attempt(new_att.attempt_id).substate == "launching"
+
+
+def test_audit_crash_recovery_and_cancel_preserve_sealed_verdict(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+        with monkeypatch.context() as patch:
+
+            def crash(**kwargs: Any) -> None:
+                raise InterruptedError("audit interrupted")
+
+            patch.setattr("forgecruise.engine.research_lane.audit_research_bundle", crash)
+            with pytest.raises(InterruptedError):
+                lane.execute_research_spec(spec)
+        att = store.get_active_research_attempt("demo", spec.id)
+        assert att.substate == "auditing" and att.bundle_sha
+        assert store.get_outstanding_research_budget()["wall_seconds"] > 0
+        lane._requests_by_attempt.clear()
+        lane._exchanges_by_attempt.clear()
+        lane._backends.clear()
+        engine.reconcile_interrupted_runs()
+        audited = store.get_research_attempt(att.attempt_id)
+        assert audited.substate == "awaiting_decision" and audited.audit_sha
+        assert not any(store.get_outstanding_research_budget().values())
+        assert (
+            store.record_research_infra_pause(
+                attempt_id=att.attempt_id,
+                epoch=att.epoch,
+                run_id=att.run_id,
+                spec_id=spec.id,
+                reason="late uncertain lookup",
+                suggested_cli="",
+                new_substate=None,
+            )
+            is None
+        )
+        monkeypatch.setattr(
+            lane, "_resolve_backend", lambda *_: pytest.fail("audited job was probed")
+        )
+        lane.cancel_research_spec(spec.id)
+        assert store.get_research_attempt(att.attempt_id).verdict_json == audited.verdict_json
+
+
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "sequence_conflict", "id_conflict"])
+def test_recovery_settles_unavailable_spec_or_conflicting_trials(
+    tmp_path: Path, temp_repo: Path, outcome: str
+) -> None:
+    class Backend:
+        def lookup(self, attempt_id: str, **kwargs: Any) -> ResearchJob:
+            return ResearchJob(
+                attempt_id=attempt_id,
+                job_handle="handle",
+                backend="local-sim",
+                request_sha=DIGEST_A,
+                state="running" if outcome.endswith("conflict") else outcome,
+            )
+
+        def events(self, job_handle: str, *, after_seq: int) -> list[ExperimentTrial]:
+            one = ExperimentTrial(trial_id="one", seq=1, state="completed")
+            return [
+                one,
+                one.model_copy(
+                    update={"trial_id": "two"} if outcome == "sequence_conflict" else {"seq": 2}
+                ),
+            ]
+
+        def cancel(self, job_handle: str, *, reason: str) -> ResearchJob:
+            return self.lookup("att").model_copy(update={"state": "cancelled"})
+
+    engine, spec_store, store, _, _, spec = _setup_research_env(
+        tmp_path, temp_repo, extra_backends={"local-sim": Backend()}
+    )
+    with store:
+        run, _ = engine.research_lane.claim_research_spec(spec)
+        att = store.get_active_research_attempt("demo", spec.id)
+        assert att is not None
+        store.finalize_research_prelaunch(att.attempt_id, att.epoch, request_sha=DIGEST_A)
+        if outcome in {"failed", "succeeded"}:
+            spec_store._spec_file_for(spec).unlink()
+        engine.research_lane.reconcile_research_state()
+        assert store.get_research_attempt(att.attempt_id).substate == "failed"
+        paused = store.get_run(run.id)
+        assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        if outcome.endswith("conflict"):
+            assert "trial integrity conflict" in paused.status_reason
+        assert not any(store.get_outstanding_research_budget().values())
+
+
+def test_closeout_rejects_symlinks_and_respects_safe_cleanup_refusal(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.workspace import WorkspaceError
+
+    engine, spec_store, store, paths, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+        run = lane.execute_research_spec(spec)
+        for directory in (paths.experiments_docs_dir, paths.adr_docs_dir):
+            directory.rmdir()
+            directory.symlink_to(tmp_path, target_is_directory=True)
+            with pytest.raises(ResearchDecisionConflictError, match="symlink"):
+                lane.preview(spec.id, action="rewrite", target_kind=SpecKind.FEAT, include_adr=True)
+            directory.unlink()
+            directory.mkdir()
+        assert not store.list_research_outbox()
+        preview = lane.preview(spec.id, action="drop")
+        wt = tmp_path / "refused-worktree"
+        wt.mkdir()
+        store.update_run(run.model_copy(update={"worktree_path": str(wt), "head_sha": "a" * 40}))
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise WorkspaceError("branch mismatch")
+
+        monkeypatch.setattr(engine.sandbox, "safe_cleanup_worktree", refuse)
+        monkeypatch.setattr(
+            engine.sandbox, "cleanup_worktree", lambda *_: pytest.fail("forced cleanup")
+        )
+        with pytest.raises(ResearchDecisionConflictError, match="branch mismatch"):
+            lane.decide(
+                spec.id,
+                action="drop",
+                expected_revision=0,
+                expected_decision_sha=preview.decision_sha,
+            )
+        assert wt.exists() and not spec_store.get_spec(spec.id).archived
+        monkeypatch.setattr(engine.sandbox, "safe_cleanup_worktree", lambda *a, **kw: None)
+
+        def reject_archive(*args: Any) -> None:
+            raise SpecValidationError("occupied archive")
+
+        monkeypatch.setattr(spec_store, "archive_closed_spec", reject_archive)
+        for _ in range(2):
+            lane.reconcile_research_state()
+        assert len(store.list_events_by_types(["research.outbox_conflict"], run_ids=[run.id])) == 1
+        assert store.get_run(run.id).phase == RunPhase.NEEDS_HUMAN

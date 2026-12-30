@@ -194,6 +194,9 @@ class EngineRuntime:
         self.lesson_provider = lesson_provider
         self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
         self.project_id, self.cli_flag = project_id, cli_flag
+        spec_store.research_managed_ids = lambda: store.list_research_managed_spec_ids(
+            project_id=project_id
+        )
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
         self._commit_status_lock = threading.Lock()
         self._last_verified_profile_lock = threading.Lock()
@@ -210,6 +213,11 @@ class EngineRuntime:
         if spec is not None and spec.research is not None:
             return True
         return self.store.has_research_attempts(spec_id, project_id=self.project_id) is True
+
+    def require_delivery_spec(self, spec: SpecContract) -> None:
+        """Reject research at delivery entry points before any side effects."""
+        if self.is_research_managed(spec.id, spec):
+            raise ValueError(f"Refusing delivery operation for research-managed Spec {spec.id}.")
 
     def sync_specs(self) -> list[SpecContract]:
         with self.spec_store.locked():
