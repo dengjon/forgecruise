@@ -6,7 +6,6 @@ import contextlib
 import re
 import threading
 from collections.abc import Collection
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -34,7 +33,10 @@ from forgecruise.engine._helpers import (
     validate_verify_profile_escalation,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
-from forgecruise.engine._planner_rules import plan_matches_latest_run
+from forgecruise.engine._planner_rules import (
+    _is_research_or_inadmissible_seed,
+    plan_matches_latest_run,
+)
 from forgecruise.engine._pr_guard import record_external_merge, validate_pr_branch_identity
 from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
@@ -48,7 +50,8 @@ from forgecruise.engine.planner import (
     WorkPlan,
     WorkPlanner,
 )
-from forgecruise.engine.reconciler import _PRE_PR_PHASES, RunReconciler
+from forgecruise.engine.promotion import PromotionCoordinator
+from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.hosts.local import LocalGitAdapter
@@ -176,64 +179,29 @@ def research_delivery_control_error(
     return None
 
 
+class DeliveryRuntime(EngineRuntime):
+    def list_active_runs(self) -> list[RunRecord]:
+        """Only delivery workers participate in reconciliation, overlap and slot accounting."""
+        return self.store.list_runs(
+            phases=[p for p in RunPhase if p.is_transient and p != RunPhase.RESEARCHING]
+        )
+
+
+class DeliveryPromotionCoordinator(PromotionCoordinator):
+    def execute_promotion(
+        self,
+        spec: SpecContract,
+        *,
+        claimed_run: RunRecord | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        if _is_research_or_inadmissible_seed(self.runtime, spec):
+            raise ValueError(f"Spec {spec.id} is not admissible for promotion.")
+        return super().execute_promotion(spec, claimed_run=claimed_run, stop_event=stop_event)
+
+
 class SpikeAwareRunReconciler(RunReconciler):
-    """Audit merged SPIKEs, skip RESEARCHING runs, and reconcile step-level lessons."""
-
-    def reconcile_interrupted_runs(self) -> list[RunRecord]:
-        """Reconcile expired delivery runs while strictly leaving `RESEARCHING` runs untouched."""
-        specs = self.runtime.sync_specs()
-        if self.runtime.handoff_enabled():
-            self._recover_boundary_handoffs({spec.id: spec for spec in specs})
-        now_dt = datetime.now(UTC)
-        interrupted = [
-            run
-            for run in self.runtime.list_active_runs()
-            if run.phase != RunPhase.RESEARCHING and not self._has_active_lease(run, now_dt=now_dt)
-        ]
-        recovered: list[RunRecord] = []
-
-        for run in interrupted:
-            self.runtime.reconcile_running_steps(
-                run.id,
-                summary_suffix=" (worker interrupted)",
-            )
-            existing_spec: SpecContract | None = None
-            with contextlib.suppress(Exception):
-                existing_spec = self.runtime.spec_store.get_spec(run.spec_id)
-
-            is_pre_pr_promo = (
-                run.pr_number is None and existing_spec is not None and existing_spec.is_promotion
-            )
-            pr: PullRequestInfo | None = None
-            if not is_pre_pr_promo:
-                pr = self.runtime.safe_get_pull_request(
-                    branch_name=run.branch_name,
-                    pr_number=run.pr_number,
-                    spec_id=run.spec_id,
-                    run_id=run.id,
-                )
-
-            if pr is not None and (
-                reason := validate_pr_branch_identity(existing_spec or run, run.branch_name, pr)
-            ):
-                recovered.append(self._recover_mid_pr_crash(run, existing_spec, reason))
-            elif pr is not None and pr.state == PullRequestState.MERGED:
-                recovered.append(self._recover_external_merge(run, existing_spec, pr))
-            elif (
-                run.pr_number is None
-                and run.boundary_approval is None
-                and (
-                    run.phase in _PRE_PR_PHASES
-                    or (existing_spec is not None and existing_spec.is_promotion)
-                )
-            ):
-                recovered.append(self._recover_pre_pr_crash(run, existing_spec))
-            else:
-                recovered.append(self._recover_mid_pr_crash(run, existing_spec))
-
-        if recovered:
-            self.runtime.sync_specs()
-        return recovered
+    """Audit merged SPIKEs and reconcile step-level lessons."""
 
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo

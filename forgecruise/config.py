@@ -3680,21 +3680,18 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_verify_env_passthrough_credentials(self) -> ProjectConfig:
-        forbidden_creds = self.configured_credential_env_keys()
-        if self.verify_env_passthrough:
-            validate_verify_env_passthrough(
-                self.verify_env_passthrough,
-                extra_forbidden_keys=forbidden_creds,
-                err_cls=ConfigError,
-            )
-        for binding in self.research_policy.backend_bindings.values():
-            if binding.env_allowlist:
-                validate_verify_env_passthrough(
-                    binding.env_allowlist,
-                    extra_forbidden_keys=forbidden_creds,
-                    err_cls=ConfigError,
-                )
+        self.validate_env_passthrough_credentials(self.configured_credential_env_keys())
         return self
+
+    def validate_env_passthrough_credentials(self, forbidden_creds: Sequence[str]) -> None:
+        """Keep project and workspace credentials out of verify and research workers."""
+        validate_verify_env_passthrough(
+            self.verify_env_passthrough, extra_forbidden_keys=forbidden_creds
+        )
+        for binding in self.research_policy.backend_bindings.values():
+            validate_verify_env_passthrough(
+                binding.env_allowlist, extra_forbidden_keys=forbidden_creds
+            )
 
     @field_validator("verify_proxy_url", mode="before")
     @classmethod
@@ -5253,9 +5250,7 @@ def load_workspace_project_context(
     if apply_overrides:
         workspace_secrets.update(local_cfg.configured_secret_env_keys())
     workspace_secret_env_keys = tuple(sorted(workspace_secrets))
-    validate_verify_env_passthrough(
-        effective.verify_env_passthrough, extra_forbidden_keys=workspace_secret_env_keys
-    )
+    effective.validate_env_passthrough_credentials(workspace_secret_env_keys)
 
     # Resolve target_repo and managed checkout mode
     m_repo_dir = managed_repo_path(ws_root, clean_id) if effective.repo_url else None

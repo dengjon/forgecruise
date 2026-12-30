@@ -11,6 +11,8 @@ from forgecruise.config import ProjectConfig, WorkerRole
 from forgecruise.council import validate_council_member_runners
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._controls import (
+    DeliveryPromotionCoordinator,
+    DeliveryRuntime,
     SpikeAwareRunReconciler,
     run_abort_spec,
     run_approve_pr,
@@ -25,7 +27,6 @@ from forgecruise.engine._controls import (
     run_unhold_spec_checked,
 )
 from forgecruise.engine._helpers import LessonProvider, VerifyProfileError
-from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine._stages import (
     dispatch_claimed_spec,
     run_converge_stage,
@@ -36,7 +37,6 @@ from forgecruise.engine._tick import resolve_runner_wiring, run_engine_tick
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import WorkPlan, WorkPlanner
-from forgecruise.engine.promotion import PromotionCoordinator
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.models import (
     CommandExecutionResult,
@@ -148,7 +148,7 @@ class WorkflowEngine:
             review_timeout_sec=config.review_timeout_sec,
             agent_call_semaphore=self._agent_call_semaphore,
         )
-        self.runtime = EngineRuntime(
+        self.runtime = DeliveryRuntime(
             repo_root=repo_root,
             config=config,
             spec_store=spec_store,
@@ -174,7 +174,9 @@ class WorkflowEngine:
         self.coding_executor = CodingExecutor(self.runtime)
         self.convergence = ConvergenceLoop(self.runtime, self.coding_executor)
         self.merge_queue = MergeQueue(self.runtime)
-        self.promotion = PromotionCoordinator(self.runtime, self.convergence, self.merge_queue)
+        self.promotion = DeliveryPromotionCoordinator(
+            self.runtime, self.convergence, self.merge_queue
+        )
         self.planner = WorkPlanner(
             self.runtime, is_promotion_drained=self.promotion.is_promotion_drained
         )

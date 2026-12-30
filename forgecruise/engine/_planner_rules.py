@@ -66,15 +66,22 @@ def _is_research_or_inadmissible_seed(runtime: EngineRuntime, spec: SpecContract
 PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
 
 
+def pending_promotion_members(spec: SpecContract, specs: list[SpecContract]) -> list[str]:
+    """Return delivery members still blocking branch drain for the planner and CLI."""
+    if not spec.wait_for_branch_specs:
+        return []
+    return [
+        member.id
+        for member in specs
+        if member.id != spec.id
+        and member.target_branch == spec.promote_from
+        and member.research is None
+        and member.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+    ]
+
+
 def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bool:
-    return bool(spec.promote_from) and (
-        not spec.wait_for_branch_specs
-        or all(
-            member.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            for member in specs
-            if member.id != spec.id and member.target_branch == spec.promote_from
-        )
-    )
+    return bool(spec.promote_from) and not pending_promotion_members(spec, specs)
 
 
 ConflictProbe = Callable[[str, str], MergeTreeProbeResult | None]

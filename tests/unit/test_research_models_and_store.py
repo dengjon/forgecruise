@@ -33,6 +33,8 @@ from forgecruise.config import (
     save_project_config,
     save_workspace_config,
 )
+from forgecruise.engine._planner_rules import promotion_members_ready
+from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.engine.workflow import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -808,6 +810,69 @@ def test_v8_to_v9_research_schema_migration_and_ro_fallback(
 # ---------------------------------------------------------------------------
 
 
+def _research_claim_args() -> dict[str, Any]:
+    return dict(
+        project_id="demo",
+        spec_id="SPIKE-050",
+        spec_sha=DIGEST_A,
+        base_oid=OID_40,
+        policy_sha=DIGEST_C,
+        backend="sandbox-local",
+        budget=_sample_budget(),
+        branch_name="fc/SPIKE-050-bench",
+        target_branch="main",
+    )
+
+
+@pytest.mark.parametrize("gate", list(NeedsHumanGate))
+def test_claims_preserve_unresolved_gates(
+    runtime_store: RuntimeStore, gate: NeedsHumanGate
+) -> None:
+    args = _research_claim_args()
+    paused = runtime_store.create_run(
+        RunRecord(
+            id="run-001",
+            spec_id=args["spec_id"],
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=gate,
+            branch_name=args["branch_name"],
+            target_branch="main",
+        )
+    )
+    assert runtime_store.claim_research_attempt(**args) is None
+    if gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+        # No indexed contract or live attempt to protect the pause.
+        for gates in (None, {gate}):
+            assert (
+                runtime_store.claim_and_create_run(
+                    spec_id=paused.spec_id,
+                    phase=RunPhase.CODING,
+                    branch_name=paused.branch_name,
+                    target_branch="main",
+                    max_autofix_rounds=2,
+                    allow_resumable_needs_human=True,
+                    resumable_gates=gates,
+                )
+                is None
+            )
+    assert runtime_store.list_runs() == [paused]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("backend", "   "), ("spec_sha", OID_40), ("policy_sha", "z" * 64), ("base_oid", "a" * 41)],
+)
+def test_invalid_research_claim_has_no_side_effects(
+    runtime_store: RuntimeStore, field: str, value: str
+) -> None:
+    args = _research_claim_args()
+    with pytest.raises(ValueError, match=field):
+        runtime_store.claim_research_attempt(**{**args, field: value})
+    assert runtime_store.list_runs() == []
+    claimed = runtime_store.claim_research_attempt(**args)
+    assert claimed is not None and claimed[1].epoch == 1
+
+
 def test_research_ledger_claims_prelaunch_constraints_and_reclaim_protection(
     tmp_path: Path,
 ) -> None:
@@ -1444,6 +1509,12 @@ def test_reconciler_skips_expired_researching_runs_and_delivery_controls_isolate
         assert claimed is not None
         res_run, _attempt = claimed
 
+        assert RunReconciler(engine.runtime).reconcile_interrupted_runs() == []
+        assert store.list_runs(phases=[RunPhase.RESEARCHING]) == [res_run]
+        assert ConcurrentScheduler(engine)._count_live_slots_by_project()[1] == 0
+        ready, _ = engine.select_dispatchable_specs(max_slots=1)
+        assert [spec.id for spec in ready] == [delivery_spec.id]
+
         coding_run = store.create_run(
             RunRecord(
                 id="run-050",
@@ -1602,6 +1673,18 @@ def test_direct_stages_cli_claim_and_promotion_auto_depends_on(temp_repo: Path) 
         assert seed_claim.exit_code == 1
         assert "seed_binding" in seed_claim.output.lower()
 
+        assert not promotion_members_ready(promo, [delivery_member, research_spec])
+        merged = delivery_member.model_copy(update={"status": SpecStatus.MERGED})
+        assert promotion_members_ready(promo, [merged, research_spec])
+        spec_store.save_spec(merged)
+        spec_store.save_spec(
+            promo.model_copy(update={"status": SpecStatus.READY, "spec_approved": True})
+        )
+        promo_claim = runner.invoke(
+            cli_app, ["spec", "claim", promo.id, "--path", str(temp_repo), "--json"]
+        )
+        assert promo_claim.exit_code == 0, promo_claim.output
+
         # f3: Direct WorkflowEngine.execute_spec / dispatch_spec / converge_spec / approve_pr
         engine = WorkflowEngine(
             repo_root=temp_repo,
@@ -1624,6 +1707,21 @@ def test_direct_stages_cli_claim_and_promotion_auto_depends_on(temp_repo: Path) 
                 engine.dispatch_spec(blocked_spec)
             with pytest.raises(ValueError):
                 engine.converge_spec(blocked_spec)
+        with pytest.raises(ValidationError, match="promote_from"):
+            SpecContract.model_validate(
+                {**seeded_spec.model_dump(), "promote_from": "feat/integration"}
+            )
+        # model_copy skips validation. Guard the coordinator before it can create a run.
+        for blocked in (seeded_spec, research_spec):
+            invalid = blocked.model_copy(update={"promote_from": "feat/source"})
+            for execute in (
+                engine.execute_spec,
+                engine.converge_spec,
+                engine.execute_promotion,
+                engine.promotion.execute_promotion,
+            ):
+                with pytest.raises(ValueError, match="not admissible"):
+                    execute(invalid)
         with pytest.raises(ValueError, match="not admissible"):
             engine.approve_pr(seeded_spec.id)
         assert store.list_runs() == []
@@ -1690,6 +1788,32 @@ def test_docs_root_ancestor_symlinks_secondary_checkout_and_wheel_install(
     resolved = resolve_research_docs_paths(ctx)
     assert resolved.root == user_repo.resolve()
     assert resolved.experiments_dir == (user_repo / "docs" / "experiments").resolve()
+
+
+def test_backend_cannot_inherit_cleared_workspace_credential(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    from forgecruise.config import HostAuthConfig
+
+    ws = tmp_path / "ws"
+    key = "CUSTOM_CORP_PAT"
+    cfg = WorkspaceConfig(
+        defaults=ProjectConfig(host_auth=HostAuthConfig(provider="github", token_env=key))
+    )
+    save_workspace_config(ws, cfg)
+    project = project_dir_path(ws, cfg, "demo")
+    project.mkdir(parents=True)
+    project_config_path(project).write_text(
+        yaml.safe_dump({"repo_path": str(temp_repo), "host_auth": None}), encoding="utf-8"
+    )
+    assert load_workspace_project_context(ws, "demo", env={}).config.host_auth is None
+    binding = {"isolation_mode": "trusted_local", "executable": "/opt/sim", "env_allowlist": [key]}
+    policy = {"backend_bindings": {"sim": binding}}
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"projects": {"demo": {"research_policy": policy}}}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_workspace_project_context(ws, "demo", env={})
 
 
 def test_backend_binding_hardening_atomic_merge_and_policy_sha_strict_parity(

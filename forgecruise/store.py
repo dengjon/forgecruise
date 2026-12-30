@@ -55,6 +55,8 @@ from forgecruise.models import (
 from forgecruise.projections import parse_iso_utc, redact_text
 from forgecruise.research.models import (
     DIGEST_RE,
+    GIT_OID_RE,
+    KEY_RE,
     TERMINAL_RESEARCH_SUBSTATES,
     ResearchBudget,
     ResearchContract,
@@ -1849,8 +1851,7 @@ class RuntimeStore:
         - Blocks live transient runs whose lease has not expired.
         - Reclaims stale transient runs whose `lease_expires_at < now` (marking them `ABORTED`).
         - Allows claiming over `RunPhase.HANDED_OFF` and `RunPhase.ABORTED`.
-        - Allows claiming over `RunPhase.NEEDS_HUMAN` only when `allow_resumable_needs_human=True`
-          (optionally constrained to `resumable_gates`).
+        - Only delivery gates are resumable, subject to the caller's resume policy.
         - Records `lease_expires_at` and `lease_owner_pid` under `BEGIN IMMEDIATE`.
         """
         normalized_spec_id = spec_id.strip().upper()
@@ -1943,13 +1944,14 @@ class RuntimeStore:
                     )
                     reclaimed_subscribers = list(self._subscribers)
                 elif latest_phase == RunPhase.NEEDS_HUMAN:
+                    raw_gate = latest_row["needs_human_gate"]
+                    latest_gate = NeedsHumanGate(raw_gate) if raw_gate else None
+                    if latest_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                        return None
                     if not allow_resumable_needs_human and resumable_gates is None:
                         return None
-                    if resumable_gates is not None:
-                        raw_gate = latest_row["needs_human_gate"]
-                        latest_gate = NeedsHumanGate(raw_gate) if raw_gate else None
-                        if latest_gate not in resumable_gates:
-                            return None
+                    if resumable_gates is not None and latest_gate not in resumable_gates:
+                        return None
 
             run_id = self._allocate_run_id_in_tx()
             run = RunRecord(
@@ -3799,7 +3801,7 @@ class RuntimeStore:
           (distinguishing proven never-launched claims from `launching`/`executing`).
         - Records the initial idempotent budget reservation in `research_budget_ledger`.
         - Enforces at most one live non-terminal attempt per `(project_id, spec_id)` and
-          refuses to overlap any active transient, `MERGED`, or `RESEARCH_CLOSED` run.
+          refuses to supersede active runs, unresolved human gates or completed deliveries.
         """
         normalized_project_id = project_id.strip()
         normalized_spec_id = spec_id.strip().upper()
@@ -3807,6 +3809,15 @@ class RuntimeStore:
             raise ValueError("project_id cannot be empty")
         if not normalized_spec_id:
             raise ValueError("spec_id cannot be empty")
+        backend = backend.strip()
+        if not KEY_RE.fullmatch(backend):
+            raise ValueError("Invalid research backend")
+        if not DIGEST_RE.fullmatch(spec_sha):
+            raise ValueError("Invalid research spec_sha (expected 64-hex)")
+        if not DIGEST_RE.fullmatch(policy_sha):
+            raise ValueError("Invalid research policy_sha (expected 64-hex)")
+        if not GIT_OID_RE.fullmatch(base_oid):
+            raise ValueError("Invalid research base_oid (expected 40- or 64-hex)")
 
         now_dt = datetime.now(UTC)
         now = _format_utc_iso(now_dt)
@@ -3827,7 +3838,8 @@ class RuntimeStore:
             if latest_run_row is not None:
                 latest_phase = RunPhase(latest_run_row["phase"])
                 if (
-                    latest_phase in {RunPhase.MERGED, RunPhase.RESEARCH_CLOSED}
+                    latest_phase
+                    in {RunPhase.MERGED, RunPhase.RESEARCH_CLOSED, RunPhase.NEEDS_HUMAN}
                     or latest_phase.is_transient
                 ):
                     return None
@@ -3897,7 +3909,7 @@ class RuntimeStore:
                     spec_sha,
                     base_oid,
                     policy_sha,
-                    backend.strip(),
+                    backend,
                     lease_until,
                     deadline_at,
                     now,

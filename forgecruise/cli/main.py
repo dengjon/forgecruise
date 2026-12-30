@@ -93,6 +93,7 @@ from forgecruise.engine._helpers import (
     run_worktree_verify,
     validate_verify_profile_escalation,
 )
+from forgecruise.engine._planner_rules import pending_promotion_members
 from forgecruise.engine._spec_drift import (
     SpecDriftReport,
     _GitProbeRunner,
@@ -1971,14 +1972,8 @@ def cmd_spec_claim(
             return
 
         # Verify Promotion Spec branch drain under lock.
-        if spec.is_promotion and spec.promote_from and spec.wait_for_branch_specs:
-            pending_members = sorted(
-                item.id
-                for item in all_specs
-                if item.id != spec.id
-                and item.target_branch == spec.promote_from
-                and item.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            )
+        if spec.is_promotion and spec.promote_from:
+            pending_members = sorted(pending_promotion_members(spec, all_specs))
             if pending_members:
                 _fail(
                     f"Promotion Spec {spec.id} cannot be claimed until all branch Specs on "

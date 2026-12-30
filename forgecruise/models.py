@@ -742,6 +742,10 @@ class SpecFrontmatter(BaseModel):
                     f"Spec {self.id}: 'seed_binding' requires explicit spec_review: true"
                 )
         if self.promote_from is not None:
+            if self.seed_binding is not None:
+                raise ValueError(
+                    f"Spec {self.id}: seed_binding cannot be combined with promote_from"
+                )
             if self.kind == SpecKind.SPIKE:
                 raise ValueError(
                     f"Spec {self.id}: kind 'spike' cannot be combined with "
