@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import posixpath
 import secrets
@@ -181,6 +182,13 @@ def _reject_json_constant(constant: str) -> Any:
     raise ExchangeValidationError(f"Non-finite JSON constant rejected: {constant!r}")
 
 
+def _parse_finite_float(raw_token: str) -> float:
+    val = float(raw_token)
+    if not math.isfinite(val):
+        raise ExchangeValidationError(f"Non-finite JSON float literal rejected: {raw_token!r}")
+    return val
+
+
 def parse_untrusted_json_bytes(
     raw: bytes,
     *,
@@ -210,6 +218,7 @@ def parse_untrusted_json_bytes(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
         )
     except ExchangeError:
         raise
@@ -396,11 +405,10 @@ def _materialize_snapshot_submodules(
     submodule_mirrors: Mapping[str, str] | None,
     git_bin: str,
     depth: int = 1,
+    path_prefix: str = "",
     ancestor_oids: frozenset[str] = frozenset(),
 ) -> None:
     """Inspect `160000` gitlinks at `base_oid`; export pinned trees or fail closed."""
-    if depth > 4:
-        raise ExchangeError("Submodule recursion depth exceeded limit (4) while staging snapshot")
     try:
         ls_proc = _run_git_hardened(
             ["ls-tree", "-r", "-z", base_oid],
@@ -415,8 +423,11 @@ def _materialize_snapshot_submodules(
     if not gitlinks:
         return
 
+    if depth > 4:
+        raise ExchangeError("Submodule recursion depth exceeded limit (4) while staging snapshot")
+
     if submodules == SubmoduleMode.NONE and not submodule_mirrors:
-        names = ", ".join(rel for rel, _ in gitlinks)
+        names = ", ".join(f"{path_prefix}/{rel}" if path_prefix else rel for rel, _ in gitlinks)
         raise ExchangeError(
             f"Pinned base_oid {base_oid} contains unresolvable submodule gitlink(s): {names}. "
             "Configure local submodule_mirrors to materialize pinned submodules safely."
@@ -429,17 +440,20 @@ def _materialize_snapshot_submodules(
 
     snapshot_real = snapshot_dir.resolve(strict=True)
     for rel_path, child_oid in gitlinks:
+        canonical_rel = f"{path_prefix}/{rel_path}" if path_prefix else rel_path
         if child_oid in ancestor_oids:
-            raise ExchangeError(f"Detected cyclic submodule gitlink at {rel_path!r} ({child_oid})")
-        raw_mirror = validated_mirrors.get(rel_path)
+            raise ExchangeError(
+                f"Detected cyclic submodule gitlink at {canonical_rel!r} ({child_oid})"
+            )
+        raw_mirror = validated_mirrors.get(canonical_rel)
         if not raw_mirror:
             raise ExchangeError(
-                f"Missing local submodule mirror for pinned gitlink {rel_path!r} ({child_oid})"
+                f"Missing local submodule mirror for pinned gitlink {canonical_rel!r} ({child_oid})"
             )
         mirror_path = Path(raw_mirror)
         if not mirror_path.is_dir():
             raise ExchangeError(
-                f"Submodule mirror for {rel_path!r} is not a directory: {mirror_path}"
+                f"Submodule mirror for {canonical_rel!r} is not a directory: {mirror_path}"
             )
         try:
             verify_proc = _run_git_hardened(
@@ -454,24 +468,24 @@ def _materialize_snapshot_submodules(
             ) from exc
         if verify_proc.returncode != 0 or verify_proc.stdout.strip() != "commit":
             raise ExchangeError(
-                f"Pinned submodule OID {child_oid} for {rel_path!r} not found in mirror "
+                f"Pinned submodule OID {child_oid} for {canonical_rel!r} not found in mirror "
                 f"{mirror_path}"
             )
         sub_target = snapshot_dir / rel_path
-        _assert_no_symlink_ancestors(sub_target, label=f"submodule target {rel_path!r}")
+        _assert_no_symlink_ancestors(sub_target, label=f"submodule target {canonical_rel!r}")
         if sub_target.exists():
             _make_scratch_tree_writable(sub_target)
             shutil.rmtree(sub_target)
         sub_target.mkdir(parents=True, exist_ok=True)
         resolved_sub = sub_target.resolve(strict=True)
         if not resolved_sub.is_relative_to(snapshot_real):
-            raise ExchangeError(f"Submodule target {rel_path!r} escaped snapshot root")
+            raise ExchangeError(f"Submodule target {canonical_rel!r} escaped snapshot root")
         _export_git_tree_archive(
             mirror_path,
             child_oid,
             sub_target,
             git_bin=git_bin,
-            rel_label=rel_path,
+            rel_label=canonical_rel,
         )
         if submodules == SubmoduleMode.RECURSIVE:
             _materialize_snapshot_submodules(
@@ -482,6 +496,7 @@ def _materialize_snapshot_submodules(
                 submodule_mirrors=submodule_mirrors,
                 git_bin=git_bin,
                 depth=depth + 1,
+                path_prefix=canonical_rel,
                 ancestor_oids=ancestor_oids | {child_oid},
             )
 
@@ -837,9 +852,17 @@ def _validate_events_bytes(
         if seq > after_seq:
             events_by_seq[seq] = event
 
-    merged_hashes: dict[int, str] = {**priors, **observed_hashes}
-    highest_seq = max(merged_hashes.keys(), default=0)
-    missing_seqs = tuple(seq for seq in range(1, highest_seq + 1) if seq not in merged_hashes)
+    # Every previously persisted seq in `priors` MUST still be present in the journal;
+    # never allow priors to backfill deleted or truncated historical lines.
+    missing_priors = sorted(seq for seq in priors if seq not in observed_hashes)
+    if missing_priors:
+        raise ExchangeSeqConflictError(
+            "Historical journal truncation/deletion detected: previously persisted "
+            f"seq(s) missing from events.jsonl: {missing_priors}"
+        )
+
+    highest_seq = max(observed_hashes.keys(), default=0)
+    missing_seqs = tuple(seq for seq in range(1, highest_seq + 1) if seq not in observed_hashes)
     if require_no_gaps and missing_seqs:
         raise ExchangeValidationError(
             f"events.jsonl has missing sequence gap(s) before final_seq={highest_seq}: "
@@ -849,7 +872,7 @@ def _validate_events_bytes(
     ordered_events = tuple(events_by_seq[seq] for seq in sorted(events_by_seq))
     return EventsReadResult(
         events=ordered_events,
-        seq_hashes=merged_hashes,
+        seq_hashes=dict(observed_hashes),
         highest_seq=highest_seq,
         missing_seqs=missing_seqs,
         has_partial_tail=has_partial_tail,
@@ -872,23 +895,25 @@ def read_events_jsonl(
 
     - Reads with `O_NOFOLLOW` + regular-file + hardlink checks and a pre-read byte cap.
     - Verifies every observed sequence number against `prior_seq_hashes` (quarantining
-      historical conflicting replays even when `seq <= after_seq`).
+      historical conflicting replays or deletions even when `seq <= after_seq`).
     - Deduplicates identical `(seq, seq_hash)` records cleanly.
     - Detects missing sequence gaps and partial trailing lines.
     """
     try:
         raw = _open_regular_file_nofollow_bounded(path, max_bytes=max_bytes)
     except FileNotFoundError:
+        if prior_seq_hashes:
+            missing = sorted(prior_seq_hashes.keys())
+            raise ExchangeSeqConflictError(
+                f"events.jsonl disappeared after persisted sequence(s) {missing}: {path}"
+            ) from None
         if require_complete:
             raise ExchangeValidationError(f"Required events.jsonl is missing: {path}") from None
-        priors = dict(prior_seq_hashes or {})
-        highest = max(priors.keys(), default=0)
-        missing = tuple(seq for seq in range(1, highest + 1) if seq not in priors)
         return EventsReadResult(
             events=(),
-            seq_hashes=priors,
-            highest_seq=highest,
-            missing_seqs=missing,
+            seq_hashes={},
+            highest_seq=0,
+            missing_seqs=(),
             has_partial_tail=False,
             bytes_read=0,
         )
@@ -1265,18 +1290,30 @@ def seal_artifact_bundle(
             )
 
         trials_by_id = _validate_trial_lineage(bundle.trials)
-        # Cross-check journal trial records against bundle.trials so scores/states cannot drift.
+        # Bidirectional cross-check: bundle.trials must match logged journal trials exactly.
         journal_trials: dict[str, ExperimentTrial] = {}
         for ev in events_result.events:
             if isinstance(ev, ExperimentTrial):
                 journal_trials[ev.trial_id] = ev
+        unlogged_trials = sorted(set(trials_by_id) - set(journal_trials))
+        if unlogged_trials:
+            raise ExchangeValidationError(
+                f"Unlogged/fabricated trial(s) in bundle.trials absent from events.jsonl: "
+                f"{unlogged_trials}"
+            )
+        for tid, b_trial in trials_by_id.items():
+            if b_trial.seq < 1 or b_trial.seq > bundle.final_seq:
+                raise ExchangeValidationError(
+                    f"Bundle trial {tid!r} has out-of-range seq={b_trial.seq} "
+                    f"(expected 1..{bundle.final_seq})"
+                )
         for tid, j_trial in journal_trials.items():
-            b_trial = trials_by_id.get(tid)
-            if b_trial is None:
+            matched_trial = trials_by_id.get(tid)
+            if matched_trial is None:
                 raise ExchangeValidationError(
                     f"Journal trial {tid!r} is missing from bundle.trials"
                 )
-            if compute_event_seq_hash(b_trial) != compute_event_seq_hash(j_trial):
+            if compute_event_seq_hash(matched_trial) != compute_event_seq_hash(j_trial):
                 raise ExchangeValidationError(
                     f"Bundle trial {tid!r} differs from recorded journal entry"
                 )

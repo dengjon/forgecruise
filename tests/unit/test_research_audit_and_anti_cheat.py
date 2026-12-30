@@ -1458,3 +1458,210 @@ def test_controller_holdout_prediction_scoring_and_strict_invalid_over_falsified
     )
     assert res_mixed.verdict.finding == "invalid"
     assert res_mixed.admissible_actions == ("DROP", "DEFER")
+
+
+def test_audit_policy_sha_enforced_without_binding_arg_and_no_silent_host_downgrade(
+    tmp_path: Path,
+) -> None:
+    """Regressions f12 & f13: verify policy_sha and isolated binding without optional args."""
+    repo = tmp_path / "repo"
+    base_oid = _init_eval_repo(repo)
+    sandbox = _make_sandbox(repo, tmp_path)
+    policy, _binding, _policy_sha = _make_policy_and_binding()
+    spec = _make_spec(allowed_paths=["src/"])
+
+    plan = ReplayEvaluationPlan(
+        plan_id="plan-f12-f13",
+        scenarios=(ScenarioFixture(scenario_id="s_ok", command="true"),),
+        metric_name="accuracy",
+        unit="ratio",
+        direction="maximize",
+        min_effect=0.05,
+    )
+    budget = ResearchBudget(wall_seconds=60)
+    # Forged policy_sha that does NOT match policy + policy.backend_bindings["opt-backend"]!
+    forged_req = ResearchRequest(
+        project_id="demo",
+        spec_id="SPIKE-010",
+        run_id="run-018",
+        attempt_id="att-run-018-e1",
+        epoch=1,
+        spec_sha=DIGEST_SPEC,
+        base_oid=base_oid,
+        input_manifest_sha=DIGEST_INPUT,
+        effective_budget=budget,
+        contract=ResearchContract(
+            question="Forged policy_sha must be caught without optional args",
+            backend="opt-backend",
+            policy_sha="0" * 64,
+            budget=budget,
+            task=FeasibilityTask(
+                baseline_h0="H0",
+                intervention_h1="H1",
+                falsifier="F",
+                evaluation_plan_sha=plan.compute_seal_sha(),
+            ),
+        ),
+    )
+    sealed = _seal_bundle_fixture(
+        tmp_path,
+        tag="f12-forged-policy",
+        request=forged_req,
+        patch_text=None,
+        trials=[ExperimentTrial(trial_id="t-1", seq=1, state="completed", scenario_ids=("s_ok",))],
+        task_mode="C",
+    )
+
+    # f13: Omitting search_isolation (or passing TRUSTED_LOCAL) for an ISOLATED_CONTAINER binding
+    # when require_isolated_for_untrusted=False MUST STILL refuse HostVerifyExecutor!
+    permissive_policy = policy.model_copy(update={"require_isolated_for_untrusted": False})
+    with pytest.raises(ReplayIsolationError, match="HostVerifyExecutor"):
+        audit_research_bundle(
+            request=forged_req,
+            spec=spec,
+            sealed_bundle=sealed,
+            policy=permissive_policy,
+            sandbox=sandbox,
+            verify_executor=HostVerifyExecutor(),
+            evaluation_plan=plan,
+        )
+    with pytest.raises(ReplayIsolationError, match="conflicts with backend binding"):
+        audit_research_bundle(
+            request=forged_req,
+            spec=spec,
+            sealed_bundle=sealed,
+            policy=permissive_policy,
+            sandbox=sandbox,
+            verify_executor=HostVerifyExecutor(),
+            search_isolation=ResearchIsolationMode.TRUSTED_LOCAL,
+            evaluation_plan=plan,
+        )
+
+    # f12: Omitting expected_policy_sha and backend_binding still catches forged policy_sha!
+    executor = _CountingQualifiedDockerReplayExecutor()
+    res_forged = audit_research_bundle(
+        request=forged_req,
+        spec=spec,
+        sealed_bundle=sealed,
+        policy=policy,
+        sandbox=sandbox,
+        verify_executor=executor,
+        evaluation_plan=plan,
+    )
+    assert res_forged.verdict.finding == "invalid"
+    assert "policy_sha" in res_forged.verdict.rationale
+    assert len(executor.calls) == 0
+
+
+def test_audit_handles_untrusted_numeric_overflow_and_nul_bytes_without_crashing(
+    tmp_path: Path,
+) -> None:
+    """Regressions f14 & f15: huge ints, float64 overflow, and NUL bytes classify cleanly."""
+    repo = tmp_path / "repo"
+    base_oid = _init_eval_repo(repo)
+    sandbox = _make_sandbox(repo, tmp_path)
+    policy, binding, policy_sha = _make_policy_and_binding()
+    spec = _make_spec(allowed_paths=["src/"])
+    budget = ResearchBudget(wall_seconds=60)
+
+    def _run_case(tag: str, cmd: str, seeds: tuple[int, ...] = (0,)) -> str:
+        plan = ReplayEvaluationPlan(
+            plan_id=f"plan-{tag}",
+            scenarios=(ScenarioFixture(scenario_id="s1", command=cmd, seeds=seeds),),
+            metric_name="score",
+            unit="ratio",
+            direction="maximize",
+            min_effect=0.1,
+        )
+        req = ResearchRequest(
+            project_id="demo",
+            spec_id="SPIKE-010",
+            run_id="run-019",
+            attempt_id=f"att-{tag}-e1",
+            epoch=1,
+            spec_sha=DIGEST_SPEC,
+            base_oid=base_oid,
+            input_manifest_sha=DIGEST_INPUT,
+            effective_budget=budget,
+            contract=ResearchContract(
+                question=f"Adversarial case {tag}",
+                backend="opt-backend",
+                policy_sha=policy_sha,
+                budget=budget,
+                task=FeasibilityTask(
+                    baseline_h0="H0",
+                    intervention_h1="H1",
+                    falsifier="F",
+                    evaluation_plan_sha=plan.compute_seal_sha(),
+                ),
+            ),
+        )
+        sealed = _seal_bundle_fixture(
+            tmp_path,
+            tag=tag,
+            request=req,
+            patch_text=None,
+            trials=[
+                ExperimentTrial(trial_id="t-1", seq=1, state="completed", scenario_ids=("s1",))
+            ],
+            task_mode="C",
+        )
+        res = audit_research_bundle(
+            request=req,
+            spec=spec,
+            sealed_bundle=sealed,
+            policy=policy,
+            sandbox=sandbox,
+            verify_executor=_CountingQualifiedDockerReplayExecutor(),
+            search_isolation=ResearchIsolationMode.ISOLATED_CONTAINER,
+            backend_binding=binding,
+            evaluation_plan=plan,
+        )
+        assert "\x00" not in res.verdict.rationale
+        return res.verdict.finding
+
+    # f14a: Huge JSON integer (10**309) causing float() OverflowError -> invalid.
+    cmd_huge_int = (
+        f"{sys.executable} -c "
+        "\"import os; role = os.environ['FORGECRUISE_REPLAY_ROLE']; "
+        "print('{\\\"value\\\": ' + ('1' if role == 'baseline' else '1' + '0'*309) + '}')\""
+    )
+    assert _run_case("huge-int", cmd_huge_int) == "invalid"
+
+    # f14b: Large finite values (1e200 vs 0.0 across 2 seeds) -> scaled CI never overflows!
+    cmd_large_var = (
+        f"{sys.executable} -c "
+        "\"import json, os; role = os.environ['FORGECRUISE_REPLAY_ROLE']; "
+        "seed = int(os.environ['FORGECRUISE_REPLAY_SEED']); "
+        "v = 0.0 if role == 'baseline' else (1e200 if seed == 0 else 0.0); "
+        "print(json.dumps({'value': v}))\""
+    )
+    assert _run_case("large-var", cmd_large_var, seeds=(0, 1)) in {"inconclusive", "invalid"}
+
+    # f14c: Paired subtraction overflow (1e308 - (-1e308) == inf) -> invalid (no ValueError crash).
+    cmd_sub_ovf = (
+        f"{sys.executable} -c "
+        "\"import json, os; role = os.environ['FORGECRUISE_REPLAY_ROLE']; "
+        "v = -1e308 if role == 'baseline' else 1e308; "
+        "print(json.dumps({'value': v}))\""
+    )
+    assert _run_case("sub-overflow", cmd_sub_ovf, seeds=(0, 1)) == "invalid"
+
+    # f15a: Candidate exits non-zero with NUL bytes in stderr -> sanitized invalid (no crash).
+    cmd_stderr_nul = (
+        f"{sys.executable} -c "
+        "\"import os, sys; role = os.environ['FORGECRUISE_REPLAY_ROLE']; "
+        "sys.stdout.write('{\\\"value\\\": 1.0}\\n') if role == 'baseline' else "
+        "(sys.stderr.buffer.write(b'boom\\x00err\\n'), sys.exit(1))\""
+    )
+    assert _run_case("stderr-nul", cmd_stderr_nul) == "invalid"
+
+    # f15b: Candidate emits escaped \u0000 in falsifier_reason -> sanitized falsified (no crash).
+    cmd_json_nul = (
+        f"{sys.executable} -c "
+        "\"import json, os; role = os.environ['FORGECRUISE_REPLAY_ROLE']; "
+        "out = {'value': 1.0} if role == 'baseline' else "
+        "{'value': 0.1, 'falsifier_triggered': True, 'falsifier_reason': 'bad\\x00reason'}; "
+        'print(json.dumps(out))"'
+    )
+    assert _run_case("json-nul", cmd_json_nul) == "falsified"

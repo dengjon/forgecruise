@@ -241,7 +241,8 @@ class JsonMetricReplayScorer:
                 error=f"{role} scenario {scenario.scenario_id!r} timed out",
             )
         if exec_result.returncode != 0:
-            detail = exec_result.stderr.strip() or exec_result.stdout.strip() or "non-zero exit"
+            raw_detail = exec_result.stderr.strip() or exec_result.stdout.strip() or "non-zero exit"
+            detail = _sanitize_untrusted_text(raw_detail)
             return ScenarioScore(
                 scenario_id=scenario.scenario_id,
                 seed=seed,
@@ -275,7 +276,9 @@ class JsonMetricReplayScorer:
             )
 
         falsifier_triggered = bool(parsed.get("falsifier_triggered") is True)
-        falsifier_reason = str(parsed.get("falsifier_reason") or "").strip()
+        falsifier_reason = _sanitize_untrusted_text(
+            str(parsed.get("falsifier_reason") or "").strip()
+        )
 
         expected_preds = scenario.holdout_labels.get("expected_predictions")
         if isinstance(expected_preds, Mapping) and expected_preds:
@@ -317,7 +320,20 @@ class JsonMetricReplayScorer:
                     ok=False,
                     error=f"{role} scenario {scenario.scenario_id!r} missing numeric 'value'",
                 )
-            value = float(raw_val)
+            try:
+                value = float(raw_val)
+            except OverflowError:
+                return ScenarioScore(
+                    scenario_id=scenario.scenario_id,
+                    seed=seed,
+                    slice_name=scenario.slice_name,
+                    critical=scenario.critical,
+                    ok=False,
+                    error=(
+                        f"{role} scenario {scenario.scenario_id!r} numeric 'value' "
+                        "overflowed float64"
+                    ),
+                )
             if not math.isfinite(value):
                 return ScenarioScore(
                     scenario_id=scenario.scenario_id,
@@ -447,6 +463,15 @@ def _admissible_actions_for(
     return ("PROMOTE", "REWRITE", "DROP", "DEFER")
 
 
+def _sanitize_untrusted_text(text: str) -> str:
+    """Replace NUL bytes so untrusted candidate output can never crash `ResearchVerdict`."""
+    return text.replace("\x00", "\\x00")
+
+
+def _finite_float_or_zero(value: float) -> float:
+    return value if math.isfinite(value) else 0.0
+
+
 def _build_audit_result(
     *,
     bundle_sha: str,
@@ -459,12 +484,14 @@ def _build_audit_result(
     metric_summary: ReplayMetricSummary | None = None,
     promote_blocked_by_stage_two: bool = False,
 ) -> ResearchAuditResult:
+    sanitized_errors = tuple(_sanitize_untrusted_text(err) for err in integrity_errors)
+    sanitized_rationale = _sanitize_untrusted_text(rationale).strip() or f"Audit finding: {finding}"
     audit_payload: dict[str, Any] = {
         "bundle_sha": bundle_sha,
         "finding": finding,
         "reusable_patch": reusable_patch,
         "promote_blocked_by_stage_two": promote_blocked_by_stage_two,
-        "integrity_errors": list(integrity_errors),
+        "integrity_errors": list(sanitized_errors),
         "boundary_passed": boundary_check.passed if boundary_check is not None else None,
         "replay_isolation": (
             replay_qualification.isolation_mode.value if replay_qualification is not None else None
@@ -474,15 +501,19 @@ def _build_audit_result(
                 "metric_name": metric_summary.metric_name,
                 "unit": metric_summary.unit,
                 "direction": metric_summary.direction,
-                "baseline_mean": round(metric_summary.baseline_mean, 12),
-                "candidate_mean": round(metric_summary.candidate_mean, 12),
-                "effect": round(metric_summary.effect, 12),
-                "ci_low": round(metric_summary.ci_low, 12),
-                "ci_high": round(metric_summary.ci_high, 12),
+                "baseline_mean": round(_finite_float_or_zero(metric_summary.baseline_mean), 12),
+                "candidate_mean": round(_finite_float_or_zero(metric_summary.candidate_mean), 12),
+                "effect": round(_finite_float_or_zero(metric_summary.effect), 12),
+                "ci_low": round(_finite_float_or_zero(metric_summary.ci_low), 12),
+                "ci_high": round(_finite_float_or_zero(metric_summary.ci_high), 12),
                 "baseline_invocations": metric_summary.baseline_invocations,
                 "candidate_invocations": metric_summary.candidate_invocations,
-                "critical_slice_regressions": list(metric_summary.critical_slice_regressions),
-                "falsifiers_triggered": list(metric_summary.falsifiers_triggered),
+                "critical_slice_regressions": [
+                    _sanitize_untrusted_text(s) for s in metric_summary.critical_slice_regressions
+                ],
+                "falsifiers_triggered": [
+                    _sanitize_untrusted_text(s) for s in metric_summary.falsifiers_triggered
+                ],
             }
             if metric_summary is not None
             else None
@@ -493,7 +524,7 @@ def _build_audit_result(
         bundle_sha=bundle_sha,
         audit_sha=audit_sha,
         finding=finding,
-        rationale=rationale[:4096],
+        rationale=sanitized_rationale[:4096],
         reusable_patch=reusable_patch,
     )
     return ResearchAuditResult(
@@ -502,7 +533,7 @@ def _build_audit_result(
         admissible_actions=_admissible_actions_for(
             finding, promote_blocked_by_stage_two=promote_blocked_by_stage_two
         ),
-        integrity_errors=tuple(integrity_errors),
+        integrity_errors=sanitized_errors,
         boundary_check=boundary_check,
         replay_qualification=replay_qualification,
         metric_summary=metric_summary,
@@ -510,20 +541,49 @@ def _build_audit_result(
     )
 
 
-def _compute_confidence_interval(deltas: Sequence[float]) -> tuple[float, float, float]:
-    """Compute `(mean, ci_low, ci_high)` with exact two-sided 95% Student-t bound."""
+def _safe_mean(values: Sequence[float]) -> float | None:
+    """Compute overflow-safe finite mean by scaling against max magnitude."""
+    n = len(values)
+    if n == 0:
+        return 0.0
+    if not all(math.isfinite(v) for v in values):
+        return None
+    scale = max(abs(v) for v in values)
+    if scale == 0.0:
+        return 0.0
+    mean = scale * (sum(v / scale for v in values) / float(n))
+    return mean if math.isfinite(mean) else None
+
+
+def _compute_confidence_interval(
+    deltas: Sequence[float],
+) -> tuple[float, float, float] | None:
+    """Compute overflow-safe `(mean, ci_low, ci_high)` with two-sided 95% Student-t bound."""
     n = len(deltas)
     if n == 0:
         return 0.0, 0.0, 0.0
-    mean = sum(deltas) / float(n)
+    mean = _safe_mean(deltas)
+    if mean is None:
+        return None
     if n == 1:
         return mean, mean, mean
-    variance = sum((d - mean) ** 2 for d in deltas) / float(n - 1)
-    se = math.sqrt(max(0.0, variance) / float(n))
+    diffs = [d - mean for d in deltas]
+    if not all(math.isfinite(diff) for diff in diffs):
+        return None
+    scale = max(abs(diff) for diff in diffs)
+    if scale == 0.0:
+        se = 0.0
+    else:
+        scaled_ss = sum((diff / scale) ** 2 for diff in diffs)
+        se = scale * math.sqrt(max(0.0, scaled_ss) / float(n * (n - 1)))
     df = n - 1
     t_crit = _STUDENT_T_95_TWO_SIDED.get(df, 1.96)
     margin = t_crit * se
-    return mean, mean - margin, mean + margin
+    ci_low = mean - margin
+    ci_high = mean + margin
+    if not (math.isfinite(margin) and math.isfinite(ci_low) and math.isfinite(ci_high)):
+        return None
+    return mean, ci_low, ci_high
 
 
 def _verify_type_a_citations(
@@ -766,6 +826,21 @@ def audit_research_bundle(
     promote_blocked_by_stage_two = request.contract.stage_two == "external_attestation_required"
 
     # Pre-invocation replay isolation qualification for Type B / C before ANY execution.
+    effective_binding = (
+        backend_binding
+        if backend_binding is not None
+        else policy.backend_bindings.get(request.contract.backend)
+    )
+    effective_search_isolation = search_isolation
+    if effective_binding is not None:
+        if search_isolation is not None and search_isolation != effective_binding.isolation_mode:
+            raise ReplayIsolationError(
+                f"Caller search_isolation={search_isolation.value!r} conflicts with backend "
+                f"binding isolation_mode={effective_binding.isolation_mode.value!r} for "
+                f"{request.contract.backend!r}."
+            )
+        effective_search_isolation = effective_binding.isolation_mode
+
     replay_qualification: ReplayIsolationQualification | None = None
     if isinstance(task, (OptimizationTask, FeasibilityTask)):
         if verify_executor is None:
@@ -775,7 +850,7 @@ def audit_research_bundle(
         replay_qualification = qualify_research_replay_executor(
             verify_executor,
             require_isolated=policy.require_isolated_for_untrusted,
-            search_isolation=search_isolation,
+            search_isolation=effective_search_isolation,
         )
 
     # Step 1: Request, policy, journal, and seal integrity checks.
@@ -787,12 +862,15 @@ def audit_research_bundle(
         )
 
     computed_policy_sha = expected_policy_sha
-    if computed_policy_sha is None and backend_binding is not None:
-        computed_policy_sha = compute_research_policy_sha(
-            backend=request.contract.backend,
-            policy=policy,
-            backend_binding=backend_binding,
-        )
+    if computed_policy_sha is None:
+        try:
+            computed_policy_sha = compute_research_policy_sha(
+                backend=request.contract.backend,
+                policy=policy,
+                backend_binding=backend_binding,
+            )
+        except (ValueError, TypeError) as exc:
+            integrity_errors.append(f"Unable to compute expected policy_sha: {exc}")
     if computed_policy_sha is not None and request.contract.policy_sha != computed_policy_sha:
         integrity_errors.append(
             f"Contract policy_sha ({request.contract.policy_sha}) does not match expected "
@@ -1130,27 +1208,34 @@ def audit_research_bundle(
                     or f"Candidate scenario {scenario.scenario_id!r} (seed={seed}) failed"
                 )
             else:
-                baseline_values.append(base_score.value)
-                candidate_values.append(cand_score.value)
-                improvement = (
+                raw_improvement = (
                     (cand_score.value - base_score.value)
                     if evaluation_plan.direction == "maximize"
                     else (base_score.value - cand_score.value)
                 )
-                deltas.append(improvement)
+                if not math.isfinite(raw_improvement):
+                    invalid_replay_reasons.append(
+                        f"Paired delta overflowed finite float64 for scenario "
+                        f"{scenario.scenario_id!r} (seed={seed})"
+                    )
+                else:
+                    baseline_values.append(base_score.value)
+                    candidate_values.append(cand_score.value)
+                    improvement = raw_improvement
+                    deltas.append(improvement)
 
-                if cand_score.falsifier_triggered:
-                    falsifiers_triggered.append(
-                        f"{scenario.scenario_id}[seed={seed}]: "
-                        f"{cand_score.falsifier_reason or 'predeclared falsifier triggered'}"
-                    )
-                if scenario.critical and improvement < -abs(
-                    evaluation_plan.critical_slice_max_regression
-                ):
-                    critical_slice_regressions.append(
-                        f"{scenario.scenario_id}[slice={scenario.slice_name},seed={seed}]: "
-                        f"regressed by {improvement:.6g} {evaluation_plan.unit}"
-                    )
+                    if cand_score.falsifier_triggered:
+                        falsifiers_triggered.append(
+                            f"{scenario.scenario_id}[seed={seed}]: "
+                            f"{cand_score.falsifier_reason or 'predeclared falsifier triggered'}"
+                        )
+                    if scenario.critical and improvement < -abs(
+                        evaluation_plan.critical_slice_max_regression
+                    ):
+                        critical_slice_regressions.append(
+                            f"{scenario.scenario_id}[slice={scenario.slice_name},seed={seed}]: "
+                            f"regressed by {improvement:.6g} {evaluation_plan.unit}"
+                        )
 
             paired_results.append(
                 PairedScenarioResult(
@@ -1164,11 +1249,20 @@ def audit_research_bundle(
                 )
             )
 
-    baseline_mean = sum(baseline_values) / float(len(baseline_values)) if baseline_values else 0.0
-    candidate_mean = (
-        sum(candidate_values) / float(len(candidate_values)) if candidate_values else 0.0
-    )
-    effect, ci_low, ci_high = _compute_confidence_interval(deltas)
+    raw_baseline_mean = _safe_mean(baseline_values)
+    raw_candidate_mean = _safe_mean(candidate_values)
+    ci_tuple = _compute_confidence_interval(deltas)
+    if raw_baseline_mean is None or raw_candidate_mean is None or ci_tuple is None:
+        invalid_replay_reasons.append(
+            "Aggregate replay metric or confidence interval overflowed finite float64 range"
+        )
+        baseline_mean = raw_baseline_mean if raw_baseline_mean is not None else 0.0
+        candidate_mean = raw_candidate_mean if raw_candidate_mean is not None else 0.0
+        effect, ci_low, ci_high = 0.0, 0.0, 0.0
+    else:
+        baseline_mean = raw_baseline_mean
+        candidate_mean = raw_candidate_mean
+        effect, ci_low, ci_high = ci_tuple
 
     if (
         not invalid_replay_reasons

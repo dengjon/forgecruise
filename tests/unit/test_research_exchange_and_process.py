@@ -1011,3 +1011,394 @@ def test_container_adapter_capabilities_hardened_argv_uncertain_lookup_and_cance
     assert cancelled.state == "cancelled"
     assert adapter.cancel(rec["job_handle"]).state == "cancelled"
     cleanup_staged_exchange(staged.root)
+
+
+# ----------------------------------------------------------------------
+# 4. Round-1 Review Regression Tests (f1..f11)
+# ----------------------------------------------------------------------
+
+
+def test_exchange_rejects_deleted_prior_history_unlogged_trials_and_float_overflow(
+    tmp_path: Path,
+) -> None:
+    """Regressions f1, f4, f6: prior deletion, unlogged bundle trials, and 1e500/-1e500."""
+    # f6: Out-of-range float literals must be rejected before propagating inf/-inf.
+    for payload in (b'{"v": 1e500}', b'{"v": -1e500}'):
+        with pytest.raises(ExchangeValidationError, match="Non-finite JSON float literal"):
+            parse_untrusted_json_bytes(payload)
+
+    # f1: Deleting or truncating historical events present in prior_seq_hashes must fail closed.
+    req = _make_request("1" * 40)
+    req_sha = compute_research_request_sha(req)
+    t1 = ExperimentTrial(trial_id="t-1", seq=1, state="failed", claimed_score=0.1)
+    t2 = ExperimentTrial(trial_id="t-2", seq=2, state="completed", claimed_score=0.9)
+    t1_hash = compute_event_seq_hash(t1)
+
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_bytes(canonical_json_bytes(t2) + b"\n")
+    with pytest.raises(ExchangeSeqConflictError, match="truncation/deletion"):
+        read_events_jsonl(events_path, after_seq=1, prior_seq_hashes={1: t1_hash})
+
+    # Deleting events.jsonl entirely after prior seqs were observed also raises conflict.
+    events_path.unlink()
+    with pytest.raises(ExchangeSeqConflictError, match="disappeared"):
+        read_events_jsonl(events_path, after_seq=1, prior_seq_hashes={1: t1_hash})
+
+    # Sealing with deleted historical seq=1 must fail even when journal_sha/final_seq match file.
+    out_erased = tmp_path / "out-erased"
+    _write_valid_out_dir(out_erased, request_sha=req_sha, trials=[t2], extra_events=[t2])
+    with pytest.raises(ExchangeSeqConflictError, match="truncation/deletion"):
+        seal_artifact_bundle(
+            out_erased,
+            tmp_path / "store-erased",
+            expected_request_sha=req_sha,
+            max_output_bytes=10**6,
+            prior_seq_hashes={1: t1_hash},
+        )
+
+    # f4: Unlogged/fabricated trials in bundle.trials (while journal only logged progress) rejected.
+    out_unlogged = tmp_path / "out-unlogged"
+    prog = ResearchProgress(
+        attempt_id=req.attempt_id,
+        seq=1,
+        substate="executing",
+        recorded_at="2026-12-30T00:00:00Z",
+    )
+    fake_trial = ExperimentTrial(trial_id="t-fake", seq=1, state="completed", claimed_score=0.99)
+    _write_valid_out_dir(
+        out_unlogged,
+        request_sha=req_sha,
+        trials=[fake_trial],
+        extra_events=[prog],
+    )
+    with pytest.raises(ExchangeValidationError, match="Unlogged/fabricated trial"):
+        seal_artifact_bundle(
+            out_unlogged,
+            tmp_path / "store-unlogged",
+            expected_request_sha=req_sha,
+            max_output_bytes=10**6,
+        )
+
+
+def test_recursive_submodules_use_canonical_repo_keys_and_allow_depth_4_leaves(
+    tmp_path: Path,
+) -> None:
+    """Regression f5: recursive submodule keys use full repo-relative paths and allow depth 4."""
+    # Build 4-level chain: parent -> l1 -> l2 -> l3 -> l4 (leaf with 0 nested gitlinks).
+    r4 = tmp_path / "r4"
+    oid4 = _init_repo(r4)
+    (r4 / "leaf.txt").write_text("depth4\n", encoding="utf-8")
+    _git(r4, "add", "leaf.txt")
+    _git(r4, "commit", "-m", "leaf")
+    oid4 = _git(r4, "rev-parse", "HEAD")
+
+    r3 = tmp_path / "r3"
+    _init_repo(r3)
+    _git(r3, "update-index", "--add", "--cacheinfo", f"160000,{oid4},d4")
+    _git(r3, "commit", "-m", "add d4")
+    oid3 = _git(r3, "rev-parse", "HEAD")
+
+    r2 = tmp_path / "r2"
+    _init_repo(r2)
+    _git(r2, "update-index", "--add", "--cacheinfo", f"160000,{oid3},d3")
+    _git(r2, "commit", "-m", "add d3")
+    oid2 = _git(r2, "rev-parse", "HEAD")
+
+    r1 = tmp_path / "r1"
+    _init_repo(r1)
+    _git(r1, "update-index", "--add", "--cacheinfo", f"160000,{oid2},d2")
+    _git(r1, "commit", "-m", "add d2")
+    oid1 = _git(r1, "rev-parse", "HEAD")
+
+    parent = tmp_path / "parent"
+    _init_repo(parent)
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{oid1},libs/d1")
+    _git(parent, "commit", "-m", "add d1")
+    base_oid = _git(parent, "rev-parse", "HEAD")
+
+    mirrors = {
+        "libs/d1": str(r1),
+        "libs/d1/d2": str(r2),
+        "libs/d1/d2/d3": str(r3),
+        "libs/d1/d2/d3/d4": str(r4),
+    }
+    req = _make_request(base_oid)
+    staged = stage_research_exchange(
+        tmp_path / "ex-rec",
+        request=req,
+        repo_root=parent,
+        program_md="# Program\n",
+        public_plan={"scenarios": ["s1"]},
+        submodules=SubmoduleMode.RECURSIVE,
+        submodule_mirrors=mirrors,
+    )
+    try:
+        leaf_file = staged.snapshot_dir / "libs" / "d1" / "d2" / "d3" / "d4" / "leaf.txt"
+        assert leaf_file.is_file()
+        assert leaf_file.read_text(encoding="utf-8") == "depth4\n"
+    finally:
+        cleanup_staged_exchange(staged.root)
+
+
+def test_process_lookup_races_uncertain_metadata_cancel_ordering_and_timeout_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions f2, f3, f7, f8, f9, f10, f11 across local and container adapters."""
+    from forgecruise.store import RuntimeStore
+
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid, wall_seconds=30)
+    req_sha = compute_research_request_sha(req)
+
+    script = tmp_path / "ok.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    local_binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable=str(script),
+    )
+    local_policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": local_binding},
+    )
+
+    # f7a: Missing jobs_dir must raise ResearchLookupUncertainError (never None!).
+    state_f7 = tmp_path / "state-f7"
+    local_f7 = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=local_binding,
+        policy=local_policy,
+        state_root=state_f7,
+    )
+    (state_f7 / "jobs").rmdir()
+    with pytest.raises(ResearchLookupUncertainError, match="jobs directory"):
+        local_f7.lookup(req.attempt_id)
+
+    # f7b: SQLite prelaunch committed before JSON write -> missing JSON raises UncertainError.
+    store = RuntimeStore(tmp_path / "rt-f7.db")
+    try:
+        claimed = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-001",
+            spec_sha=DIGEST_A,
+            base_oid=base_oid,
+            policy_sha=DIGEST_B,
+            backend="sandbox-runner",
+            budget=ResearchBudget(wall_seconds=30),
+            branch_name="fc/SPIKE-001",
+            target_branch="main",
+        )
+        assert claimed is not None
+        _run, att = claimed
+        store.finalize_research_prelaunch(
+            att.attempt_id, att.epoch, request_sha=req_sha, job_handle="local:h1"
+        )
+        local_with_store = LocalProcessResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=local_binding,
+            policy=local_policy,
+            state_root=tmp_path / "state-f7b",
+            store=store,
+        )
+        with pytest.raises(ResearchLookupUncertainError, match="SQLite records attempt"):
+            local_with_store.lookup(att.attempt_id)
+    finally:
+        store.close()
+
+    # f3: LocalProcessResearchAdapter.lookup finalizes clean exit-0 from self._procs (no race).
+    staged = stage_research_exchange(
+        tmp_path / "ex-f3",
+        request=req,
+        repo_root=repo,
+        program_md="# P\n",
+        public_plan={"scenarios": ["s1"]},
+    )
+    try:
+        local_f3 = LocalProcessResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=local_binding,
+            policy=local_policy,
+            state_root=tmp_path / "state-f3",
+            exchange_paths={req.attempt_id: staged},
+        )
+        rec = local_f3._persist_launch_intent(
+            request=req,
+            request_sha=req_sha,
+            job_handle=f"local:{req.attempt_id}:e1:{req_sha[:12]}",
+            staged=staged,
+            extra={"pid": 999999, "start_marker": "123"},
+        )
+        rec["state"] = "running"
+        local_f3._write_record(rec)
+
+        class _FakeExitedProc:
+            def __init__(self, rc: int | None) -> None:
+                self._rc = rc
+                self.returncode = rc
+                self.terminated = False
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = 143
+                self.returncode = 143
+
+            def kill(self) -> None:
+                self.terminated = True
+                self._rc = 137
+                self.returncode = 137
+
+            def wait(self, timeout: float | None = None) -> int:
+                _ = timeout
+                return self._rc if self._rc is not None else 0
+
+        local_f3._procs[req.attempt_id] = _FakeExitedProc(0)  # type: ignore[assignment]
+        found_f3 = local_f3.lookup(req.attempt_id)
+        assert found_f3 is not None
+        assert found_f3.state == "succeeded"
+        assert found_f3.exit_code == 0
+
+        # f10: cancel() fails closed when /proc handle scan is unavailable for launching crash.
+        rec_f10 = local_f3._persist_launch_intent(
+            request=_make_request(base_oid, attempt_id="att-f10-e1"),
+            request_sha=req_sha,
+            job_handle="local:att-f10-e1:e1:" + req_sha[:12],
+            staged=staged,
+            extra={"pid": None, "start_marker": None},
+        )
+        monkeypatch.setattr(
+            "forgecruise.research.process._scan_proc_for_handle", lambda _h: ([], False)
+        )
+        with pytest.raises(ResearchCancelError, match="/proc handle scan unavailable"):
+            local_f3.cancel(rec_f10["job_handle"])
+
+        # f8: _select_root_handle_pid picks ancestor PID and lookup stays running while alive.
+        monkeypatch.setattr(
+            "forgecruise.research.process._read_linux_proc_stat",
+            lambda p: ("S", 1, "100") if p == 200 else ("S", 200, "105"),
+        )
+        monkeypatch.setattr(
+            "forgecruise.research.process._is_pid_matching_alive",
+            lambda p, _sm: p in {200, 201},
+        )
+        monkeypatch.setattr(
+            "forgecruise.research.process._scan_proc_for_handle",
+            lambda _h: ([201, 200], True),
+        )
+        rec_f8 = local_f3._persist_launch_intent(
+            request=_make_request(base_oid, attempt_id="att-f8-e1"),
+            request_sha=req_sha,
+            job_handle="local:att-f8-e1:e1:" + req_sha[:12],
+            staged=staged,
+            extra={"pid": 999, "start_marker": "999"},
+        )
+        rec_f8["state"] = "running"
+        local_f3._write_record(rec_f8)
+        found_f8 = local_f3.lookup("att-f8-e1")
+        assert found_f8 is not None
+        assert found_f8.state == "running"
+        persisted_f8 = local_f3._read_record_by_attempt("att-f8-e1")
+        assert persisted_f8 is not None
+        assert persisted_f8["pid"] == 200  # Selected root supervisor PID, not child 201!
+
+        # f2 & f11: ContainerResearchAdapter.lookup checks self._procs first (startup & --rm exit)
+        # and cancel() stops docker run CLI BEFORE docker rm -f + docker inspect.
+        c_binding = ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+            image_digest=PINNED_IMAGE,
+        )
+        c_policy = ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-runner"],
+            require_isolated_for_untrusted=True,
+            backend_bindings={"sandbox-runner": c_binding},
+        )
+        c_adapter = ContainerResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=c_binding,
+            policy=c_policy,
+            state_root=tmp_path / "state-f2",
+            exchange_paths={req.attempt_id: staged},
+        )
+        c_rec = c_adapter._persist_launch_intent(
+            request=req,
+            request_sha=req_sha,
+            job_handle=f"docker:{req.attempt_id}:e1:{req_sha[:12]}",
+            staged=staged,
+            extra={
+                "container_name": "fc-res-f2",
+                "image_id": IMAGE_ID,
+                "docker_bin": "/usr/bin/docker",
+            },
+        )
+        c_rec["state"] = "running"
+        c_adapter._write_record(c_rec)
+
+        # Startup race: proc is still running (poll()==None), docker inspect must NOT mark failed!
+        c_proc_running = _FakeExitedProc(None)
+        c_adapter._procs[req.attempt_id] = c_proc_running  # type: ignore[assignment]
+        assert c_adapter.lookup(req.attempt_id).state == "running"  # type: ignore[union-attr]
+
+        # f11: cancel() terminates proc BEFORE invoking docker rm -f / docker inspect.
+        call_order: list[str] = []
+
+        def _track_docker(cmd: list[str], **_kw: Any) -> BoundedSubprocessResult:
+            assert c_proc_running.terminated, "docker CLI subprocess must stop before rm/inspect!"
+            call_order.append(cmd[1])
+            if cmd[1] == "rm":
+                return BoundedSubprocessResult(0, "fc-res-f2\n", "", 1)
+            return BoundedSubprocessResult(1, "", "Error: No such object: fc-res-f2", 1)
+
+        monkeypatch.setattr(
+            "forgecruise.research.process.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+        )
+        monkeypatch.setattr("forgecruise.research.process.run_subprocess_bounded", _track_docker)
+        cancelled_c = c_adapter.cancel(c_rec["job_handle"], reason="stop before orphan")
+        assert cancelled_c.state == "cancelled"
+        assert call_order == ["rm", "inspect"]
+
+        # --rm exit-0 race: proc exited 0 before watcher wrote terminal state -> lookup succeeds!
+        req_f2b = _make_request(base_oid, attempt_id="att-f2b-e1")
+        c_rec2 = c_adapter._persist_launch_intent(
+            request=req_f2b,
+            request_sha=compute_research_request_sha(req_f2b),
+            job_handle="docker:att-f2b-e1:e1:" + req_sha[:12],
+            staged=staged,
+            extra={
+                "container_name": "fc-res-f2b",
+                "image_id": IMAGE_ID,
+                "docker_bin": "/usr/bin/docker",
+            },
+        )
+        c_rec2["state"] = "running"
+        c_adapter._write_record(c_rec2)
+        c_adapter._procs[req_f2b.attempt_id] = _FakeExitedProc(0)  # type: ignore[assignment]
+        looked_c2 = c_adapter.lookup(req_f2b.attempt_id)
+        assert looked_c2 is not None
+        assert looked_c2.state == "succeeded"
+        assert looked_c2.exit_code == 0
+
+        # f9: collect_sealed refuses sealing when wall-clock cancel was unconfirmed.
+        c_rec3 = c_adapter._persist_launch_intent(
+            request=_make_request(base_oid, attempt_id="att-f9-e1"),
+            request_sha=req_sha,
+            job_handle="docker:att-f9-e1:e1:" + req_sha[:12],
+            staged=staged,
+            extra={
+                "container_name": "fc-res-f9",
+                "image_id": IMAGE_ID,
+                "docker_bin": "/usr/bin/docker",
+            },
+        )
+        c_rec3["state"] = "failed"
+        c_rec3["cancel_unconfirmed"] = True
+        c_adapter._write_record(c_rec3)
+        with pytest.raises(ResearchBackendError, match="cancellation was unconfirmed"):
+            c_adapter.collect_sealed(c_rec3["job_handle"])
+    finally:
+        cleanup_staged_exchange(staged.root)
