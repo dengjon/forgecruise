@@ -634,7 +634,9 @@ def plan_awaiting_or_paused_phase1(
             except VerifyProfileError:
                 return True, None
             if not runtime.store.verification_matches(latest.id, expected_fp):
-                if spec.is_promotion:
+                if spec.is_promotion and (
+                    live_sha != latest.head_sha or pr.head_sha != latest.head_sha
+                ):
                     return True, None
                 msg = (
                     f"Verify profile escalated to {controls.forced_verify_profile!r} for "
@@ -642,7 +644,7 @@ def plan_awaiting_or_paused_phase1(
                 )
                 return True, make_plan(
                     spec,
-                    "converge",
+                    "promotion" if spec.is_promotion else "converge",
                     RunStage.CONVERGE,
                     msg,
                     pr,

@@ -6159,6 +6159,37 @@ class GitWorktreeSandbox:
                 )
         return None
 
+    @staticmethod
+    def _export_entry(path: Path) -> tuple[int, bytes]:
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            return mode, b""
+        if stat.S_ISLNK(mode):
+            return mode, os.fsencode(os.readlink(path))
+        if stat.S_ISREG(mode):
+            with path.open("rb") as stream:
+                return mode, hashlib.file_digest(stream, "sha256").digest()
+        raise WorkspaceError(f"Unexpected file in exported submodule: {path}")
+
+    def _snapshot_exports(self, checkout: Path, head_sha: str) -> dict[Path, tuple[int, bytes]]:
+        """Record source entries parent-first, allowing new untracked build outputs."""
+        entries: dict[Path, tuple[int, bytes]] = {}
+
+        def visit(path: Path) -> None:
+            entries[path] = self._export_entry(path)
+            if stat.S_ISDIR(entries[path][0]):
+                for child in path.iterdir():
+                    visit(child)
+
+        if self.submodules != SubmoduleMode.NONE:
+            for rel in self._top_level_gitlink_paths(head_sha, cwd=checkout):
+                root = checkout / rel
+                for parent in reversed(root.relative_to(checkout).parents):
+                    if parent != Path("."):
+                        entries[checkout / parent] = self._export_entry(checkout / parent)
+                visit(root)
+        return entries
+
     def _verify_checkout(
         self,
         checkout: Path,
@@ -6176,6 +6207,7 @@ class GitWorktreeSandbox:
             raise WorkspaceError(
                 f"Verification checkout requires a Git checkout containing .git: {checkout}"
             )
+        exports = self._snapshot_exports(checkout, head_sha)
         result = self._run_verify_command(
             checkout,
             verify_cmd,
@@ -6194,6 +6226,21 @@ class GitWorktreeSandbox:
                 f"{result.stderr.rstrip()}\n{git_tamper}" if result.stderr.strip() else git_tamper
             )
             return result.model_copy(update={"exit_code": 1, "stderr": merged_stderr})
+
+        if exports:
+            try:
+                changed = any(
+                    self._export_entry(path) != original for path, original in exports.items()
+                )
+            except (OSError, RuntimeError):
+                changed = True
+            if changed:
+                return result.model_copy(
+                    update={
+                        "exit_code": 1,
+                        "stderr": result.stderr + "\nverify_cmd changed exported submodule source.",
+                    }
+                )
 
         git_prefix = [
             "--git-dir",

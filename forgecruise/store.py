@@ -1810,6 +1810,20 @@ class RuntimeStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             return self._row_to_run(row) if row else None
 
+    def reserve_merge(self, run: RunRecord, *, expected_profile: str | None) -> RunRecord | None:
+        """Compare the approved controls and reserve landing in one writer transaction."""
+        with self._write_tx():
+            controls = self._get_spec_controls_in_lock(run.spec_id)
+            if (
+                controls.held
+                or controls.forced_verify_profile != expected_profile
+                or self.has_pending_control_intent(
+                    run.spec_id, (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE)
+                )
+            ):
+                return None
+            return self.update_run(run.model_copy(update={"phase": RunPhase.MERGING}))
+
     def update_run(self, run: RunRecord, *, preserve_newer_lease: bool = True) -> RunRecord:
         """Persist updates to an existing `RunRecord` without clobbering a newer lease."""
         updated = run.model_copy(update={"updated_at": utc_now_iso()})
@@ -2662,6 +2676,11 @@ class RuntimeStore:
         )
         return int(cursor.rowcount) > 0
 
+    def _check_merge_reservation(self, spec_id: str) -> None:
+        latest = self.get_latest_run_for_spec(spec_id)
+        if latest and latest.phase == RunPhase.MERGING:
+            raise ValueError(f"Cannot change controls for {spec_id} while merging.")
+
     def apply_spec_hold(
         self,
         *,
@@ -2717,6 +2736,7 @@ class RuntimeStore:
                         None,
                     )
 
+            self._check_merge_reservation(normalized_spec_id)
             if intent_id is not None:
                 upd = self._conn.execute(
                     """
@@ -2754,7 +2774,7 @@ class RuntimeStore:
                     WHERE spec_id = ?
                       AND status = ?
                       AND kind IN (?, ?)
-                      AND (? IS NULL OR id != ?)
+                      AND (? IS NULL OR id < ?)
                     """,
                     (
                         ControlIntentStatus.FAILED.value,
@@ -2913,6 +2933,7 @@ class RuntimeStore:
                 current_controls.forced_verify_profile
             )
 
+            self._check_merge_reservation(normalized_spec_id)
             if intent_id is not None:
                 upd = self._conn.execute(
                     """
@@ -2949,7 +2970,7 @@ class RuntimeStore:
                     WHERE spec_id = ?
                       AND status = ?
                       AND kind = ?
-                      AND (? IS NULL OR id != ?)
+                      AND (? IS NULL OR id < ?)
                     """,
                     (
                         normalized_spec_id,

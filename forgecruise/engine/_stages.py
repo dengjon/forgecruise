@@ -1355,7 +1355,6 @@ def run_full_stage(
         return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
     d_cmd = d_plan.display_command
     c_cmd = c_plan.display_command
-    fast_cmd = d_plan.fast_verify_cmd or ""
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
     d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
@@ -1367,8 +1366,8 @@ def run_full_stage(
         d_plan.commands == c_plan.commands
         and d_plan.profile_name == c_plan.profile_name
         and d_plan.timeout_sec == c_plan.timeout_sec
-        and not any("FORGECRUISE_VERIFY_STAGE" in cmd for cmd in d_plan.commands)
-        and "FORGECRUISE_VERIFY_STAGE" not in fast_cmd
+        and not d_plan.reads_stage
+        and not c_plan.reads_stage
         and d_rev_prof == c_rev_prof
         and d_code_prof == c_code_prof
         and runtime.converge_runner is runtime.runner

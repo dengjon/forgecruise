@@ -260,7 +260,7 @@ def _rollup_gitlab_checks(
         for entry in commit_statuses:
             if not isinstance(entry, dict):
                 continue
-            name = str(entry.get("name") or entry.get("context") or "status").strip() or "status"
+            name = str(entry.get("name") or entry.get("context") or "status")
             existing = latest_by_name.get(name)
             if existing is None:
                 latest_by_name[name] = entry
@@ -275,7 +275,7 @@ def _rollup_gitlab_checks(
         if not status:
             continue
         raw_entry_name = entry.get("name")
-        exact_name = raw_entry_name.strip() if isinstance(raw_entry_name, str) else ""
+        exact_name = raw_entry_name if isinstance(raw_entry_name, str) else ""
         if status in {"pending", "running"} and exact_name and exact_name in ignored_contexts:
             continue
         total_checks += 1

@@ -868,6 +868,14 @@ class ResolvedVerifyPlan:
         return self.effective_profile.name if self.effective_profile is not None else None
 
     @property
+    def reads_stage(self) -> bool:
+        return any(
+            variable in command
+            for command in (*self.commands, self.fast_verify_cmd or "")
+            for variable in ("FORGECRUISE_VERIFY_STAGE", "FORGECRUISE_CHANGED_FILES_FILE")
+        )
+
+    @property
     def display_command(self) -> str:
         return format_verify_commands(self.commands)
 

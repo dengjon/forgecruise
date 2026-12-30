@@ -22,7 +22,7 @@ from forgecruise.engine._merge_trial import (
     execute_merge_step_in_lock,
     format_trial_merge_pause_reason,
     is_pr_checks_and_approval_ready,
-    pause_run_for_control_gate,
+    reserve_merge_or_pause,
     resolve_in_lock_control_gate,
 )
 from forgecruise.engine._pr_guard import (
@@ -372,13 +372,9 @@ class MergeQueue:
                 strategy = self.runtime.resolve_merge_strategy(spec)
                 if error := self.runtime.merge_strategy_error(strategy):
                     return pause(error)
-                if gated_run := pause_run_for_control_gate(
-                    self.runtime, spec, run, handoff_stage=handoff_stage
-                ):
-                    return MergeOutcome(run=gated_run)
-                if reason := self.runtime.approval_error(spec, run):
-                    return pause(reason)
-                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
+                run = reserve_merge_or_pause(self.runtime, spec, run, handoff_stage=handoff_stage)
+                if run.phase != RunPhase.MERGING:
+                    return MergeOutcome(run=run)
                 merged_run, merged_summary, merge_err, cancelled_in_merge = (
                     execute_merge_step_in_lock(
                         self.runtime,

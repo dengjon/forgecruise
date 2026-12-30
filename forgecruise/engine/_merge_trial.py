@@ -873,6 +873,35 @@ def pause_run_for_control_gate(
     )
 
 
+def reserve_merge_or_pause(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord:
+    """Pin the profile before approval and recheck controls in the phase transition."""
+    expected_profile = runtime.get_forced_verify_profile(spec.id)
+    if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
+    if reason := runtime.approval_error(spec, run):
+        return runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
+    reserved = runtime.store.reserve_merge(run, expected_profile=expected_profile)
+    if reserved is not None:
+        runtime.record_phase_change(reserved)
+        return reserved
+    if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason="Landing controls changed. Re-verification required.",
+        suggested_cli=f"forgecruise run once --spec {spec.id}{runtime.cli_flag}",
+        handoff_stage=handoff_stage,
+    )
+
+
 def resolve_in_lock_control_gate(
     runtime: EngineRuntime,
     *,

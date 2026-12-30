@@ -3527,7 +3527,7 @@ def test_orca_poll_agent_show_fallback_and_terminal_error_fast_fail(tmp_path: Pa
 
 
 def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_checkouts(
-    temp_repo: Path, tmp_path: Path
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """FEAT-075: OrcaWorktreeSandbox assembles pinned OIDs in prepare/existing/promotion paths."""
     from forgecruise.config import SubmoduleMode
@@ -3639,6 +3639,18 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
         submodule_mirrors={"vendor/libA": str(sub_src)},
     )
 
+    with monkeypatch.context() as patch:
+
+        def fail_assembly(*args: Any, **kwargs: Any) -> None:
+            raise WorkspaceError("assembly failed")
+
+        patch.setattr(sb, "_assemble_submodules_for_worktree", fail_assembly)
+        with pytest.raises(WorkspaceError, match="assembly failed"):
+            sb.prepare_worktree("FEAT-075-FAIL", "fc/FEAT-075-fail", "main")
+        assert not created_wts
+        assert not (orca_wt_root / "FEAT-075-FAIL").exists()
+        assert not sb._worktree_refs
+
     # 1. prepare_worktree -> oid_v1
     wt1, _ = sb.prepare_worktree("FEAT-075-O1", "fc/FEAT-075-o1", "main")
     try:
@@ -3652,6 +3664,15 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
     try:
         assert (wt2 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v2\n"
         assert _git(wt2 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
+        _git(wt2, "config", "diff.ignoreSubmodules", "all")
+        edited = wt2 / "vendor/libA/lib.txt"
+        edited.write_text("local edits")
+        assert _git(wt2, "status", "--porcelain") == ""
+        with pytest.raises(WorkspaceError, match="dirty Orca"):
+            sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
+        assert edited.read_text() == "local edits"
+        assert wt2 in created_wts.values()
+        _git(wt2, "config", "--unset", "diff.ignoreSubmodules")
     finally:
         sb.cleanup_worktree(wt2)
 

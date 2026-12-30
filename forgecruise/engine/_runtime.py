@@ -81,6 +81,7 @@ from forgecruise.models import (
     BoundaryNonWaivableReason,
     CheckStatus,
     CommandExecutionResult,
+    ControlIntentKind,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
@@ -339,11 +340,16 @@ class EngineRuntime:
         return self.git_ops.resolve_target_branch_sha(target_branch)
 
     def resolve_verify_target_sha(self, target_branch: str) -> str | None:
-        """Resolve `origin/<target_branch>` or `<target_branch>` directly via Git."""
+        """Match landing's ref precedence without invoking the merge-time sandbox hook."""
+        from forgecruise.hosts.local import LocalGitAdapter
+
         cleaned = target_branch.strip()
         if not cleaned or cleaned.startswith("-"):
             return None
-        for ref in (f"refs/remotes/origin/{cleaned}", f"refs/heads/{cleaned}"):
+        refs = (f"refs/remotes/origin/{cleaned}", f"refs/heads/{cleaned}")
+        if isinstance(self.host, LocalGitAdapter):
+            refs = refs[::-1]
+        for ref in refs:
             proc = self.run_target_git(
                 ["rev-parse", "--verify", f"{ref}^{{commit}}"],
                 check=False,
@@ -775,11 +781,7 @@ class EngineRuntime:
         stage_sensitive = (
             bool(self.config.verify_profiles)
             or plan.forced_verify_profile_name is not None
-            or any("FORGECRUISE_VERIFY_STAGE" in cmd for cmd in plan.commands)
-            or (
-                plan.fast_verify_cmd is not None
-                and "FORGECRUISE_VERIFY_STAGE" in plan.fast_verify_cmd
-            )
+            or plan.reads_stage
             or not (
                 config_allows_same_host_reuse(
                     self.config.verify_executor, runtime_identity=verified_identity
@@ -1828,6 +1830,10 @@ class EngineRuntime:
             or (current.spec_review and not current.spec_approved)
         ):
             return "Spec is no longer eligible for approval"
+        if self.store.has_pending_control_intent(
+            current.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        ):
+            return "Verification profile escalation pending; retry after re-verification"
         try:
             expected_fp = self.verification_fingerprint(
                 current, run.head_sha, boundary_approval=run.boundary_approval
@@ -2022,6 +2028,11 @@ class EngineRuntime:
 
     def set_run_phase(self, run: RunRecord, phase: RunPhase) -> RunRecord:
         updated = self.store.update_run(run.model_copy(update={"phase": phase}))
+        self.record_phase_change(updated)
+        return updated
+
+    def record_phase_change(self, run: RunRecord) -> None:
+        phase = run.phase
         self.store.append_event(
             "run.phase_changed",
             f"Run {run.id} ({run.spec_id}) entered phase {phase.value}.",
@@ -2029,7 +2040,6 @@ class EngineRuntime:
             run_id=run.id,
             payload={"phase": phase.value},
         )
-        return updated
 
     def record_step(
         self,

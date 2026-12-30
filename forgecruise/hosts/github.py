@@ -621,7 +621,7 @@ def _rollup_checks(
         state = str(item.get("state") or "").strip().upper()
         conclusion = str(item.get("conclusion") or "").strip().upper()
         raw_context = item.get("context")
-        exact_context = raw_context.strip() if isinstance(raw_context, str) else ""
+        exact_context = raw_context if isinstance(raw_context, str) else ""
         if (
             is_status_context
             and state == "PENDING"

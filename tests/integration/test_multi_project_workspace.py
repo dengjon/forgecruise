@@ -1485,8 +1485,6 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
     import hashlib
     import hmac
     import http.client
-    import threading
-    import time
 
     from forgecruise.config import local_overrides_path
     from forgecruise.ports import NotificationEvent
@@ -1557,7 +1555,6 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
             pass
 
     polled_projects: list[str] = []
-    cycle1_ready = threading.Event()
     wh_port_box: list[int] = []
     alpha_spec_store_box: list[FilesystemSpecStore] = []
 
@@ -1589,8 +1586,6 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
 
         def _wrapped_poll(*args, **kwargs):  # type: ignore[no-untyped-def]
             polled_projects.append(ctx.project_id or "")
-            if len(polled_projects) == 2:
-                cycle1_ready.set()
             return orig_poll(*args, **kwargs)
 
         eng.poll_approved_prs = _wrapped_poll  # type: ignore[method-assign]
@@ -1599,12 +1594,10 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
     notifier = _RecordingNotifier()
 
     def _on_ready(sched) -> None:  # type: ignore[no-untyped-def]
-        def _send_after_cycle1() -> None:
-            assert cycle1_ready.wait(timeout=5.0)
+        wait_step = sched._wait_step
+
+        def _send_after_cycle1(*args, **kwargs):  # type: ignore[no-untyped-def]
             wh = sched._webhook_server
-            deadline = time.monotonic() + 3.0
-            while wh is not None and not wh.is_running and time.monotonic() < deadline:
-                time.sleep(0.02)
             assert wh is not None and wh.is_running
             wh_port_box.append(wh.bound_port)
 
@@ -1653,7 +1646,9 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
             finally:
                 conn.close()
 
-        threading.Thread(target=_send_after_cycle1, daemon=True).start()
+            wait_step(*args, **kwargs)
+
+        monkeypatch.setattr(sched, "_wait_step", _send_after_cycle1)
 
     monkeypatch.setenv("FC_TEST_BB_WH_SECRET", secret)
     daemon = WorkspaceDaemon(

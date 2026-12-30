@@ -495,10 +495,7 @@ def run_poll_approved_prs(
                     if latest.status_reason != str(exc):
                         processed.append(runtime.pause_cb(spec, latest, str(exc)))
                     continue
-                if (
-                    not runtime.store.verification_matches(latest.id, expected_fp)
-                    and not spec.is_promotion
-                ):
+                if not runtime.store.verification_matches(latest.id, expected_fp):
                     continue
             if (
                 latest.status_reason.startswith("spec_held:")
@@ -973,14 +970,30 @@ def _resolve_direct_hold_pending_intent(
                 error=f"Intent {existing.id} expired at {raw_expires!r}.",
             )
             return failed or existing, None
-    if existing.actor is not None:
-        try:
-            authorize_control_actor(runtime.config, kind, existing.actor)
-        except ValueError as exc:
-            failed = runtime.store.complete_intent(
-                existing.id, status=ControlIntentStatus.FAILED, error=str(exc)
-            )
-            return failed or existing, None
+    latest = runtime.store.get_latest_run_for_spec(normalized_spec_id)
+    try:
+        authorize_control_actor(runtime.config, kind, existing.actor)
+        for key, actual in (
+            ("project_id", runtime.project_id),
+            ("expected_run_id", latest.id if latest else None),
+            ("head_sha", latest.head_sha if latest else None),
+        ):
+            expected = existing.payload.get(key)
+            if isinstance(expected, str) and expected.strip() and expected.strip() != actual:
+                raise ValueError(f"Stale {key} {expected!r}; current value is {actual!r}.")
+        field = {
+            ControlIntentKind.HOLD: "reason",
+            ControlIntentKind.SET_VERIFY_PROFILE: "profile",
+        }.get(kind)
+        if field:
+            value = existing.payload.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Intent is missing a non-empty {field}.")
+    except ValueError as exc:
+        failed = runtime.store.complete_intent(
+            existing.id, status=ControlIntentStatus.FAILED, error=str(exc)
+        )
+        return failed or existing, None
     return None, existing
 
 
@@ -1051,7 +1064,7 @@ def run_hold_spec(
         spec_id=spec.id,
         held=True,
         reason=effective_reason,
-        actor=authorized_actor,
+        actor=pending_intent.actor if pending_intent else authorized_actor,
         request_id=request_id,
         intent_id=pending_intent.id if pending_intent is not None else None,
         run_id=latest.id if latest is not None else None,
@@ -1096,7 +1109,7 @@ def run_unhold_spec(
         spec_id=spec.id,
         held=False,
         reason=None,
-        actor=authorized_actor,
+        actor=pending_intent.actor if pending_intent else authorized_actor,
         request_id=request_id,
         intent_id=pending_intent.id if pending_intent is not None else None,
         run_id=latest.id if latest is not None else None,
@@ -1234,7 +1247,7 @@ def run_set_verify_profile(
                 effective_profile,
                 current_forced_profile=current_forced,
             ),
-            actor=authorized_actor,
+            actor=pending_intent.actor if pending_intent else authorized_actor,
             request_id=request_id,
             intent_id=pending_intent.id if pending_intent is not None else None,
             run_id=latest.id if latest is not None else None,
@@ -1785,7 +1798,10 @@ def run_approve_pr(
                     )
                 )
     if reason := runtime.approval_error(spec, run):
-        runtime.pause_cb(spec, run, reason)
+        if not runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        ):
+            runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)
     if spec.is_promotion:
         # Re-confirm live PR identity and head right before host approval.

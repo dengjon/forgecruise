@@ -167,6 +167,14 @@ def test_pinned_oid_assembly_across_worktrees_and_detached_verify(tmp_path: Path
             ),
         )
         assert res.succeeded, res.stderr
+        for cmd in (
+            "echo changed > vendor/libA/lib.txt",
+            "rm vendor/libA/lib.txt",
+            "chmod -x vendor/libA/run.sh",
+        ):
+            tampered = sb.run_verify(wt1, cmd)
+            assert not tampered.succeeded
+            assert "changed exported submodule" in tampered.stderr
     finally:
         sb.cleanup_worktree(wt1)
         assert not wt1.exists()

@@ -175,6 +175,32 @@ def test_rollup_local_checks_merges_pr_and_commit_statuses_with_exact_pending_is
         assert st == CheckStatus.PASSED
         assert summary == "Local checks clean"
 
+        from forgecruise.hosts.bitbucket_server import rollup_bitbucket_build_statuses
+        from forgecruise.hosts.github import _rollup_checks
+        from forgecruise.hosts.gitlab import _rollup_gitlab_checks
+
+        own = "forgecruise/verify"
+        external = own + " "
+        for result, _ in (
+            _rollup_checks(
+                [{"state": "PENDING", "context": external}], ignored_pending_status_contexts=(own,)
+            ),
+            rollup_bitbucket_build_statuses(
+                [{"state": "INPROGRESS", "key": external}], ignored_pending_status_contexts=(own,)
+            ),
+            _rollup_gitlab_checks(
+                None,
+                [{"status": "pending", "name": external}, {"status": "pending", "name": own}],
+                ignored_pending_status_contexts=(own,),
+            ),
+            rollup_local_checks(
+                pr_passed,
+                [{"state": "pending", "context": external}],
+                ignored_pending_status_contexts=(own,),
+            ),
+        ):
+            assert result == CheckStatus.PENDING
+
         # 2. Self-context pending without opt-in -> blocks as PENDING
         st_unignored, _ = rollup_local_checks(
             pr_passed,

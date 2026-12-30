@@ -61,7 +61,7 @@ def rollup_local_checks(
         if not state:
             continue
         raw_ctx = entry.get("context")
-        exact_ctx = raw_ctx.strip() if isinstance(raw_ctx, str) else ""
+        exact_ctx = raw_ctx if isinstance(raw_ctx, str) else ""
         if state in _LOCAL_PENDING_STATES and exact_ctx and exact_ctx in ignored_contexts:
             continue
         name = exact_ctx or "status"

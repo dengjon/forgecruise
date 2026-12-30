@@ -217,6 +217,42 @@ def test_pause_digest_covers_over_20_paths_pre_pr_and_nonwaivable() -> None:
     )
 
 
+def test_reserve_merge_rechecks_pending_and_applied_controls(runtime_store: RuntimeStore) -> None:
+    store = runtime_store
+    run = store.create_run(
+        RunRecord(
+            id="run-100",
+            spec_id="FIX-100",
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/fix",
+            target_branch="main",
+        )
+    )
+    for kind in (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE):
+        intent = store.enqueue_intent(kind=kind, spec_id=run.spec_id)
+        assert store.reserve_merge(run, expected_profile=None) is None
+        store.complete_intent(intent.id, status=ControlIntentStatus.FAILED, error="withdrawn")
+    store.apply_spec_hold(spec_id=run.spec_id, held=True, reason="freeze", actor="ops")
+    assert store.reserve_merge(run, expected_profile=None) is None
+    store.apply_spec_hold(spec_id=run.spec_id, held=False, reason=None, actor="ops")
+    store.apply_spec_verify_profile(
+        spec_id=run.spec_id,
+        profile_name="strict",
+        validator=lambda _: (None, 0, 1, True),
+        actor="ops",
+    )
+    assert store.reserve_merge(run, expected_profile=None) is None
+    assert store.get_run(run.id).phase == RunPhase.VERIFYING
+    reserved = store.reserve_merge(run, expected_profile="strict")
+    assert reserved and reserved.phase == RunPhase.MERGING
+    with pytest.raises(ValueError, match="while merging"):
+        store.apply_spec_hold(spec_id=run.spec_id, held=True, reason="too late")
+    with pytest.raises(ValueError, match="while merging"):
+        store.apply_spec_verify_profile(
+            spec_id=run.spec_id, profile_name="higher", validator=lambda _: ("strict", 1, 2, True)
+        )
+
+
 def test_store_spec_controls_hold_preserves_forced_profile_and_request_id_replay(
     tmp_path: Path,
 ) -> None:
@@ -424,11 +460,41 @@ def test_direct_hold_unhold_supersedes_stale_pending_intents_and_applies_pending
         payload={},
         request_id="req-pending-unhold",
     )
+    newer = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec.id,
+        payload={"reason": "new freeze"},
+        request_id="req-new",
+        actor="original",
+    )
     applied_unhold_controls = engine.unhold_spec(spec.id, request_id="req-pending-unhold")
+    assert runtime_store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
     assert applied_unhold_controls.held is False
     pending_unhold_after = runtime_store.get_intent(pending_unhold.id)
     assert pending_unhold_after is not None
     assert pending_unhold_after.status == ControlIntentStatus.APPLIED
+
+    replay = engine.hold_spec(spec.id, reason="retry", request_id=newer.request_id, actor="retry")
+    assert replay.held_by == "original" and replay.hold_reason == "new freeze"
+
+    for key in ("expected_run_id", "head_sha", "project_id"):
+        stale = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.UNHOLD, spec_id=spec.id, payload={key: "stale"}, request_id=key
+        )
+        with pytest.raises(ValueError, match=key):
+            engine.unhold_spec(spec.id, request_id=key)
+        assert runtime_store.get_spec_controls(spec.id).held
+        failed = runtime_store.get_intent(stale.id)
+        assert failed and failed.status == ControlIntentStatus.FAILED
+
+    runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD, spec_id=spec.id, request_id="anonymous"
+    )
+    cfg.control_policy = ControlPolicyConfig(require_actor=True)
+    with pytest.raises(ValueError, match="actor"):
+        engine.unhold_spec(spec.id, request_id="anonymous", actor="ops")
+    assert runtime_store.get_spec_controls(spec.id).held
+    cfg.control_policy = ControlPolicyConfig()
 
     # 4. Direct retry of PENDING HOLD after spec already merged marks it FAILED (already_merged).
     run = runtime_store.create_run(

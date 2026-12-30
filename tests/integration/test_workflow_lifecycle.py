@@ -3716,6 +3716,33 @@ def test_workflow_lifecycle_opt_in_commit_status_and_same_sha_retry_clears_failu
         host_on.close()
 
 
+def test_hold_after_final_approval_keeps_worktree(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, specs, _ = _build_engine(temp_repo, runtime_store)
+    spec = specs.create_spec(
+        kind=SpecKind.FIX,
+        slug="late-hold",
+        target_branch="main",
+        allowed_paths=["app/"],
+        verify_cmd="true",
+    )
+    specs.mark_ready(spec.id)
+    reserve = runtime_store.reserve_merge
+
+    def hold_then_reserve(run: RunRecord, *, expected_profile: str | None) -> RunRecord | None:
+        engine.hold_spec(spec.id, reason="last-minute freeze")
+        return reserve(run, expected_profile=expected_profile)
+
+    monkeypatch.setattr(runtime_store, "reserve_merge", hold_then_reserve)
+    run = engine.tick(spec_id=spec.id)[0]
+    if not runtime_store.get_spec_controls(spec.id).held:
+        run = engine.approve_pr(spec.id, approver="alice")
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "last-minute freeze" in run.status_reason
+    assert run.worktree_path and Path(run.worktree_path).is_dir()
+
+
 def test_spec_hold_lifecycle_verify_hold_unhold_approve_promotion_retry_and_external_merge(
     temp_repo: Path,
     runtime_store: RuntimeStore,
@@ -3891,8 +3918,9 @@ def test_spec_hold_lifecycle_verify_hold_unhold_approve_promotion_retry_and_exte
     assert runtime_store.get_spec_controls(promo.id).held is False
 
 
+@pytest.mark.parametrize("promotion", [False, True])
 def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
-    temp_repo: Path, runtime_store: RuntimeStore
+    temp_repo: Path, runtime_store: RuntimeStore, promotion: bool
 ) -> None:
     """`hold -> escalate -> unhold` invalidates lower proof, runs 2-command verify, and lands."""
     from forgecruise.config import ProjectConfig, VerifyProfileRule, save_config, specs_root_path
@@ -3920,16 +3948,8 @@ def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
     save_config(temp_repo, cfg)
     spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
     spec_store.ensure_dirs()
-    spec = spec_store.create_spec(
-        kind=SpecKind.FIX,
-        slug="hold-esc-unhold",
-        title="Hold escalate unhold re-verification",
-        target_branch="main",
-        allowed_paths=["app/"],
-        verify_cmd=spec_cmd,
-    )
-    spec_store.mark_ready(spec.id)
-
+    if promotion:
+        _create_branch(temp_repo, "feat/escalated")
     host = LocalGitAdapter(temp_repo, runtime_store)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     engine = WorkflowEngine(
@@ -3942,6 +3962,31 @@ def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
         host=host,
     )
 
+    if promotion:
+        member = spec_store.create_spec(
+            kind=SpecKind.FIX, slug="member", target_branch="feat/escalated", allowed_paths=["app/"]
+        )
+        spec_store.mark_ready(member.id)
+        assert engine.tick(spec_id=member.id)[0].phase == RunPhase.MERGED
+        spec = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promote-escalated",
+            target_branch="main",
+            promote_from="feat/escalated",
+            spec_review=False,
+            verify_cmd=spec_cmd,
+        )
+    else:
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="hold-esc-unhold",
+            title="Hold escalate unhold re-verification",
+            target_branch="main",
+            allowed_paths=["app/"],
+            verify_cmd=spec_cmd,
+        )
+    spec_store.mark_ready(spec.id)
+
     # 1. Hold -> initial tick passes default 1-command verification, then pauses at spec_held.
     engine.hold_spec(spec.id, reason="await security signoff", actor="ops")
     runs_1 = engine.tick(spec_id=spec.id)
@@ -3950,6 +3995,17 @@ def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
     assert runs_1[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert "spec_held" in runs_1[0].status_reason
     assert marker_file.read_text(encoding="utf-8").splitlines() == ["spec"]
+
+    assert engine.runtime.approval_error(spec, runs_1[0]) is None
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus
+
+    pending = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE, spec_id=spec.id, payload={"profile": "strict"}
+    )
+    assert "pending" in (engine.runtime.approval_error(spec, runs_1[0]) or "")
+    with pytest.raises(ValueError, match="pending"):
+        engine.approve_pr(spec.id, approver="alice")
+    runtime_store.complete_intent(pending.id, status=ControlIntentStatus.FAILED, error="withdrawn")
 
     # 2. Escalate to `strict` while held -> lower-profile proof is invalidated; still held.
     controls_esc = engine.set_verify_profile(spec.id, profile="strict", actor="sec")
@@ -3962,7 +4018,7 @@ def test_hold_escalate_unhold_triggers_two_command_reverification_and_lands(
     engine.unhold_spec(spec.id, actor="ops")
     runs_2 = engine.tick(spec_id=spec.id)
     assert len(runs_2) == 1
-    assert runs_2[0].phase == RunPhase.MERGED
+    assert runs_2[0].phase == RunPhase.MERGED, runs_2[0].status_reason
     assert marker_file.read_text(encoding="utf-8").splitlines() == ["spec", "spec", "strict"]
     assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "strict"
 

@@ -1690,18 +1690,14 @@ def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_pro
             target_branch="main",
             allowed_paths=["app/"],
         )
-        ss_b.mark_ready(spec_b.id)
 
         polled: list[str] = []
-        cycle1_done = threading.Event()
         orig_poll_a = engine_a.poll_approved_prs
         orig_poll_b = engine_b.poll_approved_prs
 
         def _wrap(pid: str, fn: Any) -> Any:
             def _inner(*args: Any, **kwargs: Any) -> Any:
                 polled.append(pid)
-                if len(polled) == 2:
-                    cycle1_done.set()
                 return fn(*args, **kwargs)
 
             return _inner
@@ -1721,8 +1717,10 @@ def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_pro
 
         intent_id_box: list[int] = []
 
-        def _trigger_targeted_with_quiet_intent() -> None:
-            assert cycle1_done.wait(timeout=3.0)
+        wait_step = sched._wait_step
+
+        def _trigger_targeted_with_quiet_intent(*args: Any, **kwargs: Any) -> None:
+            ss_b.mark_ready(spec_b.id)
             intent = store_b.enqueue_intent(
                 kind=ControlIntentKind.HOLD,
                 spec_id=spec_b.id,
@@ -1743,10 +1741,10 @@ def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_pro
                 )
             )
 
-        t = threading.Thread(target=_trigger_targeted_with_quiet_intent, daemon=True)
-        t.start()
+            wait_step(*args, **kwargs)
+
+        sched._wait_step = _trigger_targeted_with_quiet_intent  # type: ignore[method-assign]
         summary = sched.run_forever(max_cycles=2)
-        t.join(timeout=3.0)
 
         assert summary.cycles == 2
         # Cycle 2 was strictly targeted to proj-a (proj-b was NOT polled)

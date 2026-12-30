@@ -719,7 +719,7 @@ def _read_project_origin_url(repo_root: Path) -> str | None:
             timeout=3,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
         return None
@@ -1070,13 +1070,16 @@ class ConcurrentScheduler:
                             self._pending_wakeup_hints.clear()
                             break
                         self._pending_wakeup_hints.add(hint)
-        pipe = self._wakeup_pipe
-        if pipe is not None:
-            pipe.notify_from_thread()
+            pipe = self._wakeup_pipe
+            if pipe is not None:
+                pipe.notify_from_thread()
 
     def _drain_pending_wakeup_hints(self) -> tuple[bool, bool, frozenset[WebhookWakeupHint]]:
         """Atomically drain pending webhook wakeup hints after waking from `_WakeupPipe`."""
         with self._wakeup_hints_lock:
+            # Pair each batch with its pipe bytes. Signal handlers never take this lock.
+            if self._wakeup_pipe is not None:
+                self._wakeup_pipe.drain()
             has_wakeup = self._has_pending_webhook_wakeup
             wildcard = self._pending_wakeup_wildcard
             hints = frozenset(self._pending_wakeup_hints)
@@ -2936,7 +2939,9 @@ class ConcurrentScheduler:
             )
             next_full_scan_at = self._clock()
             while not self._is_stop_requested() and not self._is_drain_requested():
-                wakeup_pipe.drain()
+                has_webhook_wakeup, hint_wildcard, pending_hints = (
+                    self._drain_pending_wakeup_hints()
+                )
                 if self._is_stop_requested() or self._is_drain_requested():
                     break
 
@@ -2953,9 +2958,6 @@ class ConcurrentScheduler:
                 ):
                     break
 
-                has_webhook_wakeup, hint_wildcard, pending_hints = (
-                    self._drain_pending_wakeup_hints()
-                )
                 now_clock = self._clock()
                 full_scan_due = cycles == 0 or now_clock >= next_full_scan_at
                 if full_scan_due:

@@ -485,6 +485,18 @@ def test_process_file_lock_rejects_symlinks_and_non_regular_files_without_trunca
         ProcessFileLock(dir_lock, mode="daemon").acquire()
 
 
+def test_undecodable_origin_is_unavailable(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.scheduler import _read_project_origin_url
+
+    def undecodable(*args: object, **kwargs: object) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
+
+    monkeypatch.setattr(subprocess, "run", undecodable)
+    assert _read_project_origin_url(temp_repo) is None
+
+
 def test_scheduler_targeted_webhook_hints_both_binding_paths_independent_clock_and_stall_retention(
     tmp_path: Path,
     git_repo_factory,  # type: ignore[no-untyped-def]
@@ -637,6 +649,42 @@ def test_scheduler_targeted_webhook_hints_both_binding_paths_independent_clock_a
 
         for use_factory in (False, True):
             _run_binding_case(use_factory)
+
+        # A second hint arriving during event polling belongs to the next pipe wakeup.
+        sched_race = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=20.0,
+            clock=lambda: 100.0,
+        )
+        hint = WebhookWakeupHint("github", "push", ("github.com/org/alpha",), ("org/alpha",))
+        polls = 0
+        original_poll = sched_race._poll_committed_events
+
+        def inject_during_poll() -> None:
+            nonlocal polls
+            polls += 1
+            if polls == 3:
+                sched_race.notify_wakeup_hints([hint])
+            original_poll()
+
+        targets: list[frozenset[str] | None] = []
+        sched_race._poll_committed_events = inject_during_poll  # type: ignore[method-assign]
+        sched_race._fetch_projects_fn = targets.append
+        sched_race.notify_wakeup_hints([hint])
+        original_wait = sched_race._wait_step
+
+        def wake_after_first(*args: object, **kwargs: object) -> None:
+            if len(targets) == 1:
+                sched_race.notify_wakeup_hints([hint])
+            assert sched_race._wakeup_pipe and sched_race._wakeup_pipe.wait(0)
+            original_wait(*args, **kwargs)
+
+        sched_race._wait_step = wake_after_first  # type: ignore[method-assign]
+        sched_race.run_forever(max_cycles=3)
+        assert targets == [None, frozenset({"proj-a"}), frozenset({"proj-a"})]
 
         # 2. Ambiguity & partial mismatch collapse cleanly to None (full-workspace scan)
         sched_match = ConcurrentScheduler(

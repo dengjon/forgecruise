@@ -1988,7 +1988,10 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             )
         if (
             not reset_if_on_branch
-            and self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout
+            and self._run_git(
+                ["status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all"],
+                cwd=worktree_path,
+            ).stdout
         ):
             raise WorkspaceError("Refusing dirty Orca worktree")
 
@@ -2049,7 +2052,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         existing = self._find_existing_orca_worktree(
             repo_selector=repo_selector, spec_id=clean_name, branch_name=normalized_branch
         )
-        if existing is not None and existing[1].is_dir():
+        newly_created = existing is None or not existing[1].is_dir()
+        if existing is not None and not newly_created:
             wt_ref, wt_path = existing
         else:
             self._guard_other_branch_holder(normalized_branch, spec_id=clean_name)
@@ -2073,32 +2077,62 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 ) from exc
             wt_ref, wt_path = self._verify_created_worktree(created, repo_selector=repo_selector)
 
-        prior_submodule_paths: set[str] = set()
-        if self.submodules != SubmoduleMode.NONE and existing is not None and existing[1].is_dir():
-            with contextlib.suppress(WorkspaceError):
-                prior_submodule_paths = self._top_level_gitlink_paths(
-                    self.get_head_sha(wt_path), cwd=wt_path
-                )
-
-        self._align_worktree_checkout(
-            wt_path,
-            normalized_branch,
-            align_sha,
-            spec_id=clean_name,
-            verified_owned=True,
-            reset_if_on_branch=reset_if_on_branch,
-            clean_untracked=clean_untracked,
-        )
-        if self.submodules != SubmoduleMode.NONE:
-            self._prune_dropped_submodule_dirs(
-                wt_path,
-                prior_paths=prior_submodule_paths,
-                keep_paths={entry.rel_path for entry in submodule_plan},
-            )
-        if submodule_plan:
-            self._assemble_submodules_for_worktree(wt_path, align_sha, plan=submodule_plan)
         with self._orca_state_lock:
             self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+        try:
+            prior_submodule_paths: set[str] = set()
+            if self.submodules != SubmoduleMode.NONE and not newly_created:
+                with contextlib.suppress(WorkspaceError):
+                    prior_submodule_paths = self._top_level_gitlink_paths(
+                        self.get_head_sha(wt_path), cwd=wt_path
+                    )
+
+            if not newly_created and not reset_if_on_branch:
+                for entry in submodule_plan:
+                    nested = wt_path / entry.rel_path
+                    if nested.resolve() != nested.absolute():
+                        raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                    if not nested.is_dir() or not any(nested.iterdir()):
+                        continue
+                    if (
+                        not (nested / ".git").exists()
+                        or self._run_git(
+                            [
+                                "status",
+                                "--porcelain",
+                                "--ignore-submodules=none",
+                                "--untracked-files=all",
+                                "--ignored",
+                            ],
+                            cwd=nested,
+                        ).stdout
+                        or self.get_head_sha(nested) != entry.oid
+                    ):
+                        raise WorkspaceError(
+                            f"Refusing dirty Orca worktree submodule {entry.rel_path!r}"
+                        )
+
+            self._align_worktree_checkout(
+                wt_path,
+                normalized_branch,
+                align_sha,
+                spec_id=clean_name,
+                verified_owned=True,
+                reset_if_on_branch=reset_if_on_branch,
+                clean_untracked=clean_untracked,
+            )
+            if self.submodules != SubmoduleMode.NONE:
+                self._prune_dropped_submodule_dirs(
+                    wt_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in submodule_plan},
+                )
+            if submodule_plan:
+                self._assemble_submodules_for_worktree(wt_path, align_sha, plan=submodule_plan)
+        except Exception:
+            if newly_created:
+                self.cleanup_worktree(wt_path)
+            raise
         return wt_path
 
     def prepare_worktree(

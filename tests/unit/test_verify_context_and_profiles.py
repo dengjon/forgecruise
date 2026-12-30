@@ -570,6 +570,32 @@ def test_full_run_uses_one_pass_for_equivalent_verify_commands(
     assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1
 
 
+def test_manifest_reads_both_stages_and_pins_local_target(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _git(temp_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(temp_repo, "commit", "--allow-empty", "-m", "advance local target")
+    cfg = load_config(temp_repo)
+    cfg.default_verify_cmd = 'test -r "$FORGECRUISE_CHANGED_FILES_FILE"'
+    specs = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=specs,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    assert engine.runtime.resolve_verify_target_sha("main") == _git(temp_repo, "rev-parse", "HEAD")
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="manifest-stage", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    run = engine.tick(spec_id=spec.id)[0]
+    assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 2, (
+        run.status_reason
+    )
+
+
 def test_engine_fast_full_promotion_and_merge_trial_thread_verify_context(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -763,6 +789,10 @@ def test_resolve_verify_profile_digest_sensitivity_and_reuse_guards(
     # Legacy equivalent (no verify_profiles, no FORGECRUISE_VERIFY_STAGE): dispatch == converge
     base_cfg = ProjectConfig(default_verify_cmd="pytest -q")
     assert _profile(base_cfg, stage="dispatch") == _profile(base_cfg, stage="converge")
+
+    for field in ("default_verify_cmd", "fast_verify_cmd"):
+        cfg = base_cfg.model_copy(update={field: 'cat "$FORGECRUISE_CHANGED_FILES_FILE"'})
+        assert _profile(cfg, stage="dispatch") != _profile(cfg, stage="converge")
 
     # Every observable input changes the digest
     assert _profile(base_cfg, stage="converge") != _profile(

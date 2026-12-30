@@ -162,7 +162,7 @@ def rollup_bitbucket_build_statuses(
             if not state:
                 continue
             raw_key = item.get("key")
-            exact_key = raw_key.strip() if isinstance(raw_key, str) else ""
+            exact_key = raw_key if isinstance(raw_key, str) else ""
             if state == "INPROGRESS" and exact_key and exact_key in ignored_contexts:
                 continue
             counted += 1
