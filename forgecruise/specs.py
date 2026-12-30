@@ -893,7 +893,9 @@ class FilesystemSpecStore:
                 resolved_depends_on = sorted(
                     item.id
                     for item in existing_specs
-                    if item.target_branch == clean_promote_from and item.status != SpecStatus.CLOSED
+                    if item.target_branch == clean_promote_from
+                    and item.status != SpecStatus.CLOSED
+                    and item.research is None
                 )
             else:
                 resolved_depends_on = list(depends_on)

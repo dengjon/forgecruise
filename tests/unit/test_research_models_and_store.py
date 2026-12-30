@@ -38,6 +38,7 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     ControlIntentKind,
     ControlIntentStatus,
+    NeedsHumanGate,
     RunPhase,
     RunRecord,
     SpecContract,
@@ -1354,3 +1355,604 @@ def test_research_policy_trust_split_actor_auth_and_docs_root_resolution(
     symlink_exp.symlink_to(outside)
     with pytest.raises(ConfigError, match="symlink"):
         resolve_research_docs_paths(tool_ctx, tool_cfg_ext, tool_repo_root=fake_tool_repo)
+
+
+# ---------------------------------------------------------------------------
+# 7. Auto-Fix Regression Coverage (f1..f11)
+# ---------------------------------------------------------------------------
+
+
+def test_reconciler_skips_expired_researching_runs_and_delivery_controls_isolated(
+    temp_repo: Path,
+) -> None:
+    """f1 & f2: Reconciler skips RESEARCHING; delivery controls reject research/Gate #5 runs."""
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    store = RuntimeStore(temp_repo / ".forgecruise" / "state" / "runtime.db")
+    try:
+        research_spec = SpecContract(
+            id="SPIKE-081",
+            slug="res-reconcile",
+            title="Research reconcile test",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="main",
+            spec_review=True,
+            spec_approved=True,
+            research=_sample_contract(),
+            body_markdown="## Goal\nReconcile isolation.\n",
+        )
+        delivery_spec = SpecContract(
+            id="FIX-082",
+            slug="plain-delivery",
+            title="Plain delivery",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            allowed_paths=["app/"],
+            body_markdown="## Goal\nOrdinary fix.\n",
+        )
+        closed_res_spec = SpecContract(
+            id="SPIKE-083",
+            slug="closed-research",
+            title="Closed research",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="main",
+            body_markdown="## Goal\nClosed research run.\n",
+        )
+        gate5_spec = SpecContract(
+            id="SPIKE-084",
+            slug="gate5-research",
+            title="Gate 5 research",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.NEEDS_HUMAN,
+            target_branch="main",
+            body_markdown="## Goal\nGate 5 pause.\n",
+        )
+        for sp in (research_spec, delivery_spec, closed_res_spec, gate5_spec):
+            spec_store.save_spec(sp)
+
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=GitWorktreeSandbox(
+                temp_repo,
+                worktrees_root=temp_repo / ".forgecruise" / "state" / "worktrees",
+                protected_paths=cfg.protected_paths,
+                boundary_policy=cfg.boundary_policy,
+            ),
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, temp_repo / ".forgecruise" / "state" / "local_host.db"),
+        )
+
+        # Claim expired-lease RESEARCHING run alongside an expired-lease CODING run
+        claimed = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-081",
+            spec_sha=compute_spec_sha(research_spec),
+            base_oid=OID_40,
+            policy_sha=DIGEST_C,
+            backend="sandbox-local",
+            budget=_sample_budget(),
+            branch_name="fc/SPIKE-081-res-reconcile",
+            target_branch="main",
+            lease_ttl_sec=-60,
+        )
+        assert claimed is not None
+        res_run, _attempt = claimed
+
+        coding_run = store.create_run(
+            RunRecord(
+                id="run-050",
+                spec_id="FIX-082",
+                phase=RunPhase.CODING,
+                branch_name="fc/FIX-082-plain-delivery",
+                target_branch="main",
+                lease_expires_at="2020-01-01T00:00:00Z",
+            )
+        )
+
+        recovered = engine.reconcile_interrupted_runs()
+        recovered_ids = [r.id for r in recovered]
+        assert coding_run.id in recovered_ids
+        assert res_run.id not in recovered_ids
+        reloaded_res = store.get_run(res_run.id)
+        assert reloaded_res is not None
+        assert reloaded_res.phase == RunPhase.RESEARCHING
+        assert reloaded_res.needs_human_gate is None
+
+        # Create RESEARCH_CLOSED and Gate #5 runs
+        store.create_run(
+            RunRecord(
+                id="run-051",
+                spec_id="SPIKE-083",
+                phase=RunPhase.RESEARCH_CLOSED,
+                branch_name="fc/SPIKE-083-closed-research",
+                target_branch="main",
+            )
+        )
+        store.create_run(
+            RunRecord(
+                id="run-052",
+                spec_id="SPIKE-084",
+                phase=RunPhase.NEEDS_HUMAN,
+                needs_human_gate=NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+                branch_name="fc/SPIKE-084-gate5-research",
+                target_branch="main",
+            )
+        )
+
+        # Direct delivery controls reject RESEARCHING, RESEARCH_CLOSED, Gate #5, and spec.research
+        for target_id in ("SPIKE-081", "SPIKE-083", "SPIKE-084"):
+            with pytest.raises(ValueError):
+                engine.abort_spec(target_id)
+            with pytest.raises(ValueError):
+                engine.retry_spec(target_id)
+            with pytest.raises(ValueError):
+                engine.hold_spec(target_id, reason="nope")
+            with pytest.raises(ValueError):
+                engine.unhold_spec(target_id)
+            with pytest.raises(ValueError):
+                engine.set_verify_profile(target_id, profile="strict")
+            with pytest.raises(ValueError):
+                engine.approve_pr(target_id)
+
+        # Scheduler intent handlers also reject delivery controls on research/Gate #5 runs
+        intents = [
+            store.enqueue_intent(kind=ControlIntentKind.ABORT, spec_id="SPIKE-081"),
+            store.enqueue_intent(kind=ControlIntentKind.RETRY, spec_id="SPIKE-084"),
+            store.enqueue_intent(
+                kind=ControlIntentKind.HOLD, spec_id="SPIKE-083", payload={"reason": "no"}
+            ),
+            store.enqueue_intent(kind=ControlIntentKind.UNHOLD, spec_id="SPIKE-083"),
+            store.enqueue_intent(
+                kind=ControlIntentKind.SET_VERIFY_PROFILE,
+                spec_id="SPIKE-081",
+                payload={"profile": "strict"},
+            ),
+            store.enqueue_intent(kind=ControlIntentKind.APPROVE_PR, spec_id="SPIKE-084"),
+        ]
+        sched = ConcurrentScheduler(engine, interval=0.05)
+        summary = sched.run_forever(max_cycles=1)
+        assert summary.intents_failed == len(intents)
+        for item in intents:
+            settled = store.get_intent(item.id)
+            assert settled is not None and settled.status == ControlIntentStatus.FAILED
+        # Original runs remain intact
+        reloaded_res_after = store.get_run(res_run.id)
+        assert reloaded_res_after is not None and reloaded_res_after.phase == RunPhase.RESEARCHING
+        reloaded_gate5 = store.get_run("run-052")
+        assert reloaded_gate5 is not None and reloaded_gate5.phase == RunPhase.NEEDS_HUMAN
+    finally:
+        store.close()
+
+
+def test_direct_stages_cli_claim_and_promotion_auto_depends_on(temp_repo: Path) -> None:
+    """f3 & f4: spec claim & direct stages fail closed; create_promotion_spec skips research."""
+    from forgecruise.cli.main import app as cli_app
+    from typer.testing import CliRunner
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    store = RuntimeStore(temp_repo / ".forgecruise" / "state" / "runtime.db")
+    try:
+        research_spec = SpecContract(
+            id="SPIKE-091",
+            slug="direct-stage-res",
+            title="Direct stage research",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="feat/integration",
+            spec_review=True,
+            spec_approved=True,
+            research=_sample_contract(),
+            body_markdown="## Goal\nResearch on integration branch.\n",
+        )
+        delivery_member = SpecContract(
+            id="FEAT-092",
+            slug="normal-member",
+            title="Normal member",
+            kind=SpecKind.FEAT,
+            status=SpecStatus.READY,
+            target_branch="feat/integration",
+            spec_review=True,
+            spec_approved=True,
+            allowed_paths=["app/"],
+            body_markdown="## Goal\nNormal member.\n",
+        )
+        seeded_spec = SpecContract(
+            id="FIX-093",
+            slug="direct-stage-seed",
+            title="Direct stage seed",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            spec_review=True,
+            spec_approved=True,
+            provenance_from="SPIKE-091",
+            allowed_paths=["app/"],
+            seed_binding=_sample_seed_binding("SPIKE-091"),
+            body_markdown="## Goal\nSeeded fix.\n",
+        )
+        for sp in (research_spec, delivery_member, seeded_spec):
+            spec_store.save_spec(sp)
+
+        # f4: create_promotion_spec excludes research SPIKE from auto-derived depends_on
+        promo = spec_store.create_promotion_spec(
+            promote_from="feat/integration",
+            target_branch="main",
+        )
+        assert "FEAT-092" in promo.depends_on
+        assert "SPIKE-091" not in promo.depends_on
+
+        # f3: CLI `forgecruise spec claim` fails closed for research SPIKE & seeded Spec
+        runner = CliRunner()
+        res_claim = runner.invoke(
+            cli_app, ["spec", "claim", "SPIKE-091", "--path", str(temp_repo), "--json"]
+        )
+        assert res_claim.exit_code == 1
+        assert "research-enabled" in res_claim.output.lower()
+
+        seed_claim = runner.invoke(
+            cli_app, ["spec", "claim", "FIX-093", "--path", str(temp_repo), "--json"]
+        )
+        assert seed_claim.exit_code == 1
+        assert "seed_binding" in seed_claim.output.lower()
+
+        # f3: Direct WorkflowEngine.execute_spec / dispatch_spec / converge_spec / approve_pr
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=GitWorktreeSandbox(
+                temp_repo,
+                worktrees_root=temp_repo / ".forgecruise" / "state" / "worktrees",
+                protected_paths=cfg.protected_paths,
+                boundary_policy=cfg.boundary_policy,
+            ),
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, temp_repo / ".forgecruise" / "state" / "local_host.db"),
+        )
+        for blocked_spec in (research_spec, seeded_spec):
+            with pytest.raises(ValueError):
+                engine.execute_spec(blocked_spec)
+            with pytest.raises(ValueError):
+                engine.dispatch_spec(blocked_spec)
+            with pytest.raises(ValueError):
+                engine.converge_spec(blocked_spec)
+        with pytest.raises(ValueError, match="not admissible"):
+            engine.approve_pr(seeded_spec.id)
+        assert store.list_runs() == []
+    finally:
+        store.close()
+
+
+def test_docs_root_ancestor_symlinks_secondary_checkout_and_wheel_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """f5: Ancestor symlinks & secondary tool subdirs rejected; .venv wheel installs succeed."""
+    import forgecruise.config as config_mod
+
+    user_repo = tmp_path / "user-app"
+    user_repo.mkdir()
+    ctx = WorkspaceContext(
+        mode=WorkspaceMode.SINGLE_REPO,
+        workspace_root=user_repo,
+        control_root=user_repo,
+        config=ProjectConfig(),
+        specs_root=user_repo / "specs",
+        lessons_dir=user_repo / "specs" / "lessons",
+        state_dir=user_repo / ".forgecruise" / "state",
+        runtime_db=user_repo / ".forgecruise" / "state" / "runtime.db",
+        worktrees_dir=user_repo / ".forgecruise" / "state" / "worktrees",
+        target_repo=user_repo,
+    )
+
+    # 1. Ancestor symlink escape in experiments_docs_root rejected
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent_dir = tmp_path / "parent"
+    parent_dir.mkdir()
+    link_dir = parent_dir / "link"
+    link_dir.symlink_to(outside)
+    nested_via_link = link_dir / "nested"
+    cfg_link = ProjectConfig(
+        research_policy=ResearchPolicyConfig(experiments_docs_root=str(nested_via_link))
+    )
+    with pytest.raises(ConfigError, match="symlink"):
+        resolve_research_docs_paths(ctx, cfg_link)
+
+    # 2. Subdirectory of a secondary ForgeCruise checkout rejected
+    secondary_fc = tmp_path / "fc-secondary-worktree"
+    (secondary_fc / "forgecruise").mkdir(parents=True)
+    (secondary_fc / "forgecruise" / "models.py").write_text("", encoding="utf-8")
+    (secondary_fc / "pyproject.toml").write_text('name = "forgecruise"\n', encoding="utf-8")
+    nested_in_fc = secondary_fc / "sub" / "docs-root"
+    nested_in_fc.mkdir(parents=True)
+    cfg_sec = ProjectConfig(
+        research_policy=ResearchPolicyConfig(experiments_docs_root=str(nested_in_fc))
+    )
+    with pytest.raises(ConfigError, match="ForgeCruise tool repository"):
+        resolve_research_docs_paths(ctx, cfg_sec)
+
+    # 3. Simulated non-editable wheel install inside <user_repo>/.venv/.../site-packages succeeds
+    fake_site_pkg = (
+        user_repo / ".venv" / "lib" / "python3.12" / "site-packages" / "forgecruise" / "config.py"
+    )
+    fake_site_pkg.parent.mkdir(parents=True)
+    fake_site_pkg.write_text("", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "__file__", str(fake_site_pkg))
+    resolved = resolve_research_docs_paths(ctx)
+    assert resolved.root == user_repo.resolve()
+    assert resolved.experiments_dir == (user_repo / "docs" / "experiments").resolve()
+
+
+def test_backend_binding_hardening_atomic_merge_and_policy_sha_strict_parity(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """f6, f7, f8, f9: Binding validation, atomic local.yaml merge, strict policy_sha parity."""
+    from forgecruise.config import HostAuthConfig
+
+    # f6: bool and NaN/Inf rejected in resource_limits
+    for bad_limits in (
+        {"cpus": True},
+        {"cpus": False},
+        {"cpus": float("nan")},
+        {"cpus": float("inf")},
+        {"cpus": float("-inf")},
+    ):
+        with pytest.raises(ValidationError):
+            ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                executable="/usr/local/bin/runner",
+                resource_limits=bad_limits,
+            )
+
+    # f7: read_only_mounts rejects :rw, docker.sock, system roots, relative paths
+    for bad_mount in (
+        "/:/host:rw",
+        "/var/run/docker.sock:/var/run/docker.sock:ro",
+        "/var/run/docker.sock:/mnt/sock",
+        "/data/a:/mnt/a:rw",
+        "/etc/passwd:/mnt/p:ro",
+        "rel/path:/mnt/rel",
+    ):
+        with pytest.raises(ValidationError):
+            ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                executable="/usr/local/bin/runner",
+                read_only_mounts=[bad_mount],
+            )
+    valid_mount_binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable="/usr/local/bin/runner",
+        read_only_mounts=["/data/datasets:/mnt/datasets:ro"],
+        env_allowlist=["CUDA_VISIBLE_DEVICES"],
+    )
+    assert valid_mount_binding.read_only_mounts == ["/data/datasets:/mnt/datasets:ro"]
+
+    # f7: env_allowlist rejects LD_PRELOAD, FOO=BAR, GEMINI_API_KEY, BITBUCKET_TOKEN, host creds
+    for bad_env in ("LD_PRELOAD", "FOO=BAR", "GEMINI_API_KEY", "BITBUCKET_TOKEN"):
+        with pytest.raises(ValidationError):
+            ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                executable="/usr/local/bin/runner",
+                env_allowlist=[bad_env],
+            )
+    with pytest.raises(ConfigError, match="MY_CUSTOM_HOST_CRED"):
+        ProjectConfig(
+            host_auth=HostAuthConfig(
+                provider="github",
+                token_env="MY_CUSTOM_HOST_CRED",
+            ),
+            research_policy=ResearchPolicyConfig(
+                backend_bindings={
+                    "b1": ResearchBackendBinding(
+                        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+                        executable="/usr/local/bin/runner",
+                        env_allowlist=["MY_CUSTOM_HOST_CRED"],
+                    )
+                }
+            ),
+        )
+
+    # f8: atomic per-backend replacement, {} clearing, and {b1: null} clearing in local.yaml
+    ws_root = tmp_path / "ws-merge-bindings"
+    ws_cfg = WorkspaceConfig(research_policy=ResearchPolicyConfig(enabled=True))
+    save_workspace_config(ws_root, ws_cfg)
+    for pid in ("p-override", "p-clear-all", "p-clear-one"):
+        pdir = project_dir_path(ws_root, ws_cfg, pid)
+        save_project_config(pdir, ProjectConfig(project_name=pid, repo_path=str(temp_repo)))
+
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "backend_bindings": {
+                        "b1": {
+                            "isolation_mode": "isolated_container",
+                            "image_digest": f"ghcr.io/org/img@sha256:{DIGEST_A}",
+                            "fixed_argv": ["--container-flag"],
+                            "read_only_mounts": ["/data/ref:/mnt/ref:ro"],
+                        },
+                        "b2": {
+                            "isolation_mode": "trusted_local",
+                            "executable": "/usr/local/bin/b2",
+                        },
+                    }
+                },
+                "projects": {
+                    "p-override": {
+                        "research_policy": {
+                            "backend_bindings": {
+                                "b1": {
+                                    "isolation_mode": "trusted_local",
+                                    "executable": "/usr/local/bin/local-b1",
+                                }
+                            }
+                        }
+                    },
+                    "p-clear-all": {
+                        "research_policy": {
+                            "backend_bindings": {},
+                        }
+                    },
+                    "p-clear-one": {
+                        "research_policy": {
+                            "backend_bindings": {
+                                "b1": None,
+                            }
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_over = load_workspace_project_context(ws_root, "p-override", env={})
+    b1_over = ctx_over.config.research_policy.backend_bindings["b1"]
+    assert b1_over.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL
+    assert b1_over.executable == "/usr/local/bin/local-b1"
+    assert b1_over.image_digest is None
+    assert b1_over.fixed_argv == []
+    assert b1_over.read_only_mounts == []
+    assert "b2" in ctx_over.config.research_policy.backend_bindings
+
+    ctx_clear_all = load_workspace_project_context(ws_root, "p-clear-all", env={})
+    assert ctx_clear_all.config.research_policy.backend_bindings == {}
+
+    ctx_clear_one = load_workspace_project_context(ws_root, "p-clear-one", env={})
+    assert "b1" not in ctx_clear_one.config.research_policy.backend_bindings
+    assert "b2" in ctx_clear_one.config.research_policy.backend_bindings
+
+    # f9: Mapping vs ResearchPolicyConfig parity & malformed type rejection in policy_sha
+    raw_policy: dict[str, Any] = {
+        "enabled": True,
+        "allowed_backends": [" b1 ", "b1", "b2"],
+        "require_isolated_for_untrusted": None,
+        "experiments_docs_subdir": "./docs/experiments/",
+        "adr_docs_subdir": "docs/adr/",
+        "backend_bindings": {
+            " b1 ": {
+                "isolation_mode": "trusted_local",
+                "executable": "/usr/local/bin/b1",
+                "image_digest": "   ",
+                "env_allowlist": ["CUDA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"],
+                "read_only_mounts": ["/data/ref:/mnt/ref:ro", "/data/ref:/mnt/ref:ro"],
+                "resource_limits": {" cpus ": 4},
+            }
+        },
+    }
+    validated_policy = ResearchPolicyConfig.model_validate(raw_policy)
+    assert compute_research_policy_sha(
+        backend="b1", policy=raw_policy
+    ) == compute_research_policy_sha(backend="b1", policy=validated_policy)
+
+    for bad_policy in (
+        123,
+        {"enabled": "false"},
+        {"allowed_backends": "abc"},
+        {"require_isolated_for_untrusted": "yes"},
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            compute_research_policy_sha(backend="b1", policy=bad_policy)
+
+
+def test_wire_model_frozen_request_maps_and_sqlite_int_bounds(tmp_path: Path) -> None:
+    """f10 & f11: ResearchRequest maps immutable/hashable/bounded; seed & exit_code bounded."""
+    req = ResearchRequest(
+        project_id="demo",
+        spec_id="SPIKE-001",
+        run_id="run-001",
+        attempt_id="att-run-001-e1",
+        epoch=1,
+        spec_sha=DIGEST_A,
+        base_oid=OID_40,
+        input_manifest_sha=DIGEST_B,
+        effective_budget=_sample_budget(),
+        contract=_sample_contract(),
+        backend_identity={"name": "sandbox-local"},
+        plan_commitments={"evaluation_plan_sha": DIGEST_A},
+    )
+    assert isinstance(hash(req), int)
+    with pytest.raises(TypeError):
+        req.backend_identity["tamper"] = "x"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        req.plan_commitments["tamper"] = DIGEST_B  # type: ignore[index]
+
+    # JSON schema emits maxProperties
+    req_schema = ResearchRequest.model_json_schema()
+    assert req_schema["properties"]["backend_identity"]["maxProperties"] == 64
+    assert req_schema["properties"]["plan_commitments"]["maxProperties"] == 64
+
+    # Pre-allocation oversized mapping rejected cleanly
+    with pytest.raises(ValidationError):
+        ResearchRequest(
+            project_id="demo",
+            spec_id="SPIKE-001",
+            run_id="run-001",
+            attempt_id="att-run-001-e1",
+            epoch=1,
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            input_manifest_sha=DIGEST_B,
+            effective_budget=_sample_budget(),
+            contract=_sample_contract(),
+            backend_identity={f"k{i}": "v" for i in range(65)},
+        )
+
+    # f11: SQLite INT64 bounds on ExperimentTrial.seed and INT32 bounds on ResearchJob.exit_code
+    for bad_seed in (2**63, -(2**63) - 1):
+        with pytest.raises(ValidationError):
+            ExperimentTrial(trial_id="t-bad", seq=1, state="completed", seed=bad_seed)
+    ok_trial = ExperimentTrial(trial_id="t-max", seq=1, state="completed", seed=(2**63) - 1)
+    assert ok_trial.seed == (2**63) - 1
+
+    # Confirm max int64 seed persists cleanly in SQLite research_trials without OverflowError
+    with RuntimeStore(tmp_path / "seed_bounds.db") as store:
+        claimed = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-001",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_C,
+            backend="sandbox-local",
+            budget=_sample_budget(),
+            branch_name="fc/SPIKE-001-test",
+            target_branch="main",
+        )
+        assert claimed is not None
+        _, att = claimed
+        with store._write_tx():  # noqa: SLF001
+            store._conn.execute(  # noqa: SLF001
+                """
+                INSERT INTO research_trials (
+                    attempt_id, trial_id, seq, seq_hash, seed, state, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, '2026-12-30T12:00:00Z')
+                """,
+                (
+                    att.attempt_id,
+                    ok_trial.trial_id,
+                    ok_trial.seq,
+                    DIGEST_D,
+                    ok_trial.seed,
+                    "completed",
+                ),
+            )
+
+    for bad_rc in (2**31, -(2**31) - 1):
+        with pytest.raises(ValidationError):
+            ResearchJob(
+                attempt_id="att-1",
+                backend="b1",
+                job_handle="h-1",
+                request_sha=DIGEST_A,
+                state="failed",
+                exit_code=bad_rc,
+            )

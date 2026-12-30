@@ -38,6 +38,7 @@ from forgecruise.models import (
     compute_spec_sha,
     utc_now_iso,
 )
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.workspace import WorkspaceError
 
 
@@ -56,6 +57,16 @@ def run_converge_stage(
     resume_verified_head_sha: str | None = None,
 ) -> RunRecord:
     """Stage 2 Converge: checkout existing PR branch -> ConvergenceLoop -> `MergeQueue.land()`."""
+    if spec.research is not None:
+        raise ValueError(
+            f"Spec {spec.id} is research-enabled and cannot enter ordinary converge execution."
+        )
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(
+            f"Seeded Spec {spec.id} is not admissible for ordinary converge execution."
+        )
     _normalize_worker_role(worker_role, runtime.config.worker_role)
     host_id = runtime.config.resolved_host_id()
     resolved_handoff = handoff

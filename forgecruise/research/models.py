@@ -6,11 +6,20 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
 
 SPEC_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -24,6 +33,11 @@ MAX_BUNDLE_FILES = 1024
 MAX_BUNDLE_TRIALS = 4096
 MAX_PLAN_COMMITMENTS = 64
 MAX_BACKEND_IDENTITY_FIELDS = 64
+
+SQLITE_INT64_MIN = -(2**63)
+SQLITE_INT64_MAX = (2**63) - 1
+INT32_MIN = -(2**31)
+INT32_MAX = (2**31) - 1
 
 SELF_HASH_EXCLUDED_FIELDS: frozenset[str] = frozenset({"self_sha"})
 
@@ -44,12 +58,70 @@ TERMINAL_RESEARCH_SUBSTATES: frozenset[str] = frozenset(
     {"decided", "cancelled", "failed", "closed"}
 )
 
+_VALID_ISOLATION_MODES: frozenset[str] = frozenset({"trusted_local", "isolated_container"})
 
-def _list_to_tuple(value: Any) -> Any:
-    """Accept JSON/YAML lists as tuples while preserving strict rejection of non-sequences."""
-    if isinstance(value, list):
-        return tuple(value)
-    return value
+
+class FrozenStrMap(Mapping[str, str]):
+    """Immutable, hashable string-to-string mapping for frozen content-addressed WireModels."""
+
+    __slots__ = ("_data", "_hash")
+
+    def __init__(self, data: Mapping[str, str] | None = None) -> None:
+        self._data: dict[str, str] = dict(data) if data is not None else {}
+        self._hash = hash(tuple(sorted(self._data.items())))
+
+    def __getitem__(self, key: str) -> str:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __repr__(self) -> str:
+        return f"FrozenStrMap({self._data!r})"
+
+
+def _empty_frozen_str_map() -> Mapping[str, str]:
+    return FrozenStrMap({})
+
+
+def _bounded_list_to_tuple(max_len: int) -> Callable[[Any], Any]:
+    """Reject oversized lists/tuples before allocation and accept JSON/YAML lists as tuples."""
+
+    def _convert(value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            if len(value) > max_len:
+                raise ValueError(f"Sequence cannot exceed {max_len} items (got {len(value)})")
+            return tuple(value) if isinstance(value, list) else value
+        return value
+
+    return _convert
+
+
+def _bounded_mapping_precheck(max_len: int) -> Callable[[Any], Any]:
+    """Reject oversized mappings before per-entry regex validation."""
+
+    def _check(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            if len(value) > max_len:
+                raise ValueError(f"Mapping cannot exceed {max_len} entries (got {len(value)})")
+            return dict(value)
+        return value
+
+    return _check
+
+
+def _freeze_str_map(value: Mapping[str, str]) -> Mapping[str, str]:
+    return value if isinstance(value, FrozenStrMap) else FrozenStrMap(value)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 def _reject_nul_and_validate_text(value: str) -> str:
@@ -87,6 +159,14 @@ Positive = Annotated[
 Count = Annotated[
     int,
     Field(ge=0, le=10**12),
+]
+SeedInt = Annotated[
+    int,
+    Field(ge=SQLITE_INT64_MIN, le=SQLITE_INT64_MAX),
+]
+ExitCodeInt = Annotated[
+    int,
+    Field(ge=INT32_MIN, le=INT32_MAX),
 ]
 FiniteFloat = Annotated[
     float,
@@ -233,8 +313,20 @@ class ResearchRequest(WireModel):
     input_manifest_sha: Digest
     effective_budget: ResearchBudget
     contract: ResearchContract
-    backend_identity: dict[Key, Text] = Field(default_factory=dict)
-    plan_commitments: dict[Key, Digest] = Field(default_factory=dict)
+    backend_identity: Annotated[
+        Mapping[Key, Text],
+        Field(max_length=MAX_BACKEND_IDENTITY_FIELDS),
+        BeforeValidator(_bounded_mapping_precheck(MAX_BACKEND_IDENTITY_FIELDS)),
+        AfterValidator(_freeze_str_map),
+        PlainSerializer(lambda m: dict(m), return_type=dict[str, str]),
+    ] = Field(default_factory=_empty_frozen_str_map)
+    plan_commitments: Annotated[
+        Mapping[Key, Digest],
+        Field(max_length=MAX_PLAN_COMMITMENTS),
+        BeforeValidator(_bounded_mapping_precheck(MAX_PLAN_COMMITMENTS)),
+        AfterValidator(_freeze_str_map),
+        PlainSerializer(lambda m: dict(m), return_type=dict[str, str]),
+    ] = Field(default_factory=_empty_frozen_str_map)
 
     @field_validator("spec_id")
     @classmethod
@@ -245,20 +337,9 @@ class ResearchRequest(WireModel):
 
     @field_validator("backend_identity")
     @classmethod
-    def _validate_backend_identity(cls, value: dict[str, str]) -> dict[str, str]:
-        if len(value) > MAX_BACKEND_IDENTITY_FIELDS:
-            raise ValueError(
-                f"backend_identity cannot exceed {MAX_BACKEND_IDENTITY_FIELDS} entries"
-            )
+    def _validate_backend_identity(cls, value: Mapping[str, str]) -> Mapping[str, str]:
         for v in value.values():
             _reject_nul_and_validate_text(v)
-        return value
-
-    @field_validator("plan_commitments")
-    @classmethod
-    def _validate_plan_commitments(cls, value: dict[str, str]) -> dict[str, str]:
-        if len(value) > MAX_PLAN_COMMITMENTS:
-            raise ValueError(f"plan_commitments cannot exceed {MAX_PLAN_COMMITMENTS} entries")
         return value
 
 
@@ -294,17 +375,17 @@ class ExperimentTrial(WireModel):
     parent_trial_id: Key | None = None
     seq: Count
     candidate_sha: Digest | None = None
-    seed: int | None = None
+    seed: SeedInt | None = None
     scenario_ids: Annotated[
         tuple[Key, ...],
-        BeforeValidator(_list_to_tuple),
+        BeforeValidator(_bounded_list_to_tuple(MAX_SCENARIO_IDS)),
         Field(max_length=MAX_SCENARIO_IDS),
     ] = ()
     claimed_score: FiniteFloat | None = None
     state: Literal["queued", "running", "completed", "failed", "pruned", "invalid"]
     evidence_digests: Annotated[
         tuple[Digest, ...],
-        BeforeValidator(_list_to_tuple),
+        BeforeValidator(_bounded_list_to_tuple(MAX_EVIDENCE_DIGESTS)),
         Field(max_length=MAX_EVIDENCE_DIGESTS),
     ] = ()
 
@@ -324,12 +405,12 @@ class ResearchArtifactBundle(WireModel):
     final_seq: Count
     files: Annotated[
         tuple[ResearchArtifact, ...],
-        BeforeValidator(_list_to_tuple),
+        BeforeValidator(_bounded_list_to_tuple(MAX_BUNDLE_FILES)),
         Field(max_length=MAX_BUNDLE_FILES),
     ] = ()
     trials: Annotated[
         tuple[ExperimentTrial, ...],
-        BeforeValidator(_list_to_tuple),
+        BeforeValidator(_bounded_list_to_tuple(MAX_BUNDLE_TRIALS)),
         Field(max_length=MAX_BUNDLE_TRIALS),
     ] = ()
     report_sha: Digest
@@ -365,7 +446,7 @@ class ResearchJob(WireModel):
     state: Literal["launching", "running", "succeeded", "failed", "cancelled"]
     started_at: Key | None = None
     finished_at: Key | None = None
-    exit_code: int | None = None
+    exit_code: ExitCodeInt | None = None
     detail: Text | None = None
 
     @field_validator("detail")
@@ -493,35 +574,155 @@ def compute_research_decision_sha(decision: SynthesisDecision) -> str:
     return sha256_canonical_json(decision, exclude_fields=SELF_HASH_EXCLUDED_FIELDS)
 
 
-def _extract_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+def _normalize_docs_subdir_for_policy_sha(raw: Any, *, default: str, field_name: str) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or _has_control_chars(raw):
+        raise ValueError(f"{field_name} must be a relative path string without control characters")
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned or cleaned == ".":
+        raise ValueError(f"{field_name} must name a non-empty relative subdirectory")
+    if cleaned.startswith(("/", "~")) or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ValueError(f"{field_name} must be a relative subdirectory path: {raw!r}")
+    parts = PurePosixPath(cleaned).parts
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError(f"{field_name} cannot contain '.' or '..' traversal segments: {raw!r}")
+    if parts[0] in {".git", ".forgecruise"}:
+        raise ValueError(
+            f"{field_name} cannot target reserved metadata directory {parts[0]!r}: {raw!r}"
+        )
+    return cleaned
+
+
+def _require_strict_bool(value: Any, *, default: bool, field_name: str) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a boolean, got {type(value).__name__}")
+    return value
+
+
+def _require_str_sequence(
+    value: Any,
+    *,
+    field_name: str,
+    strip: bool = False,
+    reject_empty: bool = False,
+) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError(f"{field_name} must be a list/sequence of strings")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or _has_control_chars(item):
+            raise ValueError(f"{field_name} entries must be strings without control characters")
+        entry = item.strip() if strip else item
+        if reject_empty and not entry:
+            raise ValueError(f"{field_name} entries cannot be empty")
+        result.append(entry)
+    return result
+
+
+def _normalize_optional_stripped_str(value: Any, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _has_control_chars(value):
+        raise ValueError(f"{field_name} must be a string without control characters")
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def _normalize_binding_for_policy_sha(binding: Any) -> dict[str, Any] | None:
     if binding is None:
         return None
     if isinstance(binding, BaseModel):
-        raw = binding.model_dump(mode="json")
+        raw: dict[str, Any] = binding.model_dump(mode="json")
     elif isinstance(binding, Mapping):
         raw = dict(binding)
     else:
         raise TypeError(f"Unsupported backend_binding type: {type(binding).__name__}")
 
-    isolation = raw.get("isolation_mode", "isolated_container")
-    isolation_str = str(getattr(isolation, "value", isolation)).strip()
-    executable = raw.get("executable")
-    image_digest = raw.get("image_digest")
-    fixed_argv = [str(arg) for arg in (raw.get("fixed_argv") or ())]
-    ro_mounts = sorted(str(item) for item in (raw.get("read_only_mounts") or ()))
-    env_allow = sorted(str(item) for item in (raw.get("env_allowlist") or ()))
-    raw_limits = raw.get("resource_limits") or {}
-    limits = {str(k): raw_limits[k] for k in sorted(raw_limits)}
+    raw_iso = raw.get("isolation_mode")
+    if raw_iso is None:
+        isolation_str = "isolated_container"
+    else:
+        iso_val = getattr(raw_iso, "value", raw_iso)
+        if not isinstance(iso_val, str):
+            raise ValueError(
+                f"backend_binding.isolation_mode must be a string, got {type(raw_iso).__name__}"
+            )
+        isolation_str = iso_val.strip()
+        if isolation_str not in _VALID_ISOLATION_MODES:
+            raise ValueError(f"Invalid backend_binding.isolation_mode: {raw_iso!r}")
+
+    executable = _normalize_optional_stripped_str(
+        raw.get("executable"), field_name="backend_binding.executable"
+    )
+    image_digest = _normalize_optional_stripped_str(
+        raw.get("image_digest"), field_name="backend_binding.image_digest"
+    )
+    fixed_argv = _require_str_sequence(
+        raw.get("fixed_argv"), field_name="backend_binding.fixed_argv", strip=False
+    )
+    ro_mounts = sorted(
+        dict.fromkeys(
+            _require_str_sequence(
+                raw.get("read_only_mounts"),
+                field_name="backend_binding.read_only_mounts",
+                strip=True,
+                reject_empty=True,
+            )
+        )
+    )
+    env_allow = sorted(
+        dict.fromkeys(
+            _require_str_sequence(
+                raw.get("env_allowlist"),
+                field_name="backend_binding.env_allowlist",
+                strip=True,
+                reject_empty=True,
+            )
+        )
+    )
+
+    raw_limits = raw.get("resource_limits")
+    limits: dict[str, int | float | str] = {}
+    if raw_limits is not None:
+        if not isinstance(raw_limits, Mapping):
+            raise ValueError("backend_binding.resource_limits must be a mapping")
+        normalized_limits: dict[str, int | float | str] = {}
+        for k, v in raw_limits.items():
+            if not isinstance(k, str) or _has_control_chars(k) or not k.strip():
+                raise ValueError(f"Invalid resource_limits key: {k!r}")
+            clean_k = k.strip()
+            if isinstance(v, bool):
+                raise ValueError(f"resource_limits[{clean_k!r}] cannot be a boolean")
+            if isinstance(v, float):
+                if not math.isfinite(v):
+                    raise ValueError(f"resource_limits[{clean_k!r}] must be finite")
+                normalized_limits[clean_k] = v
+            elif isinstance(v, int):
+                normalized_limits[clean_k] = v
+            elif isinstance(v, str):
+                if _has_control_chars(v):
+                    raise ValueError(
+                        f"resource_limits[{clean_k!r}] cannot contain control characters"
+                    )
+                normalized_limits[clean_k] = v
+            else:
+                raise ValueError(
+                    f"Unsupported resource_limits[{clean_k!r}] value type: {type(v).__name__}"
+                )
+        limits = {k: normalized_limits[k] for k in sorted(normalized_limits)}
+
     return {
         "isolation_mode": isolation_str,
-        "executable": str(executable).strip() if executable is not None else None,
-        "image_digest": str(image_digest).strip() if image_digest is not None else None,
+        "executable": executable,
+        "image_digest": image_digest,
         "fixed_argv": fixed_argv,
         "read_only_mounts": ro_mounts,
         "resource_limits": limits,
@@ -545,17 +746,34 @@ def compute_research_policy_sha(
     """
     if isinstance(schema_version, bool) or schema_version != 1:
         raise ValueError(f"Unsupported research policy_sha schema_version: {schema_version!r}")
+    if not isinstance(backend, str):
+        raise ValueError(f"Invalid research backend key: {backend!r}")
     clean_backend = backend.strip()
     if not clean_backend or not KEY_RE.match(clean_backend):
         raise ValueError(f"Invalid research backend key: {backend!r}")
 
-    if policy is None:
-        raise ValueError("Research policy is required to compute policy_sha")
+    if isinstance(policy, BaseModel):
+        policy_map: Mapping[str, Any] = policy.model_dump(mode="python")
+    elif isinstance(policy, Mapping):
+        policy_map = policy
+    else:
+        raise TypeError(f"Research policy must be a mapping or model, got {type(policy).__name__}")
 
-    enabled = bool(_extract_attr_or_key(policy, "enabled", False))
-    raw_allowed = _extract_attr_or_key(policy, "allowed_backends", ()) or ()
-    allowed_backends = sorted({str(item).strip() for item in raw_allowed if str(item).strip()})
-    raw_max_budget = _extract_attr_or_key(policy, "max_budget", None)
+    enabled = _require_strict_bool(
+        policy_map.get("enabled"), default=False, field_name="research_policy.enabled"
+    )
+    raw_allowed = _require_str_sequence(
+        policy_map.get("allowed_backends"),
+        field_name="research_policy.allowed_backends",
+        strip=True,
+        reject_empty=True,
+    )
+    for item in raw_allowed:
+        if not KEY_RE.match(item):
+            raise ValueError(f"Invalid backend name in allowed_backends: {item!r}")
+    allowed_backends = sorted(set(raw_allowed))
+
+    raw_max_budget = policy_map.get("max_budget")
     if raw_max_budget is None:
         max_budget_dump: dict[str, Any] | None = None
     elif isinstance(raw_max_budget, ResearchBudget):
@@ -563,17 +781,34 @@ def compute_research_policy_sha(
     else:
         max_budget_dump = ResearchBudget.model_validate(raw_max_budget).model_dump(mode="json")
 
-    require_isolated = bool(_extract_attr_or_key(policy, "require_isolated_for_untrusted", True))
-    experiments_subdir = str(
-        _extract_attr_or_key(policy, "experiments_docs_subdir", "docs/experiments")
-    ).strip()
-    adr_subdir = str(_extract_attr_or_key(policy, "adr_docs_subdir", "docs/adr")).strip()
+    require_isolated = _require_strict_bool(
+        policy_map.get("require_isolated_for_untrusted"),
+        default=True,
+        field_name="research_policy.require_isolated_for_untrusted",
+    )
+    experiments_subdir = _normalize_docs_subdir_for_policy_sha(
+        policy_map.get("experiments_docs_subdir"),
+        default="docs/experiments",
+        field_name="experiments_docs_subdir",
+    )
+    adr_subdir = _normalize_docs_subdir_for_policy_sha(
+        policy_map.get("adr_docs_subdir"),
+        default="docs/adr",
+        field_name="adr_docs_subdir",
+    )
 
     resolved_binding = backend_binding
     if resolved_binding is None:
-        bindings_map = _extract_attr_or_key(policy, "backend_bindings", None)
-        if isinstance(bindings_map, Mapping):
-            resolved_binding = bindings_map.get(clean_backend)
+        bindings_map = policy_map.get("backend_bindings")
+        if bindings_map is not None:
+            if not isinstance(bindings_map, Mapping):
+                raise ValueError("research_policy.backend_bindings must be a mapping")
+            for raw_k, raw_b in bindings_map.items():
+                if not isinstance(raw_k, str) or not raw_k.strip():
+                    raise ValueError(f"Invalid backend_bindings key: {raw_k!r}")
+                if raw_k.strip() == clean_backend:
+                    resolved_binding = raw_b
+                    break
 
     payload = {
         "schema_version": schema_version,

@@ -1906,6 +1906,33 @@ def cmd_spec_claim(
             _fail(policy_error, json_mode=json_mode, exit_code=1)
             return
 
+        if spec.research is not None:
+            _fail(
+                f"Spec {spec.id} is research-enabled and cannot be claimed for ordinary "
+                "coding/PR execution.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+
+        if spec.seed_binding is not None:
+            from forgecruise.research.seed import is_seeded_spec_admissible
+
+            with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
+                admissible = is_seeded_spec_admissible(
+                    spec,
+                    inspect_store,
+                    project_id=ctx.project_id or ctx.config.project_name,
+                )
+            if not admissible:
+                _fail(
+                    f"Spec {spec.id} has an unadmitted seed_binding and cannot be claimed "
+                    "for ordinary coding/PR execution.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
         if spec.archived or spec.status != SpecStatus.READY:
             _fail(
                 f"Spec {spec.id} is not claimable (status={spec.status.value}, "
@@ -3804,7 +3831,28 @@ def _dispatch_control_intent_command(
             return
 
         try:
+            from forgecruise.engine._controls import research_delivery_control_error
+
             spec = spec_store.get_spec(spec_id)
+            with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
+                latest_for_guard = inspect_store.get_latest_run_for_spec(spec.id)
+            if res_err := research_delivery_control_error(
+                spec, latest_for_guard, action=action_verb
+            ):
+                raise ValueError(res_err)
+            if kind == ControlIntentKind.APPROVE_PR and spec.seed_binding is not None:
+                from forgecruise.research.seed import is_seeded_spec_admissible
+
+                with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
+                    if not is_seeded_spec_admissible(
+                        spec,
+                        inspect_store,
+                        project_id=ctx.project_id or ctx.config.project_name,
+                    ):
+                        raise ValueError(
+                            f"Cannot approve PR for {spec.id}: seeded delivery Spec is "
+                            "not admissible."
+                        )
             extra_payload = payload_fn(spec.id) if payload_fn is not None else None
         except (sqlite3.Error, OSError, SpecNotFoundError, SpecValidationError, ValueError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -4206,6 +4254,10 @@ def cmd_run_hold(
                 else:
                     spec = spec_store.get_spec(normalized_spec_id)
                     latest = store.get_latest_run_for_spec(spec.id)
+                    from forgecruise.engine._controls import research_delivery_control_error
+
+                    if res_err := research_delivery_control_error(spec, latest, action="hold"):
+                        raise ValueError(res_err)
                     if (
                         spec.archived
                         or spec.status == SpecStatus.MERGED
@@ -4409,6 +4461,11 @@ def cmd_run_unhold(
                     intent = existing
                 else:
                     spec = spec_store.get_spec(normalized_spec_id)
+                    latest = store.get_latest_run_for_spec(spec.id)
+                    from forgecruise.engine._controls import research_delivery_control_error
+
+                    if res_err := research_delivery_control_error(spec, latest, action="unhold"):
+                        raise ValueError(res_err)
                     intent = store.enqueue_intent(
                         kind=ControlIntentKind.UNHOLD,
                         spec_id=spec.id,
@@ -4639,6 +4696,12 @@ def cmd_run_set_verify_profile(
                 else:
                     spec = spec_store.get_spec(normalized_spec_id)
                     latest = store.get_latest_run_for_spec(spec.id)
+                    from forgecruise.engine._controls import research_delivery_control_error
+
+                    if res_err := research_delivery_control_error(
+                        spec, latest, action="escalate verify profile for"
+                    ):
+                        raise ValueError(res_err)
                     if (
                         spec.archived
                         or spec.status == SpecStatus.MERGED

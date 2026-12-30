@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -1579,10 +1580,50 @@ def _validate_research_docs_subdir(raw: str, *, field_name: str) -> str:
     return cleaned
 
 
+def _validate_research_ro_mount(raw: Any) -> str:
+    """Validate a read-only mount entry as `<abs_host>`, `<abs_host>:<abs_dest>`, or `...:ro`."""
+    if not isinstance(raw, str) or _has_control_chars(raw):
+        raise ValueError("read_only_mounts entries must be strings without control characters")
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("read_only_mounts entries cannot be empty")
+    parts = stripped.split(":")
+    if len(parts) > 3:
+        raise ValueError(
+            f"read_only_mounts entry must be '<host>' or '<host>:<container>[:ro]': {raw!r}"
+        )
+    host_path = _validate_canonical_posix_abs_path(
+        parts[0],
+        key_name="read_only_mounts.host_path",
+        forbid_system_roots=True,
+        forbid_work_prefix=False,
+        forbid_docker_sock=True,
+        err_cls=ValueError,
+    )
+    if len(parts) == 1:
+        return host_path
+    container_path = _validate_canonical_posix_abs_path(
+        parts[1],
+        key_name="read_only_mounts.container_path",
+        forbid_system_roots=True,
+        forbid_work_prefix=True,
+        forbid_docker_sock=True,
+        err_cls=ValueError,
+    )
+    if len(parts) == 2:
+        return f"{host_path}:{container_path}"
+    mode = parts[2].strip().lower()
+    if mode != "ro":
+        raise ValueError(
+            f"read_only_mounts entry must be read-only (only ':ro' is permitted): {raw!r}"
+        )
+    return f"{host_path}:{container_path}:ro"
+
+
 class ResearchBackendBinding(BaseModel):
     """Strictly machine-local (`local.yaml`-only) execution binding for one research backend."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     isolation_mode: ResearchIsolationMode = Field(default=ResearchIsolationMode.ISOLATED_CONTAINER)
     executable: str | None = None
@@ -1634,59 +1675,63 @@ class ResearchBackendBinding(BaseModel):
             raise ValueError(f"Invalid image reference in image_digest: {value!r}")
         return cleaned
 
-    @field_validator("fixed_argv", "read_only_mounts")
+    @field_validator("fixed_argv")
     @classmethod
-    def _validate_str_lists(cls, values: list[str], info: ValidationInfo) -> list[str]:
+    def _validate_fixed_argv(cls, values: list[str]) -> list[str]:
         cleaned_items: list[str] = []
         for item in values:
             if not isinstance(item, str) or _has_control_chars(item):
-                raise ValueError(f"{info.field_name} entries cannot contain control characters")
-            if info.field_name == "read_only_mounts":
-                stripped = item.strip()
-                if not stripped:
-                    raise ValueError("read_only_mounts entries cannot be empty")
-                for seg in stripped.split(":"):
-                    if ".." in Path(seg).parts:
-                        raise ValueError(f"read_only_mounts entry cannot contain '..': {item!r}")
-                cleaned_items.append(stripped)
-            else:
-                cleaned_items.append(item)
+                raise ValueError("fixed_argv entries cannot contain control characters")
+            cleaned_items.append(item)
         return cleaned_items
 
-    @field_validator("env_allowlist")
+    @field_validator("read_only_mounts")
     @classmethod
-    def _validate_env_allowlist(cls, values: list[str]) -> list[str]:
+    def _validate_read_only_mounts(cls, values: list[str]) -> list[str]:
         normalized: list[str] = []
         seen: set[str] = set()
-        for raw in values:
-            cleaned = raw.strip()
-            if not cleaned or _has_control_chars(cleaned):
-                raise ValueError(f"Invalid env_allowlist key: {raw!r}")
-            if cleaned.upper() in SENSITIVE_ENV_KEYS:
-                raise ValueError(
-                    f"Sensitive credential env var {cleaned!r} is forbidden in research "
-                    "backend env_allowlist"
-                )
-            if cleaned not in seen:
-                seen.add(cleaned)
-                normalized.append(cleaned)
+        for item in values:
+            entry = _validate_research_ro_mount(item)
+            if entry not in seen:
+                seen.add(entry)
+                normalized.append(entry)
         return normalized
 
-    @field_validator("resource_limits")
+    @field_validator("env_allowlist", mode="before")
     @classmethod
-    def _validate_resource_limits(
-        cls, value: dict[str, int | float | str]
-    ) -> dict[str, int | float | str]:
+    def _validate_env_allowlist(cls, values: Any) -> list[str]:
+        if values is None:
+            return []
+        return validate_verify_env_passthrough(values, err_cls=ValueError)
+
+    @field_validator("resource_limits", mode="before")
+    @classmethod
+    def _validate_resource_limits(cls, value: Any) -> dict[str, int | float | str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("resource_limits must be a mapping")
         cleaned: dict[str, int | float | str] = {}
         for k, v in value.items():
-            key = k.strip()
-            if not key or _has_control_chars(key):
+            if not isinstance(k, str) or _has_control_chars(k) or not k.strip():
                 raise ValueError(f"Invalid resource_limits key: {k!r}")
+            key = k.strip()
             if isinstance(v, bool):
                 raise ValueError(f"resource_limits[{key!r}] cannot be a boolean")
-            if isinstance(v, str) and _has_control_chars(v):
-                raise ValueError(f"resource_limits[{key!r}] cannot contain control characters")
-            cleaned[key] = v
+            if isinstance(v, float):
+                if not math.isfinite(v):
+                    raise ValueError(f"resource_limits[{key!r}] must be finite (no NaN/Inf)")
+                cleaned[key] = v
+            elif isinstance(v, int):
+                cleaned[key] = v
+            elif isinstance(v, str):
+                if _has_control_chars(v):
+                    raise ValueError(f"resource_limits[{key!r}] cannot contain control characters")
+                cleaned[key] = v
+            else:
+                raise ValueError(
+                    f"Unsupported resource_limits[{key!r}] value type: {type(v).__name__}"
+                )
         return cleaned
 
     @model_validator(mode="after")
@@ -1794,26 +1839,45 @@ class ResearchDocsPaths:
     adr_dir: Path
 
 
-def _is_forgecruise_tool_checkout(candidate: Path, *, tool_repo_root: Path) -> bool:
-    resolved_cand = candidate.resolve(strict=False)
-    resolved_tool = tool_repo_root.resolve(strict=False)
-    if (
-        resolved_cand == resolved_tool
-        or resolved_cand.is_relative_to(resolved_tool)
-        or resolved_tool.is_relative_to(resolved_cand)
+def _looks_like_forgecruise_source_checkout(directory: Path) -> bool:
+    if not (
+        (directory / "forgecruise" / "models.py").is_file()
+        and (directory / "pyproject.toml").is_file()
     ):
-        return True
-    # Also detect secondary clones / git worktrees of the ForgeCruise tool repository itself.
-    if (resolved_cand / "forgecruise" / "models.py").is_file() and (
-        resolved_cand / "pyproject.toml"
-    ).is_file():
-        try:
-            pyproject_text = (resolved_cand / "pyproject.toml").read_text(encoding="utf-8")
-        except OSError:
-            pyproject_text = ""
-        if re.search(r'(?m)^name\s*=\s*["\']forgecruise["\']\s*$', pyproject_text):
+        return False
+    try:
+        pyproject_text = (directory / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return bool(re.search(r'(?m)^name\s*=\s*["\']forgecruise["\']\s*$', pyproject_text))
+
+
+def _is_forgecruise_tool_checkout(candidate: Path, *, tool_repo_root: Path | None) -> bool:
+    resolved_cand = candidate.resolve(strict=False)
+    if tool_repo_root is not None:
+        resolved_tool = tool_repo_root.resolve(strict=False)
+        if (
+            resolved_cand == resolved_tool
+            or resolved_cand.is_relative_to(resolved_tool)
+            or resolved_tool.is_relative_to(resolved_cand)
+        ):
             return True
-    return False
+    # Detect secondary clones, git worktrees, and any subdirectory inside a ForgeCruise checkout.
+    return any(
+        _looks_like_forgecruise_source_checkout(ancestor)
+        for ancestor in (resolved_cand, *resolved_cand.parents)
+    )
+
+
+def _reject_ancestor_symlinks(path: Path, *, label: str) -> None:
+    cur = Path(path.anchor or "/")
+    for part in path.parts[1:] if path.is_absolute() else path.parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise ConfigError(f"Refusing symlinked path component in {label}: {cur}")
+        except OSError as exc:
+            raise ConfigError(f"Unable to inspect path component {cur} in {label}: {exc}") from exc
 
 
 def _validate_no_symlink_escape(root: Path, rel_subdir: str, *, label: str) -> Path:
@@ -1843,7 +1907,7 @@ def resolve_research_docs_paths(
 
     Defaults to the external control-plane root (`ctx.control_root`) and fails closed on:
     - absolute or traversing subdirs,
-    - symlink escapes on root or subdirectory components,
+    - symlink escapes on root, ancestor components, or subdirectory components,
     - any overlap with the ForgeCruise tool repository checkout (requiring an explicit
       external machine-local `research_policy.experiments_docs_root` override whenever
       single-repo mode points at the ForgeCruise tool repo),
@@ -1861,11 +1925,14 @@ def resolve_research_docs_paths(
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 
-    detected_tool_root = (
-        tool_repo_root.expanduser().resolve(strict=False)
-        if tool_repo_root is not None
-        else Path(__file__).resolve().parent.parent
-    )
+    detected_tool_root: Path | None
+    if tool_repo_root is not None:
+        detected_tool_root = tool_repo_root.expanduser().resolve(strict=False)
+    else:
+        pkg_parent = Path(__file__).resolve().parent.parent
+        detected_tool_root = (
+            pkg_parent if _looks_like_forgecruise_source_checkout(pkg_parent) else None
+        )
 
     if rp.experiments_docs_root is not None:
         raw_root = Path(rp.experiments_docs_root).expanduser()
@@ -1873,15 +1940,11 @@ def resolve_research_docs_paths(
             raise ConfigError(
                 f"Invalid research_policy.experiments_docs_root: {rp.experiments_docs_root!r}"
             )
-        if raw_root.is_symlink():
-            raise ConfigError(
-                f"Refusing symlinked research_policy.experiments_docs_root: {raw_root}"
-            )
+        _reject_ancestor_symlinks(raw_root, label="research_policy.experiments_docs_root")
         base_root = raw_root
     else:
         base_root = ctx.control_root
-        if base_root.is_symlink():
-            raise ConfigError(f"Refusing symlinked research docs root: {base_root}")
+        _reject_ancestor_symlinks(base_root, label="research docs root")
 
     resolved_root = base_root.resolve(strict=False)
     if _is_forgecruise_tool_checkout(resolved_root, tool_repo_root=detected_tool_root):
@@ -1908,12 +1971,13 @@ def resolve_research_docs_paths(
         )
 
     forbidden_roots: list[tuple[Path, str]] = [
-        (detected_tool_root, "ForgeCruise tool repository"),
         (ctx.state_dir.resolve(strict=False), "state_dir"),
         (state_dir_path(ctx.workspace_root).resolve(strict=False), ".forgecruise/state"),
         (state_dir_path(ctx.control_root).resolve(strict=False), ".forgecruise/state"),
         (ctx.worktrees_dir.resolve(strict=False), "worktrees_dir"),
     ]
+    if detected_tool_root is not None:
+        forbidden_roots.insert(0, (detected_tool_root, "ForgeCruise tool repository"))
     if effective_cfg.worktree_root:
         forbidden_roots.append(
             (Path(effective_cfg.worktree_root).expanduser().resolve(strict=False), "worktree_root")
@@ -3616,12 +3680,20 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_verify_env_passthrough_credentials(self) -> ProjectConfig:
+        forbidden_creds = self.configured_credential_env_keys()
         if self.verify_env_passthrough:
             validate_verify_env_passthrough(
                 self.verify_env_passthrough,
-                extra_forbidden_keys=self.configured_credential_env_keys(),
+                extra_forbidden_keys=forbidden_creds,
                 err_cls=ConfigError,
             )
+        for binding in self.research_policy.backend_bindings.values():
+            if binding.env_allowlist:
+                validate_verify_env_passthrough(
+                    binding.env_allowlist,
+                    extra_forbidden_keys=forbidden_creds,
+                    err_cls=ConfigError,
+                )
         return self
 
     @field_validator("verify_proxy_url", mode="before")
@@ -3896,9 +3968,49 @@ def deep_merge_config_dicts(
                     ):
                         merged[key] = dict(val)
                         continue
+                if key == "research_policy":
+                    base_rp = dict(base_val)
+                    over_rp = dict(val)
+                    has_bindings_override = "backend_bindings" in over_rp
+                    over_bindings = over_rp.pop("backend_bindings", None)
+                    base_bindings = base_rp.pop("backend_bindings", None)
+                    merged_rp = deep_merge_config_dicts(base_rp, over_rp, source=f"{source}.{key}")
+                    if not has_bindings_override:
+                        if isinstance(base_bindings, Mapping):
+                            merged_rp["backend_bindings"] = dict(base_bindings)
+                    elif over_bindings is None or over_bindings == {}:
+                        merged_rp["backend_bindings"] = {}
+                    else:
+                        if not isinstance(over_bindings, Mapping):
+                            raise ConfigError(
+                                f"Invalid configuration in {source}.research_policy: "
+                                "`backend_bindings` must be a YAML mapping or null."
+                            )
+                        merged_bindings: dict[str, Any] = (
+                            dict(base_bindings) if isinstance(base_bindings, Mapping) else {}
+                        )
+                        for b_key, b_val in over_bindings.items():
+                            if b_val is None:
+                                merged_bindings.pop(b_key, None)
+                            elif isinstance(b_val, BaseModel):
+                                merged_bindings[b_key] = b_val.model_dump(mode="python")
+                            elif isinstance(b_val, Mapping):
+                                merged_bindings[b_key] = dict(b_val)
+                            else:
+                                merged_bindings[b_key] = b_val
+                        merged_rp["backend_bindings"] = merged_bindings
+                    merged[key] = merged_rp
+                    continue
                 merged[key] = deep_merge_config_dicts(base_val, val, source=f"{source}.{key}")
             else:
-                merged[key] = dict(val)
+                if key == "research_policy" and isinstance(val.get("backend_bindings"), Mapping):
+                    rp_copy = dict(val)
+                    rp_copy["backend_bindings"] = {
+                        k: v for k, v in val["backend_bindings"].items() if v is not None
+                    }
+                    merged[key] = rp_copy
+                else:
+                    merged[key] = dict(val)
         elif isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
             merged[key] = deep_merge_config_dicts(merged[key], val, source=f"{source}.{key}")
         else:
@@ -4167,6 +4279,12 @@ def _validate_overlay_mapping(
                 ):
                     c_probe["seats"] = min(5, len(c_probe["members"]))
                 probe["council"] = c_probe
+        elif key == "research_policy":
+            raw_bindings = probe.get("backend_bindings")
+            if isinstance(raw_bindings, Mapping):
+                probe["backend_bindings"] = {
+                    b_key: b_val for b_key, b_val in raw_bindings.items() if b_val is not None
+                }
         elif key == "host_auth":
             probe.setdefault("provider", "github")
         elif key == "github_app":
@@ -4375,12 +4493,19 @@ class LocalOverridesConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_workspace_passthrough(self) -> LocalOverridesConfig:
-        # Each verification command inherits from the same daemon environment.
+        # Each verification command and research backend inherits from the same daemon environment.
         forbidden = self.configured_secret_env_keys()
         for mapping in (self.overrides, *self.projects.values()):
             validate_verify_env_passthrough(
                 mapping.get("verify_env_passthrough"), extra_forbidden_keys=forbidden
             )
+            rp = mapping.get("research_policy")
+            if isinstance(rp, Mapping) and isinstance(rp.get("backend_bindings"), Mapping):
+                for binding in rp["backend_bindings"].values():
+                    if isinstance(binding, Mapping) and binding.get("env_allowlist"):
+                        validate_verify_env_passthrough(
+                            binding.get("env_allowlist"), extra_forbidden_keys=forbidden
+                        )
         return self
 
     def project_override(self, project_id: str) -> dict[str, Any] | None:
