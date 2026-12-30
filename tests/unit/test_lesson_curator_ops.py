@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from forgecruise.config import (
     ProjectConfig,
+    SpecIdStrategy,
     WorkspaceContext,
     WorkspaceMode,
     save_config,
@@ -1488,3 +1489,113 @@ def test_garden_brief_and_loop_audit_against_pinned_watch_ref_over_stale_checkou
     assert loop_health["LES-001"].matched_files_count == 2
     assert loop_health["LES-001"].unmatched_globs == []
     assert LessonHealthFlag.GLOB_PARTIAL_MISS not in loop_health["LES-001"].flags
+
+
+def test_materialize_review_required_specs_scoped_uses_auto_namespace(tmp_path: Path) -> None:
+    """Proposals keep `<KIND>-<NNN>` in sequential and allocate `<KIND>-AUTO-<NNN>` in scoped."""
+    repo_seq, _bare_seq, _sha_seq = _init_git_repo_with_remote(tmp_path / "seq", branch="main")
+    ctx_seq = _make_context(tmp_path / "seq", target_repo=repo_seq)
+    res_seq = materialize_review_required_specs(
+        ctx_seq,
+        [
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="seq-one",
+                title="Sequential auto proposal 1",
+                allowed_paths=["forgecruise/core.py"],
+                goal="First sequential fix",
+                in_scope=["Core fix"],
+                acceptance_criteria=["Tests pass"],
+            ),
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="seq-two",
+                title="Sequential auto proposal 2",
+                allowed_paths=["forgecruise/api.py"],
+                goal="Second sequential fix",
+                in_scope=["API fix"],
+                acceptance_criteria=["Tests pass"],
+            ),
+        ],
+        watch_branch="main",
+    )
+    assert res_seq.created_spec_ids == ["FIX-001", "FIX-002"]
+    assert res_seq.rejected == []
+
+    repo_scoped, _bare_scoped, _sha_scoped = _init_git_repo_with_remote(
+        tmp_path / "scoped", branch="main"
+    )
+    ctx_base = _make_context(tmp_path / "scoped", target_repo=repo_scoped)
+    scoped_cfg = ctx_base.config.model_copy(update={"spec_id_strategy": SpecIdStrategy.SCOPED})
+    save_config(repo_scoped, scoped_cfg)
+    ctx_scoped = WorkspaceContext(
+        mode=ctx_base.mode,
+        workspace_root=ctx_base.workspace_root,
+        control_root=ctx_base.control_root,
+        target_repo=ctx_base.target_repo,
+        specs_root=ctx_base.specs_root,
+        lessons_dir=ctx_base.lessons_dir,
+        state_dir=ctx_base.state_dir,
+        runtime_db=ctx_base.runtime_db,
+        worktrees_dir=ctx_base.worktrees_dir,
+        config=scoped_cfg,
+        project_id=ctx_base.project_id,
+    )
+
+    # Empty repo under scoped strategy allocates <KIND>-AUTO-001 without needing a member scope
+    res_scoped_1 = materialize_review_required_specs(
+        ctx_scoped,
+        [
+            SpecProposal(
+                kind=SpecKind.FEAT,
+                slug="scoped-auto-one",
+                title="Scoped auto proposal 1",
+                allowed_paths=["forgecruise/core.py"],
+                goal="First scoped auto proposal",
+                in_scope=["Core change"],
+                acceptance_criteria=["Tests pass"],
+            ),
+        ],
+        watch_branch="main",
+    )
+    assert res_scoped_1.created_spec_ids == ["FEAT-AUTO-001"]
+    assert res_scoped_1.rejected == []
+
+    # Subsequent batch increments past existing AUTO IDs while ignoring sequential/member scopes
+    spec_store = FilesystemSpecStore(ctx_scoped.specs_root, repo_root=ctx_scoped.control_root)
+    spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="member-spec",
+        title="Member scoped spec",
+        spec_id="FEAT-DS-005",
+    )
+    res_scoped_2 = materialize_review_required_specs(
+        ctx_scoped,
+        [
+            SpecProposal(
+                kind=SpecKind.FEAT,
+                slug="scoped-auto-two",
+                title="Add API request telemetry counters",
+                allowed_paths=["forgecruise/api.py"],
+                goal="Emit telemetry counters for API handlers",
+                in_scope=["API change"],
+                acceptance_criteria=["Tests pass"],
+            ),
+            SpecProposal(
+                kind=SpecKind.FEAT,
+                slug="scoped-auto-three",
+                title="Wire telemetry exporter retry backoff",
+                depends_on=["FEAT-AUTO-002"],
+                allowed_paths=["forgecruise/core.py"],
+                goal="Add bounded retry backoff for exporter flushes",
+                in_scope=["Follow-up change"],
+                acceptance_criteria=["Tests pass"],
+            ),
+        ],
+        watch_branch="main",
+        default_target_branch="main",
+        max_pending_proposals=10,
+        max_new_specs=5,
+    )
+    assert res_scoped_2.created_spec_ids == ["FEAT-AUTO-002", "FEAT-AUTO-003"]
+    assert res_scoped_2.rejected == []

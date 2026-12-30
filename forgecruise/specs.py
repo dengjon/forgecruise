@@ -19,7 +19,12 @@ import yaml
 from pydantic import ValidationError
 
 from forgecruise._yaml import safe_load_yaml
-from forgecruise.config import ProjectConfig, SpecIdStrategy, validate_branch_policy_for_spec
+from forgecruise.config import (
+    SPEC_SCOPE_PATTERN,
+    ProjectConfig,
+    SpecIdStrategy,
+    validate_branch_policy_for_spec,
+)
 from forgecruise.models import (
     BaseSyncStrategy,
     DispatchMode,
@@ -39,6 +44,7 @@ __all__ = [
     "default_spec_body",
     "parse_spec_markdown",
     "render_spec_markdown",
+    "resolve_spec_scope",
     "slugify",
 ]
 
@@ -165,19 +171,75 @@ def parse_spec_markdown(
         raise SpecValidationError(f"Spec validation failed for {label}: {exc}") from exc
 
 
-def _derive_spec_scope(owner: str | None) -> str:
-    """Derive a valid `[A-Z0-9]{2,8}` scope token from `owner` initials/handle or UTC `YYMM`."""
-    if owner and owner.strip():
-        tokens: list[str] = [str(tok) for tok in re.findall(r"[A-Za-z0-9]+", owner.strip()) if tok]
-        if len(tokens) >= 2:
-            initials = "".join(tok[0] for tok in tokens).upper()[:8]
-            if len(initials) >= 2:
-                return initials
-        elif len(tokens) == 1:
-            single = tokens[0].upper()[:8]
-            if len(single) >= 2:
-                return single
-    return datetime.now(UTC).strftime("%y%m")
+_OWNER_SCOPE_ALLOWED_RE = re.compile(r"^[A-Za-z0-9 \t\-_.]+$", re.ASCII)
+_OWNER_SCOPE_SPLIT_RE = re.compile(r"[ \t\-_.]+", re.ASCII)
+_SCOPE_CONFIG_HINT = (
+    "Pass `--scope <TOKEN>` (2-8 ASCII letters/digits), set `FORGECRUISE_SPEC_SCOPE`, "
+    "or configure `spec_id_scope` in gitignored `.forgecruise/local.yaml`."
+)
+
+
+def resolve_spec_scope(*, owner: str | None = None, scope: str | None = None) -> str:
+    """Resolve a `[A-Z0-9]{2,8}` member scope from explicit `scope` or strictly ASCII `owner`.
+
+    Fails closed with `SpecValidationError` whenever no valid scope is provided or cleanly
+    derivable (never silently falling back to a date namespace).
+    """
+    if scope is not None:
+        cleaned_scope = scope.strip() if isinstance(scope, str) else ""
+        if not isinstance(scope, str) or not SPEC_SCOPE_PATTERN.fullmatch(cleaned_scope):
+            raise SpecValidationError(
+                f"Invalid Spec ID scope {scope!r}: must match ^[A-Za-z0-9]{{2,8}}$ "
+                f"(2-8 ASCII letters/digits). {_SCOPE_CONFIG_HINT}"
+            )
+        return cleaned_scope.upper()
+
+    raw_owner = owner.strip() if isinstance(owner, str) else ""
+    if not raw_owner:
+        raise SpecValidationError(
+            "Cannot derive Spec ID scope under `spec_id_strategy: scoped` without an owner. "
+            f"{_SCOPE_CONFIG_HINT}"
+        )
+
+    candidate = raw_owner.split("@", 1)[0].strip() if "@" in raw_owner else raw_owner
+    if not candidate:
+        raise SpecValidationError(
+            f"Cannot derive Spec ID scope from owner {owner!r}: empty local part before '@'. "
+            f"{_SCOPE_CONFIG_HINT}"
+        )
+
+    if not _OWNER_SCOPE_ALLOWED_RE.fullmatch(candidate):
+        raise SpecValidationError(
+            f"Cannot derive Spec ID scope from owner {owner!r}: owner must contain only "
+            "ASCII letters/digits separated by whitespace, '-', '_', or '.'. "
+            f"{_SCOPE_CONFIG_HINT}"
+        )
+
+    tokens = [tok for tok in _OWNER_SCOPE_SPLIT_RE.split(candidate) if tok]
+    if not tokens:
+        raise SpecValidationError(
+            f"Cannot derive Spec ID scope from owner {owner!r}: no ASCII alphanumeric tokens "
+            f"found. {_SCOPE_CONFIG_HINT}"
+        )
+
+    if len(tokens) == 1:
+        token = tokens[0]
+        if not (2 <= len(token) <= 8):
+            raise SpecValidationError(
+                f"Cannot derive Spec ID scope from single-token owner {owner!r}: "
+                f"token length {len(token)} must be between 2 and 8 characters. "
+                f"{_SCOPE_CONFIG_HINT}"
+            )
+        return token.upper()
+
+    initials = "".join(tok[0] for tok in tokens).upper()
+    if not (2 <= len(initials) <= 8):
+        raise SpecValidationError(
+            f"Cannot derive Spec ID scope from owner {owner!r}: "
+            f"derived initials length {len(initials)} must be between 2 and 8 characters. "
+            f"{_SCOPE_CONFIG_HINT}"
+        )
+    return initials
 
 
 def render_spec_markdown(spec: SpecContract) -> str:
@@ -520,11 +582,12 @@ class FilesystemSpecStore:
         *,
         strategy: SpecIdStrategy = SpecIdStrategy.SEQUENTIAL,
         owner: str | None = None,
+        spec_scope: str | None = None,
         prefix_override: str | None = None,
     ) -> str:
         prefix = prefix_override.upper() if prefix_override else kind.value.upper()
-        if strategy == SpecIdStrategy.SCOPED:
-            prefix = f"{prefix}-{_derive_spec_scope(owner)}"
+        if strategy == SpecIdStrategy.SCOPED or spec_scope is not None:
+            prefix = f"{prefix}-{resolve_spec_scope(owner=owner, scope=spec_scope)}"
         max_num = 0
         pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
         for spec in self.list_specs(include_archived=True):
@@ -568,6 +631,7 @@ class FilesystemSpecStore:
         base_sync_strategy: BaseSyncStrategy | str = BaseSyncStrategy.TRIAL_MERGE,
         spec_id: str | None = None,
         spec_id_strategy: SpecIdStrategy | str = SpecIdStrategy.SEQUENTIAL,
+        spec_scope: str | None = None,
         owner: str | None = None,
         reviewers: list[str] | None = None,
         dispatch_mode: DispatchMode | str = DispatchMode.ANY,
@@ -634,6 +698,12 @@ class FilesystemSpecStore:
         clean_promote_from = promote_from.strip() if promote_from and promote_from.strip() else None
         clean_base_branch = base_branch.strip() if base_branch and base_branch.strip() else None
 
+        if spec_id is not None and spec_scope is not None:
+            raise SpecValidationError(
+                "Cannot specify both `spec_id` (`--id`) and `spec_scope` (`--scope`) "
+                "simultaneously."
+            )
+
         with self._lock:
             self.ensure_dirs()
             resolved_id = (
@@ -643,6 +713,7 @@ class FilesystemSpecStore:
                     kind,
                     strategy=resolved_strategy,
                     owner=owner,
+                    spec_scope=spec_scope,
                     prefix_override="PROMOTE" if clean_promote_from else None,
                 )
             )
@@ -843,6 +914,7 @@ class FilesystemSpecStore:
         dispatch_mode: DispatchMode | str = DispatchMode.ANY,
         spec_review: bool | None = None,
         spec_id_strategy: SpecIdStrategy | str = SpecIdStrategy.SEQUENTIAL,
+        spec_scope: str | None = None,
         body_markdown: str | None = None,
     ) -> SpecContract:
         """Create and persist a validated Promotion Spec for `promote_from` -> `target_branch`."""
@@ -911,6 +983,7 @@ class FilesystemSpecStore:
                 base_sync_strategy=base_sync_strategy,
                 spec_id=spec_id,
                 spec_id_strategy=spec_id_strategy,
+                spec_scope=spec_scope,
                 owner=owner,
                 reviewers=reviewers,
                 dispatch_mode=dispatch_mode,

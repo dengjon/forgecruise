@@ -310,8 +310,9 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
    - 迁移至 `boundary_policy`（`protected_paths: [".github/", ".forgecruise/"]` + `test_integrity_mode: audit`）后，Agent 可直接新增测试文件，而对既有测试文件的修改/删除与验证控制文件变更会在 `Runs` 视图的 **Boundary & Integrity Telemetry** 条带中清晰区分 **Detected（已检出待审）** 与 **Audited by 0-Lesson Review（已通过零经验审查）**。
 4. **用 `depends_on` 串联多步变更**：
    - 大需求拆分为多份小 Spec（例如 `FIX-001` 铺底数据结构 → `FEAT-002` 暴露只读接口），下游填写 `depends_on: ["FIX-001"]`。调度器只会在上游彻底 `merged` 后才拉起下游工作区。
-5. **善用 `owner`、`dispatch_mode` 与团队只读控制台筛选**：
+5. **善用 `owner`、`dispatch_mode`、`spec_id_strategy` / `spec_id_scope` 与团队只读控制台筛选**：
    - 创建契约时可自动或显式标注 `owner` 与 `dispatch_mode: local | shared | any`，在共享主机启动 `forgecruise serve` 后，Web 控制台顶部支持按 **项目（`All Projects` 或单项目）**、**负责人（`All` / `Mine` / 指定成员）** 与 **集成分支** 实时筛选 `Board`、`Runs`、`Harness` 三视图，且保持严格零写接口。
+   - **单人零配置 vs 团队可选成员编号域（`spec_id_strategy` / `spec_id_scope` / `--scope`）**：默认 `spec_id_strategy: sequential`（`<KIND>-<NNN>`，零新增必填配置）。多人并行协作可在受跟踪 `workspace.yaml` / `config.yaml` 中开启 `spec_id_strategy: scoped`（`<KIND>-<SCOPE>-<NNN>`），并在本机 gitignored `.forgecruise/local.yaml` 中配置 `spec_id_scope: <TOKEN>`（或环境变量 `FORGECRUISE_SPEC_SCOPE`，严格校验原始 ASCII `^[A-Za-z0-9]{2,8}$` 后转大写，禁止提交到受跟踪配置），也可在 `forgecruise spec new` / `spec promote` 临时传入 `--scope <TOKEN>`（与 `--id` 互斥；显式为他人 `--owner <teammate>` 创建契约时不会误套本机 `spec_id_scope`）。`scoped` 模式下若既未配置 `spec_id_scope`/`--scope` 又无法从纯 ASCII `owner` 清晰推导（例如缺失 `owner`、中文名或过长单段用户名），将直接 **fail-closed** 报错并给出配置指引（不再静默回退 `YYMM`）；自动提案写入器在 `scoped` 模式下统一分配 `<KIND>-AUTO-<NNN>`。
 
 ---
 

@@ -226,6 +226,8 @@ host: local           # local | github
 | `handoff_branch` | `"fc/state"` | Orphan branch used by `GitStateChannel` to persist handoff envelopes. |
 | `pr_creation_mode` | `"local_bot"` | Whether PRs are opened during local Dispatch (`local_bot`) or by the shared server (`shared_bot`). |
 | `default_dispatch_mode` | `"any"` | Default Spec routing preference (`local`, `shared`, or `any`). |
+| `spec_id_strategy` | `"sequential"` | Spec ID allocation strategy: `sequential` (`<KIND>-<NNN>`, zero-config solo default) or `scoped` (`<KIND>-<SCOPE>-<NNN>`, fail-closed multi-member differentiation; automated proposals allocate `<KIND>-AUTO-<NNN>`). |
+| `spec_id_scope` | `null` | **Machine-local only (`.forgecruise/local.yaml` or `FORGECRUISE_SPEC_SCOPE`)**: optional raw ASCII `^[A-Za-z0-9]{2,8}$` member scope token (uppercased) used under `spec_id_strategy: scoped` for the local engineer; rejected in tracked `workspace.yaml` / `config.yaml`, stripped on tracked saves, and not stamped when explicitly authoring for another `--owner <teammate>`. |
 | `dispatch_verify_cmd` | `null` | Optional fast verification command used during local Dispatch rounds. |
 | `converge_verify_cmd` | `null` | Optional thorough verification command used during shared Converge rounds. |
 | `converge_runner` | `null` | Optional dedicated runner override for shared Converge review/autofix. |
@@ -422,6 +424,7 @@ To prevent shared repository commits from hijacking local containers, mounting a
   - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
 - **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
   - `worktree_root`
+  - `spec_id_scope` (optional `[A-Za-z0-9]{2,8}` member scope token; also configurable via `FORGECRUISE_SPEC_SCOPE`)
   - `submodule_mirrors` (canonical relative submodule path -> validated absolute local Git mirror directory; layered as a raw dict overlay with `{}` clear semantics)
   - `verify_executor.mode: docker_exec`
   - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
@@ -622,10 +625,12 @@ forgecruise spec show <ID> [--path .] [--json]
 forgecruise spec new <feat|fix|refactor|perf> <slug> \
   [--title "..."] [--target-branch main] [--base-branch main] [--depends-on FIX-001] \
   [--allowed-path forgecruise/api/] [--owner <handle|me>] [--reviewer <handle>] \
-  [--dispatch-mode local|shared|any] [--spec-review/--no-spec-review] [--json]
+  [--dispatch-mode local|shared|any] [--id <SPEC-ID> | --scope <TOKEN>] \
+  [--spec-review/--no-spec-review] [--json]
 forgecruise spec retarget <ID...> --target-branch <branch> [--base-branch main] [--path .] [--json]
 forgecruise spec promote <source-branch> --into <target-branch> \
   [--merge-strategy squash|merge|rebase] [--base-sync trial_merge|merge_base|none] \
+  [--id <SPEC-ID> | --scope <TOKEN>] [--owner <handle|me>] \
   [--integration-review/--no-integration-review] [--ready] [--path .] [--json]
 forgecruise spec check <ID> [--path .] [--json]
 forgecruise spec ready <ID> [--path .] [--json]
