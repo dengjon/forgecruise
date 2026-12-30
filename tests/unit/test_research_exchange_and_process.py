@@ -1402,3 +1402,177 @@ def test_process_lookup_races_uncertain_metadata_cancel_ordering_and_timeout_err
             c_adapter.collect_sealed(c_rec3["job_handle"])
     finally:
         cleanup_staged_exchange(staged.root)
+
+
+def test_timeout_watchers_retry_cancel_after_local_proc_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression r1-f1: timeout watchers retry cancel() even after proc.poll() is non-None."""
+    import io
+
+    repo = tmp_path / "repo"
+    base_oid = _init_repo(repo)
+    req = _make_request(base_oid, attempt_id="att-r1f1-e1", wall_seconds=1)
+    req_sha = compute_research_request_sha(req)
+    staged = stage_research_exchange(
+        tmp_path / "ex-r1f1",
+        request=req,
+        repo_root=repo,
+        program_md="# P\n",
+        public_plan={"scenarios": ["s1"]},
+    )
+
+    class _FakeCliProc:
+        def __init__(self) -> None:
+            self._rc: int | None = None
+            self.returncode: int | None = None
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = -15
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self._rc = -9
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self._rc if self._rc is not None else 0
+
+    try:
+        # 1. ContainerResearchAdapter._watch_container retries after attempt-1 transient error.
+        c_binding = ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+            image_digest=PINNED_IMAGE,
+        )
+        c_policy = ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-runner"],
+            require_isolated_for_untrusted=True,
+            backend_bindings={"sandbox-runner": c_binding},
+        )
+        c_adapter = ContainerResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=c_binding,
+            policy=c_policy,
+            state_root=tmp_path / "state-r1f1-c",
+            exchange_paths={req.attempt_id: staged},
+        )
+        c_rec = c_adapter._persist_launch_intent(
+            request=req,
+            request_sha=req_sha,
+            job_handle=f"docker:{req.attempt_id}:e1:{req_sha[:12]}",
+            staged=staged,
+            extra={
+                "container_name": "fc-res-r1f1",
+                "image_id": IMAGE_ID,
+                "docker_bin": "/usr/bin/docker",
+            },
+        )
+        c_rec["state"] = "running"
+        c_adapter._write_record(c_rec)
+
+        c_proc = _FakeCliProc()
+        c_adapter._procs[req.attempt_id] = c_proc  # type: ignore[assignment]
+        env_file = tmp_path / "r1f1.env"
+        env_file.write_text("LANG=C.UTF-8\n", encoding="utf-8")
+
+        inspect_calls = 0
+
+        def _flaky_docker(cmd: list[str], **_kw: Any) -> BoundedSubprocessResult:
+            nonlocal inspect_calls
+            if cmd[1] == "rm":
+                return BoundedSubprocessResult(0, "fc-res-r1f1\n", "", 1)
+            inspect_calls += 1
+            if inspect_calls == 1:
+                return BoundedSubprocessResult(
+                    1, "", "Cannot connect to the Docker daemon (transient)", 1
+                )
+            return BoundedSubprocessResult(1, "", "Error: No such object: fc-res-r1f1", 1)
+
+        monkeypatch.setattr(
+            "forgecruise.research.process.resolve_docker_bin", lambda _b=None: "/usr/bin/docker"
+        )
+        monkeypatch.setattr("forgecruise.research.process.run_subprocess_bounded", _flaky_docker)
+
+        c_adapter._watch_container(
+            attempt_id=req.attempt_id,
+            job_handle=c_rec["job_handle"],
+            proc=c_proc,  # type: ignore[arg-type]
+            env_file=env_file,
+            deadline_monotonic=time.monotonic() - 1.0,
+        )
+        assert inspect_calls == 2
+        c_final = c_adapter._read_record_by_attempt(req.attempt_id)
+        assert c_final is not None
+        assert c_final["state"] == "cancelled"
+        assert c_final["cancellation_confirmed"] is True
+
+        # 2. LocalProcessResearchAdapter._watch_process retries after proc exits on cancel error.
+        script = tmp_path / "noop.sh"
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        l_binding = ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+            executable=str(script),
+        )
+        l_policy = ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-runner"],
+            require_isolated_for_untrusted=False,
+            backend_bindings={"sandbox-runner": l_binding},
+        )
+        l_adapter = LocalProcessResearchAdapter(
+            backend_name="sandbox-runner",
+            binding=l_binding,
+            policy=l_policy,
+            state_root=tmp_path / "state-r1f1-l",
+            exchange_paths={req.attempt_id: staged},
+        )
+        l_rec = l_adapter._persist_launch_intent(
+            request=req,
+            request_sha=req_sha,
+            job_handle=f"local:{req.attempt_id}:e1:{req_sha[:12]}",
+            staged=staged,
+            extra={"pid": 999999, "start_marker": "123"},
+        )
+        l_rec["state"] = "running"
+        l_adapter._write_record(l_rec)
+
+        l_proc = _FakeCliProc()
+        l_adapter._procs[req.attempt_id] = l_proc  # type: ignore[assignment]
+        cancel_calls = 0
+
+        def _flaky_local_cancel(job_handle: str, *, reason: str = "") -> Any:
+            nonlocal cancel_calls
+            cancel_calls += 1
+            l_proc.terminate()
+            if cancel_calls == 1:
+                raise ResearchCancelError("stubborn descendant survived attempt 1")
+            rec = l_adapter._read_record_by_handle(job_handle)
+            rec["state"] = "cancelled"
+            rec["substate"] = "cancelled"
+            rec["cancellation_confirmed"] = True
+            rec["detail"] = reason
+            l_adapter._write_record(rec)
+            return rec
+
+        monkeypatch.setattr(l_adapter, "cancel", _flaky_local_cancel)
+        l_adapter._watch_process(
+            attempt_id=req.attempt_id,
+            job_handle=l_rec["job_handle"],
+            proc=l_proc,  # type: ignore[arg-type]
+            deadline_monotonic=time.monotonic() - 1.0,
+        )
+        assert cancel_calls == 2
+        l_final = l_adapter._read_record_by_attempt(req.attempt_id)
+        assert l_final is not None
+        assert l_final["state"] == "cancelled"
+        assert l_final["cancellation_confirmed"] is True
+    finally:
+        cleanup_staged_exchange(staged.root)

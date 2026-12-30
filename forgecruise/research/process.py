@@ -725,9 +725,8 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                             job_handle,
                             exc,
                         )
-                        if proc.poll() is not None:
-                            break
-                        time.sleep(0.1)
+                        if attempt < 2:
+                            time.sleep(0.1)
                 break
             time.sleep(min(0.05, remaining))
 
@@ -1425,9 +1424,8 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                                 job_handle,
                                 exc,
                             )
-                            if proc.poll() is not None:
-                                break
-                            time.sleep(0.1)
+                            if attempt < 2:
+                                time.sleep(0.1)
                     break
                 time.sleep(min(0.05, remaining))
         finally:
