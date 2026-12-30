@@ -596,7 +596,7 @@ Key L0 CLI & Trust Guarantees:
 - **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
 - **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.
 - **Real-Runner Smoke Benchmark Checklist (`codex` 0.178+ / `agy`)**: Never equate `--agent mock` or fake-CLI test timings with live model convergence. To qualify a real runner environment:
-  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising `--sandbox workspace-write --approve-for-me` + `--sandbox read-only`, or `agy --help`).
+  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising coding flag `--approve-for-me` on `0.178+`—or `--full-auto` on legacy `0.105–0.177`—separately from read-only review `--sandbox read-only` plus probed optional flags, or `agy --version` `1.6.x` / `agy --help`).
   2. Run a scoped real-runner `forgecruise do "..." --agent codex --trust-repo --json` (and separately with `--agent agy --trust-repo --json`) against a local repo with real unit tests; record observed `duration_ms`, `review_rounds`, `autofix_rounds`, `added_test_files`, and final `status`.
   3. Inspect `forgecruise diff <ID> --stat`, land with `forgecruise merge <ID> --json`, and confirm zero working-tree or worktree residuals.
 
@@ -613,6 +613,8 @@ forgecruise project add <id> --repo-url <url> [--default-branch main] [--setup-c
 forgecruise project sync <id> [--skip-setup] [--no-fetch] [--path .] [--repo <dir>] [--json]
 forgecruise doctor [--path .] [--project <id>] [--repo <dir>] [--verify-bot] [--json]
 ```
+
+> **`forgecruise doctor --json` runner readiness fields**: Top-level `codex_available` and `antigravity_available` indicate CLI binary discovery on `PATH` only. Role-level CLI compatibility lives under `runner_capabilities.<runner>`: `available` indicates coding flag readiness (`--approve-for-me` on Codex `0.178+`, `--full-auto` on legacy `0.105–0.177`, or `--dangerously-skip-permissions` on `agy 1.6.x`) and `supports_readonly_review` indicates read-only review flag readiness (`--sandbox read-only` on Codex or `--sandbox` on `agy 1.6.x`, plus probed optional flags). These are bounded offline `--version`/`--help` flag probes, not live authentication checks.
 
 ### GitHub App Bot Setup & Verification
 

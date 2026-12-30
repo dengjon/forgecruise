@@ -3595,6 +3595,174 @@ def test_cli_doctor_surfaces_probed_runner_capabilities_and_readiness(
     assert "[REDACTED]" in bad_data["runner_capabilities"]["codex"]["error"]
 
 
+def test_cli_doctor_table_binary_path_sanitization_unverified_and_partial_codex(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor` shows sanitized binary paths, unverified fallback, and partial Codex."""
+    import os
+
+    import forgecruise.doctor as doctor_mod
+    from forgecruise.detect import RunnerCapabilities, clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-diag-repo")
+
+    secret_token = "ghp_" + "DoctorPathToken12345"
+    weird_bin_dir = tmp_path / f"bin_[bold red]_\x1b\t_{secret_token}"
+    weird_bin_dir.mkdir()
+    unused_sentinel_dir = tmp_path / "unused_path_entry_sentinel_dir"
+    unused_sentinel_dir.mkdir()
+
+    fake_codex = weird_bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.178.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print('--sandbox read-only workspace-write --approve-for-me --ephemeral')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    fake_agy = weird_bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.5.26')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    monkeypatch.setenv(
+        "PATH",
+        f"{weird_bin_dir}{os.pathsep}{unused_sentinel_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="diag-demo",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    # 1. Resolved binary path in human table: redacted, control chars neutralized, single-escaped.
+    ok_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "400"})
+    assert ok_table.exit_code == 0, ok_table.stdout
+    assert secret_token not in ok_table.stdout
+    assert "unused_path_entry_sentinel_dir" not in ok_table.stdout
+    assert "bin_[bold red]_??_[REDACTED]/codex" in ok_table.stdout
+    assert r"\[bold red]" not in ok_table.stdout
+    assert r"\[REDACTED]" not in ok_table.stdout
+    assert "\x1b" not in ok_table.stdout
+    assert "\t" not in ok_table.stdout
+    assert "1.5.26" in ok_table.stdout
+    assert "agy 1.6.x" in ok_table.stdout
+    assert "PATH" in ok_table.stdout
+
+    expected_cap_keys = {
+        "runner",
+        "binary",
+        "version",
+        "available",
+        "coding_flags",
+        "review_flags",
+        "supports_readonly_review",
+        "requires_explicit_consent",
+        "error",
+    }
+    ok_json = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert ok_json.exit_code == 0, ok_json.stdout
+    assert secret_token not in ok_json.stdout
+    ok_data = json.loads(ok_json.stdout)
+    baseline_top_keys = set(ok_data.keys())
+    assert ok_data["ok"] is True
+    assert ok_data["codex_available"] is True
+    assert ok_data["antigravity_available"] is True
+    assert set(ok_data["runner_capabilities"]["codex"].keys()) == expected_cap_keys
+    assert set(ok_data["runner_capabilities"]["antigravity"].keys()) == expected_cap_keys
+    assert "[REDACTED]" in ok_data["runner_capabilities"]["codex"]["binary"]
+
+    # 2. Partial review-only Codex 0.174.0 (missing expected --full-auto, supports read-only).
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.174.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print('--sandbox read-only workspace-write --approve-for-me')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    partial_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "400"})
+    assert partial_table.exit_code == 1, partial_table.stdout
+    assert "Partial (" in partial_table.stdout
+    assert "codex-cli 0.174.0" in partial_table.stdout
+    assert "coding=unavailable; review=ready" in partial_table.stdout
+    assert "expected --full-auto" in partial_table.stdout
+    assert "0.178+" in partial_table.stdout
+    assert "PATH" in partial_table.stdout
+
+    partial_json = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert partial_json.exit_code == 1, partial_json.stdout
+    partial_data = json.loads(partial_json.stdout)
+    assert set(partial_data.keys()) == baseline_top_keys
+    assert partial_data["ok"] is False
+    assert partial_data["codex_available"] is True
+    assert partial_data["runner_capabilities"]["codex"]["available"] is False
+    assert partial_data["runner_capabilities"]["codex"]["supports_readonly_review"] is True
+
+    # Role readiness gate preserved: mock coding + codex read-only review exits 0.
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="diag-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            review_runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+        ),
+    )
+    review_only_json = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert review_only_json.exit_code == 0, review_only_json.stdout
+    review_only_data = json.loads(review_only_json.stdout)
+    assert set(review_only_data.keys()) == baseline_top_keys
+    assert review_only_data["ok"] is True
+
+    # 3. Binary discovered on PATH without probe data (`binary=None`) -> `Found (unverified)`.
+    monkeypatch.setattr(
+        doctor_mod,
+        "probe_runner_capabilities",
+        lambda kind, *, binary=None, bypass_cache=False: RunnerCapabilities(
+            runner=kind.value if isinstance(kind, RunnerKind) else str(kind),
+            binary=None,
+            requires_explicit_consent=(kind == RunnerKind.ANTIGRAVITY),
+        ),
+    )
+    unverified_table = cli_runner.invoke(
+        app, ["doctor", "--path", str(repo)], env={"COLUMNS": "240"}
+    )
+    assert unverified_table.exit_code == 0, unverified_table.stdout
+    assert "Found (unverified)" in unverified_table.stdout
+    assert "Optional (not found)" not in unverified_table.stdout
+
+
 def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],

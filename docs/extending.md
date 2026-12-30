@@ -14,7 +14,7 @@ class AgentRunner(Protocol):
 
 - **Built-in implementations**:
   - `MockRunner` (`forgecruise/runners/mock.py`): Zero-token deterministic runner with programmable `MockScenario` scripts for offline testing and demos.
-  - `CodexRunner` (`forgecruise/runners/codex.py`): Subprocess wrapper around `codex exec --json` using probed Codex 0.178+ coding flags (`--sandbox workspace-write --approve-for-me`, with `--full-auto` fallback) and `--sandbox read-only` for independent review, built on `forgecruise/detect.py` capability probing and the shared stdin protocol and unified `(model, effort)` mapper in `forgecruise/runners/_protocol.py`.
+  - `CodexRunner` (`forgecruise/runners/codex.py`): Subprocess wrapper around `codex exec --json` using version-gated coding flags (`--approve-for-me` on Codex `0.178+`, or `--full-auto` on legacy `0.105–0.177`, with no automatic fallback across profiles) and `--sandbox read-only` (plus probed optional flags) for independent review, built on `forgecruise/detect.py` capability probing and the shared stdin protocol and unified `(model, effort)` mapper in `forgecruise/runners/_protocol.py`.
   - `AntigravityRunner` (`forgecruise/runners/antigravity.py`): Subprocess wrapper around `agy --output-format json` with `--sandbox --json-schema` for independent review, sharing `forgecruise/runners/_protocol.py`.
   - `OrcaAgentRunner` (`forgecruise/ade/orca.py`): Optional **Coding-only** ADE runner driving visible Orca chat/terminal sessions (`agent launch` / `agent send` / `agent wait` / `agent read`) with chat session continuity across Coding and Auto-Fix rounds, paired with a decoupled headless `review_runner` (`antigravity` or `codex`).
 - **Custom runner contract**:

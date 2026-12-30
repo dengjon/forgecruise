@@ -46,7 +46,7 @@ forgecruise drop SOLO-001
 
 切勿将离线 `--agent mock` 或 fake-CLI 确定性测试的耗时当作真实模型收敛时间。在升级本地真实执行器或验证新仓库时，按以下清单实测并记录真实指标：
 
-1. **能力探测与环境健康**：确认 `codex --version`、`codex exec --help`（具备 `--sandbox workspace-write --approve-for-me` 与 `--sandbox read-only`）或 `agy --version` / `agy --help`，并运行 `forgecruise doctor --json`。
+1. **能力探测与环境健康**：确认 `codex --version`、`codex exec --help`（编码参数在 Codex `0.178+` 使用 `--approve-for-me`、旧版 `0.105–0.177` 使用 `--full-auto`，只读审查单独使用 `--sandbox read-only` 及探测到的可选参数）或 `agy --version`（`1.6.x`）/ `agy --help`，并运行 `forgecruise doctor --json`。
 2. **有界真实任务实测（编码 + 独立审查 + 真实测试）**：
    ```bash
    forgecruise do "新增一个纯函数工具并补充覆盖正常与边界输入的全新单元测试" \

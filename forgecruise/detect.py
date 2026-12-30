@@ -306,7 +306,21 @@ def _probe_cli_binary(caps: RunnerCapabilities, cli: str) -> None:
 
     profile = _flag_profile(caps.runner, caps.version)
     if profile is None:
-        caps.error = f"Unsupported {cli} version for coding or read-only review: {caps.version!r}"
+        if caps.runner == RunnerKind.ANTIGRAVITY:
+            caps.error = (
+                f"Unsupported {cli} version {caps.version!r} for coding or read-only review "
+                "(supported: agy 1.6.x; upgrade agy or check PATH)."
+            )
+        elif caps.runner == RunnerKind.CODEX:
+            caps.error = (
+                f"Unsupported {cli} version {caps.version!r} for coding or read-only review "
+                "(recommended: Codex 0.178+ in 0.x, legacy 0.105-0.177; upgrade codex or check "
+                "PATH)."
+            )
+        else:
+            caps.error = (
+                f"Unsupported {cli} version for coding or read-only review: {caps.version!r}"
+            )
         return
     declared = _declared_options(f"{result.stdout}\n{result.stderr}")
     errors = []
@@ -323,7 +337,8 @@ def _probe_cli_binary(caps: RunnerCapabilities, cli: str) -> None:
     if not caps.available:
         errors.append(
             f"Unsupported coding flags: expected {profile.coding[0]} for {caps.version} "
-            "(Codex requires --approve-for-me or legacy --full-auto)."
+            "(recommended: Codex 0.178+ in 0.x with --approve-for-me, or legacy --full-auto; "
+            "upgrade codex or check PATH)."
             if caps.runner == RunnerKind.CODEX
             else f"Missing {profile.coding[0]} for coding."
         )
