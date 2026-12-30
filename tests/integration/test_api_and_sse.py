@@ -3804,3 +3804,91 @@ def test_api_spec_controls_projection_v7_ro_fallback_and_control_sse(
 
     with sqlite3.connect(str(v7_db)) as verify_v7:
         assert int(verify_v7.execute("PRAGMA user_version;").fetchone()[0]) == 7
+
+
+def test_api_redacts_research_contract_fields_and_degrades_on_v8_ro_db(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import ProjectConfig
+    from forgecruise.models import SpecContract, SpecStatus
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+    )
+
+    repo = temp_repo
+    save_config(repo, ProjectConfig(project_name="api-research"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    secret_tok = "ghp_0123456789abcdef0123456789"
+    research_spec = SpecContract(
+        id="SPIKE-083",
+        slug="secret-research",
+        title="Secret research",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        research=ResearchContract(
+            version=1,
+            question=f"Does {secret_tok} authenticate?",
+            backend="sandbox-local",
+            policy_sha="a" * 64,
+            budget=ResearchBudget(wall_seconds=300),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0=f"Baseline with {secret_tok}",
+                intervention_h1="Clean intervention",
+                falsifier="Falsifier text",
+                evaluation_plan_sha="b" * 64,
+            ),
+        ),
+        body_markdown="## Goal\nCheck redaction.\n",
+    )
+    spec_store.save_spec(research_spec)
+
+    db_path = repo / ".forgecruise" / "state" / "runtime.db"
+    with RuntimeStore(db_path) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+
+    with TestClient(create_app(repo, web_dist_dir=tmp_path / "no-dist")) as client:
+        listed = client.get("/api/specs").json()
+        assert len(listed) == 1
+        assert secret_tok not in listed[0]["research"]["question"]
+        assert "[REDACTED]" in listed[0]["research"]["question"]
+        assert secret_tok not in listed[0]["research"]["task"]["baseline_h0"]
+
+        detail = client.get("/api/specs/SPIKE-083").json()
+        assert secret_tok not in detail["research"]["question"]
+        assert "[REDACTED]" in detail["research"]["task"]["baseline_h0"]
+
+    # Downgrade DB to authentic v8 and verify read-only API reports migration_required safely.
+    with sqlite3.connect(str(db_path)) as raw_v8:
+        raw_v8.execute("PRAGMA foreign_keys=OFF;")
+        for tbl in (
+            "research_outbox",
+            "research_decisions",
+            "research_budget_ledger",
+            "research_trials",
+            "research_attempts",
+        ):
+            raw_v8.execute(f"DROP TABLE IF EXISTS {tbl}")
+        for col in ("research_json", "provenance_from", "seed_binding_json"):
+            raw_v8.execute(f"ALTER TABLE specs_index DROP COLUMN {col}")
+        raw_v8.execute("PRAGMA user_version = 8;")
+        raw_v8.commit()
+
+    with TestClient(create_app(repo, web_dist_dir=tmp_path / "no-dist")) as client:
+        overview = client.get("/api/overview").json()
+        assert overview["runtime_status"] == "migration_required"
+        specs_v8 = client.get("/api/specs").json()
+        assert len(specs_v8) == 1
+        assert secret_tok not in specs_v8[0]["research"]["question"]
+
+    with sqlite3.connect(str(db_path)) as verify_v8:
+        assert int(verify_v8.execute("PRAGMA user_version;").fetchone()[0]) == 8

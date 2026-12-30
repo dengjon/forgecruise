@@ -4420,3 +4420,36 @@ def test_verify_profile_rule_rank_validation_and_yaml_roundtrip(tmp_path: Path) 
     save_config(repo, cfg)
     loaded = load_config(repo, env={})
     assert [(r.name, r.rank) for r in loaded.verify_profiles] == [("dev", 10), ("strict", 60)]
+
+
+def test_research_policy_and_control_policy_research_actors_config_roundtrip(
+    tmp_path: Path,
+) -> None:
+    from forgecruise.config import ControlPolicyConfig, ResearchPolicyConfig
+    from forgecruise.research.models import ResearchBudget
+
+    repo = tmp_path / "research-cfg-repo"
+    repo.mkdir()
+    cfg = ProjectConfig(
+        project_name="research-cfg",
+        control_policy=ControlPolicyConfig(
+            research_deciders=["alice"],
+            research_operators=["bob"],
+            require_actor=True,
+        ),
+        research_policy=ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-local"],
+            max_budget=ResearchBudget(wall_seconds=900, trials=10),
+            experiments_docs_subdir="docs/experiments",
+            adr_docs_subdir="docs/adr",
+        ),
+    )
+    save_config(repo, cfg)
+    loaded = load_config(repo, env={})
+    assert loaded.control_policy.research_deciders == ["alice"]
+    assert loaded.control_policy.research_operators == ["bob"]
+    assert loaded.research_policy.enabled is True
+    assert loaded.research_policy.allowed_backends == ["sandbox-local"]
+    assert loaded.research_policy.max_budget is not None
+    assert loaded.research_policy.max_budget.wall_seconds == 900

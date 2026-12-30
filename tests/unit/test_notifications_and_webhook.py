@@ -2132,3 +2132,21 @@ def test_notification_event_spec_owner_serialization_redaction_and_per_event_iso
         ]
     finally:
         store.close()
+
+
+def test_research_decision_required_gate_maps_to_warning_severity() -> None:
+    from forgecruise.models import RuntimeEvent
+    from forgecruise.notifications import map_runtime_event_to_notification
+
+    ev = RuntimeEvent(
+        id=99,
+        event_type="run.needs_human",
+        spec_id="SPIKE-042",
+        run_id="run-042",
+        message="Research verdict ready for synthesis decision.",
+        payload={"gate": "research_decision_required"},
+    )
+    notif = map_runtime_event_to_notification("proj-a", ev)
+    assert notif is not None
+    assert notif.gate == "research_decision_required"
+    assert notif.severity == "warning"

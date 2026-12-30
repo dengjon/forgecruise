@@ -88,6 +88,7 @@ from forgecruise.projections import (
     parse_iso_utc,
     redact_text,
 )
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
@@ -230,6 +231,14 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
+    if spec.research is not None:
+        raise ValueError(
+            f"Spec {spec.id} is research-enabled and cannot use ordinary coding handoff."
+        )
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding handoff.")
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if base_sha:
@@ -417,6 +426,13 @@ def run_poll_approved_prs(
             or not _matches_owner(spec, owner)
             or spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            or spec.research is not None
+            or (
+                spec.seed_binding is not None
+                and not is_seeded_spec_admissible(
+                    spec, runtime.store, project_id=runtime.project_id
+                )
+            )
         ):
             continue
         latest = runtime.store.get_latest_run_for_spec(spec.id)
@@ -614,6 +630,14 @@ def _validate_boundary_resume_context(
         )
 
     spec = runtime.spec_store.get_spec(spec_id)
+    if spec.research is not None:
+        raise ValueError(
+            f"Spec {spec.id} is research-enabled and cannot use ordinary coding handoff."
+        )
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding handoff.")
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1641,6 +1665,12 @@ def run_claim_spec(
     promotion: PromotionCoordinator | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
+    if spec.research is not None:
+        return None
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        return None
     host_id = runtime.config.resolved_host_id()
     candidate_plan = plan if plan is not None else planner.get_cached_plan(spec.id)
     latest = runtime.store.get_latest_run_for_spec(spec.id)

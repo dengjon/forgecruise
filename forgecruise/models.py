@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from forgecruise.research.models import ResearchContract, ResearchSeedBinding
+
 SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
 LESSON_ID_PATTERN = re.compile(r"^LES-\d{3,}$")
 
@@ -121,12 +123,13 @@ class SpecStatus(StrEnum):
 
 
 class NeedsHumanGate(StrEnum):
-    """The four high-leverage human intervention gates."""
+    """The five high-leverage human intervention gates."""
 
     SPEC_REVIEW_REQUIRED = "spec_review_required"
     PATH_BOUNDARY_VIOLATION = "path_boundary_violation"
     CIRCUIT_BREAKER_TRIPPED = "circuit_breaker_tripped"
     AWAITING_PR_APPROVAL = "awaiting_pr_approval"
+    RESEARCH_DECISION_REQUIRED = "research_decision_required"
 
 
 class HandoffStage(StrEnum):
@@ -165,9 +168,11 @@ class RunPhase(StrEnum):
     AUTO_FIXING = "auto_fixing"
     VERIFYING = "verifying"
     MERGING = "merging"
+    RESEARCHING = "researching"
     HANDED_OFF = "handed_off"
     NEEDS_HUMAN = "needs_human"
     MERGED = "merged"
+    RESEARCH_CLOSED = "research_closed"
     ABORTED = "aborted"
 
     @property
@@ -179,6 +184,7 @@ class RunPhase(StrEnum):
             RunPhase.AUTO_FIXING,
             RunPhase.VERIFYING,
             RunPhase.MERGING,
+            RunPhase.RESEARCHING,
         }
 
 
@@ -193,6 +199,8 @@ class ControlIntentKind(StrEnum):
     HOLD = "hold"
     UNHOLD = "unhold"
     SET_VERIFY_PROFILE = "set_verify_profile"
+    RESEARCH_DECIDE = "research_decide"
+    RESEARCH_CANCEL = "research_cancel"
 
 
 class AllowedPathsMode(StrEnum):
@@ -534,6 +542,9 @@ class SpecFrontmatter(BaseModel):
     coding_effort: ReasoningEffort | None = Field(default=None)
     review_model: str | None = Field(default=None)
     review_effort: ReasoningEffort | None = Field(default=None)
+    research: ResearchContract | None = Field(default=None)
+    provenance_from: str | None = Field(default=None)
+    seed_binding: ResearchSeedBinding | None = Field(default=None)
 
     @property
     def is_promotion(self) -> bool:
@@ -653,16 +664,16 @@ class SpecFrontmatter(BaseModel):
                 normalized.append(cleaned)
         return normalized
 
-    @field_validator("backport_of")
+    @field_validator("backport_of", "provenance_from")
     @classmethod
-    def _validate_backport_of(cls, value: str | None) -> str | None:
+    def _validate_optional_spec_ref(cls, value: str | None, info: Any) -> str | None:
         if value is None:
             return None
         cleaned = value.strip().upper()
         if not cleaned:
             return None
         if not SPEC_ID_PATTERN.match(cleaned):
-            raise ValueError(f"Invalid backport_of Spec ID: {value!r}")
+            raise ValueError(f"Invalid {info.field_name} Spec ID: {value!r}")
         return cleaned
 
     @field_validator("allowed_paths", "authorized_protected_paths")
@@ -701,6 +712,35 @@ class SpecFrontmatter(BaseModel):
             raise ValueError(f"Spec {self.id} cannot include itself in merge_after")
         if self.backport_of is not None and self.backport_of == self.id:
             raise ValueError(f"Spec {self.id} cannot set backport_of to itself")
+        if self.provenance_from is not None and self.provenance_from == self.id:
+            raise ValueError(f"Spec {self.id} cannot set provenance_from to itself")
+        if self.research is not None:
+            if self.kind != SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: 'research' is only allowed when kind is 'spike' "
+                    f"(got {self.kind.value!r})"
+                )
+            if not self.spec_review:
+                raise ValueError(f"Spec {self.id}: 'research' requires explicit spec_review: true")
+        if self.seed_binding is not None:
+            if self.kind == SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' is only allowed on non-spike delivery Specs"
+                )
+            if (
+                self.provenance_from is None
+                or self.provenance_from != self.seed_binding.source_spec_id
+            ):
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' requires provenance_from matching "
+                    f"seed_binding.source_spec_id ({self.seed_binding.source_spec_id!r})"
+                )
+            if not self.allowed_paths:
+                raise ValueError(f"Spec {self.id}: 'seed_binding' requires non-empty allowed_paths")
+            if not self.spec_review:
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' requires explicit spec_review: true"
+                )
         if self.promote_from is not None:
             if self.kind == SpecKind.SPIKE:
                 raise ValueError(
@@ -737,6 +777,12 @@ class SpecFrontmatter(BaseModel):
                 dumped.pop("backport_targets", None)
             if self.backport_of is None:
                 dumped.pop("backport_of", None)
+            if self.research is None:
+                dumped.pop("research", None)
+            if self.provenance_from is None:
+                dumped.pop("provenance_from", None)
+            if self.seed_binding is None:
+                dumped.pop("seed_binding", None)
         return dumped
 
 
@@ -784,6 +830,9 @@ class SpecContract(SpecFrontmatter):
             coding_effort=self.coding_effort,
             review_model=self.review_model,
             review_effort=self.review_effort,
+            research=self.research,
+            provenance_from=self.provenance_from,
+            seed_binding=self.seed_binding,
         )
 
 

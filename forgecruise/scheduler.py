@@ -65,6 +65,7 @@ from forgecruise.notifications import (
 )
 from forgecruise.ports import EventNotifier
 from forgecruise.projections import parse_iso_utc
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, RuntimeStore
 from forgecruise.webhook import (
     MAX_WAKEUP_HINTS,
@@ -2403,6 +2404,18 @@ class ConcurrentScheduler:
                     if not self._validate_intent_envelope(proj, intent, now_dt):
                         continue
 
+                    if intent.kind in {
+                        ControlIntentKind.RESEARCH_DECIDE,
+                        ControlIntentKind.RESEARCH_CANCEL,
+                    }:
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Research lane not yet active: cannot process "
+                            f"{intent.kind.value} for {intent.spec_id}.",
+                        )
+                        continue
+
                     try:
                         spec = proj.engine.spec_store.get_spec(intent.spec_id)
                     except Exception as exc:
@@ -2750,6 +2763,20 @@ class ConcurrentScheduler:
                         ):
                             break
                         if candidate.id in in_flight_spec_ids:
+                            continue
+                        if candidate.research is not None or (
+                            candidate.seed_binding is not None
+                            and not is_seeded_spec_admissible(
+                                candidate,
+                                proj.engine.store,
+                                project_id=proj.project_id,
+                            )
+                        ):
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
                             continue
                         cached_plan = proj.engine.planner.get_cached_plan(candidate.id)
                         resumed_boundary_intent = (

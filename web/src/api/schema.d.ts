@@ -349,6 +349,23 @@ export interface components {
             max_lines_warning: number;
         };
         /**
+         * DiscoveryTask
+         * @description Type A research regime: Discovery / Framing before implementation.
+         */
+        DiscoveryTask: {
+            /** Decision Blocked */
+            decision_blocked: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "A";
+            /** Rubric Sha */
+            rubric_sha: string;
+            /** Source Set Sha */
+            source_set_sha: string;
+        };
+        /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
          * @enum {string}
@@ -390,6 +407,25 @@ export interface components {
              * @default
              */
             sample_title: string;
+        };
+        /**
+         * FeasibilityTask
+         * @description Type C research regime: Falsifiable engineering feasibility spike.
+         */
+        FeasibilityTask: {
+            /** Baseline H0 */
+            baseline_h0: string;
+            /** Evaluation Plan Sha */
+            evaluation_plan_sha: string;
+            /** Falsifier */
+            falsifier: string;
+            /** Intervention H1 */
+            intervention_h1: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "C";
         };
         /**
          * FileChangeKind
@@ -671,10 +707,34 @@ export interface components {
         MergeStrategy: "squash" | "squash_ff_only" | "merge" | "rebase";
         /**
          * NeedsHumanGate
-         * @description The four high-leverage human intervention gates.
+         * @description The five high-leverage human intervention gates.
          * @enum {string}
          */
-        NeedsHumanGate: "spec_review_required" | "path_boundary_violation" | "circuit_breaker_tripped" | "awaiting_pr_approval";
+        NeedsHumanGate: "spec_review_required" | "path_boundary_violation" | "circuit_breaker_tripped" | "awaiting_pr_approval" | "research_decision_required";
+        /**
+         * OptimizationTask
+         * @description Type B research regime: Scalar / Pareto metric optimization.
+         */
+        OptimizationTask: {
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "maximize" | "minimize";
+            /** Evaluation Plan Sha */
+            evaluation_plan_sha: string;
+            /** Metric Name */
+            metric_name: string;
+            /** Min Effect */
+            min_effect: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "B";
+            /** Unit */
+            unit: string;
+        };
         /**
          * OverviewResponse
          * @description Top-level project summary served by `/api/overview`.
@@ -848,6 +908,89 @@ export interface components {
          */
         ReasoningEffort: "none" | "low" | "medium" | "high" | "xhigh" | "max";
         /**
+         * ResearchBudget
+         * @description Bounded multi-dimensional resource budget for a research attempt.
+         */
+        ResearchBudget: {
+            /**
+             * Cpu Seconds
+             * @default 0
+             */
+            cpu_seconds: number;
+            /**
+             * Gpu Seconds
+             * @default 0
+             */
+            gpu_seconds: number;
+            /**
+             * Output Bytes
+             * @default 67108864
+             */
+            output_bytes: number;
+            /**
+             * Parallelism
+             * @default 1
+             */
+            parallelism: number;
+            /**
+             * Tokens
+             * @default 0
+             */
+            tokens: number;
+            /**
+             * Trials
+             * @default 0
+             */
+            trials: number;
+            /** Wall Seconds */
+            wall_seconds: number;
+        };
+        /**
+         * ResearchContract
+         * @description Versioned research contract embedded in opt-in `SPIKE` Spec frontmatter.
+         */
+        ResearchContract: {
+            /** Backend */
+            backend: string;
+            budget: components["schemas"]["ResearchBudget"];
+            /** Policy Sha */
+            policy_sha: string;
+            /** Question */
+            question: string;
+            /**
+             * Stage Two
+             * @default none
+             * @enum {string}
+             */
+            stage_two: "none" | "external_attestation_required";
+            /** Task */
+            task: components["schemas"]["DiscoveryTask"] | components["schemas"]["OptimizationTask"] | components["schemas"]["FeasibilityTask"];
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+        };
+        /**
+         * ResearchSeedBinding
+         * @description Cryptographic binding tying a follow-up delivery Spec to an audited research seed.
+         */
+        ResearchSeedBinding: {
+            /** Audit Sha */
+            audit_sha: string;
+            /** Base Oid */
+            base_oid: string;
+            /** Evidence Sha */
+            evidence_sha: string;
+            /** Seed Patch Sha */
+            seed_patch_sha: string;
+            /** Source Attempt Id */
+            source_attempt_id: string;
+            /** Source Spec Id */
+            source_spec_id: string;
+        };
+        /**
          * ReviewFinding
          * @description Structured finding emitted by the Independent Reviewer.
          */
@@ -1010,7 +1153,7 @@ export interface components {
          * @description Execution state machine phases for an autonomous run.
          * @enum {string}
          */
-        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "handed_off" | "needs_human" | "merged" | "aborted";
+        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "researching" | "handed_off" | "needs_human" | "merged" | "research_closed" | "aborted";
         /**
          * RunRecord
          * @description Durable runtime summary for a Spec execution attempt.
@@ -1263,6 +1406,9 @@ export interface components {
             promote_from?: string | null;
             /** Promotion Spec Id */
             promotion_spec_id?: string | null;
+            /** Provenance From */
+            provenance_from?: string | null;
+            research?: components["schemas"]["ResearchContract"] | null;
             review_effort?: components["schemas"]["ReasoningEffort"] | null;
             /** Review Model */
             review_model?: string | null;
@@ -1275,6 +1421,7 @@ export interface components {
              * @default 0
              */
             runs_count: number;
+            seed_binding?: components["schemas"]["ResearchSeedBinding"] | null;
             /**
              * Slug
              * @default

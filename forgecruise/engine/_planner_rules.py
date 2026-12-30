@@ -46,11 +46,21 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.workspace import MergeTreeProbeResult, WorkspaceError, paths_may_overlap
 
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
 )
+
+
+def _is_research_or_inadmissible_seed(runtime: EngineRuntime, spec: SpecContract) -> bool:
+    """Fail closed for research-enabled SPIKEs and unadmitted seeded delivery Specs."""
+    if spec.research is not None:
+        return True
+    if spec.seed_binding is not None:
+        return not is_seeded_spec_admissible(spec, runtime.store, project_id=runtime.project_id)
+    return False
 
 
 PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
@@ -373,6 +383,8 @@ def plan_ready_phase2(
     make_plan: Callable[..., Any],
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return None
     if runtime.branch_policy_error(spec) is not None:
         return None
     if latest and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN):
@@ -539,6 +551,8 @@ def plan_awaiting_or_paused_phase1(
     conflict_probe: ConflictProbe | None = None,
 ) -> tuple[bool, Any | None]:
     """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return True, None
     if spec.is_promotion and (latest is None or latest.pr_number is None):
         return True, None
     if (
@@ -765,6 +779,8 @@ def plan_boundary_resume(
     promotion_drained: bool = True,
 ) -> Any | None:
     """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return None
     if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
         return None
     if runtime.branch_policy_error(spec) is not None:

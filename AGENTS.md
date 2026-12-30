@@ -11,11 +11,12 @@ ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engin
    - Engineers author Markdown + YAML contracts in `specs/active/<ID>-<slug>/spec.md` (either inside a single target repository or inside an external multi-project control-plane workspace).
    - Multi-part changes compose through `target_branch` and `depends_on`.
    - Never mutate a `spec.md` contract automatically mid-run to widen `allowed_paths`; ephemeral runtime states (`active`, `needs_human`) live in SQLite WAL rather than dirtying `spec.md`.
-3. **Four High-Leverage Human Gates (`Needs You`)**:
-   - `spec_review_required`: Upfront spec approval when `spec_review: true` (default for `kind: feat`).
+3. **Five High-Leverage Human Gates (`Needs You`)**:
+   - `spec_review_required`: Upfront spec approval when `spec_review: true` (default for `kind: feat`, mandatory for research-enabled `SPIKE`s and seeded delivery Specs).
    - `path_boundary_violation`: Diff touched unauthorized `protected_paths`, failed hard `allowed_paths`/`test_integrity_mode`, or hit a non-waivable integrity guard (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.). Waivable owner-host pauses resume losslessly via content-addressed `forgecruise run approve-boundary <ID> --sha <FULL_SHA>` with zero `spec.md` mutation.
    - `circuit_breaker_tripped`: Review or verification failed after `max_autofix_rounds` (default `2`), or Git conflict occurred.
    - `awaiting_pr_approval`: Protected target branch (`main`, `master`, `release/*`) awaiting human PR approval after clean verification.
+   - `research_decision_required`: Opt-in L1–L4 `SPIKE` research attempt awaiting human synthesis decision (`PROMOTE` / `REWRITE` / `DROP` / `DEFER`) after audited evidence collection (never triggered in L0 Solo or legacy SPIKEs).
 4. **Control-Plane Truth & Sandbox Hygiene**:
    - All `git` subprocesses inside `WorkspaceSandbox` must disable hooks (`-c core.hooksPath=/dev/null`) and harden symlink/path-boundary checks.
    - Semantic boundary governance decouples hard `protected_paths`, `verification_control_paths`, operation-aware `test_integrity_mode` (`audit`/`hard`/`off`), `allowed_paths_mode` (`hard`/`advisory`), `dot_typo_roots`, and advisory `diff_stats` budgets. Existing projects fail closed with hard defaults until opt-in; freshly scaffolded projects default to `protected_paths: [".github/", ".forgecruise/"]` with `advisory` / `audit`.

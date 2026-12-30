@@ -2306,3 +2306,20 @@ def test_verify_timeout_classified_in_diagnostics_and_harness_brief() -> None:
     vto_suggestions = [s for s in snap.suggestions if s.category == "verify_timeout"]
     assert len(vto_suggestions) == 1
     assert "verify_idle_timeout_sec" in vto_suggestions[0].action_hint
+
+
+def test_research_decision_required_is_not_a_failure_cluster_or_convergence_failure() -> None:
+    from forgecruise.harness.diagnostics import EXPECTED_NON_FAILURE_GATES, cluster_failures
+
+    run = RunRecord(
+        id="run-res-1",
+        spec_id="SPIKE-083",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/SPIKE-083-bench",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+        status_reason="Evidence bundle ready for human synthesis decision.",
+    )
+    clusters = cluster_failures([run], [])
+    assert clusters == []
+    assert NeedsHumanGate.RESEARCH_DECISION_REQUIRED in EXPECTED_NON_FAILURE_GATES
