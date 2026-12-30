@@ -19,6 +19,7 @@ from forgecruise.config import (
     ENV_HOST,
     ENV_OWNER,
     ENV_RUNNER,
+    ENV_SPEC_SCOPE,
     GitHubAppConfig,
     HostKind,
     ProjectConfig,
@@ -26,6 +27,7 @@ from forgecruise.config import (
     SpecIdStrategy,
     config_file_path,
     load_config,
+    local_overrides_path,
     save_config,
 )
 from forgecruise.hosts.github import GitHostError, GitHubAppVerification
@@ -407,6 +409,7 @@ def test_cli_spec_new_and_list_owner_routing_and_scoped_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(ENV_OWNER, raising=False)
+    monkeypatch.delenv(ENV_SPEC_SCOPE, raising=False)
     repo = git_repo_factory(tmp_path / "team-cli-repo")
     p_args = ["--path", str(repo)]
 
@@ -5685,3 +5688,202 @@ def test_solo_do_optional_timeout_flag_defaults_and_heartbeat_formatting(
     assert bounded_hb
     assert any("/90s (rem " in line for line in bounded_hb)
     assert SoloStore(repo).get_task(bounded_data["task_id"]) is not None
+
+
+def test_cli_spec_scope_flag_local_config_env_owner_isolation_and_fail_closed(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    import yaml
+
+    monkeypatch.delenv(ENV_OWNER, raising=False)
+    monkeypatch.delenv(ENV_SPEC_SCOPE, raising=False)
+
+    # 1. Sequential default remains untouched; explicit --scope works; --id + --scope rejected
+    seq_repo = git_repo_factory(tmp_path / "seq-scope-repo")
+    p_seq = ["--path", str(seq_repo)]
+    save_config(seq_repo, ProjectConfig(project_name="seq-scope", default_branch="main"))
+
+    res_seq = cli_runner.invoke(app, ["spec", "new", "feat", "solo-one", *p_seq, "--json"])
+    assert res_seq.exit_code == 0, res_seq.stdout
+    assert json.loads(res_seq.stdout)["id"] == "FEAT-001"
+
+    # Local spec_id_scope does not break sequential repos when --scope is not explicitly passed
+    local_overrides_path(seq_repo).write_text(
+        yaml.safe_dump({"spec_id_scope": "ds"}), encoding="utf-8"
+    )
+    res_seq2 = cli_runner.invoke(app, ["spec", "new", "feat", "solo-two", *p_seq, "--json"])
+    assert res_seq2.exit_code == 0, res_seq2.stdout
+    assert json.loads(res_seq2.stdout)["id"] == "FEAT-002"
+
+    res_seq_override = cli_runner.invoke(
+        app, ["spec", "new", "feat", "explicit-scope", "--scope", "ds", *p_seq, "--json"]
+    )
+    assert res_seq_override.exit_code == 0, res_seq_override.stdout
+    assert json.loads(res_seq_override.stdout)["id"] == "FEAT-DS-001"
+
+    res_both = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "feat",
+            "conflict",
+            "--id",
+            "FEAT-DS-009",
+            "--scope",
+            "ds",
+            *p_seq,
+            "--json",
+        ],
+    )
+    assert res_both.exit_code == 1
+    assert "spec_id" in json.loads(res_both.stdout)["error"]
+
+    # 2. Scoped strategy with non-ASCII git user.name fails closed until configured
+    scoped_repo = git_repo_factory(tmp_path / "scoped-cli-repo")
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "config", "user.name", "张三"],
+        cwd=scoped_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    p_scoped = ["--path", str(scoped_repo)]
+    save_config(
+        scoped_repo,
+        ProjectConfig(
+            project_name="scoped-cli",
+            default_branch="main",
+            spec_id_strategy=SpecIdStrategy.SCOPED,
+        ),
+    )
+
+    fail_new = cli_runner.invoke(app, ["spec", "new", "feat", "no-scope", *p_scoped, "--json"])
+    assert fail_new.exit_code == 1
+    fail_err = json.loads(fail_new.stdout)["error"]
+    assert "--scope <TOKEN>" in fail_err
+    assert "FORGECRUISE_SPEC_SCOPE" in fail_err
+    assert ".forgecruise/local.yaml" in fail_err
+
+    fail_promote = cli_runner.invoke(
+        app, ["spec", "promote", "feat/demo", "--into", "main", *p_scoped, "--json"]
+    )
+    assert fail_promote.exit_code == 1
+    assert "spec_id_scope" in json.loads(fail_promote.stdout)["error"]
+
+    # 3. Machine-local `.forgecruise/local.yaml` spec_id_scope unblocks self (new & promote)
+    local_overrides_path(scoped_repo).write_text(
+        yaml.safe_dump({"spec_id_scope": "ds"}), encoding="utf-8"
+    )
+    ok_local = cli_runner.invoke(app, ["spec", "new", "feat", "from-local", *p_scoped, "--json"])
+    assert ok_local.exit_code == 0, ok_local.stdout
+    local_data = json.loads(ok_local.stdout)
+    assert local_data["id"] == "FEAT-DS-001"
+    assert local_data["owner"] == "张三"
+
+    ok_promote_local = cli_runner.invoke(
+        app, ["spec", "promote", "feat/demo", "--into", "main", *p_scoped, "--json"]
+    )
+    assert ok_promote_local.exit_code == 0, ok_promote_local.stdout
+    assert json.loads(ok_promote_local.stdout)["id"] == "PROMOTE-DS-001"
+
+    # Explicit --id still works even when local spec_id_scope is set
+    ok_explicit_id = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "explicit-id", "--id", "FIX-CUSTOM-009", *p_scoped, "--json"],
+    )
+    assert ok_explicit_id.exit_code == 0, ok_explicit_id.stdout
+    assert json.loads(ok_explicit_id.stdout)["id"] == "FIX-CUSTOM-009"
+
+    # Simultaneous --id and --scope on spec promote fails closed
+    promo_both = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "promote",
+            "feat/demo-2",
+            "--into",
+            "main",
+            "--id",
+            "PROMOTE-DS-099",
+            "--scope",
+            "ds",
+            *p_scoped,
+            "--json",
+        ],
+    )
+    assert promo_both.exit_code == 1
+    assert "spec_id" in json.loads(promo_both.stdout)["error"]
+
+    # 4. Explicit --owner <other> does NOT stamp local spec_id_scope onto teammate's Spec
+    other_ascii = cli_runner.invoke(
+        app,
+        ["spec", "new", "feat", "for-alice", "--owner", "alice", *p_scoped, "--json"],
+    )
+    assert other_ascii.exit_code == 0, other_ascii.stdout
+    other_data = json.loads(other_ascii.stdout)
+    assert other_data["id"] == "FEAT-ALICE-001"
+    assert other_data["owner"] == "alice"
+
+    other_promo = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "promote",
+            "feat/alice-branch",
+            "--into",
+            "main",
+            "--owner",
+            "alice",
+            *p_scoped,
+            "--json",
+        ],
+    )
+    assert other_promo.exit_code == 0, other_promo.stdout
+    assert json.loads(other_promo.stdout)["id"] == "PROMOTE-ALICE-001"
+
+    other_non_ascii_fail = cli_runner.invoke(
+        app,
+        ["spec", "new", "feat", "for-lisi", "--owner", "李四", *p_scoped, "--json"],
+    )
+    assert other_non_ascii_fail.exit_code == 1
+
+    other_non_ascii_scoped = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "feat",
+            "for-lisi-scoped",
+            "--owner",
+            "李四",
+            "--scope",
+            "lisi",
+            *p_scoped,
+            "--json",
+        ],
+    )
+    assert other_non_ascii_scoped.exit_code == 0, other_non_ascii_scoped.stdout
+    assert json.loads(other_non_ascii_scoped.stdout)["id"] == "FEAT-LISI-001"
+
+    # 5. FORGECRUISE_SPEC_SCOPE overrides local.yaml; invalid env exits with config error (2)
+    monkeypatch.setenv(ENV_SPEC_SCOPE, "env1")
+    ok_env = cli_runner.invoke(app, ["spec", "new", "perf", "from-env", *p_scoped, "--json"])
+    assert ok_env.exit_code == 0, ok_env.stdout
+    assert json.loads(ok_env.stdout)["id"] == "PERF-ENV1-001"
+
+    # Explicit --scope takes precedence over FORGECRUISE_SPEC_SCOPE
+    ok_flag = cli_runner.invoke(
+        app, ["spec", "new", "perf", "from-flag", "--scope", "cli2", *p_scoped, "--json"]
+    )
+    assert ok_flag.exit_code == 0, ok_flag.stdout
+    assert json.loads(ok_flag.stdout)["id"] == "PERF-CLI2-001"
+
+    monkeypatch.setenv(ENV_SPEC_SCOPE, "ß")
+    bad_env_res = cli_runner.invoke(app, ["spec", "new", "fix", "bad-env", *p_scoped, "--json"])
+    assert bad_env_res.exit_code == 2
+    assert ENV_SPEC_SCOPE in json.loads(bad_env_res.stdout)["error"]

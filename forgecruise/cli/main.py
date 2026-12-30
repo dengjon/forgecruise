@@ -53,6 +53,7 @@ from forgecruise.config import (
     LocalOverridesConfig,
     ReviewPolicyConfig,
     RunnerKind,
+    SpecIdStrategy,
     WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
@@ -1157,6 +1158,32 @@ def _resolve_owner_default_me(ctx: WorkspaceContext, owner: str | None) -> str |
     return owner.strip() or None
 
 
+def _resolve_cli_spec_scope(
+    ctx: WorkspaceContext,
+    *,
+    owner: str | None,
+    resolved_owner: str | None,
+    scope: str | None,
+    spec_id: str | None,
+) -> str | None:
+    """Resolve `spec_scope` for CLI authoring without stamping local scope onto another owner."""
+    if scope is not None:
+        return scope
+    if spec_id is not None:
+        return None
+    if ctx.config.spec_id_strategy != SpecIdStrategy.SCOPED:
+        return None
+    if owner is not None and owner.strip().lower() != "me":
+        current_owner = _resolve_current_owner(ctx)
+        if (
+            current_owner is None
+            or resolved_owner is None
+            or resolved_owner.casefold() != current_owner.casefold()
+        ):
+            return None
+    return ctx.config.spec_id_scope
+
+
 @spec_app.command("new")
 def cmd_spec_new(
     kind: SpecKind,
@@ -1217,6 +1244,13 @@ def cmd_spec_new(
         str | None,
         typer.Option("--id", help="Explicit Spec ID override (e.g. FEAT-DS-001)."),
     ] = None,
+    scope: Annotated[
+        str | None,
+        typer.Option(
+            "--scope",
+            help="Explicit member Spec ID scope token (2-8 ASCII letters/digits, e.g. DS).",
+        ),
+    ] = None,
     coding_model: Annotated[
         str | None,
         typer.Option("--coding-model", help="Optional per-Spec coding model override."),
@@ -1240,6 +1274,13 @@ def cmd_spec_new(
     """Create a new unified Spec contract under `specs/active/<ID>-<slug>/spec.md`."""
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     resolved_owner = _resolve_owner_default_me(ctx, owner)
+    resolved_spec_scope = _resolve_cli_spec_scope(
+        ctx,
+        owner=owner,
+        resolved_owner=resolved_owner,
+        scope=scope,
+        spec_id=spec_id,
+    )
     resolved_dispatch = (
         dispatch_mode if dispatch_mode is not None else ctx.config.default_dispatch_mode
     )
@@ -1268,6 +1309,7 @@ def cmd_spec_new(
                 base_branch=base_branch,
                 spec_id=spec_id,
                 spec_id_strategy=ctx.config.spec_id_strategy,
+                spec_scope=resolved_spec_scope,
                 owner=resolved_owner,
                 reviewers=reviewer,
                 dispatch_mode=resolved_dispatch,
@@ -1403,6 +1445,13 @@ def cmd_spec_promote(
     slug: Annotated[str | None, typer.Option("--slug")] = None,
     kind: Annotated[SpecKind, typer.Option("--kind")] = SpecKind.FEAT,
     spec_id: Annotated[str | None, typer.Option("--id")] = None,
+    scope: Annotated[
+        str | None,
+        typer.Option(
+            "--scope",
+            help="Explicit member Spec ID scope token (2-8 ASCII letters/digits, e.g. DS).",
+        ),
+    ] = None,
     merge_strategy: Annotated[
         MergeStrategy | None,
         typer.Option(
@@ -1447,6 +1496,13 @@ def cmd_spec_promote(
     """Create a Promotion Spec consolidating an integration branch into `--into`."""
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     resolved_owner = _resolve_owner_default_me(ctx, owner)
+    resolved_spec_scope = _resolve_cli_spec_scope(
+        ctx,
+        owner=owner,
+        resolved_owner=resolved_owner,
+        scope=scope,
+        spec_id=spec_id,
+    )
     with _spec_lock(ctx, mode="spec_promote", json_mode=json_mode):
         try:
             created = spec_store.create_promotion_spec(
@@ -1464,6 +1520,7 @@ def cmd_spec_promote(
                 owner=resolved_owner,
                 dispatch_mode=ctx.config.default_dispatch_mode,
                 spec_id_strategy=ctx.config.spec_id_strategy,
+                spec_scope=resolved_spec_scope,
             )
             if ready:
                 created = spec_store.mark_ready(created.id, config=ctx.config)

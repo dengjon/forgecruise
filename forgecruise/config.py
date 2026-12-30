@@ -62,6 +62,7 @@ ENV_WORKSPACE = "FORGECRUISE_WORKSPACE"
 ENV_PROJECT = "FORGECRUISE_PROJECT"
 ENV_REPO_PATH = "FORGECRUISE_REPO_PATH"
 ENV_OWNER = "FORGECRUISE_OWNER"
+ENV_SPEC_SCOPE = "FORGECRUISE_SPEC_SCOPE"
 ENV_WORKER_ROLE = "FORGECRUISE_WORKER_ROLE"
 ENV_HOST_ID = "FORGECRUISE_HOST_ID"
 ENV_HANDOFF_MODE = "FORGECRUISE_HANDOFF_MODE"
@@ -122,6 +123,7 @@ _LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
         "verify_env_passthrough",
         "worktree_root",
         "submodule_mirrors",
+        "spec_id_scope",
         "notifications",
         "webhook_trigger",
     }
@@ -180,6 +182,7 @@ _OCI_REPO_COMP_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 _POSIX_SHELL_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+:-]+$")
 _DOCKER_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _COMMIT_STATUS_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+SPEC_SCOPE_PATTERN = re.compile(r"^[A-Za-z0-9]{2,8}$", re.ASCII)
 
 SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -1239,8 +1242,8 @@ def _reject_local_only_keys(data: Any, *, source: str) -> None:
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
             "Configure machine-specific proxy/cache/env/worktree_root/submodule_mirrors/"
-            "verify_executor/orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` "
-            "instead."
+            "spec_id_scope/verify_executor/orca.cli_bin overrides in gitignored "
+            "`.forgecruise/local.yaml` instead."
         )
 
 
@@ -2983,6 +2986,31 @@ def validate_commit_status_context(
     return value
 
 
+def validate_spec_id_scope(
+    value: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+    source: str = "spec_id_scope",
+) -> str | None:
+    """Validate optional member Spec ID scope as raw ASCII `^[A-Za-z0-9]{2,8}$`."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise err_cls(
+            f"Invalid {source}: expected an ASCII alphanumeric string matching "
+            "^[A-Za-z0-9]{2,8}$ (2-8 ASCII letters/digits)."
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not SPEC_SCOPE_PATTERN.fullmatch(cleaned):
+        raise err_cls(
+            f"Invalid {source} {value!r}: must match ^[A-Za-z0-9]{{2,8}}$ "
+            "(2-8 ASCII letters/digits)."
+        )
+    return cleaned.upper()
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -3053,6 +3081,7 @@ class ProjectConfig(BaseModel):
     pr_creation_mode: PrCreationMode = Field(default=PrCreationMode.LOCAL_BOT)
     default_dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
     spec_id_strategy: SpecIdStrategy = Field(default=SpecIdStrategy.SEQUENTIAL)
+    spec_id_scope: str | None = None
     max_dispatch_autofix_rounds: int = Field(default=2, ge=0, le=10)
     dispatch_verify_cmd: str | None = None
     converge_verify_cmd: str | None = None
@@ -3135,6 +3164,11 @@ class ProjectConfig(BaseModel):
     @classmethod
     def _validate_verify_env_passthrough(cls, value: Any) -> list[str]:
         return validate_verify_env_passthrough(value, err_cls=ConfigError)
+
+    @field_validator("spec_id_scope", mode="before")
+    @classmethod
+    def _validate_spec_id_scope(cls, value: Any) -> str | None:
+        return validate_spec_id_scope(value, err_cls=ConfigError)
 
     def configured_credential_env_keys(self) -> tuple[str, ...]:
         """Return configured host/app/notification/webhook credential env var names."""
@@ -3841,6 +3875,7 @@ _LOCAL_OVERRIDE_COERCERS: dict[str, Callable[[Any], Any]] = {
     "pr_creation_mode": PrCreationMode,
     "default_dispatch_mode": DispatchMode,
     "owner_filter": lambda v: str(v).strip() or None,
+    "spec_id_scope": lambda v: validate_spec_id_scope(v, err_cls=ConfigError),
     "github_app": _coerce_optional_github_app,
     "notifications": _coerce_optional_notifications,
     "webhook_trigger": _coerce_optional_webhook_trigger,
@@ -4249,6 +4284,14 @@ def apply_env_overrides(
     raw_owner = source.get(ENV_OWNER, "").strip()
     if raw_owner:
         updates["owner_filter"] = raw_owner
+
+    raw_spec_scope = source.get(ENV_SPEC_SCOPE, "").strip()
+    if raw_spec_scope:
+        updates["spec_id_scope"] = validate_spec_id_scope(
+            raw_spec_scope,
+            err_cls=ConfigError,
+            source=ENV_SPEC_SCOPE,
+        )
 
     raw_worker_role = source.get(ENV_WORKER_ROLE, "").strip().lower()
     if raw_worker_role:
