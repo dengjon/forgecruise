@@ -1845,6 +1845,7 @@ def evaluate_path_boundaries(
     verified_literal_paths: set[str] | frozenset[str] | None = None,
     diff_stats: DiffBudgetStats | None = None,
     nonwaivable_reasons: list[BoundaryNonWaivableReason] | None = None,
+    require_non_empty_allowed_paths: bool = False,
 ) -> PathBoundaryCheck:
     """Deterministically evaluate changed files against layered boundary governance policy."""
     policy = boundary_policy or BoundaryPolicyConfig()
@@ -1890,6 +1891,13 @@ def evaluate_path_boundaries(
     modified_or_deleted_test_files: list[str] = []
     verification_control_files: list[str] = []
 
+    effective_allowed_paths = [
+        norm for raw_rule in allowed_paths if (norm := _normalize_repo_rel_path(raw_rule))
+    ]
+    empty_allowed_violation = require_non_empty_allowed_paths and not effective_allowed_paths
+    if empty_allowed_violation:
+        merged_nonwaivable.add(BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE)
+
     for rel_file in deduped:
         change_kind = status_by_path.get(rel_file, FileChangeKind.MODIFIED)
         is_exact_granted = rel_file in verified_exact
@@ -1932,8 +1940,13 @@ def evaluate_path_boundaries(
                         ):
                             unauthorized_protected.append(rel_file)
 
-        if allowed_paths:
-            in_allowed = any(match_repo_path_rule(rel_file, rule) for rule in allowed_paths)
+        if empty_allowed_violation:
+            if rel_file not in outside_allowed:
+                outside_allowed.append(rel_file)
+        elif effective_allowed_paths:
+            in_allowed = any(
+                match_repo_path_rule(rel_file, rule) for rule in effective_allowed_paths
+            )
             if not (in_allowed or is_authorized):
                 if policy.allowed_paths_mode == AllowedPathsMode.ADVISORY:
                     if rel_file not in outside_allowed:
@@ -1951,6 +1964,8 @@ def evaluate_path_boundaries(
     ordered_nonwaivable = sorted(merged_nonwaivable, key=lambda r: r.value)
 
     reasons: list[str] = []
+    if empty_allowed_violation:
+        reasons.append("Empty allowed_paths is forbidden for reusable finalist evaluation")
     if BoundaryNonWaivableReason.SPEC_TAMPERED in merged_nonwaivable:
         reasons.append("Candidate modifies the active Spec contract")
     if unauthorized_protected:
@@ -4651,6 +4666,7 @@ class GitWorktreeSandbox:
         grant: BoundaryApprovalGrant | None = None,
         spec_sha: str | None = None,
         expected_head_sha: str | None = None,
+        require_non_empty_allowed_paths: bool = False,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against layered boundary policy, security guards, and grants."""
         base_sha = self._validate_pinned_rev(base_sha, label="base_sha")
@@ -4819,6 +4835,7 @@ class GitWorktreeSandbox:
             verified_literal_paths=verified_literal,
             diff_stats=diff_stats,
             nonwaivable_reasons=sorted(nonwaivable, key=lambda r: r.value),
+            require_non_empty_allowed_paths=require_non_empty_allowed_paths,
         )
         # Literal grants support regular file blobs only, including on the deletion side.
         offending = (
@@ -7339,6 +7356,15 @@ class GitWorktreeSandbox:
             verify_context=verify_context,
             timeout_sec=timeout_sec,
         )
+
+    @contextmanager
+    def detached_checkout(self, rev: str, *, materialize_submodules: bool = True) -> Iterator[Path]:
+        """Public context manager yielding a clean detached checkout at pinned `rev`."""
+        pinned = self._validate_pinned_rev(rev, label="rev")
+        with self._verification_checkout(
+            pinned, materialize_submodules=materialize_submodules
+        ) as checkout_dir:
+            yield checkout_dir
 
     @contextmanager
     def _verification_checkout(

@@ -123,14 +123,15 @@ Describe the problem and intended engineering outcome concisely.
   - **Fail-Closed Rollout vs Modern Scaffold Defaults**: Existing configurations without `boundary_policy` preserve strict hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`, `test_integrity_mode: audit`) until engineers explicitly opt in. Freshly scaffolded projects default to `protected_paths: [".github/", ".forgecruise/"]` with `allowed_paths_mode: advisory` and `test_integrity_mode: audit`.
   - ForgeCruise **never** mutates `spec.md` mid-run to widen `allowed_paths` or `authorized_protected_paths`.
 
-## Four High-Leverage `Needs You` Gates
+## Five High-Leverage `Needs You` Gates
 
 | Gate | Trigger | Resolution Command |
 | --- | --- | --- |
 | `spec_review_required` | `forgecruise spec ready <ID>` called when `spec_review: true` and not yet approved. | `forgecruise spec approve <ID>` |
 | `path_boundary_violation` | Worktree diff touched unauthorized `protected_paths`, violated hard `allowed_paths`/`test_integrity_mode`, or hit a non-waivable integrity failure (caught before opening/updating PR). | Waivable on owner host: `forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>` (lossless resume, zero `spec.md` mutation). Non-waivable or remote-host pause: remediate/update contract, then `forgecruise run retry <ID>`. |
-| `circuit_breaker_tripped` | Blocking (`Blocker` / `Major`) review findings or `verify_cmd` failures persist after `max_autofix_rounds` (default `2`), or PR has a Git merge conflict. | Refine Spec or resolve conflict, then `forgecruise run retry <ID>` |
+| `circuit_breaker_tripped` | Blocking (`Blocker` / `Major`) review findings or `verify_cmd` failures persist after `max_autofix_rounds` (default `2`), PR has a Git merge conflict, or controller research replay infrastructure fails. | Refine Spec or resolve conflict, then `forgecruise run retry <ID>` |
 | `awaiting_pr_approval` | All checks and Independent Review passed, and `target_branch` matches `protected_branches` (`main`, `master`, `release/*`). | Approve via GitHub PR review or `forgecruise pr approve <ID>` |
+| `research_decision_required` | Opt-in L1–L4 `SPIKE` research attempt completed bounded exchange sealing and deterministic zero-reuse replay audit (`framed`, `supported`, `falsified`, `inconclusive`, or `invalid`). | Synthesize human decision (`PROMOTE` / `REWRITE` / `DROP` / `DEFER`; `invalid` permits `DROP`/`DEFER` only, and `stage_two: external_attestation_required` blocks `PROMOTE`/`reusable_patch` until attested). |
 
 ### Lossless Gate #2 Resume (`forgecruise run approve-boundary`)
 
