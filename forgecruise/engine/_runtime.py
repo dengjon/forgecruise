@@ -119,6 +119,7 @@ from forgecruise.workspace import (
     GitRepoLocks,
     VerifyContext,
     WorkspaceError,
+    classify_merge_tree_write_result,
     resolve_verify_passthrough_env,
 )
 
@@ -1208,9 +1209,7 @@ class EngineRuntime:
                 ["rev-parse", f"{head_sha}^{{tree}}"], check=True
             ).stdout.strip()
             if head_tree != expected_tree_oid:
-                raise WorkspaceError(
-                    "Promotion rebase replay tree differs from the audited merge tree."
-                )
+                raise WorkspaceError("Rebase replay tree differs from the audited merge tree.")
             return
 
         commits = [
@@ -1229,8 +1228,7 @@ class EngineRuntime:
         ]
         if not commits:
             raise WorkspaceError(
-                "Promotion merge_strategy 'rebase' has no non-merge commits to replay onto "
-                "target_branch."
+                "Rebase replay has no non-merge commits to replay onto target_branch."
             )
         current_tip = target_sha
         final_tree = ""
@@ -1256,12 +1254,19 @@ class EngineRuntime:
                     commit_oid,
                 ]
             mt = self.run_target_git(cmd, check=False)
-            if mt.returncode != 0:
+            mt_result = classify_merge_tree_write_result(mt.returncode, mt.stdout, mt.stderr)
+            if mt_result.status == "conflict":
+                detail_suffix = f": {mt_result.detail}" if mt_result.detail else ""
                 raise WorkspaceError(
-                    f"Promotion rebase replay conflicts while replaying {commit_oid[:8]} onto "
-                    f"target_branch."
+                    f"Rebase replay conflict while replaying {commit_oid[:8]} onto "
+                    f"target_branch{detail_suffix}"
                 )
-            final_tree = mt.stdout.splitlines()[0].strip()
+            if mt_result.status != "clean" or mt_result.tree_oid is None:
+                raise WorkspaceError(
+                    f"Rebase replay failed while replaying {commit_oid[:8]} onto "
+                    f"target_branch: {mt_result.detail}"
+                )
+            final_tree = mt_result.tree_oid
             current_tip = self.run_target_git(
                 [
                     "-c",
@@ -1279,8 +1284,8 @@ class EngineRuntime:
             ).stdout.strip()
         if final_tree != expected_tree_oid:
             raise WorkspaceError(
-                "Promotion rebase replay tree differs from the audited merge tree; linearize "
-                "the promotion branch or use 'merge'/'squash'."
+                "Rebase replay tree differs from the audited merge tree; linearize "
+                "the branch or use 'merge'/'squash'."
             )
 
     def _check_promotion_target_history(

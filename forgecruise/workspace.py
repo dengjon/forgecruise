@@ -246,6 +246,16 @@ class MergeTreeProbeResult:
 
 
 @dataclass(frozen=True)
+class MergeTreeWriteResult:
+    """Classified outcome of line-oriented `git merge-tree --write-tree`."""
+
+    status: Literal["clean", "conflict", "error"]
+    tree_oid: str | None = None
+    detail: str = ""
+    unsupported_merge_base: bool = False
+
+
+@dataclass(frozen=True)
 class ActiveConflictMerge:
     """Pinned controller state for an in-progress `--no-commit --no-ff` conflict merge."""
 
@@ -2385,6 +2395,102 @@ def _make_scratch_tree_writable(root: Path) -> None:
 
 _SUBMODULE_MAX_DEPTH = 4
 _GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_MAX_MERGE_TREE_CONFLICT_BYTES = 2000
+_MAX_MERGE_TREE_ERROR_BYTES = 400
+_UNSUPPORTED_MERGE_BASE_PATTERNS = (
+    re.compile(
+        r"(?:unknown|unrecognized|unsupported|invalid)\s+(?:option|flag|argument)"
+        r"[^A-Za-z0-9_-]*(?:--)?merge-base(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:--)?merge-base(?![A-Za-z0-9_-])[^\n]*"
+        r"(?:not\s+supported|unsupported|unknown\s+option|unrecognized)",
+        re.IGNORECASE,
+    ),
+)
+_UNSUPPORTED_MERGE_BASE_GUIDANCE = (
+    " (requires Git 2.40+ for `git merge-tree --merge-base`; upgrade Git to 2.40+ "
+    "or switch to another policy-permitted merge strategy such as 'squash' or 'merge')"
+)
+
+
+def _first_useful_output_line(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    for line in lines:
+        if line.lower().startswith(("fatal:", "error:")):
+            return line
+    return lines[0]
+
+
+def _indicates_unsupported_merge_base(text: str) -> bool:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(pattern.search(stripped) for pattern in _UNSUPPORTED_MERGE_BASE_PATTERNS):
+            return True
+    return False
+
+
+def classify_merge_tree_write_result(
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> MergeTreeWriteResult:
+    """Classify line-oriented `git merge-tree --write-tree` output into clean/conflict/error."""
+    if returncode == 0:
+        first_line = stdout.partition("\n")[0].strip()
+        if _GIT_OID_RE.fullmatch(first_line):
+            return MergeTreeWriteResult(status="clean", tree_oid=first_line)
+        if not first_line:
+            return MergeTreeWriteResult(
+                status="error",
+                detail="git merge-tree --write-tree exited 0 without producing a valid tree OID",
+            )
+        redacted_first = redact_text(first_line)
+        clipped, _ = _truncate_utf8_bytes(redacted_first, _MAX_MERGE_TREE_ERROR_BYTES)
+        return MergeTreeWriteResult(
+            status="error",
+            detail=f"git merge-tree --write-tree exited 0 with malformed tree OID: {clipped!r}",
+        )
+
+    redacted_stderr = redact_text(stderr)
+    redacted_stdout = redact_text(stdout)
+
+    if returncode == 1:
+        first_line = stdout.partition("\n")[0].strip()
+        tree_oid = first_line if _GIT_OID_RE.fullmatch(first_line) else None
+        raw_conflict = redacted_stdout.strip() or redacted_stderr.strip()
+        conflict_detail, _ = _truncate_utf8_bytes(raw_conflict, _MAX_MERGE_TREE_CONFLICT_BYTES)
+        return MergeTreeWriteResult(
+            status="conflict",
+            tree_oid=tree_oid,
+            detail=conflict_detail,
+        )
+
+    summary = _first_useful_output_line(redacted_stderr) or _first_useful_output_line(
+        redacted_stdout
+    )
+    clipped_summary, _ = _truncate_utf8_bytes(summary, _MAX_MERGE_TREE_ERROR_BYTES)
+    unsupported = _indicates_unsupported_merge_base(
+        redacted_stderr
+    ) or _indicates_unsupported_merge_base(redacted_stdout)
+
+    base_detail = (
+        f"git merge-tree --write-tree failed (exit {returncode}): {clipped_summary}"
+        if clipped_summary
+        else f"git merge-tree --write-tree failed (exit {returncode})"
+    )
+    if unsupported:
+        base_detail += _UNSUPPORTED_MERGE_BASE_GUIDANCE
+    return MergeTreeWriteResult(
+        status="error",
+        detail=base_detail,
+        unsupported_merge_base=unsupported,
+    )
 
 
 @dataclass(frozen=True)

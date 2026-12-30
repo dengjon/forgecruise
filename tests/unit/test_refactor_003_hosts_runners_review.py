@@ -71,7 +71,11 @@ from forgecruise.review import (
     split_unified_diff_by_file,
 )
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
+from forgecruise.workspace import (
+    GitRepoLocks,
+    GitWorktreeSandbox,
+    classify_merge_tree_write_result,
+)
 
 
 def _sample_spec(
@@ -2126,3 +2130,250 @@ def test_github_and_gitlab_rollup_protocol_exact_self_context_pending_isolation(
         ignored_pending_status_contexts=("forgecruise/verify",),
     )
     assert gl_err == CheckStatus.PENDING
+
+
+# ---------------------------------------------------------------------------
+# FIX-044: Line-output `git merge-tree --write-tree` classification
+# ---------------------------------------------------------------------------
+
+
+def test_classify_merge_tree_write_result_cases() -> None:
+    sha1 = "a" * 40
+    sha256 = "b" * 64
+
+    clean_sha1 = classify_merge_tree_write_result(0, f"{sha1}\n", "")
+    assert clean_sha1.status == "clean"
+    assert clean_sha1.tree_oid == sha1
+    assert clean_sha1.unsupported_merge_base is False
+
+    clean_sha256 = classify_merge_tree_write_result(0, f"{sha256}\r\nextra line\n", "")
+    assert clean_sha256.status == "clean"
+    assert clean_sha256.tree_oid == sha256
+
+    empty_zero = classify_merge_tree_write_result(0, "   \n", "")
+    assert empty_zero.status == "error"
+    assert empty_zero.tree_oid is None
+    assert "without producing a valid tree OID" in empty_zero.detail
+
+    token = "ghp_" + "9" * 36
+    malformed_zero = classify_merge_tree_write_result(0, f"not-an-oid-{token}\n", "")
+    assert malformed_zero.status == "error"
+    assert malformed_zero.tree_oid is None
+    assert "malformed tree OID" in malformed_zero.detail
+    assert token not in malformed_zero.detail
+
+    conflict = classify_merge_tree_write_result(
+        1,
+        f"{sha1}\napp/service.py\n\nCONFLICT (content): Merge conflict in app/service.py\n",
+        "",
+    )
+    assert conflict.status == "conflict"
+    assert conflict.tree_oid == sha1
+    assert "CONFLICT (content)" in conflict.detail
+    assert conflict.unsupported_merge_base is False
+
+    err_128 = classify_merge_tree_write_result(
+        128,
+        "ignored stdout\n",
+        "warning: benign\nfatal: bad object deadbeef\n",
+    )
+    assert err_128.status == "error"
+    assert "exit 128" in err_128.detail
+    assert "fatal: bad object deadbeef" in err_128.detail
+    assert err_128.unsupported_merge_base is False
+    assert "Git 2.40+" not in err_128.detail
+
+    err_128_stdout_fallback = classify_merge_tree_write_result(
+        128,
+        "fatal: stdout-only failure\n",
+        "   \n",
+    )
+    assert err_128_stdout_fallback.status == "error"
+    assert "exit 128" in err_128_stdout_fallback.detail
+    assert "fatal: stdout-only failure" in err_128_stdout_fallback.detail
+
+    err_unsupported_129 = classify_merge_tree_write_result(
+        129,
+        "",
+        "error: unknown option `merge-base'\n"
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n",
+    )
+    assert err_unsupported_129.status == "error"
+    assert err_unsupported_129.unsupported_merge_base is True
+    assert "exit 129" in err_unsupported_129.detail
+    assert "Git 2.40+" in err_unsupported_129.detail
+    assert "'squash'" in err_unsupported_129.detail
+    assert "'merge'" in err_unsupported_129.detail
+
+    # Unrelated 129 whose usage text still lists `--[no-]merge-base` MUST NOT be misclassified.
+    err_unrelated_129 = classify_merge_tree_write_result(
+        129,
+        "",
+        "error: unknown option `bogus-flag'\n"
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --[no-]merge-base <commit>\n"
+        "                          specify a merge-base for the merge\n",
+    )
+    assert err_unrelated_129.status == "error"
+    assert err_unrelated_129.unsupported_merge_base is False
+    assert "exit 129" in err_unrelated_129.detail
+    assert "bogus-flag" in err_unrelated_129.detail
+    assert "Git 2.40+" not in err_unrelated_129.detail
+
+    # Missing value for `--merge-base` proves option IS supported, not missing.
+    err_missing_val_129 = classify_merge_tree_write_result(
+        129,
+        "",
+        "error: option `merge-base' requires a value\n",
+    )
+    assert err_missing_val_129.status == "error"
+    assert err_missing_val_129.unsupported_merge_base is False
+    assert "Git 2.40+" not in err_missing_val_129.detail
+
+    # Signal exit (negative returncode)
+    err_signal = classify_merge_tree_write_result(-9, "", "")
+    assert err_signal.status == "error"
+    assert "exit -9" in err_signal.detail
+    assert err_signal.unsupported_merge_base is False
+
+    # Redaction MUST happen before truncation so tokens crossing the byte cap never leak.
+    boundary_secret = "ghp_" + "7" * 36
+    long_stderr = f"fatal: {'x' * 380} {boundary_secret} trailing\n"
+    err_redacted = classify_merge_tree_write_result(128, "", long_stderr)
+    assert err_redacted.status == "error"
+    assert "ghp_777" not in err_redacted.detail
+    assert boundary_secret not in err_redacted.detail
+
+
+def test_local_git_adapter_merge_tree_errors_vs_conflicts_without_ref_mutation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    adapter = LocalGitAdapter(temp_repo, runtime_store)
+
+    def _git(args: list[str]) -> str:
+        return adapter._run_git(args).stdout.strip()
+
+    base_sha = _git(["rev-parse", "refs/heads/main"])
+    _git(["checkout", "-b", "fc/fix-044-branch", "main"])
+    (temp_repo / "app_feature.txt").write_text("feature line\n", encoding="utf-8")
+    _git(["add", "app_feature.txt"])
+    _git(["commit", "-m", "feat: add feature file"])
+    branch_sha = _git(["rev-parse", "HEAD"])
+    _git(["checkout", "main"])
+
+    spec = _sample_spec()
+    pr = adapter.ensure_pull_request(
+        spec=spec,
+        branch_name="fc/fix-044-branch",
+        target_branch="main",
+        head_sha=branch_sha,
+        body="FIX-044 test PR",
+    )
+
+    real_run_git = adapter._run_git
+    injected: list[subprocess.CompletedProcess[str]] = []
+
+    def _stub_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "merge-tree" and injected:
+            return injected.pop(0)
+        return real_run_git(args, **kwargs)
+
+    adapter._run_git = _stub_run_git  # type: ignore[method-assign]
+
+    # 1. Rebase path: real conflict (1), unsupported --merge-base (129), unrelated 129, 128, bad 0
+    rebase_cases = [
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"], 1, f"{'c' * 40}\nCONFLICT (content): Merge conflict in f.py\n", ""
+            ),
+            ("Rebase conflict", "CONFLICT (content)"),
+            ("Git 2.40+",),
+        ),
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"],
+                129,
+                "",
+                "error: unknown option `merge-base'\n"
+                "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n",
+            ),
+            ("Rebase replay failed", "exit 129", "Git 2.40+", "'squash'"),
+            ("conflict",),
+        ),
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"],
+                129,
+                "",
+                "error: unknown option `bogus-opt'\n"
+                "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+                "    --[no-]merge-base <commit>\n",
+            ),
+            ("Rebase replay failed", "exit 129", "bogus-opt"),
+            ("Git 2.40+", "conflict"),
+        ),
+        (
+            subprocess.CompletedProcess(["merge-tree"], 128, "", "fatal: bad object deadbeef\n"),
+            ("Rebase replay failed", "exit 128", "fatal: bad object deadbeef"),
+            ("conflict", "Git 2.40+"),
+        ),
+        (
+            subprocess.CompletedProcess(["merge-tree"], 0, "not-a-valid-oid\n", ""),
+            ("Rebase replay failed", "malformed tree OID"),
+            ("conflict",),
+        ),
+    ]
+    for fake_proc, expected_substrings, forbidden_substrings in rebase_cases:
+        injected.append(fake_proc)
+        with pytest.raises(LocalGitError) as exc_info:
+            adapter.merge_pull_request(
+                pr_number=pr.number,
+                target_branch="main",
+                commit_title="feat: rebase test",
+                merge_strategy=MergeStrategy.REBASE,
+            )
+        msg = str(exc_info.value)
+        for sub in expected_substrings:
+            assert sub in msg, f"Expected {sub!r} in {msg!r}"
+        for forbidden in forbidden_substrings:
+            assert forbidden.lower() not in msg.lower(), f"Unexpected {forbidden!r} in {msg!r}"
+        assert _git(["rev-parse", "refs/heads/main"]) == base_sha
+
+    # 2. Squash/Merge path: conflict (1), 128, malformed 0 -> zero ref mutation
+    for strategy in (MergeStrategy.SQUASH, MergeStrategy.MERGE):
+        squash_cases = [
+            (
+                subprocess.CompletedProcess(
+                    ["merge-tree"], 1, f"{'d' * 40}\nCONFLICT (content): Merge conflict\n", ""
+                ),
+                ("Merge conflict", "CONFLICT (content)"),
+                (),
+            ),
+            (
+                subprocess.CompletedProcess(
+                    ["merge-tree"], 128, "", "fatal: unable to read tree\n"
+                ),
+                ("Merge failed", "exit 128", "fatal: unable to read tree"),
+                ("conflict",),
+            ),
+            (
+                subprocess.CompletedProcess(["merge-tree"], 0, "", ""),
+                ("Merge failed", "without producing a valid tree OID"),
+                ("conflict",),
+            ),
+        ]
+        for fake_proc, expected_substrings, forbidden_substrings in squash_cases:
+            injected.append(fake_proc)
+            with pytest.raises(LocalGitError) as exc_info:
+                adapter.merge_pull_request(
+                    pr_number=pr.number,
+                    target_branch="main",
+                    commit_title="feat: squash/merge test",
+                    merge_strategy=strategy,
+                )
+            msg = str(exc_info.value)
+            for sub in expected_substrings:
+                assert sub in msg, f"Expected {sub!r} in {msg!r}"
+            for forbidden in forbidden_substrings:
+                assert forbidden.lower() not in msg.lower(), f"Unexpected {forbidden!r} in {msg!r}"
+            assert _git(["rev-parse", "refs/heads/main"]) == base_sha
