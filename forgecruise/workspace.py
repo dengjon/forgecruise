@@ -25,7 +25,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import PrivateAttr
@@ -65,11 +65,14 @@ from forgecruise.models import (
     DiffBudgetStats,
     DiffManifestEntry,
     FileChangeKind,
+    FindingDisposition,
     PathBoundaryCheck,
+    ReviewFinding,
     SpecContract,
     TestIntegrityMode,
     compute_spec_sha,
 )
+from forgecruise.projections import redact_text
 from forgecruise.verify_executors import (
     HostVerifyExecutor,
     VerifyExecutionRequest,
@@ -1984,6 +1987,351 @@ def evaluate_path_boundaries(
         verification_control_files=verification_control_files,
         diff_stats=effective_stats,
         nonwaivable_reasons=ordered_nonwaivable,
+    )
+
+
+MAX_ANCHOR_CONFLICT_FINDINGS_SCANNED = 200
+MAX_ANCHOR_CONFLICT_CANDIDATE_PATHS = 64
+MAX_ANCHOR_CONFLICT_ITEMS = 10
+MAX_ANCHOR_CONFLICT_PAYLOAD_BYTES = 2048
+MAX_ANCHOR_CONFLICT_SUMMARY_BYTES = 1024
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_GLOB_META_CHARS = frozenset("*?[]")
+
+
+@dataclass(frozen=True)
+class ReviewBoundaryAnchorConflictReport:
+    """Bounded, redacted static boundary-anchor conflict diagnostic for blocking review findings."""
+
+    has_conflicts: bool = False
+    unauthorized_protected: tuple[str, ...] = ()
+    outside_allowed: tuple[str, ...] = ()
+    anchor_conflict_finding_ids: tuple[str, ...] = ()
+    truncated: bool = False
+    base_lookup_failed: bool = False
+    summary: str = ""
+    event_payload: dict[str, Any] = field(default_factory=dict)
+
+
+def _is_valid_canonical_anchor_path(
+    raw: Any,
+    *,
+    excluded_paths: frozenset[str],
+) -> str | None:
+    """Return canonical literal repo-relative anchor path, or None if invalid/excluded."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if _has_control_chars(raw):
+        return None
+    if _DRIVE_PREFIX_RE.match(raw):
+        return None
+    if raw.endswith("/"):
+        return None
+    if any(ch in _GLOB_META_CHARS for ch in raw):
+        return None
+    if _is_unsafe_repo_path(raw) or _ambiguous_path(raw):
+        return None
+    norm = _normalize_repo_rel_path(raw)
+    if not norm or norm == "." or raw != norm:
+        return None
+    if norm in excluded_paths:
+        return None
+    return norm
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate `text` cleanly to at most `max_bytes` UTF-8 bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    if max_bytes <= 3:
+        return encoded[: max(0, max_bytes)].decode("utf-8", errors="ignore"), True
+    clipped = encoded[: max_bytes - 3].decode("utf-8", errors="ignore")
+    return f"{clipped}...", True
+
+
+def _build_anchor_conflict_payload(
+    unauthorized_protected: Sequence[str],
+    outside_allowed: Sequence[str],
+    finding_ids: Sequence[str],
+    *,
+    truncated: bool,
+) -> dict[str, Any]:
+    return {
+        "boundary_anchor_conflicts": {
+            "unauthorized_protected": list(unauthorized_protected),
+            "outside_allowed": list(outside_allowed),
+            "anchor_conflict_finding_ids": list(finding_ids),
+            "truncated": truncated,
+        }
+    }
+
+
+def _serialized_json_utf8_bytes(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _format_anchor_conflict_summary(
+    unauthorized_protected: Sequence[str],
+    outside_allowed: Sequence[str],
+    *,
+    truncated: bool,
+    max_summary_bytes: int,
+) -> tuple[str, bool]:
+    prot_items = list(unauthorized_protected)
+    out_items = list(outside_allowed)
+    was_truncated = truncated
+
+    def _render(p_items: Sequence[str], o_items: Sequence[str], is_trunc: bool) -> str:
+        buckets: list[str] = []
+        if p_items:
+            buckets.append(f"protected/hard-integrity: {', '.join(p_items)}")
+        if o_items:
+            buckets.append(f"outside_allowed: {', '.join(o_items)}")
+        detail = "; ".join(buckets) if buckets else "details truncated"
+        if is_trunc:
+            detail = f"{detail} (truncated)"
+        return redact_text(
+            "Static boundary-anchor diagnostic: blocking review finding anchors fall outside "
+            f"the Spec's static hard boundary policy ({detail}). "
+            "The actual fix may belong in an in-scope caller/callee, or Spec scope may need "
+            "human review."
+        )
+
+    summary = _render(prot_items, out_items, was_truncated)
+    while len(summary.encode("utf-8")) > max_summary_bytes and (prot_items or out_items):
+        was_truncated = True
+        if len(out_items) > 1 or (out_items and prot_items):
+            out_items.pop()
+        elif len(prot_items) > 1:
+            prot_items.pop()
+        elif out_items:
+            out_items.pop()
+        else:
+            prot_items.pop()
+        summary = _render(prot_items, out_items, was_truncated)
+
+    if len(summary.encode("utf-8")) > max_summary_bytes:
+        summary, _ = _truncate_utf8_bytes(summary, max_summary_bytes)
+        was_truncated = True
+    return summary, was_truncated
+
+
+def analyze_review_boundary_anchor_conflicts(
+    *,
+    findings: Sequence[ReviewFinding],
+    eval_spec: SpecContract,
+    protected_paths: Sequence[str],
+    boundary_policy: BoundaryPolicyConfig | None = None,
+    worktree_path: Path | None = None,
+    base_sha: str | None = None,
+    excluded_paths: Sequence[str | Path] = (),
+    git_bin: str = "git",
+    timeout_sec: float = 30.0,
+    max_findings_scanned: int = MAX_ANCHOR_CONFLICT_FINDINGS_SCANNED,
+    max_candidate_paths: int = MAX_ANCHOR_CONFLICT_CANDIDATE_PATHS,
+    max_items: int = MAX_ANCHOR_CONFLICT_ITEMS,
+    max_payload_bytes: int = MAX_ANCHOR_CONFLICT_PAYLOAD_BYTES,
+    max_summary_bytes: int = MAX_ANCHOR_CONFLICT_SUMMARY_BYTES,
+) -> ReviewBoundaryAnchorConflictReport:
+    """Evaluate blocking review finding anchors against static hard boundaries of `eval_spec`."""
+    if not findings:
+        return ReviewBoundaryAnchorConflictReport()
+
+    max_scan = max(1, max_findings_scanned)
+    max_candidates = max(1, max_candidate_paths)
+    max_items_cap = max(1, max_items)
+    payload_budget = max(1, max_payload_bytes)
+    summary_budget = max(1, min(max_summary_bytes, payload_budget))
+
+    excluded_set: set[str] = set()
+    for item in excluded_paths:
+        raw_excl = item.as_posix() if isinstance(item, Path) else str(item)
+        norm_excl = _normalize_repo_rel_path(raw_excl)
+        if norm_excl and norm_excl != ".":
+            excluded_set.add(norm_excl)
+    frozen_excluded = frozenset(excluded_set)
+
+    truncated = len(findings) > max_scan
+    scanned_findings = findings[:max_scan]
+
+    candidate_paths: list[str] = []
+    candidate_set: set[str] = set()
+    finding_ids_by_path: dict[str, list[str]] = {}
+    for finding in scanned_findings:
+        if not (finding.severity.blocks_merge and finding.disposition == FindingDisposition.ACTIVE):
+            continue
+        canonical = _is_valid_canonical_anchor_path(
+            finding.file_path,
+            excluded_paths=frozen_excluded,
+        )
+        if canonical is None:
+            continue
+        if canonical not in candidate_set:
+            if len(candidate_paths) >= max_candidates:
+                truncated = True
+                continue
+            candidate_set.add(canonical)
+            candidate_paths.append(canonical)
+            finding_ids_by_path[canonical] = []
+        fid = finding.id.strip() if isinstance(finding.id, str) else ""
+        if fid and fid not in finding_ids_by_path[canonical]:
+            finding_ids_by_path[canonical].append(fid)
+
+    if not candidate_paths:
+        return ReviewBoundaryAnchorConflictReport()
+
+    effective_policy = boundary_policy or BoundaryPolicyConfig()
+    file_statuses: list[ChangedFileStatus] | None = None
+    base_lookup_failed = False
+
+    cleaned_base = (base_sha or "").strip()
+    if worktree_path is not None and cleaned_base:
+        try:
+            blob_map = _lookup_pinned_blobs_batch(
+                worktree_path,
+                cleaned_base,
+                candidate_paths,
+                git_bin=git_bin,
+                timeout_sec=timeout_sec,
+            )
+        except (WorkspaceError, OSError):
+            base_lookup_failed = True
+        else:
+            file_statuses = [
+                ChangedFileStatus(
+                    path=path,
+                    change_kind=(
+                        FileChangeKind.MODIFIED
+                        if blob_map.get(path, (None, None))[0] is not None
+                        else FileChangeKind.ADDED
+                    ),
+                )
+                for path in candidate_paths
+            ]
+    else:
+        base_lookup_failed = True
+
+    if base_lookup_failed:
+        # evaluate_path_boundaries defaults missing statuses to FileChangeKind.MODIFIED;
+        # suppress ONLY test_paths while keeping verification_control_paths & protected_paths HARD.
+        effective_policy = effective_policy.model_copy(update={"test_paths": []})
+
+    check = evaluate_path_boundaries(
+        changed_files=candidate_paths,
+        protected_paths=list(protected_paths),
+        allowed_paths=list(eval_spec.allowed_paths),
+        authorized_protected_paths=list(eval_spec.authorized_protected_paths),
+        file_statuses=file_statuses,
+        boundary_policy=effective_policy,
+    )
+
+    # Subtract unauthorized_protected from outside_allowed BEFORE truncation (disjoint buckets).
+    raw_protected = list(check.unauthorized_protected)
+    raw_protected_set = set(raw_protected)
+    raw_outside = [path for path in check.outside_allowed if path not in raw_protected_set]
+
+    if not raw_protected and not raw_outside:
+        return ReviewBoundaryAnchorConflictReport(base_lookup_failed=base_lookup_failed)
+
+    raw_finding_ids: list[str] = []
+    seen_fids: set[str] = set()
+    for path in (*raw_protected, *raw_outside):
+        for fid in finding_ids_by_path.get(path, ()):
+            if fid not in seen_fids:
+                seen_fids.add(fid)
+                raw_finding_ids.append(fid)
+
+    # Redact all structured strings BEFORE measuring budgets or persisting to SQLite.
+    redacted_protected = list(dict.fromkeys(redact_text(p) for p in raw_protected))
+    redacted_protected_set = set(redacted_protected)
+    redacted_outside = [
+        p
+        for p in dict.fromkeys(redact_text(p) for p in raw_outside)
+        if p not in redacted_protected_set
+    ]
+    redacted_finding_ids = list(dict.fromkeys(redact_text(fid) for fid in raw_finding_ids))
+
+    if (
+        len(redacted_protected) > max_items_cap
+        or len(redacted_outside) > max_items_cap
+        or len(redacted_finding_ids) > max_items_cap
+    ):
+        truncated = True
+
+    capped_protected = redacted_protected[:max_items_cap]
+    capped_outside = redacted_outside[:max_items_cap]
+    capped_finding_ids = redacted_finding_ids[:max_items_cap]
+
+    max_item_bytes = min(256, max(24, payload_budget // 6))
+
+    def _bound_items(items: list[str]) -> list[str]:
+        nonlocal truncated
+        bounded: list[str] = []
+        for entry in items:
+            clipped, was_cut = _truncate_utf8_bytes(entry, max_item_bytes)
+            if was_cut:
+                truncated = True
+            if clipped not in bounded:
+                bounded.append(clipped)
+        return bounded
+
+    capped_protected = _bound_items(capped_protected)
+    capped_protected_set = set(capped_protected)
+    capped_outside = [p for p in _bound_items(capped_outside) if p not in capped_protected_set]
+    capped_finding_ids = _bound_items(capped_finding_ids)
+
+    payload = _build_anchor_conflict_payload(
+        capped_protected,
+        capped_outside,
+        capped_finding_ids,
+        truncated=truncated,
+    )
+    while _serialized_json_utf8_bytes(payload) > payload_budget:
+        truncated = True
+        if capped_finding_ids:
+            capped_finding_ids.pop()
+        elif len(capped_outside) > 1 or (capped_outside and capped_protected):
+            capped_outside.pop()
+        elif len(capped_protected) > 1:
+            capped_protected.pop()
+        elif capped_outside:
+            capped_outside.pop()
+        elif capped_protected:
+            capped_protected.pop()
+        else:
+            break
+        payload = _build_anchor_conflict_payload(
+            capped_protected,
+            capped_outside,
+            capped_finding_ids,
+            truncated=truncated,
+        )
+
+    summary, summary_truncated = _format_anchor_conflict_summary(
+        capped_protected,
+        capped_outside,
+        truncated=truncated,
+        max_summary_bytes=summary_budget,
+    )
+    if summary_truncated and not truncated:
+        truncated = True
+        payload = _build_anchor_conflict_payload(
+            capped_protected,
+            capped_outside,
+            capped_finding_ids,
+            truncated=True,
+        )
+
+    return ReviewBoundaryAnchorConflictReport(
+        has_conflicts=True,
+        unauthorized_protected=tuple(capped_protected),
+        outside_allowed=tuple(capped_outside),
+        anchor_conflict_finding_ids=tuple(capped_finding_ids),
+        truncated=truncated,
+        base_lookup_failed=base_lookup_failed,
+        summary=summary,
+        event_payload=payload,
     )
 
 

@@ -68,6 +68,7 @@ from forgecruise.projections import redact_text
 from forgecruise.review import build_issue_ledger, evaluate_convergence_progress
 from forgecruise.workspace import (
     WorkspaceError,
+    analyze_review_boundary_anchor_conflicts,
     extract_transient_verify_failure,
     verify_infra_error,
 )
@@ -1790,6 +1791,78 @@ def execute_fast_verify(
     return "failed", run, failure_log
 
 
+def _enrich_review_pause_with_anchor_conflicts(
+    runtime: EngineRuntime,
+    *,
+    base_reason: str,
+    eval_spec: SpecContract,
+    blocking: Sequence[ReviewFinding],
+    worktree_path: Path | None,
+    base_sha: str | None,
+    immutability_guard: Any | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Lazily attach bounded, redacted static boundary-anchor conflict diagnostics on pause."""
+    try:
+        protected_paths = getattr(
+            runtime.sandbox, "protected_paths", runtime.config.protected_paths
+        )
+        boundary_policy = getattr(
+            runtime.sandbox, "boundary_policy", runtime.config.boundary_policy
+        )
+        git_bin = getattr(runtime.sandbox, "git_bin", "git")
+        raw_timeout = getattr(runtime.sandbox, "git_timeout_sec", 30.0)
+        timeout_sec = (
+            min(float(raw_timeout), 30.0) if isinstance(raw_timeout, (int, float)) else 30.0
+        )
+        guard_rel = getattr(immutability_guard, "relative", None)
+        excluded_paths: tuple[str | Path, ...] = (guard_rel,) if guard_rel is not None else ()
+        report = analyze_review_boundary_anchor_conflicts(
+            findings=blocking,
+            eval_spec=eval_spec,
+            protected_paths=protected_paths,
+            boundary_policy=boundary_policy,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            excluded_paths=excluded_paths,
+            git_bin=git_bin,
+            timeout_sec=timeout_sec,
+        )
+        if not report.has_conflicts:
+            return base_reason, None
+        enriched_reason = f"{base_reason} {report.summary}" if report.summary else base_reason
+        return enriched_reason, (dict(report.event_payload) if report.event_payload else None)
+    except Exception:
+        return base_reason, None
+
+
+def _pause_cb_optional_payload(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    reason: str,
+    *,
+    handoff_stage: HandoffStage,
+    error_excerpt: str,
+    extra_event_payload: dict[str, Any] | None = None,
+) -> RunRecord:
+    if extra_event_payload is not None:
+        return runtime.pause_cb(
+            spec,
+            run,
+            reason,
+            handoff_stage=handoff_stage,
+            error_excerpt=error_excerpt,
+            extra_event_payload=extra_event_payload,
+        )
+    return runtime.pause_cb(
+        spec,
+        run,
+        reason,
+        handoff_stage=handoff_stage,
+        error_excerpt=error_excerpt,
+    )
+
+
 def handle_review_failure_and_autofix(
     runtime: EngineRuntime,
     coding_executor: Any,
@@ -1814,6 +1887,7 @@ def handle_review_failure_and_autofix(
     paused = check_review_autofix_gate(
         runtime,
         spec=spec,
+        eval_spec=eval_spec,
         run=run,
         round_num=round_num,
         blocking=blocking,
@@ -1824,6 +1898,9 @@ def handle_review_failure_and_autofix(
         max_autofix_rounds=cfg.max_autofix_rounds,
         handoff_stage=cfg.handoff_stage,
         stop_event=stop_event,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        immutability_guard=immutability_guard,
     )
     if paused is not None:
         return False, paused, round_num
@@ -1852,6 +1929,15 @@ def handle_review_failure_and_autofix(
         boundary_spec_sha=spec_sha,
         zero_change_msg=zero_msg,
         zero_change_excerpt=brief,
+        zero_change_enricher=lambda msg: _enrich_review_pause_with_anchor_conflicts(
+            runtime,
+            base_reason=msg,
+            eval_spec=eval_spec,
+            blocking=blocking,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            immutability_guard=immutability_guard,
+        ),
     )
     return cont, run, next_round
 
@@ -2549,6 +2635,7 @@ def execute_autofix_round(
     boundary_spec_sha: str | None = None,
     zero_change_msg: str | None = None,
     zero_change_excerpt: str = "",
+    zero_change_enricher: Callable[[str], tuple[str, dict[str, Any] | None]] | None = None,
 ) -> tuple[RunRecord, bool]:
     """Run one Auto-Fix round with optional before/after worktree snapshot stagnation guard."""
     run = runtime.store.update_run(
@@ -2604,12 +2691,21 @@ def execute_autofix_round(
         and zero_change_msg is not None
         and runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snap
     ):
-        paused = runtime.pause_cb(
+        pause_msg = zero_change_msg
+        extra_payload: dict[str, Any] | None = None
+        if zero_change_enricher is not None:
+            try:
+                pause_msg, extra_payload = zero_change_enricher(zero_change_msg)
+            except Exception:
+                pause_msg, extra_payload = zero_change_msg, None
+        paused = _pause_cb_optional_payload(
+            runtime,
             spec,
             run,
-            zero_change_msg,
+            pause_msg,
             handoff_stage=cfg.handoff_stage,
-            error_excerpt=zero_change_excerpt or zero_change_msg,
+            error_excerpt=zero_change_excerpt or pause_msg,
+            extra_event_payload=extra_payload,
         )
         return paused, False
     return run, True
@@ -2677,21 +2773,37 @@ def check_review_autofix_gate(
     handoff_stage: HandoffStage,
     stop_event: Any | None,
     prior_ledger_closed: list[bool] | None = None,
+    eval_spec: SpecContract | None = None,
+    worktree_path: Path | None = None,
+    base_sha: str | None = None,
+    immutability_guard: Any | None = None,
 ) -> RunRecord | None:
     """Return a paused `RunRecord` if review stagnation/budget/shutdown trips, else `None`."""
     brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+    effective_eval_spec = eval_spec or spec
     ok, reason = evaluate_convergence_progress(
         counts,
         fingerprints,
         round_prior_ledger_closed=prior_ledger_closed,
     )
     if not ok:
-        return runtime.pause_cb(
+        enriched_reason, extra_payload = _enrich_review_pause_with_anchor_conflicts(
+            runtime,
+            base_reason=reason,
+            eval_spec=effective_eval_spec,
+            blocking=blocking,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            immutability_guard=immutability_guard,
+        )
+        return _pause_cb_optional_payload(
+            runtime,
             spec,
             run,
-            reason,
+            enriched_reason,
             handoff_stage=handoff_stage,
-            error_excerpt=brief or reason,
+            error_excerpt=brief or enriched_reason,
+            extra_event_payload=extra_payload,
         )
     if reason:
         runtime.store.append_event(
@@ -2707,8 +2819,23 @@ def check_review_autofix_gate(
             f"Circuit breaker tripped after {round_num} autofix round(s); "
             f"unresolved review findings: {titles}"
         )
-        return runtime.pause_cb(
-            spec, run, reason, handoff_stage=handoff_stage, error_excerpt=brief or reason
+        enriched_reason, extra_payload = _enrich_review_pause_with_anchor_conflicts(
+            runtime,
+            base_reason=reason,
+            eval_spec=effective_eval_spec,
+            blocking=blocking,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            immutability_guard=immutability_guard,
+        )
+        return _pause_cb_optional_payload(
+            runtime,
+            spec,
+            run,
+            enriched_reason,
+            handoff_stage=handoff_stage,
+            error_excerpt=brief or enriched_reason,
+            extra_event_payload=extra_payload,
         )
     if stop_event is not None and stop_event.is_set():
         msg = (
