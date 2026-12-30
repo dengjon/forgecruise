@@ -1676,3 +1676,269 @@ def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notificati
     assert merged_events[0].project_id == "alpha"
     assert merged_events[0].spec_id == "FIX-001"
     assert merged_events[0].spec_owner == "alice"
+
+
+def _extract_backtick_path(output: str, marker: str) -> str:
+    """Extract the path printed inside backticks immediately following `marker` on one line."""
+    for line in output.splitlines():
+        if marker in line:
+            after = line.split(marker, 1)[1]
+            start = after.index("`") + 1
+            end = after.index("`", start)
+            return after[start:end]
+    raise AssertionError(f"Marker {marker!r} not found in CLI output:\n{output}")
+
+
+def test_cli_spec_display_paths_openable_across_multi_project_and_single_repo_cwds(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `spec new`/`show`/`promote` print cwd-openable paths while `--json` stays relative."""
+    from forgecruise.cli.main import _format_spec_display_path
+
+    # Multi-project workspace with custom `projects_dir` (never hardcoding `projects/`)
+    custom_projects_dir = "custom-services"
+    ws = tmp_path / "engineering-specs"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            projects_dir=custom_projects_dir,
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    repo_alpha = git_repo_factory(tmp_path / "repo-alpha")
+    repo_beta = git_repo_factory(tmp_path / "repo-beta")
+    for proj_id, repo_dir in (("alpha", repo_alpha), ("beta", repo_beta)):
+        proj_dir = ws / custom_projects_dir / proj_id
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": f"{proj_id}-service",
+                    "repo_path": str(repo_dir),
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    narrow_env = {"COLUMNS": "60"}
+
+    # 1. From workspace root: two projects with identical FEAT-001 IDs/slugs print distinct
+    #    openable `<projects_dir>/<project>/specs/...` paths without Rich line wrapping.
+    monkeypatch.chdir(ws)
+    created_paths: dict[str, str] = {}
+    for proj_id in ("alpha", "beta"):
+        new_res = cli_runner.invoke(
+            app,
+            ["spec", "new", "feat", "shared-feature", "-p", proj_id],
+            env=narrow_env,
+        )
+        assert new_res.exit_code == 0, new_res.stdout
+        new_path = _extract_backtick_path(new_res.stdout, " at ")
+        expected_rel = (
+            f"{custom_projects_dir}/{proj_id}/specs/active/FEAT-001-shared-feature/spec.md"
+        )
+        assert new_path == expected_rel
+        assert (Path.cwd() / new_path).resolve() == (ws / expected_rel).resolve()
+        assert (Path.cwd() / new_path).is_file()
+        created_paths[proj_id] = new_path
+
+        show_res = cli_runner.invoke(
+            app,
+            ["spec", "show", "FEAT-001", "-p", proj_id],
+            env=narrow_env,
+        )
+        assert show_res.exit_code == 0, show_res.stdout
+        show_path = _extract_backtick_path(show_res.stdout, "File: ")
+        assert show_path == expected_rel
+        assert (Path.cwd() / show_path).is_file()
+
+        promo_res = cli_runner.invoke(
+            app,
+            ["spec", "promote", "feat/shared-track", "--into", "main", "-p", proj_id],
+            env=narrow_env,
+        )
+        assert promo_res.exit_code == 0, promo_res.stdout
+        promo_path = _extract_backtick_path(promo_res.stdout, " at ")
+        expected_promo_rel = (
+            f"{custom_projects_dir}/{proj_id}/specs/active/"
+            "PROMOTE-001-promote-feat-shared-track-to-main/spec.md"
+        )
+        assert promo_path == expected_promo_rel
+        assert (Path.cwd() / promo_path).resolve() == (ws / expected_promo_rel).resolve()
+        assert (Path.cwd() / promo_path).is_file()
+
+    assert created_paths["alpha"] != created_paths["beta"]
+
+    # 2. Nested cwds inside a project directory print relative openable paths from that cwd
+    alpha_dir = ws / custom_projects_dir / "alpha"
+    monkeypatch.chdir(alpha_dir)
+    show_in_proj = cli_runner.invoke(app, ["spec", "show", "FEAT-001"], env=narrow_env)
+    assert show_in_proj.exit_code == 0, show_in_proj.stdout
+    in_proj_path = _extract_backtick_path(show_in_proj.stdout, "File: ")
+    assert in_proj_path == "specs/active/FEAT-001-shared-feature/spec.md"
+    assert (Path.cwd() / in_proj_path).resolve() == (
+        alpha_dir / "specs/active/FEAT-001-shared-feature/spec.md"
+    ).resolve()
+
+    # Sibling project selected from inside alpha prints a valid relative path to beta
+    show_sibling = cli_runner.invoke(
+        app, ["spec", "show", "FEAT-001", "-p", "beta"], env=narrow_env
+    )
+    assert show_sibling.exit_code == 0, show_sibling.stdout
+    sibling_path = _extract_backtick_path(show_sibling.stdout, "File: ")
+    assert sibling_path == "../beta/specs/active/FEAT-001-shared-feature/spec.md"
+    assert (Path.cwd() / sibling_path).resolve() == (
+        ws / custom_projects_dir / "beta" / "specs/active/FEAT-001-shared-feature/spec.md"
+    ).resolve()
+
+    # Deeper nested directory inside project (`specs/`)
+    monkeypatch.chdir(alpha_dir / "specs")
+    show_nested = cli_runner.invoke(app, ["spec", "show", "FEAT-001"], env=narrow_env)
+    assert show_nested.exit_code == 0, show_nested.stdout
+    nested_path = _extract_backtick_path(show_nested.stdout, "File: ")
+    assert nested_path == "active/FEAT-001-shared-feature/spec.md"
+    assert (Path.cwd() / nested_path).resolve() == (
+        alpha_dir / "specs/active/FEAT-001-shared-feature/spec.md"
+    ).resolve()
+
+    # 3. External cwd via `--path` and via `FORGECRUISE_WORKSPACE` hint prints absolute path
+    outside_dir = tmp_path / "external-caller"
+    outside_dir.mkdir()
+    monkeypatch.chdir(outside_dir)
+
+    expected_alpha_abs = str(
+        (
+            ws / custom_projects_dir / "alpha" / "specs/active/FEAT-001-shared-feature/spec.md"
+        ).resolve()
+    )
+    ext_show = cli_runner.invoke(
+        app,
+        ["spec", "show", "FEAT-001", "--path", str(ws), "-p", "alpha"],
+        env=narrow_env,
+    )
+    assert ext_show.exit_code == 0, ext_show.stdout
+    ext_show_path = _extract_backtick_path(ext_show.stdout, "File: ")
+    assert ext_show_path == expected_alpha_abs
+    assert ".." not in Path(ext_show_path).parts
+    assert Path(ext_show_path).is_file()
+
+    ext_new = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "external-create", "--path", str(ws), "-p", "alpha"],
+        env=narrow_env,
+    )
+    assert ext_new.exit_code == 0, ext_new.stdout
+    ext_new_path = _extract_backtick_path(ext_new.stdout, " at ")
+    assert ext_new_path == str(
+        (
+            ws / custom_projects_dir / "alpha" / "specs/active/FIX-001-external-create/spec.md"
+        ).resolve()
+    )
+    assert Path(ext_new_path).is_file()
+
+    ext_promo = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "promote",
+            "feat/external-track",
+            "--into",
+            "main",
+            "--path",
+            str(ws),
+            "-p",
+            "alpha",
+        ],
+        env=narrow_env,
+    )
+    assert ext_promo.exit_code == 0, ext_promo.stdout
+    ext_promo_path = _extract_backtick_path(ext_promo.stdout, " at ")
+    assert ext_promo_path == str(
+        (
+            ws
+            / custom_projects_dir
+            / "alpha"
+            / "specs/active/PROMOTE-002-promote-feat-external-track-to-main/spec.md"
+        ).resolve()
+    )
+    assert Path(ext_promo_path).is_file()
+
+    # Workspace hint (`FORGECRUISE_WORKSPACE`) smoke check from outside workspace
+    hint_show = cli_runner.invoke(
+        app,
+        ["spec", "show", "FEAT-001", "-p", "alpha"],
+        env={**narrow_env, ENV_WORKSPACE: str(ws)},
+    )
+    assert hint_show.exit_code == 0, hint_show.stdout
+    assert _extract_backtick_path(hint_show.stdout, "File: ") == expected_alpha_abs
+
+    # 4. `--json` payloads keep `file_path` strictly project-relative across new/show/promote
+    monkeypatch.chdir(ws)
+    json_new = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "json-relative", "-p", "beta", "--json"],
+    )
+    assert json_new.exit_code == 0, json_new.stdout
+    json_new_data = json.loads(json_new.stdout)
+    assert json_new_data["file_path"] == "specs/active/FIX-001-json-relative/spec.md"
+
+    json_show = cli_runner.invoke(
+        app,
+        ["spec", "show", json_new_data["id"], "-p", "beta", "--json"],
+    )
+    assert json_show.exit_code == 0, json_show.stdout
+    assert json.loads(json_show.stdout)["file_path"] == "specs/active/FIX-001-json-relative/spec.md"
+
+    json_promo = cli_runner.invoke(
+        app,
+        ["spec", "promote", "feat/json-track", "--into", "main", "-p", "beta", "--json"],
+    )
+    assert json_promo.exit_code == 0, json_promo.stdout
+    assert (
+        json.loads(json_promo.stdout)["file_path"]
+        == "specs/active/PROMOTE-002-promote-feat-json-track-to-main/spec.md"
+    )
+
+    # 5. Single-repo root output remains `specs/active/...`
+    single_repo = git_repo_factory(tmp_path / "single-repo-display")
+    init_res = cli_runner.invoke(app, ["init", "--path", str(single_repo), "--json"])
+    assert init_res.exit_code == 0, init_res.stdout
+    monkeypatch.chdir(single_repo)
+
+    single_new = cli_runner.invoke(app, ["spec", "new", "feat", "single-feature"], env=narrow_env)
+    assert single_new.exit_code == 0, single_new.stdout
+    assert (
+        _extract_backtick_path(single_new.stdout, " at ")
+        == "specs/active/FEAT-001-single-feature/spec.md"
+    )
+
+    single_show = cli_runner.invoke(app, ["spec", "show", "FEAT-001"], env=narrow_env)
+    assert single_show.exit_code == 0, single_show.stdout
+    assert (
+        _extract_backtick_path(single_show.stdout, "File: ")
+        == "specs/active/FEAT-001-single-feature/spec.md"
+    )
+
+    single_promo = cli_runner.invoke(
+        app,
+        ["spec", "promote", "feat/single-track", "--into", "main"],
+        env=narrow_env,
+    )
+    assert single_promo.exit_code == 0, single_promo.stdout
+    assert (
+        _extract_backtick_path(single_promo.stdout, " at ")
+        == "specs/active/PROMOTE-001-promote-feat-single-track-to-main/spec.md"
+    )
+
+    # 6. Helper preserves empty and already-absolute file_path values verbatim
+    ctx_alpha = load_workspace_project_context(ws, "alpha")
+    assert _format_spec_display_path(ctx_alpha, "") == ""
+    already_abs = str(tmp_path / "already-absolute" / "spec.md")
+    assert _format_spec_display_path(ctx_alpha, already_abs) == already_abs
