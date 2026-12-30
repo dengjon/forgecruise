@@ -1460,3 +1460,100 @@ def test_host_verify_checkout_rejects_git_tamper_non_retryable_and_allows_stat_r
             assert list(scratch_root.iterdir()) == []
     finally:
         sb.cleanup_worktree(wt)
+
+
+def test_verify_env_equivalence_snapshot_excludes_manifest_and_host_executor_delivers_path(
+    temp_repo: Path, tmp_path: Path, runtime_store: RuntimeStore
+) -> None:
+    """FEAT-076: Manifest temp path never perturbs equivalence snapshot or stage reuse."""
+    sb = GitWorktreeSandbox(temp_repo, protected_paths=[])
+    wt, _ = sb.prepare_worktree("FEAT-076-EQ", "fc/FEAT-076-eq", "main")
+    try:
+        snap_1 = sb.verify_env_equivalence_snapshot(wt)
+        snap_2 = sb.verify_env_equivalence_snapshot(wt)
+        assert snap_1 == snap_2
+
+        # Ephemeral or spoofed FORGECRUISE_CHANGED_FILES_FILE in base_env must NOT alter snapshot
+        snap_with_a = sb.verify_env_equivalence_snapshot(
+            wt, base_env={"PATH": "/usr/bin", "FORGECRUISE_CHANGED_FILES_FILE": "/tmp/a.json"}
+        )
+        snap_with_b = sb.verify_env_equivalence_snapshot(
+            wt, base_env={"PATH": "/usr/bin", "FORGECRUISE_CHANGED_FILES_FILE": "/tmp/b.json"}
+        )
+        snap_without = sb.verify_env_equivalence_snapshot(wt, base_env={"PATH": "/usr/bin"})
+        assert snap_with_a == snap_with_b == snap_without
+
+        # Direct HostVerifyExecutor contract: exports manifest path when set, strips spoofed
+        # values when None, and rejects symlinked manifest paths fail-closed.
+        executor = HostVerifyExecutor()
+        manifest_file = tmp_path / "host-manifest.json"
+        manifest_file.write_text('{"schema_version": 1, "complete": true}\n', encoding="utf-8")
+
+        print_manifest_cmd = (
+            'python3 -c \'import os; print(os.environ.get("FORGECRUISE_CHANGED_FILES_FILE", ""))\''
+        )
+        res_set = executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=wt,
+                verify_cmd=print_manifest_cmd,
+                env={"PATH": "/usr/bin:/bin", "FORGECRUISE_CHANGED_FILES_FILE": "/spoofed"},
+                timeout_sec=30.0,
+                changed_files_manifest=manifest_file,
+            )
+        )
+        assert res_set.returncode == 0
+        assert res_set.stdout.strip() == str(manifest_file.resolve())
+
+        print_absent_cmd = (
+            "python3 -c 'import os; "
+            'print(os.environ.get("FORGECRUISE_CHANGED_FILES_FILE", "ABSENT"))\''
+        )
+        res_unset = executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=wt,
+                verify_cmd=print_absent_cmd,
+                env={"PATH": "/usr/bin:/bin", "FORGECRUISE_CHANGED_FILES_FILE": "/spoofed"},
+                timeout_sec=30.0,
+                changed_files_manifest=None,
+            )
+        )
+        assert res_unset.returncode == 0
+        assert res_unset.stdout.strip() == "ABSENT"
+
+        sym_manifest = tmp_path / "sym-manifest.json"
+        sym_manifest.symlink_to(manifest_file)
+        with pytest.raises(WorkspaceError, match="symlinked changed-files manifest"):
+            executor.execute(
+                VerifyExecutionRequest(
+                    checkout_path=wt,
+                    verify_cmd="true",
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout_sec=30.0,
+                    changed_files_manifest=sym_manifest,
+                )
+            )
+    finally:
+        sb.cleanup_worktree(wt)
+
+    # Dispatch -> Converge one-pass verification reuse remains intact with manifests active
+    cfg = load_config(temp_repo).model_copy(
+        update={"protected_branches": [], "default_verify_cmd": "true"}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="reuse-check", title="Reuse check", allowed_paths=["app/"]
+    )
+    spec_store.mark_ready(spec.id)
+    runner = MockRunner()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=runner,
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    run = engine.tick(spec_id=spec.id)[0]
+    assert run.phase == RunPhase.MERGED, run.status_reason
+    assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1

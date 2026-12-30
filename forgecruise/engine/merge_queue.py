@@ -10,16 +10,21 @@ from typing import Literal
 
 from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
 from forgecruise.engine._helpers import (
+    VerifyProfileError,
     check_merge_after_prerequisites,
     format_merge_after_hold_reason,
     format_spike_pause,
 )
 from forgecruise.engine._merge_trial import (
+    BranchFreshnessResult,
     MergeConflictInfo,
     evaluate_branch_freshness_in_lock,
     execute_merge_step_in_lock,
     format_trial_merge_pause_reason,
     is_pr_checks_and_approval_ready,
+    pause_on_landing_approval_error,
+    reserve_merge_or_pause,
+    resolve_in_lock_control_gate,
 )
 from forgecruise.engine._pr_guard import (
     pre_merge_error,
@@ -258,7 +263,15 @@ class MergeQueue:
             run_id=run.id,
             payload={"target_branch": spec.target_branch},
         )
-        resolved_cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage="converge")
+        try:
+            verify_plan = self.runtime.resolve_verify_plan(spec, stage="converge")
+        except VerifyProfileError as exc:
+            return pause(str(exc))
+        resolved_cmd = (
+            verify_plan.display_command
+            if (verify_plan.escalated or verify_cmd is None)
+            else verify_cmd
+        )
         active_wt = worktree_path or (Path(run.worktree_path) if run.worktree_path else None)
         drift_conflict_err: str | None = None
         drift_conflict_info: MergeConflictInfo | None = None
@@ -270,22 +283,39 @@ class MergeQueue:
         merged_summary = ""
 
         with self.runtime.repo_locks.merge_branch(spec.target_branch):
-            fresh = evaluate_branch_freshness_in_lock(
+
+            def _eval_fresh() -> BranchFreshnessResult:
+                return evaluate_branch_freshness_in_lock(
+                    self.runtime,
+                    spec=spec,
+                    run=run,
+                    pr_number=live_pr.number,
+                    base_sha=base_sha,
+                    pinned_head_sha=live_sha or run.head_sha,
+                    active_wt=active_wt,
+                    verify_cmd=resolved_cmd,
+                    step_round=step_round,
+                    stop_event=stop_event,
+                )
+
+            fresh = _eval_fresh()
+            run = fresh.run
+            if fresh.already_merged_pr is not None:
+                updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
+                return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            fresh, gated_run = resolve_in_lock_control_gate(
                 self.runtime,
+                fresh=fresh,
                 spec=spec,
-                run=run,
-                pr_number=live_pr.number,
-                base_sha=base_sha,
-                pinned_head_sha=live_sha or run.head_sha,
-                active_wt=active_wt,
-                verify_cmd=resolved_cmd,
-                step_round=step_round,
-                stop_event=stop_event,
+                handoff_stage=handoff_stage,
+                reevaluate=_eval_fresh,
             )
             run = fresh.run
             if fresh.already_merged_pr is not None:
                 updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            if gated_run is not None:
+                return MergeOutcome(run=gated_run)
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
             if fresh.regated_run is not None:
@@ -317,8 +347,10 @@ class MergeQueue:
                     return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
                 if reason := pre_merge_error(self.runtime, spec, run, live_pr.number, final_pr):
                     return pause(reason)
-                if reason := self.runtime.approval_error(spec, run):
-                    return pause(reason)
+                if paused := pause_on_landing_approval_error(
+                    self.runtime, spec, run, handoff_stage=handoff_stage
+                ):
+                    return MergeOutcome(run=paused)
                 if (
                     not isinstance(self.runtime.host, LocalGitAdapter)
                     or self.runtime.handoff_enabled()
@@ -343,7 +375,9 @@ class MergeQueue:
                 strategy = self.runtime.resolve_merge_strategy(spec)
                 if error := self.runtime.merge_strategy_error(strategy):
                     return pause(error)
-                run = self.runtime.set_run_phase(run, RunPhase.MERGING)
+                run = reserve_merge_or_pause(self.runtime, spec, run, handoff_stage=handoff_stage)
+                if run.phase != RunPhase.MERGING:
+                    return MergeOutcome(run=run)
                 merged_run, merged_summary, merge_err, cancelled_in_merge = (
                     execute_merge_step_in_lock(
                         self.runtime,

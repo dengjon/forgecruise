@@ -5002,6 +5002,556 @@ def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_stor
     assert store_opened is True
 
 
+def test_cli_run_hold_unhold_and_audited_approve_boundary(temp_repo: Path) -> None:
+    """CLI run hold/unhold and audited approve-boundary enforce ControlPolicyConfig & request_id."""
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        load_config,
+        resolve_workspace,
+        save_config,
+    )
+    from forgecruise.models import (
+        ControlIntentStatus,
+        NeedsHumanGate,
+        RunPhase,
+        compute_boundary_pause_digest,
+    )
+    from forgecruise.runners.mock import MockRunner, MockScenario
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.store import RuntimeStore
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "approval_policy": ApprovalPolicyConfig(
+                authorized_approvers=["pr-only"],
+                bot_accounts=["fc-bot"],
+            ),
+            "control_policy": ControlPolicyConfig(
+                boundary_approvers=["boundary-lead"],
+                hold_operators=["ops-lead"],
+                require_actor=True,
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    cli_runner = CliRunner()
+    p_args = ["--path", str(temp_repo)]
+
+    # Create a ready FIX spec.
+    res_new = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "cli-hold-test", "--allowed-path", "app/", *p_args, "--json"],
+    )
+    assert res_new.exit_code == 0, res_new.stdout
+    spec_id = json.loads(res_new.stdout)["id"]
+    assert cli_runner.invoke(app, ["spec", "ready", spec_id, *p_args]).exit_code == 0
+
+    # 1. Unauthorized actor / bot / missing actor are rejected on run hold.
+    bad_hold = cli_runner.invoke(
+        app, ["run", "hold", spec_id, "--reason", "freeze", "--actor", "pr-only", *p_args, "--json"]
+    )
+    assert bad_hold.exit_code == 1
+    assert "not authorized" in json.loads(bad_hold.stdout)["error"]
+
+    bot_hold = cli_runner.invoke(
+        app, ["run", "hold", spec_id, "--reason", "freeze", "--actor", "fc-bot", *p_args, "--json"]
+    )
+    assert bot_hold.exit_code == 1
+    assert "bot_accounts" in json.loads(bot_hold.stdout)["error"]
+
+    # 2. Authorized hold succeeds directly (unlocked) and replays idempotently with --request-id.
+    ok_hold = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "hold",
+            spec_id,
+            "--reason",
+            "release freeze",
+            "--actor",
+            "ops-lead",
+            "--request-id",
+            "req-cli-hold-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_hold.exit_code == 0, ok_hold.stdout
+    hold_data = json.loads(ok_hold.stdout)
+    assert hold_data["ok"] is True
+    assert hold_data["held"] is True
+    assert hold_data["hold_reason"] == "release freeze"
+    assert hold_data["held_by"] == "ops-lead"
+    assert hold_data["request_id"] == "req-cli-hold-1"
+
+    # Unhold clears hold.
+    ok_unhold = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "unhold",
+            spec_id,
+            "--actor",
+            "ops-lead",
+            "--request-id",
+            "req-cli-unhold-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_unhold.exit_code == 0, ok_unhold.stdout
+    assert json.loads(ok_unhold.stdout)["held"] is False
+
+    # Replaying req-cli-hold-1 does NOT re-hold the spec!
+    replay_hold = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "hold",
+            spec_id,
+            "--reason",
+            "release freeze",
+            "--actor",
+            "ops-lead",
+            "--request-id",
+            "req-cli-hold-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert replay_hold.exit_code == 0, replay_hold.stdout
+    assert json.loads(replay_hold.stdout)["held"] is False
+    assert json.loads(replay_hold.stdout)["intent_id"] == hold_data["intent_id"]
+
+    # 3. Daemon-locked hold enqueues a PENDING ControlIntent.
+    lock_path = temp_repo / ".forgecruise" / "state" / "orchestrator.lock"
+    with ProcessFileLock(lock_path, mode="daemon", scope="project:test"):
+        queued_hold = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "hold",
+                spec_id,
+                "--reason",
+                "daemon freeze",
+                "--actor",
+                "ops-lead",
+                "--request-id",
+                "req-daemon-hold-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert queued_hold.exit_code == 0, queued_hold.stdout
+        qh_data = json.loads(queued_hold.stdout)
+        assert qh_data["accepted"] is True
+        assert qh_data["status"] == ControlIntentStatus.PENDING.value
+        assert qh_data["actor"] == "ops-lead"
+        assert qh_data["request_id"] == "req-daemon-hold-1"
+
+        # Replay while daemon locked returns exact same intent_id.
+        queued_replay = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "hold",
+                spec_id,
+                "--reason",
+                "daemon freeze",
+                "--actor",
+                "ops-lead",
+                "--request-id",
+                "req-daemon-hold-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert queued_replay.exit_code == 0, queued_replay.stdout
+        assert json.loads(queued_replay.stdout)["intent_id"] == qh_data["intent_id"]
+
+    # 4. Pre-PR Gate #2 pause -> audited approve-boundary with digest, actor, and request_id.
+    res_g2 = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "cli-g2-digest", "--allowed-path", "app/", *p_args, "--json"],
+    )
+    assert res_g2.exit_code == 0, res_g2.stdout
+    g2_id = json.loads(res_g2.stdout)["id"]
+    assert cli_runner.invoke(app, ["spec", "ready", g2_id, *p_args]).exit_code == 0
+
+    from forgecruise.factory import build_engine
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.specs import FilesystemSpecStore
+
+    ctx = resolve_workspace(temp_repo)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    lesson_store = FilesystemLessonStore(temp_repo / "specs" / "lessons")
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+        engine.runner = MockRunner(
+            scenarios={g2_id: MockScenario(initial_files={"other/outside.py": "x = 1\n"})}
+        )
+        engine.runtime.runner = engine.runner
+        paused_runs = engine.tick(spec_id=g2_id)
+        assert len(paused_runs) == 1
+        paused = paused_runs[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.pr_number is None  # pre-PR pause!
+        assert paused.head_sha is not None
+        live_digest = compute_boundary_pause_digest(paused)
+        assert live_digest is not None
+
+    # Wrong pause digest is rejected.
+    wrong_digest = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "approve-boundary",
+            g2_id,
+            "--sha",
+            paused.head_sha,
+            "--expected-pause-digest",
+            f"sha256:{'0' * 64}",
+            "--actor",
+            "boundary-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert wrong_digest.exit_code == 1
+    assert "Pause digest mismatch" in json.loads(wrong_digest.stdout)["error"]
+
+    # Unauthorized actor is rejected.
+    wrong_actor = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "approve-boundary",
+            g2_id,
+            "--sha",
+            paused.head_sha,
+            "--expected-pause-digest",
+            live_digest,
+            "--actor",
+            "ops-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert wrong_actor.exit_code == 1
+    assert "not authorized" in json.loads(wrong_actor.stdout)["error"]
+
+    # Valid audited approve-boundary succeeds and records actor/request_id on boundary_approved.
+    ok_ab = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "approve-boundary",
+            g2_id,
+            "--sha",
+            paused.head_sha,
+            "--expected-pause-digest",
+            live_digest,
+            "--actor",
+            "boundary-lead",
+            "--request-id",
+            "req-ab-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_ab.exit_code == 0, ok_ab.stdout
+    ab_data = json.loads(ok_ab.stdout)
+    assert ab_data["ok"] is True
+    assert ab_data["actor"] == "boundary-lead"
+    assert ab_data["request_id"] == "req-ab-1"
+    assert ab_data["pause_digest"] == live_digest
+
+    # Resume and confirm run.boundary_approved carries actor and request_id!
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+        resumed_runs = engine.tick(spec_id=g2_id)
+        assert len(resumed_runs) == 1
+        assert resumed_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        ab_events = store.list_events_by_types(["run.boundary_approved"], run_ids=[paused.id])
+        assert len(ab_events) == 1
+        assert ab_events[0].payload.get("actor") == "boundary-lead"
+        assert ab_events[0].payload.get("request_id") == "req-ab-1"
+
+    # Gateway retry with same --request-id AFTER pause was already consumed replays idempotently!
+    replay_ab = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "approve-boundary",
+            g2_id,
+            "--sha",
+            paused.head_sha,
+            "--expected-pause-digest",
+            live_digest,
+            "--actor",
+            "boundary-lead",
+            "--request-id",
+            "req-ab-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert replay_ab.exit_code == 0, replay_ab.stdout
+    replay_data = json.loads(replay_ab.stdout)
+    assert replay_data["intent_id"] == ab_data["intent_id"]
+    assert replay_data["status"] == ControlIntentStatus.APPLIED.value
+    assert replay_data["completed"] is True
+
+
+def test_cli_run_set_verify_profile_direct_daemon_and_db_free_verify(
+    temp_repo: Path,
+) -> None:
+    """CLI `run set-verify-profile` enforces policy/rank/idempotency and keeps `verify` DB-free."""
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        ProjectConfig,
+        VerifyProfileRule,
+        runtime_db_path,
+        save_config,
+        specs_root_path,
+        state_dir_path,
+    )
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus, SpecKind
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    cli_runner = CliRunner()
+    cfg = ProjectConfig(
+        project_name="cli-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        approval_policy=ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+        control_policy=ControlPolicyConfig(profile_escalators=["sec-lead"]),
+        verify_profiles=[
+            VerifyProfileRule(name="dev", branches=["dev/*"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            ),
+            VerifyProfileRule(
+                name="strict-peer", branches=["audit/*"], rank=50, default_verify_cmd="true"
+            ),
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cli-esc",
+        title="CLI profile escalation",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    p_args = ["--path", str(temp_repo)]
+
+    # 1. Unauthorized actor rejected.
+    unauth = cli_runner.invoke(
+        app,
+        ["run", "set-verify-profile", spec.id, "--profile", "dev", "--actor", "nope", *p_args],
+    )
+    assert unauth.exit_code == 1
+
+    # 2. Authorized escalation to dev (rank 10) succeeds and persists in spec_controls.
+    res_dev = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            "--request-id",
+            "req-cli-dev",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_dev.exit_code == 0, res_dev.stdout
+    dev_data = json.loads(res_dev.stdout)
+    assert dev_data["ok"] is True
+    assert dev_data["profile"] == "dev"
+    assert dev_data["forced_verify_profile"] == "dev"
+    assert dev_data["changed"] is True
+
+    # Replaying the same --request-id with a DIFFERENT --profile must report the actual
+    # replayed intent profile ("dev"), never falsely confirming "strict"!
+    replay_direct = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict",
+            "--actor",
+            "sec-lead",
+            "--request-id",
+            "req-cli-dev",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert replay_direct.exit_code == 0, replay_direct.stdout
+    replay_direct_data = json.loads(replay_direct.stdout)
+    assert replay_direct_data["profile"] == "dev"
+    assert replay_direct_data["forced_verify_profile"] == "dev"
+    assert replay_direct_data["changed"] is False
+
+    # 3. Same-name idempotent no-op succeeds with changed=False.
+    res_noop = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_noop.exit_code == 0, res_noop.stdout
+    assert json.loads(res_noop.stdout)["changed"] is False
+
+    # 4. Escalate to strict (rank 50), then reject equal-rank different-name & downgrade.
+    res_strict = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_strict.exit_code == 0, res_strict.stdout
+    assert json.loads(res_strict.stdout)["forced_verify_profile"] == "strict"
+
+    res_eq = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "strict-peer",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_eq.exit_code == 1
+
+    res_down = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "set-verify-profile",
+            spec.id,
+            "--profile",
+            "dev",
+            "--actor",
+            "sec-lead",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_down.exit_code == 1
+
+    # 5. Daemon-locked enqueue mode enqueues SET_VERIFY_PROFILE intent cleanly.
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cli-esc-daemon",
+        title="CLI daemon enqueue",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    lock_path = state_dir_path(temp_repo) / "orchestrator.lock"
+    with ProcessFileLock(lock_path, mode="daemon", scope="project:cli-esc"):
+        enq = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "set-verify-profile",
+                spec2.id,
+                "--profile",
+                "strict",
+                "--actor",
+                "sec-lead",
+                "--request-id",
+                "req-cli-daemon-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert enq.exit_code == 0, enq.stdout
+        enq_data = json.loads(enq.stdout)
+        assert enq_data["accepted"] is True
+        assert enq_data["kind"] == ControlIntentKind.SET_VERIFY_PROFILE.value
+        assert enq_data["profile"] == "strict"
+        assert enq_data["status"] == ControlIntentStatus.PENDING.value
+
+        # Replaying daemon --request-id with a different --profile reports actual queued profile!
+        replay_enq = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "set-verify-profile",
+                spec2.id,
+                "--profile",
+                "dev",
+                "--actor",
+                "sec-lead",
+                "--request-id",
+                "req-cli-daemon-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert replay_enq.exit_code == 0, replay_enq.stdout
+        replay_enq_data = json.loads(replay_enq.stdout)
+        assert replay_enq_data["intent_id"] == enq_data["intent_id"]
+        assert replay_enq_data["profile"] == "strict"
+
+    # 6. Standalone `forgecruise verify` stays strictly DB-free (never creates runtime.db).
+    db_path = runtime_db_path(temp_repo)
+    if db_path.exists():
+        db_path.unlink()
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, _base = sandbox.prepare_worktree(spec.id, f"fc/{spec.id}-dbfree", "main")
+    try:
+        v_res = cli_runner.invoke(
+            app,
+            ["verify", spec.id, "--worktree", str(wt), *p_args, "--json"],
+        )
+        assert v_res.exit_code == 0, v_res.stdout
+        assert not db_path.exists()
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
 def test_solo_do_optional_timeout_flag_defaults_and_heartbeat_formatting(
     tmp_path: Path,
     git_repo_factory: Any,

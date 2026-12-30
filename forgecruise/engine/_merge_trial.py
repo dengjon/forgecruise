@@ -6,27 +6,34 @@ import contextlib
 import inspect
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from forgecruise.engine._helpers import (
+    VerifyProfileError,
     _excerpt,
     _format_local_verify_failure,
     call_with_optional_stop_event,
     elapsed_ms_since,
     extract_verify_timeout_reason,
+    format_verify_commands,
     format_verify_timeout_tag,
     is_interrupted_exception,
     requires_human_approval,
+    run_verify_commands_supervised,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._runtime import EngineRuntime, MergeTrial
+from forgecruise.engine._runtime import PENDING_VERIFY_PROFILE_ERROR, EngineRuntime, MergeTrial
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    ControlIntentKind,
+    HandoffStage,
     MergeStrategy,
+    NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
@@ -168,12 +175,14 @@ def _execute_scratch_trial_merge(
     worktree_path: Path | None,
     cur_target_sha: str,
     head_sha: str | None,
-    verify_cmd: str,
+    verify_cmd: str | Sequence[str],
     *,
     verify_context: VerifyContext | None = None,
     timeout_sec: int | None = None,
     stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
+    commands = (verify_cmd,) if isinstance(verify_cmd, str) else tuple(verify_cmd)
+    display_cmd = format_verify_commands(commands)
     sandbox_sha: str | None = None
     with contextlib.suppress(WorkspaceError):
         sandbox_sha = runtime.sandbox.resolve_branch_sha(spec.target_branch)
@@ -183,15 +192,22 @@ def _execute_scratch_trial_merge(
         and sandbox_sha != cur_target_sha
         and head_sha
     ):
-        return call_with_optional_stop_event(
-            runtime.sandbox.run_detached_trial_merge_verify,
-            head_sha,
-            cur_target_sha,
-            spec.target_branch,
-            verify_cmd,
-            stop_event=stop_event,
-            verify_context=verify_context,
+        git_sandbox = runtime.sandbox
+        return run_verify_commands_supervised(
+            commands,
+            run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
+                git_sandbox.run_detached_trial_merge_verify,
+                head_sha,
+                cur_target_sha,
+                spec.target_branch,
+                cmd,
+                stop_event=stop_event,
+                verify_context=verify_context,
+                timeout_sec=step_timeout,
+            ),
             timeout_sec=timeout_sec,
+            stop_event=stop_event,
+            display_command=display_cmd,
         )
     temp_wt: Path | None = None
     wt = worktree_path
@@ -203,7 +219,7 @@ def _execute_scratch_trial_merge(
             wt = temp_wt
         except WorkspaceError as exc:
             return CommandExecutionResult(
-                command=verify_cmd,
+                command=display_cmd,
                 exit_code=1,
                 stderr=f"Failed to prepare worktree for trial-merge verify: {exc}",
                 duration_ms=0,
@@ -211,19 +227,25 @@ def _execute_scratch_trial_merge(
     try:
         if head_sha and runtime.sandbox.get_head_sha(wt) != head_sha:
             return CommandExecutionResult(
-                command=verify_cmd,
+                command=display_cmd,
                 exit_code=1,
                 duration_ms=0,
                 stderr="Trial checkout differs from reviewed PR head",
             )
-        return call_with_optional_stop_event(
-            runtime.sandbox.run_verify_with_trial_merge,
-            wt,
-            spec.target_branch,
-            verify_cmd,
-            stop_event=stop_event,
-            verify_context=verify_context,
+        return run_verify_commands_supervised(
+            commands,
+            run_one=lambda cmd, step_timeout: call_with_optional_stop_event(
+                runtime.sandbox.run_verify_with_trial_merge,
+                wt,
+                spec.target_branch,
+                cmd,
+                stop_event=stop_event,
+                verify_context=verify_context,
+                timeout_sec=step_timeout,
+            ),
             timeout_sec=timeout_sec,
+            stop_event=stop_event,
+            display_command=display_cmd,
         )
     finally:
         if temp_wt is not None:
@@ -237,7 +259,7 @@ def _run_trial_merge_verify_with_timeout(
     worktree_path: Path | None,
     cur_target_sha: str,
     head_sha: str | None,
-    verify_cmd: str,
+    verify_cmd: str | Sequence[str],
     round_num: int,
     *,
     trial: MergeTrial | None = None,
@@ -249,6 +271,18 @@ def _run_trial_merge_verify_with_timeout(
     TransientVerifyFailure | None,
     Literal["idle", "ceiling"] | None,
 ]:
+    pre_forced_profile = runtime.get_forced_verify_profile(spec.id)
+    verify_plan = runtime.resolve_verify_plan(
+        spec, stage="converge", forced_verify_profile=pre_forced_profile
+    )
+    if isinstance(verify_cmd, str):
+        if verify_plan.escalated or verify_cmd == verify_plan.display_command:
+            verify_commands = verify_plan.commands
+        else:
+            verify_commands = (verify_cmd,)
+    else:
+        verify_commands = tuple(verify_cmd)
+    display_cmd = format_verify_commands(verify_commands)
     step = runtime.record_step(
         run.id,
         round_num,
@@ -256,24 +290,42 @@ def _run_trial_merge_verify_with_timeout(
         StepStatus.RUNNING,
         (
             f"Re-verifying via trial-merge with updated {spec.target_branch!r} "
-            f"({cur_target_sha[:8]}): {verify_cmd}"
+            f"({cur_target_sha[:8]}): {display_cmd}"
         ),
         finished=False,
         duration_measured=False,
     )
     trial_t0 = time.monotonic()
+    effective_head_sha = (head_sha or run.head_sha or "").strip()
+    verify_profile_name = verify_plan.profile_name or "default"
+    if effective_head_sha:
+        runtime.safe_publish_commit_status(
+            effective_head_sha,
+            "pending",
+            description=f"Running trial-merge verification ({display_cmd})",
+            target_branch=spec.target_branch,
+            target_sha=cur_target_sha,
+            profile_name=verify_profile_name,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
     verify_ctx = runtime.build_verify_context(
         spec,
         base_sha=cur_target_sha,
+        target_sha=cur_target_sha,
         head_sha=head_sha or run.head_sha,
         verify_stage="merge_trial",
+        forced_verify_profile=pre_forced_profile,
     )
-    verify_timeout_sec = runtime.resolve_verify_timeout_sec(spec)
+    verify_timeout_sec = verify_plan.timeout_sec
     try:
         if trial is not None:
+            trial_arg: str | Sequence[str] = (
+                verify_commands[0] if len(verify_commands) == 1 else verify_commands
+            )
             res = runtime.verify_merge_trial(
                 trial,
-                verify_cmd,
+                trial_arg,
                 stop_event=stop_event,
                 verify_context=verify_ctx,
                 timeout_sec=verify_timeout_sec,
@@ -286,14 +338,37 @@ def _run_trial_merge_verify_with_timeout(
                 worktree_path,
                 cur_target_sha,
                 head_sha,
-                verify_cmd,
+                verify_commands,
                 verify_context=verify_ctx,
                 timeout_sec=verify_timeout_sec,
                 stop_event=stop_event,
             )
     except (WorkspaceError, OSError, ValueError) as exc:
-        res = verify_infra_error(verify_cmd, redact_text(str(exc)), elapsed_ms_since(trial_t0))
+        res = verify_infra_error(display_cmd, redact_text(str(exc)), elapsed_ms_since(trial_t0))
     step_duration_ms = res.duration_ms if res.duration_ms > 0 else elapsed_ms_since(trial_t0)
+    post_forced_profile = runtime.get_forced_verify_profile(spec.id)
+    pending_profile_intent = runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+    )
+    if post_forced_profile != pre_forced_profile or pending_profile_intent:
+        stale_msg = (
+            f"Stale trial-merge verification rejected for {spec.id}: verify profile escalated "
+            f"in-flight ({pre_forced_profile or 'default'} -> {post_forced_profile or 'pending'})."
+        )
+        runtime.finish_step(
+            step,
+            StepStatus.FAILED,
+            stale_msg,
+            duration_ms=step_duration_ms,
+            output_excerpt=_excerpt(res.combined_output),
+            outcome_code=StepOutcomeCode.INTERRUPTED_RECOVERY.value,
+            local_exit_code=res.exit_code,
+            duration_measured=True,
+        )
+        run = runtime.store.update_run(
+            run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
+        )
+        return run, False, stale_msg, None, None
     transient = extract_transient_verify_failure(res)
     timeout_reason = extract_verify_timeout_reason(res) if transient is None else None
     if res.succeeded:
@@ -366,6 +441,30 @@ def _run_trial_merge_verify_with_timeout(
         run_id=run.id,
         payload=event_payload,
     )
+    if effective_head_sha:
+        trial_status_detail = (
+            f"Trial-merge verification passed ({display_cmd})"
+            if res.succeeded
+            else (
+                f"Trial-merge verification infra failure ({transient.reason_code})"
+                if transient is not None
+                else (
+                    f"Trial-merge verification timed out ({timeout_reason})"
+                    if timeout_reason is not None
+                    else f"Trial-merge verification failed (exit={res.exit_code})"
+                )
+            )
+        )
+        runtime.safe_publish_commit_status(
+            effective_head_sha,
+            "success" if res.succeeded else "failure",
+            description=trial_status_detail,
+            target_branch=spec.target_branch,
+            target_sha=cur_target_sha,
+            profile_name=verify_profile_name,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
     return run, res.succeeded, fail_log, transient, timeout_reason
 
 
@@ -376,7 +475,7 @@ def run_trial_merge_verify(
     worktree_path: Path | None,
     cur_target_sha: str,
     head_sha: str | None,
-    verify_cmd: str,
+    verify_cmd: str | Sequence[str],
     round_num: int,
     *,
     trial: MergeTrial | None = None,
@@ -413,6 +512,8 @@ class BranchFreshnessResult:
     conflict_err: str | None = None
     verify_failure: str | None = None
     verify_transient: TransientVerifyFailure | None = None
+    held: bool = False
+    pending_verify_profile: bool = False
     verify_timeout_reason: Literal["idle", "ceiling"] | None = None
 
 
@@ -463,6 +564,23 @@ def evaluate_branch_freshness_in_lock(
             in_lock_pr_error=pr_err,
         )
     assert in_lock_pr is not None
+
+    if runtime.store.get_spec_controls(spec.id).held or runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.HOLD,)
+    ):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            in_lock_pr=in_lock_pr,
+            held=True,
+        )
+    if runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            in_lock_pr=in_lock_pr,
+            pending_verify_profile=True,
+        )
 
     cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
     trial = (
@@ -568,28 +686,62 @@ def evaluate_branch_freshness_in_lock(
         )
     if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
         if reason := runtime.approval_error(spec, run):
+            pending = reason == PENDING_VERIFY_PROFILE_ERROR
             return BranchFreshnessResult(
                 run=run,
                 cur_target_sha=cur_target_sha,
                 in_lock_pr=in_lock_pr,
                 trial=trial,
-                in_lock_pr_error=reason,
+                pending_verify_profile=pending,
+                in_lock_pr_error=None if pending else reason,
             )
-        run, passed, trial_fail, trial_transient, trial_timeout_reason = (
-            _run_trial_merge_verify_with_timeout(
-                runtime,
-                spec,
-                run,
-                active_wt,
-                cur_target_sha,
-                pinned_head_sha,
-                verify_cmd,
-                step_round,
+        pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
+        try:
+            run, passed, trial_fail, trial_transient, trial_timeout_reason = (
+                _run_trial_merge_verify_with_timeout(
+                    runtime,
+                    spec,
+                    run,
+                    active_wt,
+                    cur_target_sha,
+                    pinned_head_sha,
+                    verify_cmd,
+                    step_round,
+                    trial=trial,
+                    stop_event=stop_event,
+                )
+            )
+        except VerifyProfileError as exc:
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
                 trial=trial,
-                stop_event=stop_event,
+                in_lock_pr_error=str(exc),
             )
-        )
         if not passed:
+            post_trial_forced = runtime.get_forced_verify_profile(spec.id)
+            pending_after_trial = runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+            )
+            if pending_after_trial:
+                return BranchFreshnessResult(
+                    run=run,
+                    cur_target_sha=cur_target_sha,
+                    in_lock_pr=in_lock_pr,
+                    trial=trial,
+                    trial_verify_ran=True,
+                    pending_verify_profile=True,
+                )
+            if post_trial_forced != pre_trial_forced:
+                return BranchFreshnessResult(
+                    run=run,
+                    cur_target_sha=cur_target_sha,
+                    in_lock_pr=in_lock_pr,
+                    trial=trial,
+                    trial_verify_ran=True,
+                    in_lock_pr_error=trial_fail,
+                )
             return BranchFreshnessResult(
                 run=run,
                 cur_target_sha=cur_target_sha,
@@ -613,6 +765,196 @@ def evaluate_branch_freshness_in_lock(
         in_lock_pr=in_lock_pr,
         trial=trial,
     )
+
+
+def pause_run_if_spec_held(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    current_run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+    force: bool = False,
+) -> RunRecord | None:
+    """Pause `current_run` at `AWAITING_PR_APPROVAL` (`spec_held`) if held or HOLD pending."""
+    controls = runtime.store.get_spec_controls(spec.id)
+    pending_hold = runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.HOLD,))
+    if not controls.held and not pending_hold and not force:
+        return None
+    if controls.held:
+        raw_reason = redact_text((controls.hold_reason or "").strip()) or "operator hold active"
+        actor_part = (
+            f" (by {redact_text(controls.held_by)})"
+            if controls.held_by and controls.held_by.strip()
+            else ""
+        )
+        hold_msg = f"spec_held: Landing paused for {spec.id}{actor_part}: {raw_reason}"
+    else:
+        hold_msg = f"spec_held: Landing paused for {spec.id} due to pending hold intent."
+    unhold_cli = f"forgecruise run unhold {spec.id}{runtime.cli_flag}"
+    hold_payload: dict[str, object] = {
+        "reason_code": "spec_held",
+        "hold_reason": redact_text(controls.hold_reason) if controls.hold_reason else None,
+        "held_by": redact_text(controls.held_by) if controls.held_by else None,
+        "pending_hold_intent": pending_hold,
+    }
+    if (
+        current_run.phase == RunPhase.NEEDS_HUMAN
+        and current_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        and current_run.status_reason == hold_msg
+        and current_run.suggested_cli == unhold_cli
+    ):
+        return current_run
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=current_run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason=hold_msg,
+        suggested_cli=unhold_cli,
+        handoff_stage=handoff_stage,
+        extra_event_payload=hold_payload,
+    )
+
+
+def pause_run_if_pending_verify_profile(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    current_run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+    force: bool = False,
+) -> RunRecord | None:
+    """Pause `current_run` at `AWAITING_PR_APPROVAL` if a `SET_VERIFY_PROFILE` intent is pending."""
+    pending = runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+    )
+    if not pending and not force:
+        return None
+    msg = (
+        f"verify_profile_escalation_pending: Landing paused for {spec.id} due to pending "
+        "set_verify_profile intent."
+    )
+    cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
+    payload: dict[str, object] = {
+        "reason_code": "verify_profile_escalation_pending",
+        "pending_verify_profile_intent": pending,
+    }
+    if (
+        current_run.phase == RunPhase.NEEDS_HUMAN
+        and current_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        and current_run.status_reason == msg
+        and current_run.suggested_cli == cli
+    ):
+        return current_run
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=current_run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason=msg,
+        suggested_cli=cli,
+        handoff_stage=handoff_stage,
+        extra_event_payload=payload,
+    )
+
+
+def pause_run_for_control_gate(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    current_run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+    force_hold: bool = False,
+    force_profile: bool = False,
+) -> RunRecord | None:
+    """Pause at `AWAITING_PR_APPROVAL` if held, pending `HOLD`, or pending `SET_VERIFY_PROFILE`."""
+    if paused := pause_run_if_spec_held(
+        runtime, spec, current_run, handoff_stage=handoff_stage, force=force_hold
+    ):
+        return paused
+    return pause_run_if_pending_verify_profile(
+        runtime, spec, current_run, handoff_stage=handoff_stage, force=force_profile
+    )
+
+
+def pause_on_landing_approval_error(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    reason = runtime.approval_error(spec, run)
+    if reason == PENDING_VERIFY_PROFILE_ERROR:
+        # Honor the observed intent even if it drains before the pause is recorded.
+        return pause_run_if_pending_verify_profile(
+            runtime, spec, run, handoff_stage=handoff_stage, force=True
+        )
+    if reason:
+        return runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
+    return None
+
+
+def reserve_merge_or_pause(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord:
+    """Pin the profile before approval and recheck controls in the phase transition."""
+    expected_profile = runtime.get_forced_verify_profile(spec.id)
+    if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
+    if paused := pause_on_landing_approval_error(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
+    reserved = runtime.store.reserve_merge(run, expected_profile=expected_profile)
+    if reserved is not None:
+        runtime.record_phase_change(reserved)
+        return reserved
+    if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
+        return paused
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason="Landing controls changed. Re-verification required.",
+        suggested_cli=f"forgecruise run once --spec {spec.id}{runtime.cli_flag}",
+        handoff_stage=handoff_stage,
+    )
+
+
+def resolve_in_lock_control_gate(
+    runtime: EngineRuntime,
+    *,
+    fresh: BranchFreshnessResult,
+    spec: SpecContract,
+    handoff_stage: HandoffStage,
+    reevaluate: Any,
+) -> tuple[BranchFreshnessResult, RunRecord | None]:
+    """Handle `held`/`pending_verify_profile` short-circuit, re-evaluating once if cleared."""
+    if fresh.regated_run is not None or fresh.in_lock_pr_error is not None:
+        return fresh, None
+    if not (fresh.held or fresh.pending_verify_profile):
+        return fresh, pause_run_for_control_gate(
+            runtime, spec, fresh.run, handoff_stage=handoff_stage
+        )
+    if gated_run := pause_run_for_control_gate(
+        runtime, spec, fresh.run, handoff_stage=handoff_stage
+    ):
+        return fresh, gated_run
+    fresh = reevaluate()
+    if fresh.already_merged_pr is not None:
+        return fresh, None
+    if fresh.held or fresh.pending_verify_profile:
+        paused_gate = pause_run_for_control_gate(
+            runtime,
+            spec,
+            fresh.run,
+            handoff_stage=handoff_stage,
+            force_hold=fresh.held,
+            force_profile=fresh.pending_verify_profile,
+        )
+        return fresh, paused_gate or fresh.run
+    return fresh, None
 
 
 def format_trial_merge_pause_reason(

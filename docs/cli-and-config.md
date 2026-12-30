@@ -231,6 +231,10 @@ host: local           # local | github
 | `converge_runner` | `null` | Optional dedicated runner override for shared Converge review/autofix. |
 | `default_merge_strategy` | `"squash"` | Default merge strategy (`squash`, `merge`, `rebase`) for standard Specs. |
 | `default_promotion_merge_strategy` | `"merge"` | Default merge strategy for Promotion Specs (`promote_from`). |
+| `require_checks_on_unprotected` | `false` | Require host PR checks to be `passed` (not merely non-failing) before auto-merging into unprotected target branches. |
+| `publish_commit_status` | `false` | Opt-in non-fatal publication of local verification and `trial_merge_verify` outcomes (`success`/`failure`) to the configured Git host commit status API (`GitHostAdapter.set_commit_status`). When enabled, host check rollups ignore only ForgeCruise's exact self-context in `PENDING`/`INPROGRESS` state to prevent self-blocking deadlocks while never ignoring failures, external CI checks, CheckRuns, or pipelines. |
+| `commit_status_context` | `"forgecruise/verify"` | Exact commit-status context / build key used when `publish_commit_status: true` (strict safe token matching `^[A-Za-z0-9._:/-]+$`, at most 128 characters). |
+| `publish_pending_commit_status` | `false` | When `publish_commit_status: true`, optionally emit `pending` commit status before local or `trial_merge_verify` execution strictly after `head_sha` is pushed (suppressed pre-push). |
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
@@ -280,6 +284,53 @@ boundary_policy:
 | `max_files_warning` / `max_lines_warning` | `25` / `1200` | Advisory diff-size thresholds powering `diff_stats.exceeds_budget` warnings in CLI, PR reports, and the `Runs` console strip. |
 
 > **Fail-Closed Rollout & Migration**: Existing projects that do not configure `boundary_policy` keep hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`) so upgrades never weaken enforcement silently. To adopt semantic boundaries on an existing repo, update `protected_paths` to `[".github/", ".forgecruise/"]` and set `boundary_policy.allowed_paths_mode: advisory` + `boundary_policy.test_integrity_mode: audit`. Under `advisory` mode, `path_overlap_policy: defer` remains best-effort coarse-scope concurrency backed by branch-serialized `MergeQueue.land()` `trial_merge_verify`.
+
+### Owner-Host Control Authorization Policy (`control_policy`)
+
+Configure per-action authorization for owner-host control mutations (`run approve-boundary`, `run hold`, `run unhold`, and `run set-verify-profile`) strictly decoupled from PR `approval_policy`:
+
+```yaml
+control_policy:
+  boundary_approvers: []                  # allowlist for `run approve-boundary`
+  hold_operators: []                      # allowlist for `run hold` / `run unhold`
+  profile_escalators: []                  # allowlist for `run set-verify-profile`
+  require_actor: false                    # when true, fail closed if an action's allowlist is empty
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `boundary_approvers` | `[]` | Authorized `--actor` identities for `forgecruise run approve-boundary`. |
+| `hold_operators` | `[]` | Authorized `--actor` identities for `forgecruise run hold` / `unhold`. |
+| `profile_escalators` | `[]` | Authorized `--actor` identities for `forgecruise run set-verify-profile`. |
+| `require_actor` | `false` | When `true` and the action's allowlist is empty, fail closed rather than allowing unattributed local operator calls. |
+
+> **Decoupled & Bot-Hardened Authorization**: `authorize_control_actor()` is enforced at both CLI enqueue and daemon execution. Actors matching `approval_policy.bot_accounts` (in bare, `<slug>[bot]`, or `app/<slug>` forms) are always rejected, and `approval_policy.authorized_approvers` is never reused for control actions.
+
+### Ranked Branch Verification Profiles (`verify_profiles`)
+
+Define declarative branch-aware verification profiles in `config.yaml` with optional `rank` (`0..100`, default `0`) to enable strict monotonic upward escalation via `forgecruise run set-verify-profile`:
+
+```yaml
+verify_profiles:
+  - name: fast-dev
+    branches: ["dev/*"]
+    rank: 10                              # StrictInt 0..100 (default: 0)
+    default_verify_cmd: "pytest -q -m unit"
+    timeout_sec: 300
+  - name: release-strict
+    branches: ["release/*"]
+    rank: 50
+    converge_verify_cmd: "pytest -q && mypy forgecruise"
+    timeout_sec: 900
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `name` | required | Unique profile identifier (also exported via `FORGECRUISE_VERIFY_PROFILE` and commit-status descriptions). |
+| `branches` | required | Non-empty list of `fnmatchcase` target-branch patterns (first match wins). |
+| `rank` | `0` | Optional strict integer (`0..100`) ordering profiles for monotonic escalation (`target.rank > baseline_rank`; unprofiled baseline has rank `-1`). |
+| `default_verify_cmd` / `dispatch_verify_cmd` / `converge_verify_cmd` / `fast_verify_cmd` | `null` | Optional profile-scoped verification commands; escalation targets must define a non-empty `converge_verify_cmd` or `default_verify_cmd`. |
+| `timeout_sec` | `null` | Optional profile timeout (`30..3600`s); escalated two-command runs share a combined deadline of `max(spec_timeout, profile_timeout)`. |
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -366,18 +417,75 @@ ForgeCruise keeps coding agents (`codex`, `agy`, `orca`) on the host while allow
 To prevent shared repository commits from hijacking local containers, mounting arbitrary host directories, or changing container UIDs, ForgeCruise enforces a strict split across tracked configs vs. gitignored `.forgecruise/local.yaml`:
 
 - **Allowed in tracked configs** (`.forgecruise/config.yaml`, `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`):
+  - `submodules`: `none` (default, zero extra Git calls) | `init` | `recursive`
   - `verify_executor.mode`: `host` (default) or `docker_run`
   - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
 - **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
   - `worktree_root`
+  - `submodule_mirrors` (canonical relative submodule path -> validated absolute local Git mirror directory; layered as a raw dict overlay with `{}` clear semantics)
   - `verify_executor.mode: docker_exec`
   - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
+
+#### Read-Only Gitlink-Pinned Submodules (`submodules` & `submodule_mirrors`)
+
+To support repositories with Git submodules without weakening sandbox boundaries or relying on untrusted `.gitmodules` remote URLs, set `submodules` (`none` | `init` | `recursive`, default `none`) in tracked workspace/project config and map each required submodule path to a trusted local Git mirror (bare or non-bare) in gitignored `.forgecruise/local.yaml`:
+
+```yaml
+# projects/cpp-core/config.yaml (tracked in Git)
+submodules: init                      # none | init | recursive (default: none)
+```
+
+```yaml
+# .forgecruise/local.yaml (gitignored, machine-local trusted mirrors)
+submodule_mirrors:
+  vendor/libA: /srv/git-mirrors/libA.git
+  vendor/libB: /srv/git-mirrors/libB.git
+projects:
+  cpp-core:
+    submodule_mirrors:
+      vendor/libB: /srv/git-mirrors/libB-custom.git
+  no-submodules-svc:
+    submodule_mirrors: {}             # explicit {} clears inherited global mirrors
+```
+
+Key guarantees:
+- **Exact Gitlink OID Pinning & Fail-Closed**: ForgeCruise discovers `160000` gitlinks via `git ls-tree -r -z` (with `max_depth=4` and ancestry-OID cycle detection in `recursive` mode), verifies every pinned OID exists as a commit in the configured local mirror with hooks and `ext::` disabled, and fails closed if a mirror or OID is missing (zero `.gitmodules` remote URL fallback).
+- **Zero Nested `.git` in Verification Containers**: Coding worktrees (`GitWorktreeSandbox` and `OrcaWorktreeSandbox`) check out each pinned OID detached locally (zero contention on shared `.git/modules`), while detached verification and trial-merge checkouts (`_verification_checkout` and `run_detached_trial_merge_verify`) export clean metadata-free trees via `git archive`—so `docker_run` sees zero nested `.git` pointers inside `/work`.
+- **Read-Only Submodule Enforcement & Readiness**: Agent-authored `160000` gitlink mutations remain non-waivable `UNSUPPORTED_GIT_ENTRY`. `submodules` mode is folded into verification fingerprints (while local mirror paths are excluded so cross-host reuse works across hosts). `forgecruise doctor` validates all configured `submodule_mirrors` paths via `git rev-parse --git-dir` whenever `submodules != "none"` (zero overhead when `none`).
 
 #### Trust Boundary Comparison
 
 - **`host` (default)**: Same-UID sanitized host subprocess. Zero Docker overhead; best when the host already has the toolchain installed.
 - **`docker_run` (ephemeral isolated container)**: Runs each verification attempt against a clean detached Git-free checkout (`.git` masked read-only) inside a fresh hardened container (`--rm --init --pull=never --cap-drop=ALL --security-opt=no-new-privileges:true`, default `--network none`, `--read-only` rootfs, `0600` `--env-file`, confirmed `docker rm -f` + `docker inspect` cleanup). Cross-host verification reuse is enabled only when `image` is `@sha256:` digest-pinned and no `extra_ro_mounts` are configured.
 - **`docker_exec` (trusted machine-local dev container)**: Convenience mode for engineers working against a pre-existing long-running dev container. **Does not claim ephemeral container isolation** (shares the existing dev container's trust domain) and **unconditionally disables verification evidence reuse**. Before every run, ForgeCruise runs bounded `docker inspect` to confirm `State.Running == true` and verify that the clean detached checkout resolves inside a declared `mount_mappings` prefix backed by a live writable (`Type == "bind"`, `RW == true`) container mount with zero symlink escapes. On timeout or cancellation, ForgeCruise executes supervised in-container process-group cleanup (`SIGTERM` -> `SIGKILL` with nonce + start-marker PID-reuse protection and explicit confirmation), then runs host-side `_verify_checkout` tamper verification on passing runs.
+
+#### Host-Computed Verification Diff Manifest (`FORGECRUISE_CHANGED_FILES_FILE`, Schema v1)
+
+To let diff-aware verification scripts run cleanly inside Git-free containers (`docker_run`) as well as `host` and `docker_exec` without exposing `.git`, ForgeCruise computes a deterministic schema v1 JSON diff manifest on the host from pinned commits via hook-disabled NUL `git diff --raw --no-renames --ignore-submodules=none -z` and `git merge-base --all`, writes it atomically outside the tested checkout, exports its path in `FORGECRUISE_CHANGED_FILES_FILE`, and deletes it unconditionally in `finally:`:
+
+```json
+{
+  "schema_version": 1,
+  "complete": true,
+  "verify_stage": "dispatch | converge | merge_trial | promotion | cli",
+  "verify_profile": "<profile-name-or-null>",
+  "target_branch": "<branch-or-null>",
+  "merge_base_sha": "<40-hex-or-null>",
+  "target_sha": "<40-hex-or-null>",
+  "head_sha": "<40-hex-or-null>",
+  "tested_tree_oid": "<40-hex-or-null>",
+  "source_changes": [{"path": "src/foo.py", "change_kind": "added|modified|deleted"}],
+  "target_drift": [{"path": "src/bar.py", "change_kind": "added|modified|deleted"}],
+  "tested_tree_diff": [{"path": "src/foo.py", "change_kind": "added|modified|deleted"}]
+}
+```
+
+- **Separated Diff Views**: `source_changes` reports `merge_base..head` (candidate changes), `target_drift` reports `merge_base..target` (upstream target-branch drift), and `tested_tree_diff` reports `target..tested_tree` (exact diff between `target_sha` and the tested checkout's `tested_tree_oid`, distinguishing direct verification from trial-merge verification).
+- **Fail-Closed Consumer Rule (Required)**: Whenever verification runs on a dirty host worktree, non-Git directory, missing `target_sha`, zero or multiple merge-bases, or an unsupported Git status/diff error, ForgeCruise sets `"complete": false` and leaves unprovable diff arrays as `null` (never fabricating `[]`). **Verification scripts must fall back to full verification whenever `FORGECRUISE_CHANGED_FILES_FILE` is unset, absent, unreadable, invalid JSON, `schema_version != 1`, or `complete != true`.**
+- **Executor Delivery**:
+  - `host`: exports `FORGECRUISE_CHANGED_FILES_FILE=<host_manifest_path>` in sanitized verify env (ephemeral temp path excluded from `verify_env_equivalence_snapshot`).
+  - `docker_run`: reserves `/run/fc-meta/changed-files.json` (rejecting overlap with `workdir`, `cache_mounts`, or `extra_ro_mounts`), stages the file `0444` inside a traversable temp dir for non-root UID readability under `--read-only` rootfs, mounts it read-only (`:ro`), and exports `FORGECRUISE_CHANGED_FILES_FILE=/run/fc-meta/changed-files.json` in the `0600` `--env-file` while keeping `<workdir>/.git:ro` masked.
+  - `docker_exec`: stages the file in a sibling directory under `verify_scratch_root` validated via `resolve_verified_docker_exec_workdir`, exports the translated container path in the `0600` `--env-file`, removes it unconditionally in `finally:`, and keeps verification reuse disabled.
 
 #### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
 
@@ -562,22 +670,36 @@ orca-ide automations create \
 ```bash
 # Single-project or single-repo execution (protected by single-writer ProcessFileLock on <state_dir>/orchestrator.lock)
 forgecruise run once [--spec <ID>] [--drain] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
-forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--webhook-listen <host:port>] [--path .] [--json]
 
 # Drain an entire multi-wave parallel + dependent Spec DAG to completion in one batch invocation
 forgecruise run once --drain [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 # Multi-project shared-host or laptop daemon across all registered projects in workspace.yaml
 forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
-forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--webhook-listen <host:port>] [--path .] [--json]
 
 forgecruise run status [--path .] [--json]
-forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] [--path .] [--project <id>] [--json]
+forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] \
+  [--expected-pause-digest <sha256:...>] [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run hold <ID> --reason <TEXT> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
+forgecruise run set-verify-profile <ID> --profile <NAME> [--actor <ACTOR>] [--request-id <ID>] \
+  [--wait <SEC>] [--path .] [--project <id>] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
 ```
 
-> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` over `/api/events` SSE, and never transfers across Promotion Specs.
+> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), optionally pins `--expected-pause-digest` against `BoundaryPauseSummary.pause_digest` (computed deterministically over SQLite's full unredacted `run.boundary_check` offending paths, covering both pre-PR and post-PR pauses), enforces `control_policy.boundary_approvers` via `--actor`, replays existing `(kind, spec_id, request_id)` intents idempotently when `--request-id` is supplied (never resurrecting failed/expired intents), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` (with `actor` and `request_id`) over `/api/events` SSE, and never transfers across Promotion Specs.
+>
+> **Orthogonal `run hold` / `run unhold`**: Persists hold state solely in SQLite v8 `spec_controls` (`held`, `hold_reason`, `held_by`, `updated_at`), emits `run.held` / `run.unheld`, and gates `MergeQueue.land()` inside the target-branch lock strictly before `RunPhase.MERGING` and `cleanup_worktrees()` (pausing cleanly at `awaiting_pr_approval` with `reason_code="spec_held"`, retaining the worktree, and preserving verified evidence so `verify -> hold -> unhold -> approve` lands directly with zero re-verification). External merges remain honestly recorded and atomically clear hold at `MERGED`; any `HOLD` intent drained after merge marks cleanly as failed (`already_merged`).
+>
+> **Monotonic `run set-verify-profile`**: Enforces `control_policy.profile_escalators`, validates target profile existence and non-empty `converge_verify_cmd`/`default_verify_cmd`, checks strict upward `VerifyProfileRule.rank` progression (`target.rank > baseline_rank` against the stronger of the branch-matching rule and active `forced_verify_profile`, with same-name idempotent no-op and fail-closed rejection on equal-rank different names, downgrades, or deleted/commandless active profiles), persists `forced_verify_profile` and emits `run.verify_profile_escalated` in one SQLite transaction, and executes distinct `(spec.verify_cmd, escalated_profile_cmd)` as **two independently supervised commands** under a shared `max(spec_timeout, profile_timeout)` deadline (never shell-wrapping in `(...) && (...)`). Active `forced_verify_profile` and the ordered command tuple are hashed directly into `resolve_verify_profile` / `verification_fingerprint` to automatically invalidate stale evidence across reuse, in-flight verification, `hold -> escalate -> unhold`, and pre-cleanup `MergeQueue.land()` checks. Standalone `forgecruise verify` remains strictly DB-free.
+>
+> **Machine-Local `webhook_trigger` Wakeup Hints & Owner-Aware `notifications`**: Configured strictly in gitignored `.forgecruise/local.yaml` (never in tracked configs). `webhook_trigger` (optionally overridden via `--webhook-listen <host:port>`) verifies raw-byte signatures and wakeable events across GitHub, GitLab, Bitbucket Server (`pr:*`/`repo:*`; `pr:comment` excluded), and Bitbucket Cloud, then extracts `file://`-safe `WebhookWakeupHint` repository hints (stripping credentials and normalizing ports and `/scm/` prefixes) so `--all-projects` daemons fetch and tick matched project(s) immediately while keeping periodic full-workspace scans on an independent monotonic clock, retaining stall timers for unsampled quiet projects, draining global `control_intents` on every tick, and collapsing malformed JSON, ambiguity, partial mismatches, or cap-64 overflow cleanly to a full-workspace tick. Outbound `notifications` (`WebhookSink` HTTP JSON and `CommandSink` stdin JSON) include optional sanitized `"spec_owner"` (resolved per-event from SQLite `specs_index`, degrading cleanly to `null` when missing or on lookup error) so external routers can direct alerts to the owning engineer without embedding team directories in ForgeCruise (`OrcaBotSink` routing is unchanged).
 
 ### Pull Request Approval Gate
 

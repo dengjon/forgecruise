@@ -1024,3 +1024,736 @@ def test_workspace_daemon_run_forever_fetches_managed_target_checkouts_periodica
         check=True,
     ).stdout.strip()
     assert new_commit_sha and origin_main_sha == new_commit_sha[0]
+
+
+def test_scheduler_hold_unhold_intents_control_policy_and_already_merged(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Scheduler enforces ControlPolicyConfig on HOLD/UNHOLD, replays request_id, fails merged."""
+    from forgecruise.config import ApprovalPolicyConfig, ControlPolicyConfig
+
+    _create_branch(temp_repo, "feat/hold-daemon")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 1,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "approval_policy": ApprovalPolicyConfig(
+                authorized_approvers=["pr-reviewer"],
+                bot_accounts=["fc-bot"],
+            ),
+            "control_policy": ControlPolicyConfig(
+                boundary_approvers=["sec-lead"],
+                hold_operators=["ops-oncall"],
+                require_actor=True,
+            ),
+        }
+    )
+    engine, spec_store = _build_engine(temp_repo, runtime_store, config=cfg)
+
+    spec_active = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-hold-target",
+        title="Daemon hold target",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_active.id)
+
+    spec_merged = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="daemon-already-merged",
+        title="Already merged target",
+        target_branch="feat/hold-daemon",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_merged.id)
+    merged_runs = engine.tick(spec_id=spec_merged.id)
+    assert len(merged_runs) == 1 and merged_runs[0].phase == RunPhase.MERGED
+
+    # 1. Unauthorized actor & bot inserted directly into SQLite MUST fail at daemon execution.
+    bad_actor_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "unauthorized"},
+        actor="pr-reviewer",
+        request_id="req-unauth",
+    )
+    bot_actor_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "bot attempt"},
+        actor="fc-bot[bot]",
+        request_id="req-bot",
+    )
+    # 2. Valid HOLD intent for active spec.
+    hold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_active.id,
+        payload={"reason": "ops maintenance window"},
+        actor="ops-oncall",
+        request_id="req-hold-ok",
+    )
+    # 3. Late HOLD intent for already-merged spec MUST fail cleanly with already_merged.
+    late_hold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merged.id,
+        payload={"reason": "too late"},
+        actor="ops-oncall",
+        request_id="req-late-hold",
+    )
+
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+    scheduler.run_forever(max_cycles=1)
+
+    bad_done = runtime_store.get_intent(bad_actor_intent.id)
+    assert bad_done is not None and bad_done.status == ControlIntentStatus.FAILED
+    assert "not authorized" in (bad_done.error or "")
+
+    bot_done = runtime_store.get_intent(bot_actor_intent.id)
+    assert bot_done is not None and bot_done.status == ControlIntentStatus.FAILED
+    assert "bot_accounts" in (bot_done.error or "")
+
+    hold_done = runtime_store.get_intent(hold_intent.id)
+    assert hold_done is not None and hold_done.status == ControlIntentStatus.APPLIED
+    controls = runtime_store.get_spec_controls(spec_active.id)
+    assert controls.held is True
+    assert controls.hold_reason == "ops maintenance window"
+    assert controls.held_by == "ops-oncall"
+
+    late_done = runtime_store.get_intent(late_hold_intent.id)
+    assert late_done is not None and late_done.status == ControlIntentStatus.FAILED
+    assert "already_merged" in (late_done.error or "")
+    assert runtime_store.get_spec_controls(spec_merged.id).held is False
+
+    # Replaying the failed request_id returns the exact FAILED intent without resurrecting it.
+    replayed_late = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merged.id,
+        payload={"reason": "too late"},
+        actor="ops-oncall",
+        request_id="req-late-hold",
+    )
+    assert replayed_late.id == late_hold_intent.id
+    assert replayed_late.status == ControlIntentStatus.FAILED
+
+    # Now drain UNHOLD via daemon and verify hold clears and run.unheld is emitted.
+    unhold_intent = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_active.id,
+        payload={},
+        actor="ops-oncall",
+        request_id="req-unhold-ok",
+    )
+    scheduler_2 = ConcurrentScheduler(engine, interval=0.05)
+    scheduler_2.run_forever(max_cycles=1)
+    unhold_done = runtime_store.get_intent(unhold_intent.id)
+    assert unhold_done is not None and unhold_done.status == ControlIntentStatus.APPLIED
+    assert runtime_store.get_spec_controls(spec_active.id).held is False
+    ev_types = [ev.event_type for ev in runtime_store.list_events(limit=200)]
+    assert "run.held" in ev_types
+    assert "run.unheld" in ev_types
+
+
+def test_scheduler_hold_defers_during_merging_and_duplicate_dedupe_enforces_policy_and_digest(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """HOLD defers while MERGING; duplicate dedupe_key still enforces actor policy and digest."""
+    from forgecruise.config import ApprovalPolicyConfig, ControlPolicyConfig
+    from forgecruise.models import BoundaryApprovalGrant, NeedsHumanGate, PathBoundaryCheck
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 1,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "approval_policy": ApprovalPolicyConfig(
+                authorized_approvers=["pr-reviewer"],
+                bot_accounts=["fc-bot"],
+            ),
+            "control_policy": ControlPolicyConfig(
+                boundary_approvers=["sec-lead"],
+                hold_operators=["ops-oncall"],
+                require_actor=True,
+            ),
+        }
+    )
+    engine, spec_store = _build_engine(temp_repo, runtime_store, config=cfg)
+
+    spec_merging = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="hold-during-merging",
+        title="Hold during merging",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_merging.id)
+    merging_run = runtime_store.create_run(
+        RunRecord(
+            id="run-010",
+            spec_id=spec_merging.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec_merging.id}-hold-during-merging",
+            target_branch="main",
+            head_sha="a" * 40,
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+
+    # 1. HOLD arriving while run is in RunPhase.MERGING stays PENDING (never falsely APPLIED).
+    merging_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_merging.id,
+        payload={"reason": "late freeze"},
+        actor="ops-oncall",
+        request_id="req-during-merging",
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    still_pending = runtime_store.get_intent(merging_hold.id)
+    assert still_pending is not None and still_pending.status == ControlIntentStatus.PENDING
+    assert runtime_store.get_spec_controls(spec_merging.id).held is False
+
+    # Once the in-flight merge lands (MERGED), the deferred HOLD fails cleanly as already_merged.
+    runtime_store.update_run(
+        merging_run.model_copy(update={"phase": RunPhase.MERGED, "merge_sha": "b" * 40})
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    settled_hold = runtime_store.get_intent(merging_hold.id)
+    assert settled_hold is not None and settled_hold.status == ControlIntentStatus.FAILED
+    assert "already_merged" in (settled_hold.error or "")
+    assert runtime_store.get_spec_controls(spec_merging.id).held is False
+
+    # 2. Duplicate dedupe_key MUST still enforce authorize_control_actor and expected_pause_digest!
+    spec_dup = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="dedupe-auth-and-digest",
+        title="Dedupe auth and digest",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_dup.id)
+    resumed_run = runtime_store.create_run(
+        RunRecord(
+            id="run-011",
+            spec_id=spec_dup.id,
+            phase=RunPhase.IN_REVIEW,
+            branch_name=f"fc/{spec_dup.id}-dedupe-auth-and-digest",
+            target_branch="main",
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            pause_revision=1,
+            boundary_check=PathBoundaryCheck(
+                passed=False,
+                changed_files=["other/a.py"],
+                outside_allowed=["other/a.py"],
+            ),
+            boundary_approval=BoundaryApprovalGrant(
+                run_id="run-011",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                spec_sha="c" * 64,
+                policy_digest="d" * 64,
+                approved_entries=[],
+            ),
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+    assert resumed_run.id == "run-011"
+
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+    proj_id = scheduler._projects[0].project_id  # noqa: SLF001
+
+    # Seed applied HOLD dedupe_key + active hold, then enqueue unauthorized duplicate HOLD.
+    applied_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="ops-oncall",
+    )
+    runtime_store.apply_spec_hold(
+        spec_id=spec_dup.id,
+        held=True,
+        reason="first hold",
+        actor="ops-oncall",
+        intent_id=applied_hold.id,
+    )
+    scheduler._remember_dedupe(proj_id, applied_hold)  # noqa: SLF001
+
+    unauth_dup_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="pr-reviewer",
+    )
+    bot_dup_hold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_dup.id,
+        payload={"reason": "first hold"},
+        dedupe_key="dup-hold-key",
+        actor="fc-bot",
+    )
+
+    # Seed applied APPROVE_BOUNDARY dedupe_key with pause_digest, then test bad actor & bad digest.
+    good_digest = f"sha256:{'a' * 64}"
+    bad_digest = f"sha256:{'0' * 64}"
+    applied_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+    runtime_store.complete_intent(applied_ab.id, status=ControlIntentStatus.APPLIED)
+    scheduler._remember_dedupe(proj_id, applied_ab)  # noqa: SLF001
+
+    unauth_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="ops-oncall",
+    )
+    bad_digest_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": bad_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+    ok_dup_ab = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_BOUNDARY,
+        spec_id=spec_dup.id,
+        payload={"run_id": "run-011", "expected_pause_digest": good_digest},
+        dedupe_key="dup-ab-key",
+        head_sha="2" * 40,
+        actor="sec-lead",
+    )
+
+    scheduler.run_forever(max_cycles=1)
+
+    for failed_id, expected_msg in (
+        (unauth_dup_hold.id, "not authorized"),
+        (bot_dup_hold.id, "bot_accounts"),
+        (unauth_dup_ab.id, "not authorized"),
+        (bad_digest_dup_ab.id, "Pause digest mismatch"),
+    ):
+        row = runtime_store.get_intent(failed_id)
+        assert row is not None and row.status == ControlIntentStatus.FAILED
+        assert expected_msg in (row.error or "")
+
+    ok_row = runtime_store.get_intent(ok_dup_ab.id)
+    assert ok_row is not None and ok_row.status == ControlIntentStatus.APPLIED
+
+    # 3. HOLD #1 + UNHOLD #2 (plus duplicate-dedupe UNHOLD #3) queued while MERGING must ALL
+    #    defer together so UNHOLD never overtakes HOLD and inverts FIFO order if merge fails.
+    spec_fifo = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="merging-fifo-order",
+        title="Merging FIFO hold/unhold order",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_fifo.id)
+    fifo_run = runtime_store.create_run(
+        RunRecord(
+            id="run-012",
+            spec_id=spec_fifo.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec_fifo.id}-merging-fifo-order",
+            target_branch="main",
+            head_sha="e" * 40,
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+    )
+    fifo_sched = ConcurrentScheduler(engine, interval=0.05)
+    fifo_proj_id = fifo_sched._projects[0].project_id  # noqa: SLF001
+    # Seed a previously applied UNHOLD dedupe key so duplicate convergence is also tested!
+    prev_unhold = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        dedupe_key="dup-unhold-merging",
+        actor="ops-oncall",
+    )
+    runtime_store.complete_intent(prev_unhold.id, status=ControlIntentStatus.APPLIED)
+    fifo_sched._remember_dedupe(fifo_proj_id, prev_unhold)  # noqa: SLF001
+
+    hold_1 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.HOLD,
+        spec_id=spec_fifo.id,
+        payload={"reason": "freeze during merge"},
+        actor="ops-oncall",
+        request_id="req-fifo-hold-1",
+    )
+    unhold_2 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        actor="ops-oncall",
+        request_id="req-fifo-unhold-2",
+    )
+    dup_unhold_3 = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.UNHOLD,
+        spec_id=spec_fifo.id,
+        payload={},
+        dedupe_key="dup-unhold-merging",
+        actor="ops-oncall",
+        request_id="req-fifo-unhold-3",
+    )
+
+    fifo_sched.run_forever(max_cycles=1)
+    for deferred_id in (hold_1.id, unhold_2.id, dup_unhold_3.id):
+        deferred_row = runtime_store.get_intent(deferred_id)
+        assert deferred_row is not None
+        assert deferred_row.status == ControlIntentStatus.PENDING
+    assert runtime_store.get_spec_controls(spec_fifo.id).held is False
+
+    # Now the in-flight merge fails back to NEEDS_HUMAN: next cycle drains strictly in FIFO
+    # order (HOLD #1 -> UNHOLD #2 -> UNHOLD #3), leaving held=False (never inverted to True!).
+    runtime_store.update_run(
+        fifo_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                "status_reason": "Simulated merge failure",
+            }
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    for applied_id in (hold_1.id, unhold_2.id, dup_unhold_3.id):
+        applied_row = runtime_store.get_intent(applied_id)
+        assert applied_row is not None
+        assert applied_row.status == ControlIntentStatus.APPLIED
+    assert runtime_store.get_spec_controls(spec_fifo.id).held is False
+    assert (
+        runtime_store.has_pending_control_intent(spec_fifo.id, (ControlIntentKind.HOLD,)) is False
+    )
+
+
+def test_scheduler_drains_set_verify_profile_intents_with_policy_rank_and_merging_deferral(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Scheduler drains SET_VERIFY_PROFILE FIFO with policy, rank checks, and MERGING deferral."""
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        VerifyProfileRule,
+        save_config,
+        specs_root_path,
+    )
+    from forgecruise.models import NeedsHumanGate
+
+    cfg = ProjectConfig(
+        project_name="sched-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        protected_branches=[],
+        approval_policy=ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+        control_policy=ControlPolicyConfig(profile_escalators=["sec-lead"]),
+        verify_profiles=[
+            VerifyProfileRule(name="dev", branches=["dev/*"], rank=10, default_verify_cmd="true"),
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            ),
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sched-esc",
+        title="Scheduler verify profile escalation",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+
+    # 1. Unauthorized actor & bot actor fail closed.
+    bad_actor = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="random-user",
+    )
+    bot_actor = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="fc-bot[bot]",
+    )
+    # 2. Authorized escalation to rank 50 succeeds, then downgrade to rank 10 fails closed!
+    good_esc = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="sec-lead",
+        request_id="req-sched-esc-1",
+    )
+    same_noop = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "strict"},
+        actor="sec-lead",
+        request_id="req-sched-esc-2",
+    )
+    bad_down = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        spec_id=spec.id,
+        payload={"profile": "dev"},
+        actor="sec-lead",
+    )
+
+    # Put run in MERGING first -> intents defer without applying!
+    merging_run = runtime_store.create_run(
+        RunRecord(
+            id="run-merging-esc",
+            spec_id=spec.id,
+            phase=RunPhase.MERGING,
+            branch_name=f"fc/{spec.id}-{spec.slug}",
+            target_branch="main",
+            max_autofix_rounds=1,
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_intent(bad_actor.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(bot_actor.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(good_esc.id).status == ControlIntentStatus.PENDING  # type: ignore[union-attr]
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile is None
+
+    # Merge fails back to NEEDS_HUMAN -> next cycle drains FIFO cleanly!
+    runtime_store.update_run(
+        merging_run.model_copy(
+            update={
+                "phase": RunPhase.NEEDS_HUMAN,
+                "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                "status_reason": "Simulated merge failure",
+            }
+        )
+    )
+    ConcurrentScheduler(engine, interval=0.05).run_forever(max_cycles=1)
+    assert runtime_store.get_intent(good_esc.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(same_noop.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    down_row = runtime_store.get_intent(bad_down.id)
+    assert down_row is not None and down_row.status == ControlIntentStatus.FAILED
+    assert "downgrade" in (down_row.error or "").lower()
+    assert runtime_store.get_spec_controls(spec.id).forced_verify_profile == "strict"
+    esc_events = runtime_store.list_events_by_types(["run.verify_profile_escalated"])
+    assert len(esc_events) == 1
+    assert esc_events[0].payload["profile"] == "strict"
+
+
+def test_scheduler_duplicate_set_verify_profile_fails_closed_after_merge_or_invalid_inputs(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Duplicate dedupe_key SET_VERIFY_PROFILE intents still enforce CAS, terminal & ctrl checks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from forgecruise.config import VerifyProfileRule, save_config, specs_root_path
+
+    cfg = ProjectConfig(
+        project_name="sched-dup-esc",
+        default_branch="main",
+        default_verify_cmd="true",
+        protected_branches=[],
+        verify_profiles=[
+            VerifyProfileRule(
+                name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+            )
+        ],
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="sched-dup-esc",
+        title="Scheduler duplicate fail-closed",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    scheduler = ConcurrentScheduler(engine, interval=0.05)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        assert runtime_store.get_intent(first.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+
+        # Duplicate with control char or stale expected_run_id must FAIL (never converge APPLIED!).
+        dup_ctrl = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict\n"},
+            dedupe_key="dup-strict",
+        )
+        dup_cas = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            expected_run_id="run-does-not-exist",
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        assert runtime_store.get_intent(dup_ctrl.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+        assert runtime_store.get_intent(dup_cas.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+
+        # After Spec reaches MERGED, duplicate dedupe_key must FAIL with already_merged!
+        runtime_store.create_run(
+            RunRecord(
+                id="run-merged-dup",
+                spec_id=spec.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{spec.id}-{spec.slug}",
+                target_branch="main",
+                max_autofix_rounds=1,
+            )
+        )
+        dup_merged = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.SET_VERIFY_PROFILE,
+            spec_id=spec.id,
+            payload={"profile": "strict"},
+            dedupe_key="dup-strict",
+        )
+        scheduler._drain_control_intents(pool, lambda _f: None)
+        merged_row = runtime_store.get_intent(dup_merged.id)
+        assert merged_row is not None and merged_row.status == ControlIntentStatus.FAILED
+        assert "already_merged" in (merged_row.error or "")
+
+
+def test_targeted_webhook_tick_still_drains_global_control_intents_for_quiet_projects(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Control intents queued on quiet projects still drain on targeted webhook ticks."""
+    from forgecruise.webhook import WebhookWakeupHint
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    store_a = RuntimeStore(repo_a / ".forgecruise" / "state" / "runtime.db")
+    store_b = RuntimeStore(repo_b / ".forgecruise" / "state" / "runtime.db")
+    try:
+        cfg_a = ProjectConfig(
+            project_name="proj-a",
+            repo_url="https://github.com/org/alpha.git",
+            default_branch="main",
+            default_verify_cmd="true",
+            runner=RunnerKind.MOCK,
+        )
+        cfg_b = ProjectConfig(
+            project_name="proj-b",
+            repo_url="https://github.com/org/beta.git",
+            default_branch="main",
+            default_verify_cmd="true",
+            runner=RunnerKind.MOCK,
+        )
+        engine_a, _ss_a = _build_engine(repo_a, store_a, config=cfg_a)
+        engine_b, ss_b = _build_engine(repo_b, store_b, config=cfg_b)
+        engine_a.project_id = "proj-a"
+        engine_b.project_id = "proj-b"
+
+        spec_b = ss_b.create_spec(
+            kind=SpecKind.FIX,
+            slug="quiet-held",
+            title="Quiet project spec",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+
+        polled: list[str] = []
+        orig_poll_a = engine_a.poll_approved_prs
+        orig_poll_b = engine_b.poll_approved_prs
+
+        def _wrap(pid: str, fn: Any) -> Any:
+            def _inner(*args: Any, **kwargs: Any) -> Any:
+                polled.append(pid)
+                return fn(*args, **kwargs)
+
+            return _inner
+
+        engine_a.poll_approved_prs = _wrap("proj-a", orig_poll_a)  # type: ignore[method-assign]
+        engine_b.poll_approved_prs = _wrap("proj-b", orig_poll_b)  # type: ignore[method-assign]
+
+        now = [200.0]
+        sched = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=20.0,
+            clock=lambda: now[0],
+        )
+
+        intent_id_box: list[int] = []
+
+        wait_step = sched._wait_step
+
+        def _trigger_targeted_with_quiet_intent(*args: Any, **kwargs: Any) -> None:
+            ss_b.mark_ready(spec_b.id)
+            intent = store_b.enqueue_intent(
+                kind=ControlIntentKind.HOLD,
+                spec_id=spec_b.id,
+                payload={"reason": "operator freeze during targeted tick"},
+            )
+            intent_id_box.append(intent.id)
+            now[0] = 202.0
+            sched.notify_wakeup_hints(
+                frozenset(
+                    {
+                        WebhookWakeupHint(
+                            provider="github",
+                            event_name="push",
+                            repo_urls=("github.com/org/alpha",),
+                            repo_slugs=("org/alpha",),
+                        )
+                    }
+                )
+            )
+
+            wait_step(*args, **kwargs)
+
+        sched._wait_step = _trigger_targeted_with_quiet_intent  # type: ignore[method-assign]
+        summary = sched.run_forever(max_cycles=2)
+
+        assert summary.cycles == 2
+        # Cycle 2 was strictly targeted to proj-a (proj-b was NOT polled)
+        assert len(polled) == 3
+        assert polled[2] == "proj-a"
+        # Yet proj-b's HOLD control intent was drained and applied globally on Cycle 2!
+        applied = store_b.get_intent(intent_id_box[0])
+        assert applied is not None and applied.status == ControlIntentStatus.APPLIED
+        assert store_b.get_spec_controls(spec_b.id).held is True
+    finally:
+        store_a.close()
+        store_b.close()

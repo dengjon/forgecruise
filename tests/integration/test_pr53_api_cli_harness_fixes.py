@@ -494,3 +494,59 @@ def test_harness_api_multi_project_lesson_health_owner_filter_db_degradation_and
         assert all(h["churn_commits"] is None for h in degraded_data["lesson_health"])
         assert not any("graduation-ready" in s["title"] for s in degraded_data["suggestions"])
         assert not any("ineffective" in s["title"] for s in degraded_data["suggestions"])
+
+
+def test_spec_controls_redaction_v7_ro_fallback_and_control_sse_parity(
+    ctx: WorkspaceContext,
+) -> None:
+    """FEAT-080: SpecView redacts hold metadata, degrades on v7 mode=ro, and streams control SSE."""
+    run = seed_run(ctx)
+    secret = "ghp_SpecControlSecret987654321"
+    with RuntimeStore(ctx.runtime_db) as store:
+        store.apply_spec_hold(
+            spec_id=run.spec_id,
+            held=True,
+            reason=f"Hold for audit {secret}",
+            actor=f"ops-{secret}",
+            run_id=run.id,
+        )
+        store.apply_spec_verify_profile(
+            spec_id=run.spec_id,
+            profile_name="strict",
+            validator=lambda _cur: (None, -1, 80, True),
+            actor="alice",
+            run_id=run.id,
+        )
+
+    with TestClient(create_app(ctx)) as client:
+        resp = client.get(f"/api/specs/{run.spec_id}")
+        assert resp.status_code == 200
+        assert secret not in resp.text
+        data = resp.json()
+        assert data["held"] is True
+        assert "[REDACTED]" in data["hold_reason"]
+        assert "[REDACTED]" in data["held_by"]
+        assert data["forced_verify_profile"] == "strict"
+
+        with client.stream("GET", "/api/events", params={"since_id": 0, "max_events": 2}) as stream:
+            sse_text = "".join(stream.iter_text())
+        assert "event: run.held" in sse_text
+        assert "event: run.verify_profile_escalated" in sse_text
+        assert secret not in sse_text
+
+    # Downgrade to v7 and verify mode=ro read leaves PRAGMA user_version at 7 with default fields.
+    with sqlite3.connect(str(ctx.runtime_db)) as raw:
+        raw.execute("DROP TABLE spec_controls")
+        raw.execute("DROP INDEX IF EXISTS idx_control_intents_request_id")
+        raw.execute("PRAGMA user_version = 7;")
+        raw.commit()
+
+    with TestClient(create_app(ctx)) as client:
+        v7_spec = client.get(f"/api/specs/{run.spec_id}").json()
+        assert v7_spec["held"] is False
+        assert v7_spec["hold_reason"] is None
+        assert v7_spec["held_by"] is None
+        assert v7_spec["forced_verify_profile"] is None
+
+    with sqlite3.connect(str(ctx.runtime_db)) as verify:
+        assert int(verify.execute("PRAGMA user_version;").fetchone()[0]) == 7

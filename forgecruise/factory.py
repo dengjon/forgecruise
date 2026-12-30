@@ -68,7 +68,7 @@ from forgecruise.verify_executors import (
     HostVerifyExecutor,
     VerifyExecutor,
 )
-from forgecruise.webhook import WebhookWakeupServer, parse_webhook_listen
+from forgecruise.webhook import WebhookWakeupHint, WebhookWakeupServer, parse_webhook_listen
 from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
 
 
@@ -148,6 +148,8 @@ def build_sandbox(
             verify_cache_dir=cfg.verify_cache_dir,
             verify_transient_retries=cfg.verify_transient_retries,
             verify_total_budget_sec=cfg.verify_total_budget_sec,
+            submodules=cfg.submodules,
+            submodule_mirrors=cfg.submodule_mirrors,
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
@@ -177,6 +179,8 @@ def build_sandbox(
         verify_cache_dir=cfg.verify_cache_dir,
         verify_transient_retries=cfg.verify_transient_retries,
         verify_total_budget_sec=cfg.verify_total_budget_sec,
+        submodules=cfg.submodules,
+        submodule_mirrors=cfg.submodule_mirrors,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
         repo_locks=repo_locks,
@@ -304,6 +308,9 @@ def build_host(
     """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
     cfg = ctx.config
     bot_identities = _configured_bot_identities(cfg)
+    ignored_pending_status_contexts: tuple[str, ...] = (
+        (cfg.commit_status_context,) if cfg.publish_commit_status else ()
+    )
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else build_github_token_provider(cfg)
@@ -314,6 +321,7 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
@@ -323,6 +331,7 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
@@ -332,9 +341,15 @@ def build_host(
             repo_locks=repo_locks,
             approval_policy=cfg.approval_policy,
             bot_identities=bot_identities,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
         )
     if cfg.host == HostKind.LOCAL:
-        return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
+        return LocalGitAdapter(
+            ctx.target_repo,
+            store,
+            repo_locks=repo_locks,
+            ignored_pending_status_contexts=ignored_pending_status_contexts,
+        )
     raise GitHostError(
         f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
     )
@@ -659,6 +674,7 @@ def build_webhook_wakeup_server(
     config: WebhookTriggerConfig | None,
     *,
     on_wakeup: Callable[[], None] | None = None,
+    on_wakeup_hints: Callable[[frozenset[WebhookWakeupHint] | None], None] | None = None,
     listen_override: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> WebhookWakeupServer | None:
@@ -685,7 +701,12 @@ def build_webhook_wakeup_server(
     if effective is None or not effective.enabled:
         return None
     secret = effective.resolve_secret(env=env)
-    return WebhookWakeupServer(effective, secret=secret, on_wakeup=on_wakeup)
+    return WebhookWakeupServer(
+        effective,
+        secret=secret,
+        on_wakeup=on_wakeup,
+        on_wakeup_hints=on_wakeup_hints,
+    )
 
 
 class EngineFactory:

@@ -975,3 +975,88 @@ def test_cloud_latest_qualifying_approval(tmp_path: Path, dated: bool) -> None:
     )
     assert pr.approved and pr.approval_time_floor is not None
     assert pr.approval_time_floor.isoformat() == fresh
+
+
+def test_bitbucket_server_and_cloud_adapters_ignore_only_exact_key_inprogress(
+    tmp_path: Path,
+) -> None:
+    # Bitbucket Server via BitbucketAdapter facade
+    def fake_server_http(_m: str, url: str, *_args: Any) -> HttpResponse:
+        if "/rest/build-status/1.0/commits/" in url:
+            return _json_resp(
+                {
+                    "isLastPage": True,
+                    "values": [
+                        {
+                            "key": "forgecruise/verify",
+                            "name": "ForgeCruise Verify",
+                            "state": "INPROGRESS",
+                        }
+                    ],
+                }
+            )
+        if url.endswith("/merge"):
+            return _json_resp({"conflicted": False, "outcome": "CLEAN"})
+        return _json_resp({"values": []})
+
+    bb_server = BitbucketAdapter(
+        tmp_path,
+        host_auth=HostAuthConfig(
+            provider="bitbucket",
+            flavor="server",
+            api_base_url="https://bb.example.com",
+            project_key="ENG",
+            repo_slug="app",
+            token_env="BB",
+        ),
+        env={"BB": "tok"},
+        http_fn=fake_server_http,
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    pr_srv = bb_server.delegate._hydrate_pr(
+        {
+            "id": 11,
+            "state": "OPEN",
+            "fromRef": {"displayId": "fc/FIX-1", "latestCommit": "a" * 40},
+            "toRef": {"displayId": "main"},
+            "reviewers": [],
+        }
+    )
+    assert pr_srv.checks_status == CheckStatus.PASSED
+
+    # Bitbucket Cloud via BitbucketAdapter facade: display name mismatch must NOT be ignored
+    def fake_cloud_http(_m: str, url: str, *_args: Any) -> HttpResponse:
+        if "/statuses" in url:
+            return _json_resp(
+                {
+                    "values": [
+                        {
+                            "key": "external/build",
+                            "name": "forgecruise/verify",
+                            "state": "INPROGRESS",
+                        }
+                    ]
+                }
+            )
+        if "/diffstat" in url:
+            return _json_resp({"values": []})
+        return _json_resp({"values": []})
+
+    bb_cloud = BitbucketAdapter(
+        tmp_path,
+        repo_url="https://bitbucket.org/org/app.git",
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="cloud", token_env="BB"),
+        env={"BB": "tok"},
+        http_fn=fake_cloud_http,
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    pr_cld = bb_cloud.delegate._hydrate_pr(
+        {
+            "id": 12,
+            "state": "OPEN",
+            "source": {"branch": {"name": "fc/FIX-2"}, "commit": {"hash": "b" * 40}},
+            "destination": {"branch": {"name": "main"}},
+            "participants": [],
+        }
+    )
+    assert pr_cld.checks_status == CheckStatus.PENDING

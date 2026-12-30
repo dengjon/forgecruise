@@ -1474,3 +1474,205 @@ def test_workspace_daemon_reconcile_interrupted_runs_respects_orchestrator_lock(
     with RuntimeStore(ctx_b.runtime_db, read_only=True) as store_b:
         run_b = store_b.get_run("run-beta-int")
         assert run_b is not None and run_b.phase == RunPhase.ABORTED
+
+
+def test_workspace_daemon_targeted_bitbucket_server_webhook_and_owner_notification(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-project WorkspaceDaemon routes Bitbucket Server SSH/SCM hints & delivers spec_owner."""
+    import hashlib
+    import hmac
+    import http.client
+
+    from forgecruise.config import local_overrides_path
+    from forgecruise.ports import NotificationEvent
+    from forgecruise.runners.mock import MockScenario
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    ws_root = tmp_path / "ws-targeted-wh"
+    ws_root.mkdir()
+    save_workspace_config(
+        ws_root,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    repo_a = git_repo_factory(tmp_path / "repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "repo-beta")
+    for proj_id, repo_dir, remote_url in (
+        ("alpha", repo_a, "https://bitbucket.internal/scm/ENG/alpha.git"),
+        ("beta", repo_b, "https://bitbucket.internal/scm/ENG/beta.git"),
+    ):
+        proj_dir = ws_root / "projects" / proj_id
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(repo_dir),
+                    "repo_url": remote_url,
+                    "default_branch": "main",
+                    "protected_branches": [],
+                    "default_verify_cmd": f"{sys.executable} -c 'print(1)'",
+                    "host": "local",
+                    "runner": "mock",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    secret = "bb-server-ws-secret"
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "webhook_trigger": {
+                    "enabled": True,
+                    "provider": "bitbucket_server",
+                    "secret_env": "FC_TEST_BB_WH_SECRET",
+                    "bind_host": "127.0.0.1",
+                    "bind_port": 0,
+                    "debounce_sec": 0.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RecordingNotifier:
+        def __init__(self) -> None:
+            self.events: list[NotificationEvent] = []
+
+        def notify(self, event: NotificationEvent) -> None:
+            self.events.append(event)
+
+        def close(self, timeout_sec: float = 5.0) -> None:
+            pass
+
+    polled_projects: list[str] = []
+    wh_port_box: list[int] = []
+    alpha_spec_store_box: list[FilesystemSpecStore] = []
+
+    def _custom_factory(ctx, spec_store, lesson_store, store, ensure_repo=False):  # type: ignore[no-untyped-def]
+        if ctx.project_id == "alpha":
+            alpha_spec_store_box.append(spec_store)
+        runner = MockRunner(
+            scenarios={"FIX-001": MockScenario(initial_files={"app/a.py": "A = 1\n"})}
+        )
+        sandbox = GitWorktreeSandbox(
+            ctx.target_repo,
+            protected_paths=ctx.config.protected_paths,
+            worktrees_root=ctx.worktrees_dir,
+            state_dir=ctx.state_dir,
+            project_id=ctx.project_id,
+        )
+        host = LocalGitAdapter(ctx.target_repo, store)
+        eng = WorkflowEngine(
+            repo_root=ctx.target_repo,
+            config=ctx.config,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+            project_id=ctx.project_id,
+        )
+        orig_poll = eng.poll_approved_prs
+
+        def _wrapped_poll(*args, **kwargs):  # type: ignore[no-untyped-def]
+            polled_projects.append(ctx.project_id or "")
+            return orig_poll(*args, **kwargs)
+
+        eng.poll_approved_prs = _wrapped_poll  # type: ignore[method-assign]
+        return eng
+
+    notifier = _RecordingNotifier()
+
+    def _on_ready(sched) -> None:  # type: ignore[no-untyped-def]
+        wait_step = sched._wait_step
+
+        def _send_after_cycle1(*args, **kwargs):  # type: ignore[no-untyped-def]
+            wh = sched._webhook_server
+            assert wh is not None and wh.is_running
+            wh_port_box.append(wh.bound_port)
+
+            # Create an owned ready Spec on alpha BEFORE sending targeted webhook
+            spec = alpha_spec_store_box[0].create_spec(
+                kind=SpecKind.FIX,
+                slug="owned-alpha-fix",
+                title="Owned fix on alpha",
+                target_branch="main",
+                allowed_paths=["app/a.py"],
+                owner="alice",
+            )
+            alpha_spec_store_box[0].mark_ready(spec.id)
+
+            # Bitbucket Server webhook using SSH :7999 URL matching HTTPS /scm/ repo_url!
+            body = json.dumps(
+                {
+                    "pullRequest": {
+                        "toRef": {
+                            "repository": {
+                                "slug": "alpha",
+                                "project": {"key": "ENG"},
+                                "links": {
+                                    "clone": [
+                                        {
+                                            "href": "ssh://git@bitbucket.internal:7999/eng/alpha.git",
+                                            "name": "ssh",
+                                        }
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                }
+            ).encode("utf-8")
+            sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            conn = http.client.HTTPConnection("127.0.0.1", wh.bound_port, timeout=5.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/webhook",
+                    body=body,
+                    headers={"X-Hub-Signature": sig, "X-Event-Key": "pr:approved"},
+                )
+                assert conn.getresponse().status == 202
+            finally:
+                conn.close()
+
+            wait_step(*args, **kwargs)
+
+        monkeypatch.setattr(sched, "_wait_step", _send_after_cycle1)
+
+    monkeypatch.setenv("FC_TEST_BB_WH_SECRET", secret)
+    daemon = WorkspaceDaemon(
+        ws_root,
+        engine_factory=_custom_factory,
+        ensure_repos=False,
+        env={**os.environ, "FC_TEST_BB_WH_SECRET": secret},
+    )
+    summary, skipped, _reason = daemon.run_forever(
+        interval=10.0,
+        max_cycles=2,
+        reconcile=False,
+        on_scheduler_ready=_on_ready,
+        notifier=notifier,
+    )
+    assert skipped is False
+    assert summary.cycles == 2
+    # Cycle 1 polled both alpha & beta; Cycle 2 (targeted webhook) polled ONLY alpha!
+    assert len(polled_projects) == 3
+    assert set(polled_projects[:2]) == {"alpha", "beta"}
+    assert polled_projects[2] == "alpha"
+    # Alpha's owned spec merged and emitted a run.merged NotificationEvent with spec_owner="alice"
+    merged_events = [ev for ev in notifier.events if ev.event_type == "run.merged"]
+    assert len(merged_events) == 1
+    assert merged_events[0].project_id == "alpha"
+    assert merged_events[0].spec_id == "FIX-001"
+    assert merged_events[0].spec_owner == "alice"

@@ -3082,3 +3082,58 @@ def test_cleanup_worktree_refuses_unregistered_and_symlinked_paths_while_cleanin
     # Prior-root registered worktree IS cleaned safely
     current_sb.cleanup_worktree(wt)
     assert not wt.exists()
+
+
+def test_assembled_submodule_gitlink_mutation_remains_nonwaivable_unsupported_entry(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FEAT-075: Assembled submodule stays clean, while any agent gitlink edit is non-waivable."""
+    from forgecruise.config import SubmoduleMode
+    from forgecruise.models import BoundaryNonWaivableReason, SpecStatus
+
+    sub = tmp_path / "sub-mirror"
+    sub.mkdir()
+    _git_cmd(sub, "init", "-b", "main")
+    _git_cmd(sub, "config", "user.name", "Test")
+    _git_cmd(sub, "config", "user.email", "test@example.com")
+    (sub / "mod.py").write_text("VAL = 1\n", encoding="utf-8")
+    _git_cmd(sub, "add", "mod.py")
+    _git_cmd(sub, "commit", "-m", "v1")
+    oid_v1 = _git_cmd(sub, "rev-parse", "HEAD")
+
+    (sub / "mod.py").write_text("VAL = 2\n", encoding="utf-8")
+    _git_cmd(sub, "add", "mod.py")
+    _git_cmd(sub, "commit", "-m", "v2")
+    oid_v2 = _git_cmd(sub, "rev-parse", "HEAD")
+
+    _git_cmd(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{oid_v1},vendor/sub")
+    _git_cmd(temp_repo, "commit", "-m", "pin submodule")
+
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/sub": str(sub)},
+    )
+    spec = SpecContract(
+        id="FEAT-075",
+        title="Guard assembled submodule",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["README.md", "vendor/sub"],
+        body_markdown="test",
+    )
+    wt, base_sha = sb.prepare_worktree("FEAT-075", "fc/FEAT-075-guard-pg", "main")
+    try:
+        (wt / "README.md").write_text("updated\n", encoding="utf-8")
+        clean_res = sb.check_path_boundaries(wt, base_sha, spec)
+        assert clean_res.passed, clean_res.reason
+
+        # Agent advancing gitlink commit in worktree is blocked as non-waivable
+        _git_cmd(wt, "update-index", "--cacheinfo", f"160000,{oid_v2},vendor/sub")
+        blocked_res = sb.check_path_boundaries(wt, base_sha, spec)
+        assert not blocked_res.passed
+        assert BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY in blocked_res.nonwaivable_reasons
+    finally:
+        sb.cleanup_worktree(wt)

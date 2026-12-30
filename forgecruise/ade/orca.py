@@ -22,6 +22,7 @@ from forgecruise.config import (
     BoundaryPolicyConfig,
     ConfigError,
     OrcaConfig,
+    SubmoduleMode,
 )
 from forgecruise.models import (
     CodingRequest,
@@ -39,7 +40,12 @@ from forgecruise.runners._protocol import (
     build_coding_prompt,
 )
 from forgecruise.verify_executors import VerifyExecutor
-from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, build_sanitized_env
+from forgecruise.workspace import (
+    GitWorktreeSandbox,
+    WorkspaceError,
+    _make_scratch_tree_writable,
+    build_sanitized_env,
+)
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 WhichFn = Callable[[str], str | None]
@@ -1529,6 +1535,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         verify_transient_retries: int = 0,
         verify_total_budget_sec: int | None = None,
         verify_retry_backoff_sec: float = 2.0,
+        submodules: SubmoduleMode | str = SubmoduleMode.NONE,
+        submodule_mirrors: Mapping[str, str] | None = None,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
     ) -> None:
@@ -1554,6 +1562,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             verify_transient_retries=verify_transient_retries,
             verify_total_budget_sec=verify_total_budget_sec,
             verify_retry_backoff_sec=verify_retry_backoff_sec,
+            submodules=submodules,
+            submodule_mirrors=submodule_mirrors,
             author_name=author_name,
             author_email=author_email,
         )
@@ -1753,9 +1763,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             item_repo_id = _extract_item_repo_id(item, clean_id)
             if expected_repo_id and item_repo_id and item_repo_id != expected_repo_id:
                 continue
-            candidate_path = Path(raw_path)
             try:
-                resolved_candidate = candidate_path.expanduser().resolve()
+                resolved_candidate = Path(raw_path).expanduser().resolve()
             except OSError:
                 continue
             if not (
@@ -1781,7 +1790,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 )
             if target_branch is not None:
                 linked_info = linked_worktrees.get(resolved_candidate)
-                if linked_info is None or not linked_info[1] or not candidate_path.is_dir():
+                if linked_info is None or not linked_info[1] or not resolved_candidate.is_dir():
                     raise WorkspaceError(
                         f"Orca worktree {clean_id!r} ({resolved_candidate}) is not an existing "
                         f"linked Git worktree of {main_root}; refusing to reuse."
@@ -1798,7 +1807,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                         f"{target_branch!r} is not verified as ForgeCruise-owned; refusing to "
                         "reuse or reset."
                     )
-            matches.append((clean_id, candidate_path))
+            matches.append((clean_id, resolved_candidate))
 
         if len(matches) > 1:
             raise WorkspaceError(
@@ -1808,7 +1817,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         if len(matches) == 1:
             clean_id, matched = matches[0]
             if target_branch is not None:
-                actual = linked_worktrees[matched.expanduser().resolve()][0]
+                actual = linked_worktrees[matched][0]
                 if actual != target_branch:
                     raise WorkspaceError(
                         f"Orca worktree {clean_id!r} has Git branch {actual!r}, "
@@ -1978,7 +1987,10 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             )
         if (
             not reset_if_on_branch
-            and self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout
+            and self._run_git(
+                ["status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all"],
+                cwd=worktree_path,
+            ).stdout
         ):
             raise WorkspaceError("Refusing dirty Orca worktree")
 
@@ -1992,9 +2004,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             if not reset_if_on_branch and self.get_head_sha(worktree_path) != commit_sha:
                 raise WorkspaceError("Orca checkout differs from resolved branch SHA")
             if reset_if_on_branch:
+                if self.submodules != SubmoduleMode.NONE:
+                    _make_scratch_tree_writable(worktree_path)
                 self._run_git(["reset", "--hard", commit_sha], cwd=worktree_path, check=True)
                 if clean_untracked:
-                    self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
+                    clean_flags = "-ffd" if self.submodules != SubmoduleMode.NONE else "-fd"
+                    self._run_git(["clean", clean_flags], cwd=worktree_path, check=False)
             return
 
         self._guard_other_branch_holder(
@@ -2010,9 +2025,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             if local_proc.returncode == 0 and local_proc.stdout.strip() == commit_sha
             else ["checkout", "-B", normalized_branch, commit_sha]
         )
+        if self.submodules != SubmoduleMode.NONE:
+            _make_scratch_tree_writable(worktree_path)
         self._run_git(checkout_args, cwd=worktree_path, check=True)
         if clean_untracked:
-            self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
+            clean_flags = "-ffd" if self.submodules != SubmoduleMode.NONE else "-fd"
+            self._run_git(["clean", clean_flags], cwd=worktree_path, check=False)
 
     def _acquire_worktree(
         self,
@@ -2026,13 +2044,15 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         pass_branch_if_new: bool = False,
         create_error_context: str,
     ) -> Path:
+        submodule_plan = self._plan_submodules(align_sha)
         repo_selector = self._resolve_repo_selector()
         clean_name = spec_id.strip().upper()
         normalized_branch = _normalize_branch_name(branch_name)
         existing = self._find_existing_orca_worktree(
             repo_selector=repo_selector, spec_id=clean_name, branch_name=normalized_branch
         )
-        if existing is not None and existing[1].is_dir():
+        newly_created = existing is None or not existing[1].is_dir()
+        if existing is not None and not newly_created:
             wt_ref, wt_path = existing
         else:
             self._guard_other_branch_holder(normalized_branch, spec_id=clean_name)
@@ -2056,17 +2076,62 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 ) from exc
             wt_ref, wt_path = self._verify_created_worktree(created, repo_selector=repo_selector)
 
-        self._align_worktree_checkout(
-            wt_path,
-            normalized_branch,
-            align_sha,
-            spec_id=clean_name,
-            verified_owned=True,
-            reset_if_on_branch=reset_if_on_branch,
-            clean_untracked=clean_untracked,
-        )
         with self._orca_state_lock:
             self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+        try:
+            prior_submodule_paths: set[str] = set()
+            if self.submodules != SubmoduleMode.NONE and not newly_created:
+                with contextlib.suppress(WorkspaceError):
+                    prior_submodule_paths = self._top_level_gitlink_paths(
+                        self.get_head_sha(wt_path), cwd=wt_path
+                    )
+
+            if not newly_created and not reset_if_on_branch:
+                for entry in submodule_plan:
+                    nested = wt_path / entry.rel_path
+                    if nested.resolve() != nested:
+                        raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                    if not nested.is_dir() or not any(nested.iterdir()):
+                        continue
+                    if (
+                        not (nested / ".git").exists()
+                        or self._run_git(
+                            [
+                                "status",
+                                "--porcelain",
+                                "--ignore-submodules=none",
+                                "--untracked-files=all",
+                                "--ignored",
+                            ],
+                            cwd=nested,
+                        ).stdout
+                        or self.get_head_sha(nested) != entry.oid
+                    ):
+                        raise WorkspaceError(
+                            f"Refusing dirty Orca worktree submodule {entry.rel_path!r}"
+                        )
+
+            self._align_worktree_checkout(
+                wt_path,
+                normalized_branch,
+                align_sha,
+                spec_id=clean_name,
+                verified_owned=True,
+                reset_if_on_branch=reset_if_on_branch,
+                clean_untracked=clean_untracked,
+            )
+            if self.submodules != SubmoduleMode.NONE:
+                self._prune_dropped_submodule_dirs(
+                    wt_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in submodule_plan},
+                )
+            if submodule_plan:
+                self._assemble_submodules_for_worktree(wt_path, align_sha, plan=submodule_plan)
+        except Exception:
+            if newly_created:
+                self.cleanup_worktree(wt_path)
+            raise
         return wt_path
 
     def prepare_worktree(

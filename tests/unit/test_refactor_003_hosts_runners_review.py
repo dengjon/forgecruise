@@ -2030,3 +2030,99 @@ def test_http_transport_and_status_share_single_max_attempts_budget_and_dynamic_
         )
     assert connect_calls == 3
     assert dynamic_sleeps == [0.25, 0.5]
+
+
+def test_github_and_gitlab_rollup_protocol_exact_self_context_pending_isolation() -> None:
+    # --- GitHub ---
+    # 1. Exact StatusContext.context PENDING ignored -> preserves empty-set PASSED
+    gh_st, gh_summary = _rollup_checks(
+        [{"__typename": "StatusContext", "context": "forgecruise/verify", "state": "PENDING"}],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gh_st == CheckStatus.PASSED
+    assert gh_summary == "No status checks configured"
+
+    # 2. CheckRun with identical name -> NEVER ignored!
+    gh_cr, _ = _rollup_checks(
+        [
+            {
+                "__typename": "CheckRun",
+                "name": "forgecruise/verify",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+            }
+        ],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gh_cr == CheckStatus.PENDING
+
+    # 3. StatusContext FAILURE / ERROR / EXPECTED / unknown -> NEVER ignored
+    for bad_state, expected in (
+        ("FAILURE", CheckStatus.FAILED),
+        ("ERROR", CheckStatus.FAILED),
+        ("EXPECTED", CheckStatus.PENDING),
+        ("UNKNOWN_STATE", CheckStatus.PENDING),
+    ):
+        st_bad, _ = _rollup_checks(
+            [{"__typename": "StatusContext", "context": "forgecruise/verify", "state": bad_state}],
+            ignored_pending_status_contexts=("forgecruise/verify",),
+        )
+        assert st_bad == expected
+
+    # 4. External StatusContext PENDING -> NEVER ignored
+    gh_ext, _ = _rollup_checks(
+        [
+            {"__typename": "StatusContext", "context": "forgecruise/verify", "state": "PENDING"},
+            {"__typename": "StatusContext", "context": "ci/build", "state": "PENDING"},
+        ],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gh_ext == CheckStatus.PENDING
+
+    # --- GitLab ---
+    # 1. Deduplicates by latest id FIRST: older pending + newer failed -> FAILED (NOT ignored)
+    gl_dedup_fail, _ = _rollup_gitlab_checks(
+        None,
+        [
+            {"id": 10, "name": "forgecruise/verify", "status": "pending"},
+            {"id": 11, "name": "forgecruise/verify", "status": "failed"},
+        ],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gl_dedup_fail == CheckStatus.FAILED
+
+    # 2. Older failed + newer pending -> latest id is pending -> ignored (empty-set PASSED)
+    gl_dedup_pend, gl_summary = _rollup_gitlab_checks(
+        None,
+        [
+            {"id": 10, "name": "forgecruise/verify", "status": "failed"},
+            {"id": 12, "name": "forgecruise/verify", "status": "pending"},
+        ],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gl_dedup_pend == CheckStatus.PASSED
+    assert gl_summary == "No status checks configured"
+
+    # 3. Independent head_pipeline in running/pending -> NEVER ignored
+    gl_pipe, _ = _rollup_gitlab_checks(
+        {"id": 99, "status": "running"},
+        [{"id": 12, "name": "forgecruise/verify", "status": "pending"}],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gl_pipe == CheckStatus.PENDING
+
+    # 4. Unknown status & status_error -> NEVER ignored
+    gl_unknown, _ = _rollup_gitlab_checks(
+        None,
+        [{"id": 12, "name": "forgecruise/verify", "status": "created"}],
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gl_unknown == CheckStatus.PENDING
+
+    gl_err, _ = _rollup_gitlab_checks(
+        None,
+        [{"id": 12, "name": "forgecruise/verify", "status": "pending"}],
+        status_error="commit statuses unavailable (HTTP 503)",
+        ignored_pending_status_contexts=("forgecruise/verify",),
+    )
+    assert gl_err == CheckStatus.PENDING

@@ -25,11 +25,14 @@ from forgecruise.config import (
     ProjectConfig,
     RunnerKind,
     SandboxKind,
+    SubmoduleMode,
     VerifyExecutorMode,
     WorkspaceContext,
+    _clean_git_env,
     is_engine_version_compatible,
     resolve_workspace,
     validate_orca_surface_compatibility,
+    validate_submodule_mirror_path,
     validate_worktree_root,
 )
 from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
@@ -791,6 +794,129 @@ def _evaluate_verify_executor_readiness(
     }
 
 
+def _evaluate_submodule_readiness(
+    cfg: ProjectConfig | None,
+    *,
+    git_bin: str | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Validate configured `submodule_mirrors` (zero overhead when `submodules == 'none'`)."""
+    if cfg is None:
+        return True, None
+    mode = cfg.submodules
+    if mode == SubmoduleMode.NONE:
+        return True, {
+            "mode": SubmoduleMode.NONE.value,
+            "ok": True,
+            "ready": True,
+            "checked": False,
+            "mirrors": [],
+            "errors": [],
+        }
+
+    errors: list[str] = []
+    mirror_checks: list[dict[str, Any]] = []
+    for rel_path, raw_mirror in sorted(cfg.submodule_mirrors.items()):
+        exists = False
+        is_git_repo = False
+        entry_ok = False
+        entry_error: str | None = None
+        try:
+            normalized = validate_submodule_mirror_path(
+                raw_mirror,
+                key_name=f"submodule_mirrors[{rel_path!r}]",
+                err_cls=ConfigError,
+            )
+            mirror_path = Path(normalized)
+            exists = mirror_path.exists()
+            if not exists:
+                entry_error = (
+                    f"Configured submodule mirror for {rel_path!r} does not exist: {normalized}"
+                )
+            elif not mirror_path.is_dir():
+                entry_error = (
+                    f"Configured submodule mirror for {rel_path!r} is not a directory: {normalized}"
+                )
+            elif not git_bin:
+                entry_error = (
+                    f"Git CLI unavailable to validate submodule mirror for {rel_path!r}: "
+                    f"{normalized}"
+                )
+            else:
+                mirror_real = mirror_path.resolve(strict=True)
+                if str(mirror_real) != normalized:
+                    entry_error = (
+                        f"Configured submodule mirror for {rel_path!r} resolved through a "
+                        f"symlink ({normalized} -> {mirror_real})"
+                    )
+                else:
+                    proc = subprocess.run(
+                        [
+                            git_bin,
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "rev-parse",
+                            "--git-dir",
+                        ],
+                        cwd=mirror_real,
+                        env=_clean_git_env(),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=10,
+                    )
+                    raw_git_dir = proc.stdout.strip()
+                    if proc.returncode != 0 or not raw_git_dir:
+                        detail = redact_text(
+                            proc.stderr.strip() or raw_git_dir or f"exit {proc.returncode}"
+                        )
+                        entry_error = (
+                            f"Configured submodule mirror for {rel_path!r} is not a valid Git "
+                            f"repository ({normalized}): {detail}"
+                        )
+                    else:
+                        resolved_git_dir = (mirror_real / raw_git_dir).resolve()
+                        if resolved_git_dir not in {
+                            mirror_real,
+                            (mirror_real / ".git").resolve(),
+                        }:
+                            entry_error = (
+                                f"Configured submodule mirror for {rel_path!r} is not a Git "
+                                f"repository root ({normalized})"
+                            )
+                        else:
+                            is_git_repo = True
+                            entry_ok = True
+        except (ConfigError, OSError, subprocess.SubprocessError) as exc:
+            entry_error = redact_text(str(exc))
+
+        if entry_error is not None:
+            errors.append(entry_error)
+        mirror_checks.append(
+            {
+                "path": rel_path,
+                "mirror_path": raw_mirror,
+                "exists": exists,
+                "is_git_repo": is_git_repo,
+                "ok": entry_ok,
+                "error": entry_error,
+            }
+        )
+
+    ok = not errors
+    return ok, {
+        "mode": mode.value,
+        "ok": ok,
+        "ready": ok,
+        "checked": True,
+        "mirrors": mirror_checks,
+        "errors": errors,
+    }
+
+
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
     """Compute effective `(runner, model, effort, identity_certainty, source)` across 4 stages."""
     summary: dict[str, dict[str, str | None]] = {}
@@ -1187,6 +1313,7 @@ def run_doctor(
                 github_app_verify_error = redact_text(str(exc))
 
     verify_executor_ok, verify_executor_report = _evaluate_verify_executor_readiness(ctx, cfg)
+    submodules_ok, submodules_report = _evaluate_submodule_readiness(cfg, git_bin=git_bin)
 
     healthy = (
         py_ok
@@ -1201,6 +1328,7 @@ def run_doctor(
         and council_ok
         and orca_ok
         and verify_executor_ok
+        and submodules_ok
         and host_bin_ok
         and host_auth_ok
         and github_app_key_ok
@@ -1266,6 +1394,8 @@ def run_doctor(
         "council_readiness": council_readiness,
         "verify_executor_ok": verify_executor_ok,
         "verify_executor": verify_executor_report,
+        "submodules_ok": submodules_ok,
+        "submodules": submodules_report,
         "effective_runners": effective_runners,
         "coding_review_relation": coding_review_relation,
         "review_skeptic_relation": review_skeptic_relation,
@@ -1566,6 +1696,23 @@ def render_doctor_table(
             errs = ve_info.get("errors")
             err_msg = str(errs[0]) if isinstance(errs, list) and errs else f"{ve_mode} unavailable"
             table.add_row("Verify Executor", rich_escape(f"FAIL ({err_msg})"))
+
+    sub_info = rep.get("submodules")
+    if isinstance(sub_info, dict) and sub_info.get("checked"):
+        sub_mode = str(sub_info.get("mode") or "init")
+        mirrors = sub_info.get("mirrors")
+        mirror_count = len(mirrors) if isinstance(mirrors, list) else 0
+        if sub_info.get("ok"):
+            sub_cell = f"OK (mode={sub_mode}, mirrors={mirror_count} validated)"
+        else:
+            sub_errs = sub_info.get("errors")
+            err_detail = (
+                "; ".join(str(e) for e in sub_errs)
+                if isinstance(sub_errs, list) and sub_errs
+                else "invalid mirror"
+            )
+            sub_cell = f"FAIL (mode={sub_mode}: {err_detail})"
+        table.add_row("Submodules", rich_escape(sub_cell))
 
     advisories = rep.get("advisories")
     if isinstance(advisories, list) and advisories:

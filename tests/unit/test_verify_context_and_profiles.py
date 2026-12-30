@@ -570,6 +570,32 @@ def test_full_run_uses_one_pass_for_equivalent_verify_commands(
     assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1
 
 
+def test_manifest_reads_both_stages_and_pins_local_target(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _git(temp_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(temp_repo, "commit", "--allow-empty", "-m", "advance local target")
+    cfg = load_config(temp_repo)
+    cfg.default_verify_cmd = 'test -r "$FORGECRUISE_CHANGED_FILES_FILE"'
+    specs = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=specs,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=MockRunner(),
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    assert engine.runtime.resolve_verify_target_sha("main") == _git(temp_repo, "rev-parse", "HEAD")
+    spec = specs.create_spec(kind=SpecKind.FIX, slug="manifest-stage", allowed_paths=["app/"])
+    specs.mark_ready(spec.id)
+    run = engine.tick(spec_id=spec.id)[0]
+    assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 2, (
+        run.status_reason
+    )
+
+
 def test_engine_fast_full_promotion_and_merge_trial_thread_verify_context(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
@@ -763,6 +789,10 @@ def test_resolve_verify_profile_digest_sensitivity_and_reuse_guards(
     # Legacy equivalent (no verify_profiles, no FORGECRUISE_VERIFY_STAGE): dispatch == converge
     base_cfg = ProjectConfig(default_verify_cmd="pytest -q")
     assert _profile(base_cfg, stage="dispatch") == _profile(base_cfg, stage="converge")
+
+    for field in ("default_verify_cmd", "fast_verify_cmd"):
+        cfg = base_cfg.model_copy(update={field: 'cat "$FORGECRUISE_CHANGED_FILES_FILE"'})
+        assert _profile(cfg, stage="dispatch") != _profile(cfg, stage="converge")
 
     # Every observable input changes the digest
     assert _profile(base_cfg, stage="converge") != _profile(
@@ -1366,3 +1396,562 @@ def test_workspace_sandbox_protocol_accepts_verify_context_and_timeout(
         assert env_map["FORGECRUISE_VERIFY_PROFILE"] == "proto"
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+# ---------------------------------------------------------------------------
+# 4. FEAT-076: Host-computed verification diff manifest v1
+# ---------------------------------------------------------------------------
+
+
+def _manifest_dump_cmd() -> str:
+    return (
+        "python3 -c 'import json, os, pathlib; "
+        'p = os.environ.get("FORGECRUISE_CHANGED_FILES_FILE"); '
+        'data = json.loads(pathlib.Path(p).read_text(encoding="utf-8")) if p else None; '
+        'print(json.dumps({"path": p, "manifest": data}, sort_keys=True))\''
+    )
+
+
+def test_changed_files_manifest_direct_trial_merge_and_ancestor_fast_path(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Verify v1 manifest across direct verify, diverged trial-merge, and ancestor fast-path."""
+    _create_branch(temp_repo, "feat/manifest-target")
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=[])
+    wt, base_sha = sandbox.prepare_worktree(
+        "FEAT-076", "fc/FEAT-076-manifest", "feat/manifest-target"
+    )
+    try:
+        # Candidate adds a regular file + dotfile, modifies existing file, deletes README
+        (wt / "app" / "cand.py").write_text("CAND = 1\n", encoding="utf-8")
+        (wt / ".hidden").mkdir(exist_ok=True)
+        (wt / ".hidden" / "cfg.yml").write_text("k: v\n", encoding="utf-8")
+        (wt / "app" / "service.py").write_text("UPDATED = True\n", encoding="utf-8")
+        readme_path = wt / "README.md"
+        if readme_path.exists():
+            readme_path.unlink()
+            expected_deleted = [{"path": "README.md", "change_kind": "deleted"}]
+        else:
+            expected_deleted = []
+        cand_head = sandbox.commit_all(wt, "feat: candidate changes")
+        cand_tree = _git(temp_repo, "rev-parse", f"{cand_head}^{{tree}}")
+
+        expected_source = sorted(
+            [
+                {"path": ".hidden/cfg.yml", "change_kind": "added"},
+                {"path": "app/cand.py", "change_kind": "added"},
+                {"path": "app/service.py", "change_kind": "modified"},
+                *expected_deleted,
+            ],
+            key=lambda item: item["path"],
+        )
+
+        # 1. Direct verify with zero target drift
+        res_nodrift = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="feat/manifest-target",
+                base_sha=base_sha,
+                target_sha=base_sha,
+                head_sha=cand_head,
+                spec_id="FEAT-076",
+                spec_kind="feat",
+                verify_stage="dispatch",
+                verify_profile="prof-a",
+            ),
+        )
+        assert res_nodrift.succeeded, res_nodrift.stderr
+        out_nd = json.loads(res_nodrift.stdout)
+        manifest_path_nd = Path(out_nd["path"])
+        assert not manifest_path_nd.exists(), "Host manifest must be deleted in finally:"
+        assert not manifest_path_nd.parent.exists()
+        assert not manifest_path_nd.is_relative_to(wt.resolve())
+        m_nd = out_nd["manifest"]
+        assert m_nd == {
+            "schema_version": 1,
+            "complete": True,
+            "verify_stage": "dispatch",
+            "verify_profile": "prof-a",
+            "target_branch": "feat/manifest-target",
+            "merge_base_sha": base_sha,
+            "target_sha": base_sha,
+            "head_sha": cand_head,
+            "tested_tree_oid": cand_tree,
+            "source_changes": expected_source,
+            "target_drift": [],
+            "tested_tree_diff": expected_source,
+        }
+
+        # 2. Ancestor fast-path on run_detached_trial_merge_verify:
+        #    (a) clean worktree at clean_head
+        res_anc_clean = sandbox.run_detached_trial_merge_verify(
+            cand_head,
+            base_sha,
+            "feat/manifest-target",
+            _manifest_dump_cmd(),
+            worktree_path=wt,
+        )
+        assert res_anc_clean.succeeded, res_anc_clean.stderr
+        m_anc = json.loads(res_anc_clean.stdout)["manifest"]
+        assert m_anc["complete"] is True
+        assert m_anc["verify_stage"] == "merge_trial"
+        assert m_anc["merge_base_sha"] == base_sha
+        assert m_anc["target_sha"] == base_sha
+        assert m_anc["head_sha"] == cand_head
+        assert m_anc["tested_tree_oid"] == cand_tree
+        assert m_anc["target_drift"] == []
+        assert m_anc["source_changes"] == expected_source
+        assert m_anc["tested_tree_diff"] == expected_source
+
+        #    (b) dirty worktree on ancestor fast-path MUST fall back to clean detached checkout
+        (wt / "app" / "dirty_uncommitted.py").write_text("DIRTY = 1\n", encoding="utf-8")
+        try:
+            probe_clean_fast = (
+                "python3 -c 'import json, os, pathlib; "
+                'p = pathlib.Path(os.environ["FORGECRUISE_CHANGED_FILES_FILE"]); '
+                "m = json.loads(p.read_text()); "
+                'dirty = pathlib.Path("app/dirty_uncommitted.py").exists(); '
+                'print(json.dumps({"dirty_present": dirty, "manifest": m}, sort_keys=True))\''
+            )
+            res_anc_dirty = sandbox.run_detached_trial_merge_verify(
+                cand_head,
+                base_sha,
+                "feat/manifest-target",
+                probe_clean_fast,
+                worktree_path=wt,
+            )
+            assert res_anc_dirty.succeeded, res_anc_dirty.stderr
+            anc_dirty_out = json.loads(res_anc_dirty.stdout)
+            assert anc_dirty_out["dirty_present"] is False
+            assert anc_dirty_out["manifest"]["complete"] is True
+            assert anc_dirty_out["manifest"]["merge_base_sha"] == base_sha
+            assert anc_dirty_out["manifest"]["target_drift"] == []
+            assert anc_dirty_out["manifest"]["tested_tree_oid"] == cand_tree
+        finally:
+            (wt / "app" / "dirty_uncommitted.py").unlink()
+
+        #    (c) worktree at different HEAD != clean_head on ancestor fast-path MUST use clean_head
+        (wt / "app" / "extra_commit.py").write_text("EXTRA = 1\n", encoding="utf-8")
+        extra_head = sandbox.commit_all(wt, "feat: extra commit not in clean_head")
+        assert extra_head != cand_head
+        res_anc_head_mismatch = sandbox.run_detached_trial_merge_verify(
+            cand_head,
+            base_sha,
+            "feat/manifest-target",
+            _manifest_dump_cmd(),
+            worktree_path=wt,
+        )
+        assert res_anc_head_mismatch.succeeded, res_anc_head_mismatch.stderr
+        m_mismatch = json.loads(res_anc_head_mismatch.stdout)["manifest"]
+        assert m_mismatch["complete"] is True
+        assert m_mismatch["head_sha"] == cand_head
+        assert m_mismatch["tested_tree_oid"] == cand_tree
+        assert m_mismatch["source_changes"] == expected_source
+        assert m_mismatch["target_drift"] == []
+        # Reset wt back to cand_head for remaining assertions
+        _git(wt, "reset", "--hard", cand_head)
+
+        # 3. Target branch drifts ahead -> direct verify vs trial-merge verify separation
+        drifted_target_sha = _commit_file(
+            temp_repo,
+            "feat/manifest-target",
+            "app/target_only.py",
+            "TARGET_ONLY = 1\n",
+            "feat: advance target branch",
+        )
+
+        # Direct verify on cand_head: source_changes excludes drift, target_drift captures it,
+        # and tested_tree_diff compares drifted_target -> cand_head tree.
+        res_direct_drift = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="feat/manifest-target",
+                base_sha=base_sha,
+                target_sha=drifted_target_sha,
+                head_sha=cand_head,
+                verify_stage="converge",
+            ),
+        )
+        assert res_direct_drift.succeeded, res_direct_drift.stderr
+        m_dd = json.loads(res_direct_drift.stdout)["manifest"]
+        assert m_dd["complete"] is True
+        assert m_dd["merge_base_sha"] == base_sha
+        assert m_dd["target_sha"] == drifted_target_sha
+        assert m_dd["head_sha"] == cand_head
+        assert m_dd["tested_tree_oid"] == cand_tree
+        assert m_dd["source_changes"] == expected_source
+        assert m_dd["target_drift"] == [{"path": "app/target_only.py", "change_kind": "added"}]
+        assert m_dd["tested_tree_diff"] == sorted(
+            [*expected_source, {"path": "app/target_only.py", "change_kind": "deleted"}],
+            key=lambda item: item["path"],
+        )
+
+        # Trial-merge verify: tested_tree merges target + head, so tested_tree_diff == source
+        res_tm = sandbox.run_verify_with_trial_merge(
+            wt,
+            "feat/manifest-target",
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="feat/manifest-target",
+                base_sha=base_sha,
+                target_sha=drifted_target_sha,
+                head_sha=cand_head,
+                verify_profile="tm-prof",
+            ),
+        )
+        assert res_tm.succeeded, res_tm.stderr
+        m_tm = json.loads(res_tm.stdout)["manifest"]
+        assert m_tm["complete"] is True
+        assert m_tm["verify_stage"] == "merge_trial"
+        assert m_tm["verify_profile"] == "tm-prof"
+        assert m_tm["merge_base_sha"] == base_sha
+        assert m_tm["target_sha"] == drifted_target_sha
+        assert m_tm["head_sha"] == cand_head
+        assert m_tm["tested_tree_oid"] != cand_tree
+        assert m_tm["source_changes"] == expected_source
+        assert m_tm["target_drift"] == [{"path": "app/target_only.py", "change_kind": "added"}]
+        assert m_tm["tested_tree_diff"] == expected_source
+
+        # Engine `verify_worktree` resolves target_sha directly (distinct from base_sha merge-base)
+        cfg = load_config(temp_repo).model_copy(update={"default_verify_cmd": _manifest_dump_cmd()})
+        spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="manifest-engine",
+            title="Manifest engine target_sha check",
+            target_branch="feat/manifest-target",
+            allowed_paths=["app/"],
+        )
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=sandbox,
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+        res_eng = engine.verify_worktree(spec, wt, stage="dispatch")
+        assert res_eng.succeeded, res_eng.stderr
+        m_eng = json.loads(res_eng.stdout)["manifest"]
+        assert m_eng["complete"] is True
+        assert m_eng["merge_base_sha"] == base_sha
+        assert m_eng["target_sha"] == drifted_target_sha
+        assert m_eng["target_drift"] == [{"path": "app/target_only.py", "change_kind": "added"}]
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_changed_files_manifest_fail_closed_incomplete_states_and_cleanup(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify honest `complete: false` + `null` arrays across every unprovable state."""
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=[])
+    wt, base_sha = sandbox.prepare_worktree("FEAT-076-FC", "fc/FEAT-076-fc", "main")
+    try:
+        (wt / "app" / "x.py").write_text("X = 1\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "fix: x")
+
+        # 1. Non-Git directory -> complete=False, all diff arrays None, cleaned up in finally:
+        non_git = tmp_path / "plain-non-git"
+        non_git.mkdir()
+        res_ng = sandbox.run_verify(non_git, _manifest_dump_cmd())
+        assert res_ng.succeeded, res_ng.stderr
+        out_ng = json.loads(res_ng.stdout)
+        assert not Path(out_ng["path"]).exists()
+        m_ng = out_ng["manifest"]
+        assert m_ng["schema_version"] == 1
+        assert m_ng["complete"] is False
+        assert m_ng["merge_base_sha"] is None
+        assert m_ng["tested_tree_oid"] is None
+        assert m_ng["source_changes"] is None
+        assert m_ng["target_drift"] is None
+        assert m_ng["tested_tree_diff"] is None
+
+        # 2. Missing target_sha (even when base_sha is set!) -> NEVER confuse base_sha for target
+        res_no_target = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(base_sha=base_sha, head_sha=head_sha, verify_stage="cli"),
+        )
+        assert res_no_target.succeeded, res_no_target.stderr
+        m_nt = json.loads(res_no_target.stdout)["manifest"]
+        assert m_nt["complete"] is False
+        assert m_nt["target_sha"] is None
+        assert m_nt["merge_base_sha"] is None
+        assert m_nt["source_changes"] is None
+        assert m_nt["target_drift"] is None
+        assert m_nt["tested_tree_diff"] is None
+
+        # 3. Dirty host worktree -> complete=False, tested_tree_oid=None, all diff arrays None
+        (wt / "app" / "x.py").write_text("X = 2\n", encoding="utf-8")
+        res_dirty = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="main", target_sha=base_sha, head_sha=head_sha
+            ),
+        )
+        assert res_dirty.succeeded, res_dirty.stderr
+        out_dirty = json.loads(res_dirty.stdout)
+        assert not Path(out_dirty["path"]).exists()
+        m_dirty = out_dirty["manifest"]
+        assert m_dirty["complete"] is False
+        assert m_dirty["tested_tree_oid"] is None
+        assert m_dirty["source_changes"] is None
+        assert m_dirty["target_drift"] is None
+        assert m_dirty["tested_tree_diff"] is None
+        _git(wt, "checkout", "--", "app/x.py")
+
+        # 4. Zero merge-bases (unrelated orphan branch) -> complete=False, merge_base=None,
+        #    source_changes=None, target_drift=None (tested_tree_diff still computed)
+        orphan_wt = tmp_path / "orphan-wt"
+        _git(temp_repo, "worktree", "add", "--orphan", "-b", "orphan-target", str(orphan_wt))
+        try:
+            (orphan_wt / "orphan.txt").write_text("ORPHAN\n", encoding="utf-8")
+            _git(orphan_wt, "add", "orphan.txt")
+            _git(orphan_wt, "commit", "-m", "orphan root")
+            orphan_sha = _git(orphan_wt, "rev-parse", "HEAD")
+        finally:
+            _git(temp_repo, "worktree", "remove", "--force", str(orphan_wt))
+
+        res_zero_mb = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="orphan-target",
+                target_sha=orphan_sha,
+                head_sha=head_sha,
+            ),
+        )
+        assert res_zero_mb.succeeded, res_zero_mb.stderr
+        m_zmb = json.loads(res_zero_mb.stdout)["manifest"]
+        assert m_zmb["complete"] is False
+        assert m_zmb["merge_base_sha"] is None
+        assert m_zmb["source_changes"] is None
+        assert m_zmb["target_drift"] is None
+        assert isinstance(m_zmb["tested_tree_diff"], list)
+
+        # 5. Multiple merge-bases (criss-cross merge DAG) -> complete=False, merge_base=None,
+        #    source_changes=None, target_drift=None
+        cc_wt = tmp_path / "criss-cross-wt"
+        _git(temp_repo, "worktree", "add", "-b", "cc-a", str(cc_wt), "main")
+        try:
+            (cc_wt / "a1.txt").write_text("a1\n", encoding="utf-8")
+            _git(cc_wt, "add", "a1.txt")
+            _git(cc_wt, "commit", "-m", "a1")
+            a1 = _git(cc_wt, "rev-parse", "HEAD")
+
+            _git(cc_wt, "checkout", "-b", "cc-b", "main")
+            (cc_wt / "b1.txt").write_text("b1\n", encoding="utf-8")
+            _git(cc_wt, "add", "b1.txt")
+            _git(cc_wt, "commit", "-m", "b1")
+            b1 = _git(cc_wt, "rev-parse", "HEAD")
+
+            # Cross-merge both directions so cc-a and cc-b share TWO merge-bases (a1 and b1)
+            _git(cc_wt, "merge", "--no-ff", "--no-edit", a1)
+            cc_b_tip = _git(cc_wt, "rev-parse", "HEAD")
+
+            _git(cc_wt, "checkout", "cc-a")
+            _git(cc_wt, "merge", "--no-ff", "--no-edit", b1)
+            cc_a_tip = _git(cc_wt, "rev-parse", "HEAD")
+
+            mbs = _git(cc_wt, "merge-base", "--all", cc_a_tip, cc_b_tip).splitlines()
+            assert len(mbs) == 2
+
+            res_multi_mb = sandbox.run_verify(
+                cc_wt,
+                _manifest_dump_cmd(),
+                verify_context=VerifyContext(
+                    target_branch="cc-b",
+                    target_sha=cc_b_tip,
+                    head_sha=cc_a_tip,
+                ),
+            )
+            assert res_multi_mb.succeeded, res_multi_mb.stderr
+            m_mmb = json.loads(res_multi_mb.stdout)["manifest"]
+            assert m_mmb["complete"] is False
+            assert m_mmb["merge_base_sha"] is None
+            assert m_mmb["source_changes"] is None
+            assert m_mmb["target_drift"] is None
+            assert isinstance(m_mmb["tested_tree_diff"], list)
+        finally:
+            _git(temp_repo, "worktree", "remove", "--force", str(cc_wt))
+
+        # 6. Unsupported Git status (e.g., 'U' or diff error) -> complete=False, unprovable=None
+        real_run_git = sandbox._run_git
+
+        def _inject_unsupported_diff(
+            args: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if "diff" in args and "--raw" in args:
+                fake_out = ":100644 100644 " + ("1" * 40) + " " + ("2" * 40) + " U\x00app/x.py\x00"
+                return subprocess.CompletedProcess(args, 0, stdout=fake_out, stderr="")
+            return real_run_git(args, **kwargs)
+
+        monkeypatch.setattr(sandbox, "_run_git", _inject_unsupported_diff)
+        res_unsup = sandbox.run_verify(
+            wt,
+            _manifest_dump_cmd(),
+            verify_context=VerifyContext(
+                target_branch="main", target_sha=base_sha, head_sha=head_sha
+            ),
+        )
+        assert res_unsup.succeeded, res_unsup.stderr
+        m_unsup = json.loads(res_unsup.stdout)["manifest"]
+        assert m_unsup["complete"] is False
+        assert m_unsup["source_changes"] is None
+        assert m_unsup["target_drift"] is None
+        assert m_unsup["tested_tree_diff"] is None
+        monkeypatch.setattr(sandbox, "_run_git", real_run_git)
+
+        # 7. Cleanup happens unconditionally even when verify_cmd exits non-zero
+        fail_cmd = (
+            "python3 -c 'import os; print(os.environ[\"FORGECRUISE_CHANGED_FILES_FILE\"])' "
+            "&& exit 3"
+        )
+        res_fail = sandbox.run_verify(
+            wt,
+            fail_cmd,
+            verify_context=VerifyContext(
+                target_branch="main", target_sha=base_sha, head_sha=head_sha
+            ),
+        )
+        assert not res_fail.succeeded and res_fail.exit_code == 3
+        failed_manifest_path = Path(res_fail.stdout.strip())
+        assert not failed_manifest_path.exists()
+        assert not failed_manifest_path.parent.exists()
+
+        # 8. Control characters in VerifyContext.target_sha fail closed
+        with pytest.raises(WorkspaceError, match="target_sha"):
+            sandbox.run_verify(wt, "true", verify_context=VerifyContext(target_sha="abc\ndef"))
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_escalated_profile_unifies_context_execution_and_invalidates_handoff_reuse(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Unified plan syncs FORGECRUISE_VERIFY_PROFILE across 2 commands & invalidates handoff."""
+    _create_branch(temp_repo, "feat/escalate-reuse")
+    spec_marker = temp_repo.parent / "escalate_reuse_runs.log"
+    if spec_marker.exists():
+        spec_marker.unlink()
+    spec_cmd = (
+        f'python3 -c \'import os; p = os.environ.get("FORGECRUISE_VERIFY_PROFILE"); '
+        f'open("{spec_marker}", "a").write(f"SPEC:{{p}}\\n"); print(f"SPEC:{{p}}")\''
+    )
+    strict_cmd = (
+        f'python3 -c \'import os; p = os.environ.get("FORGECRUISE_VERIFY_PROFILE"); '
+        f'open("{spec_marker}", "a").write(f"PROFILE:{{p}}\\n"); print(f"PROFILE:{{p}}")\''
+    )
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "default_verify_cmd": "echo base_cmd",
+            "verify_timeout_sec": 300,
+            "verify_profiles": [
+                VerifyProfileRule(
+                    name="fast-dev",
+                    branches=["feat/*"],
+                    rank=10,
+                    default_verify_cmd="echo fast_cmd",
+                    timeout_sec=360,
+                ),
+                VerifyProfileRule(
+                    name="strict-audit",
+                    branches=["release/*"],
+                    rank=50,
+                    default_verify_cmd=strict_cmd,
+                    timeout_sec=720,
+                ),
+            ],
+        }
+    )
+    save_config(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="escalate-reuse",
+        title="Escalated profile reuse invalidation",
+        target_branch="feat/escalate-reuse",
+        allowed_paths=["app/"],
+        verify_cmd=spec_cmd,
+    )
+    spec_store.mark_ready(spec.id)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    low_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    engine.set_verify_profile(spec.id, profile="strict-audit")
+    high_profile_fp = engine.runtime.resolve_verify_profile(spec, stage="converge")
+    assert high_profile_fp != low_profile_fp
+
+    # Both distinct commands in the escalated 2-tuple see FORGECRUISE_VERIFY_PROFILE=strict-audit
+    # and share the max(spec_timeout=360, profile_timeout=720)=720 budget.
+    plan = engine.runtime.resolve_verify_plan(spec, stage="converge")
+    assert plan.profile_name == "strict-audit"
+    assert plan.timeout_sec == 720
+    assert len(plan.commands) == 2
+    assert plan.commands == (spec_cmd, strict_cmd)
+
+    branch_name = f"fc/{spec.id}-{spec.slug}"
+    wt, _base = sandbox.prepare_worktree(spec.id, branch_name, spec.target_branch)
+    try:
+        (wt / "app" / "esc_reuse.py").write_text("X = 1\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "fix: escalated reuse test")
+        res = engine.verify_worktree(spec, wt, stage="converge")
+        assert res.succeeded, res.stderr
+        assert "SPEC:strict-audit" in res.stdout
+        assert "PROFILE:strict-audit" in res.stdout
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+    # Actual converge_spec handoff reuse MUST be invalidated by escalation and run BOTH commands!
+    spec_marker.unlink()
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch_name,
+        target_branch=spec.target_branch,
+        head_sha=head_sha,
+        body="test pr",
+        force_push=True,
+    )
+    stale_handoff = HandoffEnvelope(
+        project_id=cfg.project_name,
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host=cfg.resolved_host_id(),
+        stage=HandoffStage.HANDOFF,
+        state=HandoffState.READY_FOR_CONVERGE,
+        branch_name=branch_name,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        head_sha=head_sha,
+        reviewed_head_sha=head_sha,
+        review_profile=engine.runtime.resolve_review_profile(stage="converge", spec=spec),
+        verify_profile=low_profile_fp,
+    )
+    conv_run = engine.converge_spec(
+        spec,
+        handoff=stale_handoff,
+        pr=pr,
+        resume_verified_head_sha=head_sha,
+    )
+    assert conv_run.phase == RunPhase.MERGED, conv_run.status_reason
+    assert spec_marker.read_text(encoding="utf-8").splitlines() == [
+        "SPEC:strict-audit",
+        "PROFILE:strict-audit",
+    ]

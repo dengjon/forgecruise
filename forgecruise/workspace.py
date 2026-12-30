@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import os
+import posixpath
 import re
 import selectors
 import shutil
@@ -13,12 +14,13 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,7 +30,7 @@ from uuid import uuid4
 
 from pydantic import PrivateAttr
 
-from forgecruise._safe_files import read_bytes_nofollow
+from forgecruise._safe_files import atomic_write_bytes_nofollow, read_bytes_nofollow
 from forgecruise.config import (
     DEFAULT_VERIFY_IDLE_TIMEOUT_SEC,
     DEFAULT_VERIFY_TIMEOUT_SEC,
@@ -36,8 +38,12 @@ from forgecruise.config import (
     VERIFY_ENV_CASE_PAIRS,
     VERIFY_PROXY_ENV_KEYS,
     BoundaryPolicyConfig,
+    SubmoduleMode,
     _has_control_chars,
     compute_boundary_policy_digest,
+    validate_submodule_mirror_path,
+    validate_submodule_mirrors,
+    validate_submodule_rel_path,
     validate_verify_cache_dir,
     validate_verify_env_allowlist,
     validate_verify_env_passthrough,
@@ -105,12 +111,32 @@ class VerifyContext:
     spec_kind: str | None = None
     verify_stage: str | None = None
     verify_profile: str | None = None
+    target_sha: str | None = None
+
+
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _clean_verify_context_field(field_name: str, raw_val: object) -> str | None:
+    """Validate and strip an optional `VerifyContext` string field fail-closed."""
+    if raw_val is None:
+        return None
+    if not isinstance(raw_val, str):
+        raise WorkspaceError(f"Invalid verify context value type for {field_name!r}.")
+    if _has_control_chars(raw_val):
+        raise WorkspaceError(
+            f"Invalid control character in verify context value for {field_name!r}."
+        )
+    cleaned = raw_val.strip()
+    return cleaned or None
 
 
 def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str, str]:
     """Validate and serialize populated `VerifyContext` fields into `FORGECRUISE_*` env vars."""
     if verify_context is None:
         return {}
+    # Validate non-exported target_sha for type/control-character safety as well.
+    _clean_verify_context_field("target_sha", verify_context.target_sha)
     out: dict[str, str] = {}
     fields = (
         ("FORGECRUISE_TARGET_BRANCH", verify_context.target_branch),
@@ -122,19 +148,54 @@ def _build_verify_context_env(verify_context: VerifyContext | None) -> dict[str,
         ("FORGECRUISE_VERIFY_PROFILE", verify_context.verify_profile),
     )
     for env_key, raw_val in fields:
-        if raw_val is None:
-            continue
-        if not isinstance(raw_val, str):
-            raise WorkspaceError(f"Invalid verify context value type for {env_key!r}.")
-        if _has_control_chars(raw_val):
-            raise WorkspaceError(
-                f"Invalid control character in verify context value for {env_key!r}."
-            )
-        cleaned = raw_val.strip()
-        if not cleaned:
-            continue
-        out[env_key] = cleaned
+        cleaned = _clean_verify_context_field(env_key, raw_val)
+        if cleaned is not None:
+            out[env_key] = cleaned
     return out
+
+
+def _parse_manifest_raw_diff_z(raw_stdout: str) -> list[dict[str, str]] | None:
+    """Parse `git diff --raw --no-renames --ignore-submodules=none -z` fail-closed.
+
+    Returns a deterministic path-sorted list of `{"path": ..., "change_kind": ...}` entries,
+    or `None` on malformed records, unsupported Git statuses, duplicate paths, or invalid paths.
+    """
+    if not raw_stdout:
+        return []
+    tokens = raw_stdout.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    status_map = {"A": "added", "M": "modified", "D": "deleted"}
+    entries_by_path: dict[str, str] = {}
+    for meta, raw_path in zip(tokens[::2], tokens[1::2], strict=True):
+        if not meta.startswith(":"):
+            return None
+        fields = meta[1:].split()
+        if len(fields) != 5:
+            return None
+        _old_mode, _new_mode, _old_oid, _new_oid, status_raw = fields
+        change_kind = status_map.get(status_raw)
+        if change_kind is None:
+            return None
+        try:
+            raw_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return None
+        if not raw_path or "\x00" in raw_path:
+            return None
+        clean_path = raw_path
+        while clean_path.startswith("./"):
+            clean_path = clean_path[2:]
+        if not clean_path or clean_path == "." or clean_path.startswith("/"):
+            return None
+        if clean_path in entries_by_path:
+            return None
+        entries_by_path[clean_path] = change_kind
+    return [
+        {"path": path, "change_kind": entries_by_path[path]} for path in sorted(entries_by_path)
+    ]
 
 
 def resolve_verify_passthrough_env(
@@ -1471,6 +1532,8 @@ def _run_git_hardened(
         "gc.auto=0",
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "submodule.recurse=false",
         *args,
     ]
     env = build_sanitized_env(
@@ -1972,6 +2035,299 @@ def _make_scratch_tree_writable(root: Path) -> None:
                 continue
 
 
+_SUBMODULE_MAX_DEPTH = 4
+_GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+
+@dataclass(frozen=True)
+class _PlannedSubmodule:
+    """Resolved pinned gitlink target mapped to a validated local Git mirror."""
+
+    rel_path: str
+    oid: str
+    mirror_path: Path
+    depth: int
+
+
+def _parse_ls_tree_gitlinks(raw_stdout: str) -> list[tuple[str, str]]:
+    """Parse `git ls-tree -r -z <rev>` output, returning sorted `(rel_path, oid)` for `160000`."""
+    gitlinks: list[tuple[str, str]] = []
+    for entry in raw_stdout.split("\x00"):
+        if not entry:
+            continue
+        if "\t" not in entry:
+            raise WorkspaceError(f"Malformed git ls-tree -z entry: {entry!r}")
+        meta, raw_path = entry.split("\t", 1)
+        fields = meta.split()
+        if len(fields) != 3:
+            raise WorkspaceError(f"Malformed git ls-tree metadata: {meta!r}")
+        mode, obj_type, oid = fields
+        if mode != "160000":
+            continue
+        if obj_type != "commit" or not _GIT_OID_RE.fullmatch(oid):
+            raise WorkspaceError(
+                f"Malformed gitlink entry at {raw_path!r}: type={obj_type!r}, oid={oid!r}"
+            )
+        rel_path = validate_submodule_rel_path(raw_path, key_name="gitlink", err_cls=WorkspaceError)
+        if _is_unsafe_repo_path(rel_path):
+            raise WorkspaceError(f"Unsafe gitlink path in repository tree: {raw_path!r}")
+        gitlinks.append((rel_path, oid.lower()))
+    gitlinks.sort(key=lambda item: item[0])
+    return gitlinks
+
+
+def _prepare_submodule_target_dir(checkout_path: Path, rel_path: str) -> Path:
+    """Validate containment and reset `checkout_path / rel_path` to a fresh writable dir."""
+    resolved_root = checkout_path.resolve(strict=True)
+    cur = checkout_path
+    for seg in rel_path.split("/"):
+        cur = cur / seg
+        try:
+            if cur.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing symlinked submodule path component {cur} for {rel_path!r}."
+                )
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Unable to inspect submodule path component {cur}: {exc}"
+            ) from exc
+
+    target_dir = checkout_path / rel_path
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise WorkspaceError(
+                f"Submodule target path {rel_path!r} exists and is not a directory: {target_dir}"
+            )
+        resolved_target = target_dir.resolve(strict=True)
+        if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+            raise WorkspaceError(
+                f"Submodule target path {rel_path!r} escaped checkout {resolved_root}."
+            )
+        _make_scratch_tree_writable(target_dir)
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_target = target_dir.resolve(strict=True)
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise WorkspaceError(
+            f"Submodule target path {rel_path!r} escaped checkout {resolved_root}."
+        )
+    return target_dir
+
+
+def _assert_dir_symlinks_contained(
+    root_dir: Path,
+    *,
+    container_root: Path,
+    rel_label: str,
+    skip_git_dirs: bool = True,
+) -> None:
+    """Verify every symlink inside `root_dir` resolves within `root_dir` & `container_root`."""
+    resolved_dir = root_dir.resolve(strict=True)
+    resolved_container = container_root.resolve(strict=True)
+    stack: list[Path] = [root_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if skip_git_dirs and entry.name.casefold() == ".git":
+                        continue
+                    entry_path = Path(entry.path)
+                    try:
+                        is_sym = entry.is_symlink()
+                    except OSError as exc:
+                        raise WorkspaceError(
+                            f"Refusing verification: could not inspect entry in submodule "
+                            f"{rel_label!r} ({exc})."
+                        ) from exc
+                    if is_sym:
+                        try:
+                            resolved_target = entry_path.resolve(strict=False)
+                        except (RuntimeError, OSError) as exc:
+                            raise WorkspaceError(
+                                f"Refusing verification: symlink in submodule {rel_label!r} "
+                                f"could not be resolved ({exc})."
+                            ) from exc
+                        if not resolved_target.is_relative_to(
+                            resolved_dir
+                        ) or not resolved_target.is_relative_to(resolved_container):
+                            raise WorkspaceError(
+                                f"Refusing verification: symlink inside submodule {rel_label!r} "
+                                "escapes containment."
+                            )
+                        rel_to_container = resolved_target.relative_to(
+                            resolved_container
+                        ).as_posix()
+                        if rel_to_container in {"", "."} or any(
+                            seg.casefold() == ".git" for seg in rel_to_container.split("/")
+                        ):
+                            raise WorkspaceError(
+                                f"Refusing verification: symlink inside submodule {rel_label!r} "
+                                f"targets forbidden path {rel_to_container!r}."
+                            )
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry_path)
+                    except OSError as exc:
+                        raise WorkspaceError(
+                            f"Refusing verification: could not traverse submodule "
+                            f"{rel_label!r} ({exc})."
+                        ) from exc
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Refusing verification: could not scan submodule {rel_label!r} ({exc})."
+            ) from exc
+
+
+def _extract_submodule_tar_safely(
+    tar_path: Path,
+    target_dir: Path,
+    *,
+    checkout_root: Path,
+    rel_label: str,
+) -> None:
+    """Safely extract a `git archive --format=tar` archive into `target_dir` without `.git`."""
+    target_real = target_dir.resolve(strict=True)
+    created_symlinks: list[tuple[str, Path]] = []
+    try:
+        with tarfile.open(tar_path, mode="r:") as tf:
+            for member in tf.getmembers():
+                raw_name = member.name
+                if raw_name in {"", ".", "./"}:
+                    continue
+                if raw_name.startswith("./"):
+                    raw_name = raw_name[2:]
+                if member.isdir() and raw_name.endswith("/"):
+                    raw_name = raw_name[:-1]
+                if not raw_name:
+                    continue
+                if _has_control_chars(raw_name) or "\\" in raw_name or raw_name.startswith("/"):
+                    raise WorkspaceError(
+                        f"Refusing unsafe tar path {member.name!r} in submodule {rel_label!r}."
+                    )
+                segments = raw_name.split("/")
+                if any(seg in {"", ".", ".."} for seg in segments):
+                    raise WorkspaceError(
+                        f"Refusing traversal tar path {member.name!r} in submodule {rel_label!r}."
+                    )
+                if any(seg.casefold() == ".git" for seg in segments):
+                    raise WorkspaceError(
+                        f"Refusing forbidden '.git' entry {member.name!r} in submodule "
+                        f"{rel_label!r}."
+                    )
+
+                cur = target_dir
+                for seg in segments[:-1]:
+                    cur = cur / seg
+                    if cur.is_symlink():
+                        raise WorkspaceError(
+                            f"Refusing symlinked parent directory {cur} while extracting "
+                            f"submodule {rel_label!r}."
+                        )
+                    if not cur.exists():
+                        cur.mkdir(mode=0o755, exist_ok=True)
+                    elif not cur.is_dir():
+                        raise WorkspaceError(
+                            f"Parent path {cur} is not a directory while extracting submodule "
+                            f"{rel_label!r}."
+                        )
+
+                dest = target_dir / raw_name
+                if member.isdir():
+                    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+                        raise WorkspaceError(
+                            f"Refusing non-directory conflict at {raw_name!r} in submodule "
+                            f"{rel_label!r}."
+                        )
+                    dest.mkdir(mode=0o755, exist_ok=True)
+                elif member.isreg():
+                    if dest.is_symlink() or dest.exists():
+                        raise WorkspaceError(
+                            f"Refusing duplicate or symlinked file {raw_name!r} in submodule "
+                            f"{rel_label!r}."
+                        )
+                    src = tf.extractfile(member)
+                    if src is None:
+                        raise WorkspaceError(
+                            f"Failed to read tar member {raw_name!r} in submodule {rel_label!r}."
+                        )
+                    file_mode = 0o755 if (member.mode & 0o111) else 0o644
+                    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(dest, open_flags, file_mode)
+                    try:
+                        with os.fdopen(fd, "wb") as out_fh:
+                            shutil.copyfileobj(src, out_fh)
+                    finally:
+                        src.close()
+                    os.chmod(dest, file_mode)
+                elif member.issym():
+                    linkname = member.linkname
+                    if (
+                        not linkname
+                        or _has_control_chars(linkname)
+                        or linkname.startswith("/")
+                        or "\\" in linkname
+                    ):
+                        raise WorkspaceError(
+                            f"Refusing unsafe symlink {raw_name!r} -> {linkname!r} in "
+                            f"submodule {rel_label!r}."
+                        )
+                    parent_rel = posixpath.dirname(raw_name)
+                    joined = posixpath.normpath(posixpath.join(parent_rel, linkname))
+                    if (
+                        joined in {"", ".", ".."}
+                        or joined.startswith("../")
+                        or any(seg.casefold() == ".git" for seg in joined.split("/"))
+                    ):
+                        raise WorkspaceError(
+                            f"Refusing escaping symlink {raw_name!r} -> {linkname!r} in "
+                            f"submodule {rel_label!r}."
+                        )
+                    if dest.is_symlink() or dest.exists():
+                        raise WorkspaceError(
+                            f"Refusing duplicate symlink target {raw_name!r} in submodule "
+                            f"{rel_label!r}."
+                        )
+                    os.symlink(linkname, dest)
+                    created_symlinks.append((raw_name, dest))
+                else:
+                    raise WorkspaceError(
+                        f"Refusing unsupported tar member type {member.type!r} at {raw_name!r} "
+                        f"in submodule {rel_label!r}."
+                    )
+    except tarfile.TarError as exc:
+        raise WorkspaceError(
+            f"Failed to extract git archive for submodule {rel_label!r}: {exc}"
+        ) from exc
+
+    for raw_name, sym_path in created_symlinks:
+        try:
+            resolved_sym = sym_path.resolve(strict=False)
+        except (RuntimeError, OSError) as exc:
+            raise WorkspaceError(
+                f"Refusing unresolvable symlink {raw_name!r} in submodule {rel_label!r}: {exc}"
+            ) from exc
+        if not resolved_sym.is_relative_to(target_real) or not resolved_sym.is_relative_to(
+            checkout_root
+        ):
+            raise WorkspaceError(
+                f"Refusing escaping symlink {raw_name!r} in submodule {rel_label!r}."
+            )
+        rel_to_checkout = resolved_sym.relative_to(checkout_root).as_posix()
+        if rel_to_checkout in {"", "."} or any(
+            seg.casefold() == ".git" for seg in rel_to_checkout.split("/")
+        ):
+            raise WorkspaceError(
+                f"Refusing forbidden symlink target {rel_to_checkout!r} in submodule {rel_label!r}."
+            )
+
+    if (target_dir / ".git").exists() or (target_dir / ".git").is_symlink():
+        raise WorkspaceError(
+            f"Unexpected nested .git entry found in exported submodule {rel_label!r}."
+        )
+
+
 class GitWorktreeSandbox:
     """Control-plane isolated Git worktree sandbox enforcing hook disabling & clean env."""
 
@@ -2000,6 +2356,8 @@ class GitWorktreeSandbox:
         verify_transient_retries: int = 0,
         verify_total_budget_sec: int | None = None,
         verify_retry_backoff_sec: float = 2.0,
+        submodules: SubmoduleMode | str = SubmoduleMode.NONE,
+        submodule_mirrors: Mapping[str, str] | None = None,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
         repo_locks: GitRepoLocks | None = None,
@@ -2046,6 +2404,17 @@ class GitWorktreeSandbox:
             if verify_cache_dir is not None
             else None
         )
+        try:
+            validated_submodules = (
+                submodules
+                if isinstance(submodules, SubmoduleMode)
+                else SubmoduleMode(str(submodules).strip().lower())
+            )
+        except ValueError as exc:
+            raise WorkspaceError(
+                f"Invalid submodules mode {submodules!r}: expected 'none', 'init', or 'recursive'."
+            ) from exc
+        validated_mirrors = validate_submodule_mirrors(submodule_mirrors, err_cls=WorkspaceError)
         self.repo_root = repo_root
         self.protected_paths = list(protected_paths)
         self.boundary_policy = boundary_policy or BoundaryPolicyConfig()
@@ -2075,6 +2444,8 @@ class GitWorktreeSandbox:
         self.verify_transient_retries = verify_transient_retries
         self.verify_total_budget_sec = verify_total_budget_sec
         self.verify_retry_backoff_sec = max(0.0, float(verify_retry_backoff_sec))
+        self.submodules: SubmoduleMode = validated_submodules
+        self.submodule_mirrors: dict[str, str] = validated_mirrors
         self.author_name = author_name
         self.author_email = author_email
         self.repo_locks = repo_locks or GitRepoLocks()
@@ -2104,6 +2475,328 @@ class GitWorktreeSandbox:
             preserve_newlines=preserve_newlines,
             literal_pathspecs=literal_pathspecs,
         )
+
+    def _validate_git_mirror_dir(self, raw_mirror: str, *, rel_path: str) -> Path:
+        """Re-validate a configured local Git mirror path fail-closed at assembly time."""
+        normalized = validate_submodule_mirror_path(
+            raw_mirror,
+            key_name=f"submodule_mirrors[{rel_path!r}]",
+            err_cls=WorkspaceError,
+        )
+        mirror_path = Path(normalized)
+        if not mirror_path.exists() or not mirror_path.is_dir():
+            raise WorkspaceError(
+                f"Configured submodule mirror for {rel_path!r} does not exist or is not a "
+                f"directory: {mirror_path}"
+            )
+        try:
+            mirror_real = mirror_path.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Unable to resolve submodule mirror for {rel_path!r} ({mirror_path}): {exc}"
+            ) from exc
+        if str(mirror_real) != normalized:
+            raise WorkspaceError(
+                f"Configured submodule mirror for {rel_path!r} resolved through a symlink "
+                f"({mirror_path} -> {mirror_real}); symlinks are forbidden."
+            )
+        proc = self._run_git(["rev-parse", "--git-dir"], cwd=mirror_real, check=False)
+        raw_git_dir = proc.stdout.strip()
+        if proc.returncode != 0 or not raw_git_dir:
+            detail = proc.stderr.strip() or raw_git_dir or f"exit {proc.returncode}"
+            raise WorkspaceError(
+                f"Configured submodule mirror for {rel_path!r} is not a valid Git repository "
+                f"({mirror_real}): {detail}"
+            )
+        resolved_git_dir = (mirror_real / raw_git_dir).resolve()
+        if resolved_git_dir not in {mirror_real, (mirror_real / ".git").resolve()}:
+            raise WorkspaceError(
+                f"Configured submodule mirror for {rel_path!r} is not a Git repository root "
+                f"({mirror_real} resolved git-dir {resolved_git_dir})."
+            )
+        return mirror_real
+
+    def _top_level_gitlink_paths(self, rev: str, *, cwd: Path | None = None) -> set[str]:
+        """Return top-level `160000` gitlink paths present in `rev`."""
+        ls_proc = self._run_git(["ls-tree", "-r", "-z", rev], cwd=cwd or self.repo_root, check=True)
+        return {rel for rel, _oid in _parse_ls_tree_gitlinks(ls_proc.stdout)}
+
+    def _index_stage0_gitlinks(self, worktree_path: Path) -> list[tuple[str, str]]:
+        """Return sorted stage-0 `160000` `(rel_path, oid)` entries from the worktree index."""
+        ls_proc = self._run_git(["ls-files", "-s", "-z"], cwd=worktree_path, check=True)
+        gitlinks: list[tuple[str, str]] = []
+        for entry in ls_proc.stdout.split("\x00"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, raw_path = entry.split("\t", 1)
+            fields = meta.split()
+            if len(fields) != 3:
+                continue
+            mode, oid, stage = fields
+            if mode != "160000" or stage != "0":
+                continue
+            if not _GIT_OID_RE.fullmatch(oid):
+                raise WorkspaceError(f"Malformed index gitlink OID at {raw_path!r}: {oid!r}")
+            rel_path = validate_submodule_rel_path(
+                raw_path, key_name="gitlink", err_cls=WorkspaceError
+            )
+            if _is_unsafe_repo_path(rel_path):
+                raise WorkspaceError(f"Unsafe gitlink path in index: {raw_path!r}")
+            gitlinks.append((rel_path, oid.lower()))
+        gitlinks.sort(key=lambda item: item[0])
+        return gitlinks
+
+    def _plan_submodules_from_top_gitlinks(
+        self,
+        top_gitlinks: Sequence[tuple[str, str]],
+        *,
+        ancestor_oids: frozenset[str],
+        max_depth: int = _SUBMODULE_MAX_DEPTH,
+    ) -> list[_PlannedSubmodule]:
+        """Resolve mirrors/OIDs and recurse (up to `max_depth`) from top-level gitlinks."""
+        if self.submodules == SubmoduleMode.NONE or not top_gitlinks:
+            return []
+
+        planned: list[_PlannedSubmodule] = []
+
+        def _process_gitlinks(
+            gitlinks: Sequence[tuple[str, str]],
+            prefix: str,
+            depth: int,
+            seen_oids: frozenset[str],
+        ) -> None:
+            if not gitlinks:
+                return
+            if depth > max_depth:
+                raise WorkspaceError(
+                    f"Submodule recursion depth exceeded maximum ({max_depth}) at "
+                    f"{prefix or '.'!r} (nested gitlink {gitlinks[0][0]!r})."
+                )
+            for sub_rel, oid in gitlinks:
+                full_rel = f"{prefix}/{sub_rel}" if prefix else sub_rel
+                validate_submodule_rel_path(
+                    full_rel, key_name="submodule_path", err_cls=WorkspaceError
+                )
+                if oid in seen_oids:
+                    raise WorkspaceError(
+                        f"Submodule cycle detected at {full_rel!r}: commit OID {oid} already "
+                        "appears in submodule ancestry."
+                    )
+                raw_mirror = self.submodule_mirrors.get(full_rel)
+                if not raw_mirror:
+                    raise WorkspaceError(
+                        f"Missing trusted local mirror for submodule {full_rel!r} "
+                        f"(pinned OID {oid}); configure `submodule_mirrors.{full_rel}` in "
+                        "`.forgecruise/local.yaml` (remote `.gitmodules` URL fallback is disabled)."
+                    )
+                mirror_dir = self._validate_git_mirror_dir(raw_mirror, rel_path=full_rel)
+                type_proc = self._run_git(["cat-file", "-t", oid], cwd=mirror_dir, check=False)
+                if type_proc.returncode != 0 or type_proc.stdout.strip() != "commit":
+                    detail = type_proc.stderr.strip() or type_proc.stdout.strip() or "missing"
+                    raise WorkspaceError(
+                        f"Pinned submodule commit OID {oid} for {full_rel!r} not found as a "
+                        f"commit in local mirror {mirror_dir}: {detail}"
+                    )
+                planned.append(
+                    _PlannedSubmodule(
+                        rel_path=full_rel,
+                        oid=oid,
+                        mirror_path=mirror_dir,
+                        depth=depth,
+                    )
+                )
+                if self.submodules == SubmoduleMode.RECURSIVE:
+                    ls_proc = self._run_git(
+                        ["ls-tree", "-r", "-z", oid], cwd=mirror_dir, check=True
+                    )
+                    nested = _parse_ls_tree_gitlinks(ls_proc.stdout)
+                    if nested:
+                        _process_gitlinks(nested, full_rel, depth + 1, seen_oids | {oid})
+
+        _process_gitlinks(top_gitlinks, "", 1, ancestor_oids)
+        planned.sort(key=lambda item: (item.depth, item.rel_path))
+        return planned
+
+    def _plan_submodules(
+        self,
+        rev: str,
+        *,
+        cwd: Path | None = None,
+        max_depth: int = _SUBMODULE_MAX_DEPTH,
+    ) -> list[_PlannedSubmodule]:
+        """Discover `160000` gitlinks from `rev` and validate mirrors/pinned OIDs fail-closed."""
+        if self.submodules == SubmoduleMode.NONE:
+            return []
+        root_cwd = cwd or self.repo_root
+        root_proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=root_cwd,
+            check=False,
+        )
+        root_oid = root_proc.stdout.strip().lower()
+        if root_proc.returncode != 0 or not _GIT_OID_RE.fullmatch(root_oid):
+            detail = root_proc.stderr.strip() or root_proc.stdout.strip() or "invalid commit"
+            raise WorkspaceError(
+                f"Unable to resolve revision {rev!r} for submodule discovery: {detail}"
+            )
+        ls_proc = self._run_git(["ls-tree", "-r", "-z", root_oid], cwd=root_cwd, check=True)
+        top_gitlinks = _parse_ls_tree_gitlinks(ls_proc.stdout)
+        return self._plan_submodules_from_top_gitlinks(
+            top_gitlinks,
+            ancestor_oids=frozenset({root_oid}),
+            max_depth=max_depth,
+        )
+
+    def _plan_index_submodules(
+        self,
+        worktree_path: Path,
+        *,
+        ancestor_oids: frozenset[str],
+        max_depth: int = _SUBMODULE_MAX_DEPTH,
+    ) -> list[_PlannedSubmodule]:
+        """Discover stage-0 `160000` gitlinks from `worktree_path` index and validate mirrors."""
+        if self.submodules == SubmoduleMode.NONE:
+            return []
+        top_gitlinks = self._index_stage0_gitlinks(worktree_path)
+        return self._plan_submodules_from_top_gitlinks(
+            top_gitlinks,
+            ancestor_oids=ancestor_oids,
+            max_depth=max_depth,
+        )
+
+    def _prune_dropped_submodule_dirs(
+        self,
+        worktree_path: Path,
+        *,
+        prior_paths: Iterable[str],
+        keep_paths: set[str],
+    ) -> None:
+        """Remove untracked leftover submodule directories dropped after a merge or reset."""
+        if self.submodules == SubmoduleMode.NONE:
+            return
+        dropped = sorted(set(prior_paths) - keep_paths, reverse=True)
+        if not dropped:
+            return
+        resolved_wt = worktree_path.resolve(strict=True)
+        for rel_path in dropped:
+            # Never remove paths that are still tracked in the index (e.g. replaced by files).
+            tracked = self._run_git(
+                ["ls-files", "-z", "--", rel_path], cwd=worktree_path, check=False
+            )
+            if tracked.returncode != 0 or tracked.stdout:
+                continue
+            cur = worktree_path
+            symlink_found = False
+            for seg in rel_path.split("/"):
+                cur = cur / seg
+                if cur.is_symlink():
+                    symlink_found = True
+                    break
+            if symlink_found:
+                continue
+            target_dir = worktree_path / rel_path
+            if not target_dir.exists() or not target_dir.is_dir():
+                continue
+            resolved_target = target_dir.resolve(strict=True)
+            if resolved_target == resolved_wt or not resolved_target.is_relative_to(resolved_wt):
+                continue
+            _make_scratch_tree_writable(target_dir)
+            shutil.rmtree(target_dir)
+            parent = target_dir.parent
+            while parent != worktree_path and parent.resolve(strict=False).is_relative_to(
+                resolved_wt
+            ):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
+    def _assemble_submodules_for_worktree(
+        self,
+        worktree_path: Path,
+        rev: str,
+        *,
+        plan: Sequence[_PlannedSubmodule] | None = None,
+    ) -> None:
+        """Check out pinned submodule OIDs detached in a coding worktree (no `.git/modules`)."""
+        if self.submodules == SubmoduleMode.NONE:
+            return
+        resolved_plan = (
+            list(plan) if plan is not None else self._plan_submodules(rev, cwd=worktree_path)
+        )
+        if not resolved_plan:
+            return
+        resolved_wt = worktree_path.resolve(strict=True)
+        for entry in resolved_plan:
+            target_dir = _prepare_submodule_target_dir(worktree_path, entry.rel_path)
+            self._run_git(["init", "--quiet"], cwd=target_dir, check=True)
+            self._run_git(
+                [
+                    "-c",
+                    "protocol.file.allow=always",
+                    "fetch",
+                    "--no-tags",
+                    "--depth=1",
+                    "--",
+                    str(entry.mirror_path),
+                    entry.oid,
+                ],
+                cwd=target_dir,
+                check=True,
+            )
+            self._run_git(
+                ["checkout", "--detach", "--force", entry.oid], cwd=target_dir, check=True
+            )
+            actual_oid = (
+                self._run_git(["rev-parse", "--verify", "HEAD"], cwd=target_dir, check=True)
+                .stdout.strip()
+                .lower()
+            )
+            if actual_oid != entry.oid:
+                raise WorkspaceError(
+                    f"Assembled submodule {entry.rel_path!r} checked out {actual_oid}, "
+                    f"expected pinned OID {entry.oid}."
+                )
+            _assert_dir_symlinks_contained(
+                target_dir,
+                container_root=resolved_wt,
+                rel_label=entry.rel_path,
+                skip_git_dirs=True,
+            )
+
+    def _assemble_submodules_archive(
+        self,
+        checkout_path: Path,
+        rev: str,
+        *,
+        plan: Sequence[_PlannedSubmodule] | None = None,
+    ) -> None:
+        """Export pinned submodule trees via `git archive` (zero nested `.git`) for verification."""
+        if self.submodules == SubmoduleMode.NONE:
+            return
+        resolved_plan = (
+            list(plan) if plan is not None else self._plan_submodules(rev, cwd=checkout_path)
+        )
+        if not resolved_plan:
+            return
+        resolved_checkout = checkout_path.resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix="fc-submod-archive-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, entry in enumerate(resolved_plan):
+                target_dir = _prepare_submodule_target_dir(checkout_path, entry.rel_path)
+                tar_path = tmp_root / f"sub-{idx}.tar"
+                self._run_git(
+                    ["archive", "--format=tar", "--output", str(tar_path), entry.oid],
+                    cwd=entry.mirror_path,
+                    check=True,
+                )
+                _extract_submodule_tar_safely(
+                    tar_path,
+                    target_dir,
+                    checkout_root=resolved_checkout,
+                    rel_label=entry.rel_path,
+                )
 
     def _resolve_target_sha(self, target_branch: str) -> str:
         remote_ref = f"refs/remotes/origin/{target_branch}"
@@ -2270,6 +2963,7 @@ class GitWorktreeSandbox:
         with self.repo_locks.git_admin():
             self.worktrees_root.mkdir(parents=True, exist_ok=True)
             base_sha = self._resolve_target_sha(target_branch)
+            submodule_plan = self._plan_submodules(base_sha)
             worktree_path = self.worktree_path_for(spec_id)
 
             if worktree_path.exists():
@@ -2281,6 +2975,14 @@ class GitWorktreeSandbox:
                 ["worktree", "add", "-B", branch_name, "--", str(worktree_path), base_sha],
                 check=True,
             )
+            if submodule_plan:
+                try:
+                    self._assemble_submodules_for_worktree(
+                        worktree_path, base_sha, plan=submodule_plan
+                    )
+                except Exception:
+                    self.cleanup_worktree(worktree_path)
+                    raise
             return worktree_path, base_sha
 
     def checkout_existing_branch(
@@ -2292,6 +2994,7 @@ class GitWorktreeSandbox:
             # Validate target_branch before creating a worktree so errors do not leak worktrees
             self._resolve_target_sha(target_branch)
             branch_sha = self._resolve_target_sha(branch_name)
+            submodule_plan = self._plan_submodules(branch_sha)
             worktree_path = self.worktree_path_for(spec_id)
 
             if worktree_path.exists():
@@ -2312,6 +3015,15 @@ class GitWorktreeSandbox:
                     ["worktree", "add", "-B", branch_name, "--", str(worktree_path), branch_sha],
                     check=True,
                 )
+
+            if submodule_plan:
+                try:
+                    self._assemble_submodules_for_worktree(
+                        worktree_path, branch_sha, plan=submodule_plan
+                    )
+                except Exception:
+                    self.cleanup_worktree(worktree_path)
+                    raise
 
             merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
             return worktree_path, merge_base_sha
@@ -2360,6 +3072,7 @@ class GitWorktreeSandbox:
             self.worktrees_root.mkdir(parents=True, exist_ok=True)
             target_sha = self._resolve_target_sha(target_branch)
             source_sha = self._resolve_target_sha(source_branch)
+            submodule_plan = self._plan_submodules(source_sha)
             worktree_path = self.worktree_path_for(spec_id)
 
             if worktree_path.exists():
@@ -2379,6 +3092,15 @@ class GitWorktreeSandbox:
                     ["worktree", "add", "-B", source_branch, "--", str(worktree_path), source_sha],
                     check=True,
                 )
+
+            if submodule_plan:
+                try:
+                    self._assemble_submodules_for_worktree(
+                        worktree_path, source_sha, plan=submodule_plan
+                    )
+                except Exception:
+                    self.cleanup_worktree(worktree_path)
+                    raise
 
             head_sha = self.get_head_sha(worktree_path)
             merge_base_sha = self._run_git(
@@ -2539,6 +3261,11 @@ class GitWorktreeSandbox:
             ).stdout.strip()
             return True, merge_base, head_sha
 
+        prior_submodule_paths = (
+            self._top_level_gitlink_paths(head_sha, cwd=worktree_path)
+            if self.submodules != SubmoduleMode.NONE
+            else set()
+        )
         merge_proc = self._run_git(
             [
                 "-c",
@@ -2561,6 +3288,23 @@ class GitWorktreeSandbox:
             return False, merge_base, head_sha
 
         new_head = self.get_head_sha(worktree_path)
+        if self.submodules != SubmoduleMode.NONE:
+            try:
+                plan = self._plan_submodules(new_head, cwd=worktree_path)
+                self._prune_dropped_submodule_dirs(
+                    worktree_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in plan},
+                )
+                if plan:
+                    self._assemble_submodules_for_worktree(worktree_path, new_head, plan=plan)
+            except Exception:
+                _make_scratch_tree_writable(worktree_path)
+                self._run_git(["reset", "--hard", head_sha], cwd=worktree_path, check=False)
+                self._run_git(["clean", "-ffd"], cwd=worktree_path, check=False)
+                with suppress(Exception):
+                    self._assemble_submodules_for_worktree(worktree_path, head_sha)
+                raise
         new_base = self._run_git(
             ["merge-base", target_sha, new_head],
             cwd=worktree_path,
@@ -2774,6 +3518,16 @@ class GitWorktreeSandbox:
             if reset.returncode != 0 or self._read_merge_head(worktree_path) is not None:
                 return False
         # The owned merge started without untracked files. Preserve ignored inputs.
+        if self.submodules != SubmoduleMode.NONE:
+            _make_scratch_tree_writable(worktree_path)
+            clean = self._run_git(["clean", "-ffd"], cwd=worktree_path, check=False)
+            if clean.returncode != 0:
+                return False
+            try:
+                self._assemble_submodules_for_worktree(worktree_path, expected_head_sha)
+            except WorkspaceError:
+                return False
+            return self._is_self_owned_clean_worktree(worktree_path) is None
         clean = self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
         return clean.returncode == 0 and self._is_self_owned_clean_worktree(worktree_path) is None
 
@@ -2842,6 +3596,11 @@ class GitWorktreeSandbox:
                 status="clean", reason="Target commit is already an ancestor of HEAD."
             )
 
+        prior_submodule_paths = (
+            self._top_level_gitlink_paths(clean_head, cwd=worktree_path)
+            if self.submodules != SubmoduleMode.NONE
+            else set()
+        )
         merge_proc = self._run_git(
             [
                 "-c",
@@ -2938,6 +3697,21 @@ class GitWorktreeSandbox:
                     raw.decode("utf-8")
                 except UnicodeDecodeError:
                     return _reject(f"Non-UTF-8 binary content in conflict file {rel_p!r}.")
+
+        if self.submodules != SubmoduleMode.NONE:
+            try:
+                idx_plan = self._plan_index_submodules(
+                    worktree_path, ancestor_oids=frozenset({clean_head, clean_target})
+                )
+                self._prune_dropped_submodule_dirs(
+                    worktree_path,
+                    prior_paths=prior_submodule_paths,
+                    keep_paths={entry.rel_path for entry in idx_plan},
+                )
+                if idx_plan:
+                    self._assemble_submodules_for_worktree(worktree_path, clean_head, plan=idx_plan)
+            except WorkspaceError as exc:
+                return _reject(str(exc))
 
         return ConflictMergeStartResult(
             status="conflict",
@@ -3167,6 +3941,56 @@ class GitWorktreeSandbox:
                                 f"Unresolved or added conflict marker in {rel_p!r}: {marker_line!r}"
                             ),
                         )
+
+        # Block any agent modification to assembled submodules (dirty files or HEAD changes)
+        # before `git add -A` (which does not stage dirty files inside a submodule worktree).
+        wt_raw_diff = self._run_git(
+            [
+                "diff",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                "--",
+            ],
+            cwd=wt,
+            check=True,
+        ).stdout
+        wt_gitlink_tamper = [
+            rec
+            for rec in _parse_raw_diff_z(wt_raw_diff)
+            if "160000" in (rec.old_mode, rec.new_mode)
+        ]
+        if wt_gitlink_tamper:
+            tamper_paths = [rec.raw_path for rec in wt_gitlink_tamper]
+            tamper_boundary = evaluate_path_boundaries(
+                changed_files=tamper_paths,
+                file_statuses=[
+                    ChangedFileStatus(
+                        path=rec.raw_path,
+                        change_kind=_status_code_to_change_kind(rec.status_code),
+                    )
+                    for rec in wt_gitlink_tamper
+                ],
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=[
+                    *self._contract_violations(spec, tamper_paths),
+                    BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY,
+                ],
+                protected_paths=self.protected_paths,
+                allowed_paths=spec.allowed_paths,
+                authorized_protected_paths=spec.authorized_protected_paths,
+            )
+            return ConflictStageResult(
+                ok=False,
+                path_boundary_violation=True,
+                boundary_check=tamper_boundary,
+                reason=(
+                    f"Unsupported Git submodule modification during conflict resolution: "
+                    f"{', '.join(tamper_paths)}"
+                ),
+            )
 
         # Stage all resolved changes and verify zero unmerged entries remain.
         self._run_git(["add", "-A"], cwd=wt, check=True)
@@ -4784,6 +5608,7 @@ class GitWorktreeSandbox:
             cwd=checkout_path,
         )
         symlink_paths: list[str] = []
+        gitlink_paths: list[str] = []
         for entry in index_proc.stdout.split("\x00"):
             if not entry or "\t" not in entry:
                 continue
@@ -4791,6 +5616,8 @@ class GitWorktreeSandbox:
             fields = meta.split()
             if fields and fields[0] == "120000" and raw_path:
                 symlink_paths.append(raw_path)
+            elif fields and fields[0] == "160000" and raw_path:
+                gitlink_paths.append(raw_path)
 
         # Catch tracked regular files replaced on disk by unstaged symlinks (typechange).
         wt_diff = self._run_git(
@@ -4864,6 +5691,23 @@ class GitWorktreeSandbox:
                         f"{target_rel!r}."
                     )
 
+        if self.submodules != SubmoduleMode.NONE and gitlink_paths:
+            for gl_rel in sorted(set(gitlink_paths)):
+                if _is_unsafe_repo_path(gl_rel):
+                    continue
+                gl_dir = checkout_path / gl_rel
+                if gl_dir.is_symlink():
+                    raise WorkspaceError(
+                        f"Refusing verification: symlinked submodule path {gl_rel!r}."
+                    )
+                if gl_dir.is_dir():
+                    _assert_dir_symlinks_contained(
+                        gl_dir,
+                        container_root=resolved_root,
+                        rel_label=gl_rel,
+                        skip_git_dirs=True,
+                    )
+
     def _has_non_benign_dirty_ignored_paths(
         self, worktree_path: Path, ignored_paths: Sequence[str] | None = None
     ) -> bool:
@@ -4895,18 +5739,16 @@ class GitWorktreeSandbox:
             raise WorkspaceError(
                 f"Refusing symlinked .git entry in verification checkout: {root / '.git'}"
             )
-        if not (root / ".git").exists() and any(
-            (parent / ".git").exists() for parent in root.parents
-        ):
-            raise WorkspaceError(
-                "Refusing verification in a Git subdirectory. Use the worktree root."
-            )
         if not (root / ".git").exists():
             if self.verify_executor.requires_clean_detached_checkout:
                 raise WorkspaceError(
                     f"Container verification ({self.verify_executor.mode.value}) requires a "
                     "clean committed Git checkout; refusing to verify non-Git directory "
                     f"{root}."
+                )
+            if any((parent / ".git").exists() for parent in root.parents):
+                raise WorkspaceError(
+                    "Refusing verification in a Git subdirectory. Use the worktree root."
                 )
             return self._run_verify_command(
                 worktree_path,
@@ -5317,6 +6159,37 @@ class GitWorktreeSandbox:
                 )
         return None
 
+    @staticmethod
+    def _export_entry(path: Path) -> tuple[int, bytes]:
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            return mode, b""
+        if stat.S_ISLNK(mode):
+            return mode, os.fsencode(os.readlink(path))
+        if stat.S_ISREG(mode):
+            with path.open("rb") as stream:
+                return mode, hashlib.file_digest(stream, "sha256").digest()
+        raise WorkspaceError(f"Unexpected file in exported submodule: {path}")
+
+    def _snapshot_exports(self, checkout: Path, head_sha: str) -> dict[Path, tuple[int, bytes]]:
+        """Record source entries parent-first, allowing new untracked build outputs."""
+        entries: dict[Path, tuple[int, bytes]] = {}
+
+        def visit(path: Path) -> None:
+            entries[path] = self._export_entry(path)
+            if stat.S_ISDIR(entries[path][0]):
+                for child in path.iterdir():
+                    visit(child)
+
+        if self.submodules != SubmoduleMode.NONE:
+            for rel in self._top_level_gitlink_paths(head_sha, cwd=checkout):
+                root = checkout / rel
+                for parent in reversed(root.relative_to(checkout).parents):
+                    if parent != Path("."):
+                        entries[checkout / parent] = self._export_entry(checkout / parent)
+                visit(root)
+        return entries
+
     def _verify_checkout(
         self,
         checkout: Path,
@@ -5334,6 +6207,7 @@ class GitWorktreeSandbox:
             raise WorkspaceError(
                 f"Verification checkout requires a Git checkout containing .git: {checkout}"
             )
+        exports = self._snapshot_exports(checkout, head_sha)
         result = self._run_verify_command(
             checkout,
             verify_cmd,
@@ -5352,6 +6226,21 @@ class GitWorktreeSandbox:
                 f"{result.stderr.rstrip()}\n{git_tamper}" if result.stderr.strip() else git_tamper
             )
             return result.model_copy(update={"exit_code": 1, "stderr": merged_stderr})
+
+        if exports:
+            try:
+                changed = any(
+                    self._export_entry(path) != original for path, original in exports.items()
+                )
+            except (OSError, RuntimeError):
+                changed = True
+            if changed:
+                return result.model_copy(
+                    update={
+                        "exit_code": 1,
+                        "stderr": result.stderr + "\nverify_cmd changed exported submodule source.",
+                    }
+                )
 
         git_prefix = [
             "--git-dir",
@@ -5484,7 +6373,8 @@ class GitWorktreeSandbox:
         stable_env = {
             k: v
             for k, v in sorted(env.items())
-            if not (
+            if k != "FORGECRUISE_CHANGED_FILES_FILE"
+            and not (
                 k in {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}
                 and (v == sentinel or v.startswith(f"{sentinel}/"))
             )
@@ -5504,6 +6394,7 @@ class GitWorktreeSandbox:
             "verify_timeout_sec": self.verify_timeout_sec,
             "verify_idle_timeout_sec": self.verify_idle_timeout_sec,
             "verify_total_budget_sec": self.verify_total_budget_sec,
+            "submodules": self.submodules.value,
             "boundary_policy_digest": compute_boundary_policy_digest(
                 self.protected_paths, self.boundary_policy
             ),
@@ -5515,6 +6406,292 @@ class GitWorktreeSandbox:
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _resolve_manifest_commit_oid(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        rev: str,
+    ) -> str | None:
+        """Resolve `rev^{commit}` to a lowercase 40-hex commit OID, or return `None`."""
+        cleaned = rev.strip()
+        if not cleaned or cleaned.startswith("-") or _has_control_chars(cleaned):
+            return None
+        proc = self._run_git(
+            [*git_prefix, "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
+            cwd=git_cwd,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        oid = proc.stdout.strip()
+        return oid.lower() if _HEX40_RE.fullmatch(oid) else None
+
+    def _resolve_manifest_target_sha(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        *,
+        ctx_target_sha: str | None,
+        target_branch: str | None,
+    ) -> tuple[str | None, bool]:
+        """Resolve pinned `target_sha` from context or `origin/<branch>` / `<branch>`."""
+        if ctx_target_sha is not None:
+            if not _HEX40_RE.fullmatch(ctx_target_sha):
+                return None, False
+            resolved = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ctx_target_sha)
+            if resolved is None:
+                return None, False
+            return resolved, True
+        if target_branch is not None:
+            if (
+                not target_branch
+                or target_branch.startswith("-")
+                or _has_control_chars(target_branch)
+                or any(ch.isspace() for ch in target_branch)
+            ):
+                return None, False
+            for ref in (
+                f"refs/remotes/origin/{target_branch}",
+                f"refs/heads/{target_branch}",
+            ):
+                resolved = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ref)
+                if resolved is not None:
+                    return resolved, True
+        return None, False
+
+    def _compute_manifest_diff_entries(
+        self,
+        git_cwd: Path,
+        git_prefix: Sequence[str],
+        from_oid: str,
+        to_oid: str,
+    ) -> list[dict[str, str]] | None:
+        """Compute one hook-disabled NUL raw diff array or return `None` on any error."""
+        if not (_HEX40_RE.fullmatch(from_oid) and _HEX40_RE.fullmatch(to_oid)):
+            return None
+        proc = self._run_git(
+            [
+                *git_prefix,
+                "diff",
+                "--no-color",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                from_oid,
+                to_oid,
+                "--",
+            ],
+            cwd=git_cwd,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return _parse_manifest_raw_diff_z(proc.stdout)
+
+    def _build_changed_files_manifest_payload(
+        self,
+        verify_context: VerifyContext | None,
+        *,
+        git_snapshot: _CheckoutGitSnapshot | None,
+        is_clean_detached: bool,
+    ) -> dict[str, object]:
+        """Compute host-side schema v1 `FORGECRUISE_CHANGED_FILES_FILE` payload fail-closed."""
+        verify_stage = (
+            _clean_verify_context_field("FORGECRUISE_VERIFY_STAGE", verify_context.verify_stage)
+            if verify_context is not None
+            else None
+        )
+        verify_profile = (
+            _clean_verify_context_field("FORGECRUISE_VERIFY_PROFILE", verify_context.verify_profile)
+            if verify_context is not None
+            else None
+        )
+        target_branch = (
+            _clean_verify_context_field("FORGECRUISE_TARGET_BRANCH", verify_context.target_branch)
+            if verify_context is not None
+            else None
+        )
+        ctx_target_sha = (
+            _clean_verify_context_field("target_sha", verify_context.target_sha)
+            if verify_context is not None
+            else None
+        )
+        ctx_head_sha = (
+            _clean_verify_context_field("FORGECRUISE_HEAD_SHA", verify_context.head_sha)
+            if verify_context is not None
+            else None
+        )
+
+        merge_base_sha: str | None = None
+        target_sha: str | None = (
+            ctx_target_sha.lower()
+            if ctx_target_sha is not None and _HEX40_RE.fullmatch(ctx_target_sha)
+            else None
+        )
+        head_sha: str | None = (
+            ctx_head_sha.lower()
+            if ctx_head_sha is not None and _HEX40_RE.fullmatch(ctx_head_sha)
+            else None
+        )
+        tested_tree_oid: str | None = None
+        source_changes: list[dict[str, str]] | None = None
+        target_drift: list[dict[str, str]] | None = None
+        tested_tree_diff: list[dict[str, str]] | None = None
+        complete = False
+
+        if git_snapshot is None:
+            return {
+                "schema_version": 1,
+                "complete": False,
+                "verify_stage": verify_stage,
+                "verify_profile": verify_profile,
+                "target_branch": target_branch,
+                "merge_base_sha": None,
+                "target_sha": target_sha,
+                "head_sha": head_sha,
+                "tested_tree_oid": None,
+                "source_changes": None,
+                "target_drift": None,
+                "tested_tree_diff": None,
+            }
+
+        git_cwd = git_snapshot.checkout_real
+        git_prefix = [
+            "--git-dir",
+            str(git_snapshot.resolved_gitdir),
+            "--work-tree",
+            str(git_snapshot.checkout_real),
+        ]
+
+        if is_clean_detached:
+            is_dirty = False
+        else:
+            status_proc = self._run_git(
+                [*git_prefix, "status", "--porcelain", "--untracked-files=all", "-z"],
+                cwd=git_cwd,
+                check=False,
+            )
+            is_dirty = status_proc.returncode != 0 or bool(status_proc.stdout)
+
+        target_sha, target_commit_ok = self._resolve_manifest_target_sha(
+            git_cwd,
+            git_prefix,
+            ctx_target_sha=ctx_target_sha,
+            target_branch=target_branch,
+        )
+
+        head_commit_ok = False
+        if ctx_head_sha is not None:
+            if _HEX40_RE.fullmatch(ctx_head_sha):
+                resolved_head = self._resolve_manifest_commit_oid(git_cwd, git_prefix, ctx_head_sha)
+                if resolved_head is not None:
+                    head_sha = resolved_head
+                    head_commit_ok = True
+                else:
+                    head_sha = None
+            else:
+                head_sha = None
+        else:
+            resolved_checkout_head = self._resolve_manifest_commit_oid(git_cwd, git_prefix, "HEAD")
+            if resolved_checkout_head is not None:
+                head_sha = resolved_checkout_head
+                head_commit_ok = True
+            else:
+                head_sha = None
+
+        if target_commit_ok and head_commit_ok and target_sha is not None and head_sha is not None:
+            mb_proc = self._run_git(
+                [*git_prefix, "merge-base", "--all", target_sha, head_sha],
+                cwd=git_cwd,
+                check=False,
+            )
+            if mb_proc.returncode == 0:
+                mb_lines = [
+                    line.strip().lower() for line in mb_proc.stdout.splitlines() if line.strip()
+                ]
+                if len(mb_lines) == 1 and _HEX40_RE.fullmatch(mb_lines[0]):
+                    merge_base_sha = mb_lines[0]
+
+        if not is_dirty:
+            tree_proc = self._run_git(
+                [*git_prefix, "rev-parse", "--verify", "HEAD^{tree}"],
+                cwd=git_cwd,
+                check=False,
+            )
+            if tree_proc.returncode == 0:
+                raw_tree = tree_proc.stdout.strip()
+                if _HEX40_RE.fullmatch(raw_tree):
+                    tested_tree_oid = raw_tree.lower()
+
+            if target_commit_ok and target_sha is not None and tested_tree_oid is not None:
+                tested_tree_diff = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, target_sha, tested_tree_oid
+                )
+
+            if (
+                merge_base_sha is not None
+                and target_commit_ok
+                and head_commit_ok
+                and target_sha is not None
+                and head_sha is not None
+            ):
+                source_changes = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, merge_base_sha, head_sha
+                )
+                target_drift = self._compute_manifest_diff_entries(
+                    git_cwd, git_prefix, merge_base_sha, target_sha
+                )
+
+            complete = (
+                target_commit_ok
+                and head_commit_ok
+                and target_sha is not None
+                and head_sha is not None
+                and merge_base_sha is not None
+                and tested_tree_oid is not None
+                and source_changes is not None
+                and target_drift is not None
+                and tested_tree_diff is not None
+            )
+
+        return {
+            "schema_version": 1,
+            "complete": complete,
+            "verify_stage": verify_stage,
+            "verify_profile": verify_profile,
+            "target_branch": target_branch,
+            "merge_base_sha": merge_base_sha,
+            "target_sha": target_sha,
+            "head_sha": head_sha,
+            "tested_tree_oid": tested_tree_oid,
+            "source_changes": source_changes,
+            "target_drift": target_drift,
+            "tested_tree_diff": tested_tree_diff,
+        }
+
+    def _write_changed_files_manifest(self, payload: dict[str, object]) -> tuple[Path, Path]:
+        """Atomically write schema v1 manifest outside the tested checkout."""
+        manifest_dir = Path(tempfile.mkdtemp(prefix="fc-verify-meta-"))
+        try:
+            os.chmod(manifest_dir, 0o700)
+            manifest_path = manifest_dir / "changed-files.json"
+            encoded = (
+                json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            atomic_write_bytes_nofollow(
+                manifest_path,
+                encoded,
+                state_dir=manifest_dir,
+                file_mode=0o444,
+                sync_dir=True,
+            )
+            return manifest_dir, manifest_path
+        except BaseException:
+            shutil.rmtree(manifest_dir, ignore_errors=True)
+            raise
 
     def _run_verify_command(
         self,
@@ -5535,6 +6712,43 @@ class GitWorktreeSandbox:
         effective_timeout_sec = timeout_sec if timeout_sec is not None else self.verify_timeout_sec
         if git_snapshot is None:
             git_snapshot = self._capture_checkout_git_snapshot(worktree_path)
+        manifest_payload = self._build_changed_files_manifest_payload(
+            verify_context,
+            git_snapshot=git_snapshot,
+            is_clean_detached=reset_checkout_sha is not None,
+        )
+        manifest_dir, manifest_path = self._write_changed_files_manifest(manifest_payload)
+        try:
+            return self._run_verify_command_with_manifest(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                cache_dir=cache_dir,
+                reset_checkout_sha=reset_checkout_sha,
+                verify_context=verify_context,
+                effective_timeout_sec=effective_timeout_sec,
+                git_snapshot=git_snapshot,
+                manifest_path=manifest_path,
+            )
+        finally:
+            with suppress(OSError):
+                if manifest_path.exists():
+                    os.chmod(manifest_path, 0o600)
+            shutil.rmtree(manifest_dir, ignore_errors=True)
+
+    def _run_verify_command_with_manifest(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        cache_dir: Path | None,
+        reset_checkout_sha: str | None,
+        verify_context: VerifyContext | None,
+        effective_timeout_sec: int,
+        git_snapshot: _CheckoutGitSnapshot | None,
+        manifest_path: Path,
+    ) -> CommandExecutionResult:
         cache_overrides: dict[str, str] = {}
         if cache_dir is not None:
             if cache_dir.is_symlink():
@@ -5617,6 +6831,8 @@ class GitWorktreeSandbox:
                         cwd=worktree_path,
                         check=True,
                     )
+                    if self.submodules != SubmoduleMode.NONE:
+                        self._assemble_submodules_archive(worktree_path, reset_checkout_sha)
                     self._assert_checkout_symlinks_contained(worktree_path)
                 else:
                     if self._has_non_benign_dirty_ignored_paths(worktree_path):
@@ -5742,6 +6958,8 @@ class GitWorktreeSandbox:
                         project_id=self.project_id,
                         verify_cache_dir=self.verify_cache_dir,
                         prepend_worktree_pythonpath=self.prepend_worktree_pythonpath,
+                        changed_files_manifest=manifest_path,
+                        verify_scratch_root=self.verify_scratch_root,
                     )
                     res = self.verify_executor.execute(request)
             finally:
@@ -6018,6 +7236,7 @@ class GitWorktreeSandbox:
             target_branch=target_branch,
             base_sha=clean_target,
             head_sha=clean_head,
+            target_sha=clean_target,
             spec_id=verify_context.spec_id if verify_context is not None else None,
             spec_kind=verify_context.spec_kind if verify_context is not None else None,
             verify_stage=(
@@ -6034,15 +7253,34 @@ class GitWorktreeSandbox:
                 check=False,
             )
             if anc.returncode == 0:
-                return self._invoke_run_verify(
-                    worktree_path,
-                    verify_cmd,
-                    stop_event=stop_event,
-                    verify_context=pinned_ctx,
-                    timeout_sec=timeout_sec,
-                )
+                can_use_worktree = False
+                if (
+                    not worktree_path.is_symlink()
+                    and (worktree_path / ".git").exists()
+                    and not (worktree_path / ".git").is_symlink()
+                ):
+                    with suppress(WorkspaceError, OSError):
+                        wt_dirty, _ = self.inspect_working_tree_changes(worktree_path)
+                        if not wt_dirty and self.get_head_sha(worktree_path) == clean_head:
+                            can_use_worktree = True
+                if can_use_worktree:
+                    return self._invoke_run_verify(
+                        worktree_path,
+                        verify_cmd,
+                        stop_event=stop_event,
+                        verify_context=pinned_ctx,
+                        timeout_sec=timeout_sec,
+                    )
+                with self._verification_checkout(clean_head) as scratch_dir:
+                    return self._invoke_run_verify(
+                        scratch_dir,
+                        verify_cmd,
+                        stop_event=stop_event,
+                        verify_context=pinned_ctx,
+                        timeout_sec=timeout_sec,
+                    )
 
-        with self._verification_checkout(clean_head) as scratch_dir:
+        with self._verification_checkout(clean_head, materialize_submodules=False) as scratch_dir:
             merge_proc = self._run_git(
                 [
                     "-c",
@@ -6067,6 +7305,8 @@ class GitWorktreeSandbox:
                     stderr=f"Trial merge with {target_branch!r} failed: {detail}",
                     duration_ms=0,
                 )
+            if self.submodules != SubmoduleMode.NONE:
+                self._assemble_submodules_archive(scratch_dir, "HEAD")
             self._assert_checkout_symlinks_contained(scratch_dir)
             return self._invoke_run_verify(
                 scratch_dir,
@@ -6101,8 +7341,15 @@ class GitWorktreeSandbox:
         )
 
     @contextmanager
-    def _verification_checkout(self, head_sha: str) -> Iterator[Path]:
+    def _verification_checkout(
+        self, head_sha: str, *, materialize_submodules: bool = True
+    ) -> Iterator[Path]:
         """Check out only committed inputs, never copying ignored dependencies from Coding."""
+        submodule_plan = (
+            self._plan_submodules(head_sha)
+            if materialize_submodules and self.submodules != SubmoduleMode.NONE
+            else []
+        )
         scratch_root = self.verify_scratch_root
         scratch_root.mkdir(parents=True, exist_ok=True)
         scratch_dir = scratch_root / uuid4().hex
@@ -6123,6 +7370,8 @@ class GitWorktreeSandbox:
             )
             if git_err is None and git_ok and raw_git is not None:
                 expected_git_bytes = raw_git
+            if submodule_plan:
+                self._assemble_submodules_archive(scratch_dir, head_sha, plan=submodule_plan)
             self._assert_checkout_symlinks_contained(scratch_dir)
             yield scratch_dir
         finally:
@@ -6180,11 +7429,19 @@ class GitWorktreeSandbox:
                 self._run_git(["worktree", "prune"], check=False)
                 return
             if worktree_path.exists():
+                if self.submodules != SubmoduleMode.NONE:
+                    _make_scratch_tree_writable(resolved_wt)
                 proc = self._run_git(
                     ["worktree", "remove", "--force", "--", str(resolved_wt)],
                     check=False,
                 )
                 if proc.returncode != 0 and resolved_wt.exists():
+                    proc = self._run_git(
+                        ["worktree", "remove", "--force", "--force", "--", str(resolved_wt)],
+                        check=False,
+                    )
+                if proc.returncode != 0 and resolved_wt.exists():
+                    _make_scratch_tree_writable(resolved_wt)
                     shutil.rmtree(resolved_wt, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
 

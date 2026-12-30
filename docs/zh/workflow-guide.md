@@ -126,6 +126,8 @@ forgecruise serve --host 0.0.0.0 --port 8787
 | **混合分阶段模式（Hybrid Split-Stage）** | 工程师本机运行轻量 **Dispatch 内循环**（`--role dispatch --owner me`）完成编码、路径守卫与快速验证，通过无平台锁定的孤儿分支 `fc/state` 交接；共享主机运行 **Converge 外循环**（`--role converge --all-projects`）执行独立审查、完整 CI 校验与合入。 | 本机：`forgecruise run daemon --all-projects --role dispatch --owner me`<br>服务器：`forgecruise run daemon --all-projects --role converge` |
 
 > **跨平台 `fc/state` 交接与远端归档安全**：开启 `handoff_mode: git_state` 后，每次 `fc/state` 认领与写入均受 OS 级 `fcntl.flock` + Git CAS 保护；远端控制面归档在独立临时 detached worktree 中完成推送并无条件销毁（零 `git pull --autostash`，不触碰工程师本地工作区）。本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台（SQLite `mode=ro`）与单轮询器异步 `/api/events` SSE 会直接展示该失败与恢复命令。
+>
+> **共享主机项目级 Webhook 唤醒与归属人感知通知**：在本机 `.forgecruise/local.yaml` 中启用 `webhook_trigger`（或配合 `--webhook-listen`）后，已验签且长度受限的 GitHub、GitLab、Bitbucket Server（`pr:*`/`repo:*`，不含 `pr:comment`）及 Bitbucket Cloud Webhook 会提取拒绝 `file://`/本地路径、去除凭证并兼容端口与 `/scm/` 前缀的 `WebhookWakeupHint`，使多项目守护进程即时拉取并调度命中项目，同时保持独立单调周期全量扫描时钟、保留未采样静默项目的队列停滞计时器、每次 tick 全局消费 `control_intents`，并在畸形 JSON、歧义、部分未命中或超过 64 条上限时安全回退为全工作区扫描。`notifications` 输出的 `NotificationEvent` 新增脱敏可选字段 `"spec_owner"`（按事件隔离读取 SQLite `specs_index`，缺失或查库异常时静默退化为 `null`），通过既有 `WebhookSink` HTTP JSON 与 `CommandSink` stdin JSON 投递给外部告警路由（不改变 `OrcaBotSink` 路由行为）。
 
 ### 集成分支与 Promotion Spec（多 Spec 协同交付）
 
@@ -158,9 +160,32 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 - **控制面权威与两阶段诚实刷新**：默认 `pr_report.format: structured`（可在配置中设为 `minimal` 回退极简模式）。审查前首次同步 PR 时诚实展示 `Pending` 状态；收敛阶段审查与验证全部通过后，控制面在不重新推送（`force_push=False`，正文编辑仍可能触发描述校验）的前提下将 PR 正文刷新为最终通过证据（含 Promotion PR 的 `Included Specs` 汇总表与零 `<!-- forgecruise:... -->` 遗留注释）；即使刷新遇到瞬时远端错误也仅记录 `pr.body_refresh_failed` 事件，不会阻断已通过的运行。
 - **可选非权威编码摘要**：编码 Agent 可在 stdout 末尾输出可选 `forgecruise-pr-notes` JSON 块补充自然语言说明（严禁在 worktree 落盘报告文件），且经过密钥脱敏与 HTML 清理；改动文件统计、路径审计、`verify_cmd` 结果、CI 状态与独立审查结论（`0 Lessons injected`）始终由控制面确定性渲染，编码摘要绝不注入独立审查提示词。
 
-### GitLab 与 Bitbucket 托管配置（`host_auth`）
+### GitLab 与 Bitbucket 托管配置（`host_auth`）与可选提交状态回写（`publish_commit_status`）
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
+
+若希望将控制面验证结果作为非致命展示遥测回写到 GitHub、GitLab、Bitbucket（Server / Cloud）或 Local 的提交状态中，可在受跟踪配置（含 `workspace.yaml` `defaults`）中按需开启：
+- `publish_commit_status: true`（默认 `false`，对既有项目零行为变更）；
+- `commit_status_context: "forgecruise/verify"`（严格安全标识符 `^[A-Za-z0-9._:/-]+$`，最长 128 字符）；
+- `publish_pending_commit_status: false`（可选开启，仅在 `head_sha` 确认推送后发布 `pending`，推送前自动抑制）。
+
+控制面严格在**确认远端分支推送之后、首次轮询远端 PR 检查之前**（以及 `trial_merge_verify` 完成时）发布带脱敏截断元数据（`target=<branch> base=<target_sha[:12]> profile=<name>`，兼容 GitHub 140 字符上限）的终态 `success`/`failure`（同 SHA 重试通过会自动覆盖先前自发 `failure`），绝不从 `fast_verify_cmd` 发布终态 `success`；所有托管平台检查汇总仅按协议精确键排除自身 `PENDING`/`INPROGRESS` 条目（Bitbucket 按 `key`、GitHub 仅按 `StatusContext.context` 绝不过滤 `CheckRun`、GitLab 先按最新 `id` 去重再按提交状态 `name` 绝不过滤独立 pipeline、Local 合并 `local_prs` 与 `local_commit_statuses`），绝不忽略失败、未知状态、拉取错误或外部 CI 检查；提交状态 RPC 瞬时异常仅记录脱敏告警与 `run.commit_status_failed` 事件，不会阻断收敛流程。
+
+### 只读 Gitlink 锚定 Submodule 装配与本机可信镜像（`submodules` / `submodule_mirrors`）
+
+若目标仓库包含 Git submodule，可在受跟踪配置（`workspace.yaml` / `config.yaml`）中设置 `submodules: init` 或 `submodules: recursive`（默认 `none`，零额外 Git 调用），并在 gitignored 的 `.forgecruise/local.yaml` 中通过 `submodule_mirrors` 将规范相对子模块路径映射为本机绝对路径 Git 镜像（支持普通仓或 bare 仓，拒绝相对路径、`..`、符号链接与控制字符，且禁止写入受跟踪配置；多项目层级叠加支持用 `{}` 显式清空继承映射）：
+
+- **严格按 `160000` Gitlink OID 锚定且 Fail-Closed**：控制面通过 `git ls-tree -r -z` 发现子模块（`recursive` 模式限定最大深度 `max_depth=4` 并校验祖先 OID 环路），全程禁用 Git hooks 与 `ext::` 协议，仅从 `submodule_mirrors` 解析且绝不回退到 `.gitmodules` 远端 URL；缺失镜像或缺失目标 OID 时立即 fail-closed。
+- **编码工作区与无 `.git` 隔离验证双形态**：编码 worktree（含 `GitWorktreeSandbox` 与 `OrcaWorktreeSandbox`）在工作区内部独立 detached 检出目标 OID（避免竞争共享 `.git/modules`）；独立验证与试合并检出（`_verification_checkout`、`run_detached_trial_merge_verify`，并在目标分支推进 gitlink 时于试合并提交后重新装配）则通过 `git archive` 导出零嵌套 `.git` 的纯净源码树，确保 `docker_run` 容器验证零 `.git` 泄漏。
+- **守卫、指纹与环境诊断**：Agent 对子模块或 `160000` gitlink 的任何修改仍被非豁免守卫 `UNSUPPORTED_GIT_ENTRY` 阻断；`submodules` 模式计入验证指纹（本机镜像路径不影响跨主机复用）；开启后运行 `forgecruise doctor` 会自动校验每个 `submodule_mirrors` 路径是否存在且为有效 Git 仓库。
+
+### 宿主机计算的差异清单（`FORGECRUISE_CHANGED_FILES_FILE`，Schema v1）
+
+为使基于差异的验证脚本在无 `.git` 的 `docker_run` 容器（以及 `host` 与 `docker_exec`）中安全运行而不削弱 `.git` 屏蔽或验证复用语义，ForgeCruise 在宿主机基于锚定提交（禁用 hooks 的 `git diff --raw --no-renames --ignore-submodules=none -z` 与 `git merge-base --all`）原子生成只读 JSON 清单并在 `finally:` 中无条件清理：
+
+- **三类独立差异视图**：清单（`schema_version: 1`）显式区分 `source_changes`（`merge_base..head` 候选改动）、`target_drift`（`merge_base..target` 目标分支漂移）与 `tested_tree_diff`（`target..tested_tree` 实际被测树差异，附带 `tested_tree_oid`、`merge_base_sha`、`target_sha`、`head_sha`、`verify_stage`、`verify_profile`、`target_branch`）。
+- **Fail-Closed 消费铁律**：当验证运行在脏工作树、非 Git 目录、缺少 `target_sha`、merge-base 为零或多个、或遇到不支持的 Git 状态/diff 错误时，控制面诚实标记 `complete: false` 并将不可证明的差异数组置为 `null`（绝不伪造 `[]`）。**下游 `verify_cmd` 脚本在 `FORGECRUISE_CHANGED_FILES_FILE` 未设置、文件不存在/不可读、JSON 非法或 `complete != true` 时，必须回退执行全量验证。**
+- **跨执行器投递**：`host` 导出宿主机临时清单路径（临时路径不计入 `verify_env_equivalence_snapshot`）；`docker_run` 保留 `/run/fc-meta/changed-files.json`（拒绝与 `workdir`、`cache_mounts` 或 `extra_ro_mounts` 重叠），在可遍历临时目录中以 `0444` 只读挂载 `:ro` 并在 `0600` `--env-file` 中导出该路径，同时保持 `<workdir>/.git:ro` 屏蔽不变；`docker_exec` 在经 `resolve_verified_docker_exec_workdir` 校验的 `verify_scratch_root` 同级临时目录落盘、导出容器内映射路径并在 `finally:` 清理，且保持零复用策略不变。
 
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
@@ -302,24 +327,36 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 ### 节点 2：`path_boundary_violation`（路径越界与完整性拦截）
 - **触发时机**：控制面在提交与创建 PR 前扫描工作区（含未暂存与未跟踪的新文件），发现触碰未授权 `protected_paths`、触发硬性 `allowed_paths`/`test_integrity_mode` 拦截，或检出不可豁免的完整性红线（`spec_tampered`、`spec_restore_failed`、`symlink_escape`、`unsafe_path`、`unsupported_git_entry`、`uncommitted_or_incomplete_tree`、`untrusted_ignored_input`、`missing_boundary_evidence`、`worktree_not_retained`）。
 - **处置方式**：
-  1. **本地可豁免暂停（内容寻址无损续跑，零 `spec.md` 改写）**：当暂停仅由未授权受保护路径或硬性越界引起且无任何不可豁免原因时，在持有保留 worktree 与 SQLite 证据的**本机宿主机**执行控制台 `SpecDrawer` / `SpecsView` 提供的精确命令：
+  1. **本地可豁免暂停（内容寻址无损续跑，零 `spec.md` 改写）**：当暂停仅由未授权受保护路径或硬性越界引起且无任何不可豁免原因时，在持有保留 worktree 与 SQLite 证据的**本机宿主机**执行控制台 `SpecDrawer` / `SpecsView` 提供的精确命令（可附加 `--expected-pause-digest`、`--actor` 与幂等 `--request-id`）：
      ```bash
-     forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>
+     forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA> \
+       [--expected-pause-digest <sha256:...>] [--actor <ACTOR>] [--request-id <ID>]
      ```
-     控制面会将 `BoundaryApprovalGrant` 绑定到完整 40 位 `head_sha`、`base_sha`、`spec_sha`、`policy_digest` 及每个放行文件的字面 Git blob OID 与权限模式，绝不修改 `spec.md`。后续派生提交（如 Auto-Fix）若未改动被放行文件可继续复用该授权，**一旦再次修改被放行路径会立刻 fail-closed 重新暂停**；单 Spec 的边界授权绝不会自动延续到 Promotion Spec，Promotion 需独立校验与重新授权。
+     控制面会校验 `control_policy.boundary_approvers`（始终拒绝 `approval_policy.bot_accounts`，不复用 PR `authorized_approvers`），基于 SQLite 中完整未截断的越界路径计算 `BoundaryPauseSummary.pause_digest`（覆盖 PR 创建前与创建后的 Gate #2 暂停，并在只读 Web 控制台 `SpecsView` / `SpecDrawer` 中提供一键复制及预拼 `--expected-pause-digest <digest>` 的命令），对重复 `--request-id` 幂等回放已有意图（绝不复活失败意图），并将 `BoundaryApprovalGrant` 绑定到完整 40 位 `head_sha`、`base_sha`、`spec_sha`、`policy_digest` 及每个放行文件的字面 Git blob OID 与权限模式，同时在 `run.boundary_approved` 事件中记录 `actor` 与 `request_id`，绝不修改 `spec.md`。后续派生提交（如 Auto-Fix）若未改动被放行文件可继续复用该授权，**一旦再次修改被放行路径会立刻 fail-closed 重新暂停**；单 Spec 的边界授权绝不会自动延续到 Promotion Spec，Promotion 需独立校验与重新授权。
   2. **远端宿主机暂停或不可豁免失败**：跨机 `fc/state` 传回的远端暂停严禁在非宿主机器上远程豁免（`SpecDrawer` 会显式标注 `Remote host` 与 `Remote-Only Approval`）；对不可豁免完整性失败或确实误改无关文件的情况，请修复/收紧契约后执行 `forgecruise run retry <ID>` 在干净工作区重跑。
 
 ### 节点 3：`circuit_breaker_tripped`（有界自动修复熔断或 Git 冲突）
 - **触发时机**：经过 `max_autofix_rounds`（默认 `2` 轮）自动修复后，独立审查仍报出 `Blocker`/`Major` 问题、`verify_cmd` 仍返回非零退出码，或分支与 `target_branch` 发生真实 Git 合并冲突。
 - **处置方式**：在 Web 控制台 `Runs` 视图查看每一轮审查发现与验证日志（或运行 `forgecruise run status`），定位根因后拆分过大的 Spec 或细化指引，执行 `forgecruise run retry <ID>`（若决定废弃该任务则执行 `forgecruise run abort <ID>`）。
 
-### 节点 4：`awaiting_pr_approval`（受保护分支合入把关）
-- **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`）。
+### 节点 4：`awaiting_pr_approval`（受保护分支合入把关与正交 Spec Hold）
+- **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`），或操作员通过 `forgecruise run hold` 挂起了该 Spec 的合入。
 - **处置方式**：
   - 在 GitHub 模式下可直接前往对应 PR 页面点击 Approve，下次 `run once` 或 `daemon` 轮询将自动完成 Squash Merge 并把契约归档至 `specs/archive/`；
   - 或直接在终端执行：
     ```bash
     forgecruise pr approve <ID>
     ```
+  - **正交合入挂起（`run hold` / `run unhold`）**：如需在不修改 `spec.md` 且不作废已验证证据的前提下暂停合入（包括普通 Spec 与 Promotion Spec），可在宿主机执行：
+    ```bash
+    forgecruise run hold <ID> --reason "release freeze" [--actor <ACTOR>] [--request-id <ID>]
+    forgecruise run unhold <ID> [--actor <ACTOR>] [--request-id <ID>]
+    ```
+    控制面在 `control_policy.hold_operators` 授权下将状态原子写入 SQLite v8 `spec_controls` 并发出 `run.held` / `run.unheld` 事件；只读 FastAPI 会将 `held`、`hold_reason`、`held_by` 脱敏投影至 `SpecView`（面对 `mode=ro` v7 数据库自动安全降级且零写入）并通过 `/api/events` SSE 实时推送，Web 控制台 `SpecsView` 与 `SpecDrawer` 自动刷新展示 `Held` 徽章、原因及可一键复制的 `forgecruise run unhold` 命令。`MergeQueue.land()` 在目标分支锁内、进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 之前检查持锁状态及待消费的 `HOLD` 意图，命中时保留 worktree 并平滑停留在 `awaiting_pr_approval`（`reason_code="spec_held"`），解除挂起后 `verify -> hold -> unhold -> approve` 无需重跑验证即可直接合入。外部合入仍会如实记录并在 `MERGED` 时自动清除挂起；合入后才消费到的 `HOLD` 意图会被标记为失败（`already_merged`）。
+  - **单调验证档位升级（`run set-verify-profile`）**：如需在不修改 `spec.md` 的前提下对指定 Spec 强制升级更严格的验证档位，可执行：
+    ```bash
+    forgecruise run set-verify-profile <ID> --profile <NAME> [--actor <ACTOR>] [--request-id <ID>]
+    ```
+    控制面校验 `control_policy.profile_escalators` 及 `VerifyProfileRule.rank`（`0..100`，默认 `0`）：仅允许严格向上升级（`target.rank > baseline_rank`，基线取匹配目标分支的规则与当前 `forced_verify_profile` 中的较强者，未命中规则时基线秩为 `-1`；同名请求幂等无副作用，同秩异名、降级或目标/已激活档位缺失或无命令均 fail-closed 拒绝），并在同一 SQLite 事务内写入 `spec_controls.forced_verify_profile` 与 `run.verify_profile_escalated` 事件（只读控制台通过 `SpecView.forced_verify_profile` 与 `/api/events` SSE 实时展示 `Verify Profile Escalated` 徽章，无重连循环）。当 Spec 同时声明了与升级档位命令不同的 `spec.verify_cmd` 时，控制面在共享截止预算 `max(spec_timeout, profile_timeout)` 下**独立监督执行两条命令** `(spec.verify_cmd, escalated_profile_cmd)`（严禁拼装为 `(<cmd1>) && (<cmd2>)`，避免破坏 POSIX `set -e` 与尾部 `#` 注释），仅在两条命令均返回 `0` 时放行；同时激活的 `forced_verify_profile` 与有序命令元组直接进入 `resolve_verify_profile` / `verification_fingerprint`，自动作废低档位缓存、拦截在途验证的过时结果、在 `hold -> escalate -> unhold` 后自动触发重验，并在 `MergeQueue.land()` 进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 前拦截待消费的 `SET_VERIFY_PROFILE` 意图。独立的 `forgecruise verify` 仍保持零数据库依赖。
 
 关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。

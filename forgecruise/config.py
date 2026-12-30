@@ -37,6 +37,7 @@ from pydantic import (
 from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
     AllowedPathsMode,
+    ControlIntentKind,
     DispatchMode,
     MergeStrategy,
     ReasoningEffort,
@@ -93,6 +94,7 @@ _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
         "pr_report",
         "boundary_policy",
         "approval_policy",
+        "control_policy",
         "lesson_policy",
         "notifications",
         "webhook_trigger",
@@ -119,6 +121,7 @@ _LOCAL_ONLY_FIELDS: frozenset[str] = frozenset(
         "verify_cache_dir",
         "verify_env_passthrough",
         "worktree_root",
+        "submodule_mirrors",
         "notifications",
         "webhook_trigger",
     }
@@ -176,6 +179,7 @@ _OCI_REGISTRY_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0
 _OCI_REPO_COMP_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 _POSIX_SHELL_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+:-]+$")
 _DOCKER_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_COMMIT_STATUS_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
 SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -412,6 +416,14 @@ class MergeFreshnessPolicy(StrEnum):
 
     TRIAL_MERGE_VERIFY = "trial_merge_verify"
     MERGE_IF_CLEAN = "merge_if_clean"
+
+
+class SubmoduleMode(StrEnum):
+    """Read-only gitlink-pinned Git submodule assembly modes."""
+
+    NONE = "none"
+    INIT = "init"
+    RECURSIVE = "recursive"
 
 
 DEPRECATED_REVIEW_POLICY_SHARDING_KEYS: frozenset[str] = frozenset(
@@ -872,6 +884,127 @@ def validate_worktree_root(
     return normalized
 
 
+def validate_submodule_rel_path(
+    value: Any,
+    *,
+    key_name: str = "submodule_mirrors",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a canonical relative POSIX submodule path (preserving dotfiles/dotdirs)."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid submodule path key in {key_name!r}: must be a canonical relative POSIX "
+            "path without leading/trailing '/', '.', '..', backslashes, or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: must not contain control "
+            "characters, backslashes, or surrounding whitespace."
+        )
+    if value.startswith("/") or value.endswith("/"):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: must be a canonical "
+            "relative path without leading or trailing '/'."
+        )
+    segments = value.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: empty, '.', and '..' "
+            "path segments are forbidden."
+        )
+    if any(seg.casefold() == ".git" for seg in segments):
+        raise err_cls(
+            f"Invalid submodule path key {value!r} in {key_name!r}: '.git' path segment "
+            "is forbidden."
+        )
+    return value
+
+
+def validate_submodule_mirror_path(
+    value: Any,
+    *,
+    key_name: str = "submodule_mirrors",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a machine-local absolute Git mirror directory path fail-closed."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    if not value.startswith("/") or value.startswith("//") or value == "/":
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    raw_segments = value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: must be an absolute local Git directory "
+            "path without relative traversal, symlinks, or control characters."
+        )
+    normalized = "/" + "/".join(seg for seg in raw_segments if seg)
+    lowered = normalized.lower()
+    if (
+        normalized in _NON_DEDICATED_CACHE_ROOTS
+        or any(normalized.startswith(prefix) for prefix in _FORBIDDEN_CONTAINER_SYSTEM_PREFIXES)
+        or "docker.sock" in lowered
+        or normalized in {"/var/run", "/run"}
+    ):
+        raise err_cls(f"Invalid mirror path for {key_name!r}: system root paths are forbidden.")
+
+    candidate = Path(normalized)
+    cur = Path("/")
+    for part in candidate.parts[1:]:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise err_cls(
+                    f"Invalid mirror path for {key_name!r}: symlinked path component is "
+                    f"forbidden ({cur})."
+                )
+        except OSError as exc:
+            raise err_cls(
+                f"Invalid mirror path for {key_name!r}: unable to inspect path {cur}: {exc}"
+            ) from exc
+    if candidate.exists() and not candidate.is_dir():
+        raise err_cls(
+            f"Invalid mirror path for {key_name!r}: path exists and is not a directory "
+            f"({candidate})."
+        )
+    return normalized
+
+
+def validate_submodule_mirrors(
+    values: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+) -> dict[str, str]:
+    """Validate machine-local `submodule_mirrors` mapping canonical rel paths to local dirs."""
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise err_cls(
+            "Invalid 'submodule_mirrors': expected a mapping of canonical relative submodule "
+            "paths to absolute local Git directories."
+        )
+    validated: dict[str, str] = {}
+    for raw_rel, raw_mirror in values.items():
+        rel_path = validate_submodule_rel_path(
+            raw_rel, key_name="submodule_mirrors", err_cls=err_cls
+        )
+        mirror_path = validate_submodule_mirror_path(
+            raw_mirror, key_name=f"submodule_mirrors[{rel_path!r}]", err_cls=err_cls
+        )
+        validated[rel_path] = mirror_path
+    return validated
+
+
 def _clean_git_env() -> dict[str, str]:
     """Return process environment stripped of ambient `GIT_*` overrides."""
     cleaned = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP_KEYS}
@@ -1105,8 +1238,9 @@ def _reject_local_only_keys(data: Any, *, source: str) -> None:
         joined = ", ".join(bad)
         raise ConfigError(
             f"Local-only configuration key(s) not allowed in {source}: {joined}. "
-            "Configure machine-specific proxy/cache/env/worktree_root/verify_executor/"
-            "orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` instead."
+            "Configure machine-specific proxy/cache/env/worktree_root/submodule_mirrors/"
+            "verify_executor/orca.cli_bin overrides in gitignored `.forgecruise/local.yaml` "
+            "instead."
         )
 
 
@@ -1160,6 +1294,18 @@ def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> N
 def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None:
     """Run nested-type and `review_runner` checks on a single config mapping."""
     _validate_nested_mapping_types(data, source=source)
+    if "submodule_mirrors" in data:
+        sm_val = data["submodule_mirrors"]
+        if sm_val is not None:
+            if not isinstance(sm_val, Mapping):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` must be a YAML "
+                    f"mapping or null, got {type(sm_val).__name__}."
+                )
+            if any(not isinstance(k, str) for k in sm_val):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` keys must be strings."
+                )
     if "review_runner" in data:
         _reject_orca_review_runner(data["review_runner"], source=source)
     rp = data.get("review_policy")
@@ -1215,6 +1361,144 @@ class ApprovalPolicyConfig(BaseModel):
                 seen.add(key)
                 normalized.append(cleaned)
         return normalized
+
+
+class ControlPolicyConfig(BaseModel):
+    """Per-action owner-host control authorization policy decoupled from PR approval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    boundary_approvers: list[str] = Field(default_factory=list)
+    hold_operators: list[str] = Field(default_factory=list)
+    profile_escalators: list[str] = Field(default_factory=list)
+    require_actor: bool = Field(default=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
+        return data
+
+    @field_validator("boundary_approvers", "hold_operators", "profile_escalators")
+    @classmethod
+    def _validate_control_actors(cls, values: list[str], info: Any) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError(f"{info.field_name} entries cannot be empty or whitespace-only")
+            if _has_control_chars(cleaned):
+                raise ValueError(f"{info.field_name} entries cannot contain control characters")
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(cleaned)
+        return normalized
+
+
+def _expand_bot_account_forms(bot_names: Sequence[str]) -> frozenset[str]:
+    """Expand bot account identifiers into lowercase bare, `<slug>[bot]`, and `app/<slug>` forms."""
+    expanded: set[str] = set()
+    for raw in bot_names:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        expanded.add(cleaned)
+        if cleaned.startswith("app/") and len(cleaned) > 4:
+            slug = cleaned[4:]
+            expanded.add(slug)
+            if not slug.endswith("[bot]"):
+                expanded.add(f"{slug}[bot]")
+        elif cleaned.endswith("[bot]") and len(cleaned) > 5:
+            slug = cleaned[:-5]
+            expanded.add(slug)
+            expanded.add(f"app/{slug}")
+        else:
+            expanded.add(f"{cleaned}[bot]")
+    return frozenset(expanded)
+
+
+def authorize_control_actor(
+    config: ProjectConfig,
+    action: str | ControlIntentKind,
+    actor: str | None,
+) -> str | None:
+    """Enforce per-action `ControlPolicyConfig` decoupled from `ApprovalPolicyConfig`.
+
+    Rules:
+    - Always rejects any actor matching `config.approval_policy.bot_accounts` (in bare,
+      `<slug>[bot]`, or `app/<slug>` form), even if listed in a control allowlist.
+    - Never reuses `config.approval_policy.authorized_approvers`.
+    - When the action's allowlist is non-empty, `actor` is required and must match
+      case-insensitively.
+    - When the action's allowlist is empty and `require_actor=True`, fails closed.
+    - When the action's allowlist is empty and `require_actor=False`, permits local operator
+      execution and returns the optional normalized non-bot `actor`.
+    """
+    raw_action = action.value if isinstance(action, ControlIntentKind) else str(action)
+    norm_action = raw_action.strip().lower().replace("-", "_")
+    cp = config.control_policy
+    if norm_action in {"approve_boundary", "boundary_approval", "boundary"}:
+        canonical_action = "approve_boundary"
+        allowlist_field = "boundary_approvers"
+        allowlist = cp.boundary_approvers
+    elif norm_action in {"hold", "unhold"}:
+        canonical_action = norm_action
+        allowlist_field = "hold_operators"
+        allowlist = cp.hold_operators
+    elif norm_action in {
+        "set_verify_profile",
+        "escalate_profile",
+        "profile_escalation",
+        "verify_profile",
+    }:
+        canonical_action = "escalate_profile"
+        allowlist_field = "profile_escalators"
+        allowlist = cp.profile_escalators
+    else:
+        raise ValueError(f"Unsupported control action: {action!r}")
+
+    cleaned_actor: str | None = None
+    if actor is not None:
+        if not isinstance(actor, str):
+            raise ValueError("Control --actor must be a string.")
+        cleaned_actor = actor.strip()
+        if not cleaned_actor:
+            raise ValueError("Control --actor cannot be empty or whitespace-only.")
+        if _has_control_chars(cleaned_actor):
+            raise ValueError("Control --actor cannot contain control characters.")
+        bot_forms = _expand_bot_account_forms(config.approval_policy.bot_accounts)
+        actor_forms = _expand_bot_account_forms((cleaned_actor,))
+        if bot_forms and (actor_forms & bot_forms):
+            raise ValueError(
+                f"Control actor {cleaned_actor!r} is rejected because it matches a configured "
+                "approval_policy.bot_accounts entry."
+            )
+
+    normalized_allowlist = {item.strip().lower() for item in allowlist if item.strip()}
+    if normalized_allowlist:
+        if cleaned_actor is None:
+            raise ValueError(
+                f"Control action {canonical_action!r} requires --actor matching "
+                f"control_policy.{allowlist_field}."
+            )
+        if cleaned_actor.lower() not in normalized_allowlist:
+            raise ValueError(
+                f"Control actor {cleaned_actor!r} is not authorized for {canonical_action!r} "
+                f"(not listed in control_policy.{allowlist_field})."
+            )
+        return cleaned_actor
+
+    if cp.require_actor:
+        raise ValueError(
+            f"Control action {canonical_action!r} denied: control_policy.require_actor is true "
+            f"and control_policy.{allowlist_field} is empty."
+        )
+    return cleaned_actor
 
 
 class BoundaryPolicyConfig(BaseModel):
@@ -1748,6 +2032,7 @@ class VerifyProfileRule(BaseModel):
 
     name: str = Field(min_length=1)
     branches: list[str] = Field(min_length=1)
+    rank: StrictInt = Field(default=0, ge=0, le=100)
     default_verify_cmd: str | None = None
     dispatch_verify_cmd: str | None = None
     converge_verify_cmd: str | None = None
@@ -2679,6 +2964,25 @@ class VerifyExecutorConfig(BaseModel):
         return self
 
 
+def validate_commit_status_context(
+    value: Any,
+    *,
+    err_cls: type[Exception] = ValueError,
+) -> str:
+    """Validate `commit_status_context` as a strict safe token (<= 128 chars)."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or not _COMMIT_STATUS_CONTEXT_RE.fullmatch(value)
+    ):
+        raise err_cls(
+            "Invalid commit_status_context: must match ^[A-Za-z0-9._:/-]+$ "
+            "and be at most 128 characters."
+        )
+    return value
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
@@ -2709,6 +3013,8 @@ class ProjectConfig(BaseModel):
     verify_proxy_url: str | None = None
     verify_cache_dir: str | None = None
     worktree_root: str | None = None
+    submodules: SubmoduleMode = Field(default=SubmoduleMode.NONE)
+    submodule_mirrors: dict[str, str] = Field(default_factory=dict)
     verify_executor: VerifyExecutorConfig = Field(default_factory=VerifyExecutorConfig)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
@@ -2758,10 +3064,14 @@ class ProjectConfig(BaseModel):
     default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
+    publish_commit_status: bool = Field(default=False)
+    commit_status_context: str = Field(default="forgecruise/verify", min_length=1, max_length=128)
+    publish_pending_commit_status: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
     boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
     approval_policy: ApprovalPolicyConfig = Field(default_factory=ApprovalPolicyConfig)
+    control_policy: ControlPolicyConfig = Field(default_factory=ControlPolicyConfig)
     lesson_policy: LessonPolicyConfig = Field(default_factory=LessonPolicyConfig)
     notifications: NotificationConfig | None = None
     webhook_trigger: WebhookTriggerConfig | None = None
@@ -2781,6 +3091,8 @@ class ProjectConfig(BaseModel):
             copied.pop("boundary_policy")
         if "approval_policy" in copied and copied["approval_policy"] is None:
             copied.pop("approval_policy")
+        if "control_policy" in copied and copied["control_policy"] is None:
+            copied.pop("control_policy")
         if "lesson_policy" in copied and copied["lesson_policy"] is None:
             copied.pop("lesson_policy")
         if "verify_executor" in copied and copied["verify_executor"] is None:
@@ -2793,6 +3105,10 @@ class ProjectConfig(BaseModel):
             copied.pop("verify_profiles")
         if "branch_policies" in copied and copied["branch_policies"] is None:
             copied.pop("branch_policies")
+        if "submodules" in copied and copied["submodules"] is None:
+            copied.pop("submodules")
+        if "submodule_mirrors" in copied and copied["submodule_mirrors"] is None:
+            copied.pop("submodule_mirrors")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
@@ -2874,6 +3190,11 @@ class ProjectConfig(BaseModel):
             return None
         return validate_worktree_root(value, key_name="worktree_root", err_cls=ConfigError)
 
+    @field_validator("submodule_mirrors", mode="before")
+    @classmethod
+    def _validate_submodule_mirrors(cls, value: Any) -> dict[str, str]:
+        return validate_submodule_mirrors(value, err_cls=ConfigError)
+
     @field_validator(
         "verify_timeout_sec",
         "verify_idle_timeout_sec",
@@ -2920,6 +3241,11 @@ class ProjectConfig(BaseModel):
     @classmethod
     def _validate_branch(cls, value: str) -> str:
         return validate_git_branch_name(value)
+
+    @field_validator("commit_status_context")
+    @classmethod
+    def _validate_commit_status_context(cls, value: str) -> str:
+        return validate_commit_status_context(value)
 
     @field_validator(
         "repo_url",
@@ -3070,6 +3396,20 @@ def deep_merge_config_dicts(
 
         if isinstance(val, BaseModel):
             val = val.model_dump(mode="python", exclude_unset=True)
+
+        if key == "submodule_mirrors":
+            if not isinstance(val, Mapping):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `submodule_mirrors` must be a YAML "
+                    f"mapping or null, got {type(val).__name__}."
+                )
+            if not val:
+                merged[key] = {}
+            elif isinstance(merged.get(key), Mapping):
+                merged[key] = {**merged[key], **val}
+            else:
+                merged[key] = dict(val)
+            continue
 
         if key in _NESTED_MAPPING_FIELDS:
             if not isinstance(val, Mapping):
@@ -3289,6 +3629,7 @@ _OVERLAY_SUBMODELS: dict[str, type[BaseModel]] = {
     "pr_report": PrReportConfig,
     "boundary_policy": BoundaryPolicyConfig,
     "approval_policy": ApprovalPolicyConfig,
+    "control_policy": ControlPolicyConfig,
     "lesson_policy": LessonPolicyConfig,
     "host_auth": HostAuthConfig,
     "github_app": GitHubAppConfig,

@@ -17,7 +17,12 @@ from forgecruise.engine._conflict_resolve import has_committed_conflict_resoluti
 from forgecruise.engine._converge_stage import run_converge_stage
 from forgecruise.engine._convergence_ops import build_post_convergence_pr_context
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
-from forgecruise.engine._helpers import _excerpt, _normalize_worker_role, elapsed_ms_since
+from forgecruise.engine._helpers import (
+    VerifyProfileError,
+    _excerpt,
+    _normalize_worker_role,
+    elapsed_ms_since,
+)
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import can_skip_initial_local_checks
@@ -27,6 +32,7 @@ from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
 from forgecruise.harness.lessons import select_lessons_within_budget
 from forgecruise.models import (
+    ControlIntentKind,
     FinalAuditStatus,
     HandoffStage,
     Lesson,
@@ -82,6 +88,8 @@ class VerifyExecutionSnapshot:
     boundary_policy_digest: str
     verify_policy_digest: str
     sandbox_env_digest: str
+    verify_commands: tuple[str, ...] = ()
+    forced_verify_profile: str | None = None
 
 
 def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
@@ -94,6 +102,7 @@ def _compute_verify_policy_digest(runtime: EngineRuntime) -> str:
         "verify_proxy_url": runtime.config.verify_proxy_url,
         "verify_cache_dir": runtime.config.verify_cache_dir,
         "verify_timeout_sec": runtime.config.verify_timeout_sec,
+        "verify_idle_timeout_sec": runtime.config.verify_idle_timeout_sec,
         "verify_transient_retries": runtime.config.verify_transient_retries,
         "verify_total_budget_sec": runtime.config.verify_total_budget_sec,
         "verify_executor_mode": exec_mode,
@@ -112,8 +121,12 @@ def capture_verify_execution_snapshot(
     worktree_path: Path,
 ) -> VerifyExecutionSnapshot | None:
     """Capture deterministic local verification equivalence inputs; fail closed as `None`."""
-    resolved_verify_cmd = runtime.resolve_verify_cmd(spec, stage=cfg.stage)
-    if cfg.verify_cmd != resolved_verify_cmd:
+    try:
+        plan = runtime.resolve_verify_plan(spec, stage=cfg.stage)
+        fast_cmd = _effective_fast_verify_cmd(runtime, spec, cfg)
+    except VerifyProfileError:
+        return None
+    if cfg.verify_cmd != plan.display_command:
         return None
     snapshot_fn = getattr(runtime.sandbox, "verify_env_equivalence_snapshot", None)
     if not callable(snapshot_fn):
@@ -126,11 +139,13 @@ def capture_verify_execution_snapshot(
         return None
     return VerifyExecutionSnapshot(
         verify_cmd=cfg.verify_cmd,
-        fast_verify_cmd=_effective_fast_verify_cmd(runtime, spec, cfg),
+        fast_verify_cmd=fast_cmd,
         verify_with_trial_merge=bool(cfg.verify_with_trial_merge),
         boundary_policy_digest=runtime.boundary_policy_digest(),
         verify_policy_digest=_compute_verify_policy_digest(runtime),
         sandbox_env_digest=sandbox_env_digest,
+        verify_commands=plan.commands,
+        forced_verify_profile=plan.forced_verify_profile_name,
     )
 
 
@@ -396,6 +411,24 @@ class SameRunDispatchProof:
     fast_verify_step_id: str | None = None
     fast_verify_step_seq: int | None = None
 
+    def _matches_verification(
+        self, runtime: EngineRuntime, spec: SpecContract, cfg: ConvergenceConfig
+    ) -> bool:
+        """A missing or invalid active profile disqualifies both forms of reuse."""
+        try:
+            return (
+                cfg.verify_cmd == self.verify_cmd
+                and runtime.resolve_verify_cmd(spec, stage=cfg.stage) == self.verify_cmd
+                and runtime.resolve_verify_profile(spec, stage=cfg.stage) == self.verify_profile
+                and _effective_fast_verify_cmd(runtime, spec, cfg) == self.fast_verify_cmd
+                and not runtime.store.has_pending_control_intent(
+                    spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+                )
+                and runtime.verify_executor_allows_same_host_reuse()
+            )
+        except VerifyProfileError:
+            return False
+
     def consume(
         self,
         runtime: EngineRuntime,
@@ -470,11 +503,7 @@ class SameRunDispatchProof:
             or head_sha != self.reviewed_head_sha
             or cfg.review_runner is not self.review_runner
             or runtime.resolve_review_profile(stage=cfg.stage, spec=spec) != self.review_profile
-            or cfg.verify_cmd != self.verify_cmd
-            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or council_plan.is_active
             or live_council_plan.is_active
             or not _boundary_inputs_match(recheck, self.boundary_check)
@@ -504,13 +533,16 @@ class SameRunDispatchProof:
         if rev_step is None or rev_step.summary != self.review_summary:
             return "fallback", run, boundary, None
 
-        expected_fp = runtime.verification_fingerprint(
-            spec,
-            head_sha,
-            cfg.stage,
-            boundary_approval=run.boundary_approval,
-            council_plan=council_plan,
-        )
+        try:
+            expected_fp = runtime.verification_fingerprint(
+                spec,
+                head_sha,
+                cfg.stage,
+                boundary_approval=run.boundary_approval,
+                council_plan=council_plan,
+            )
+        except VerifyProfileError:
+            return "fallback", run, boundary, None
         if not runtime.store.verification_matches(run.id, expected_fp):
             return "fallback", run, boundary, None
 
@@ -601,11 +633,7 @@ class SameRunDispatchProof:
             or (run.base_sha is not None and run.base_sha != self.base_sha)
             or head_sha != self.head_sha
             or head_sha != self.reviewed_head_sha
-            or cfg.verify_cmd != self.verify_cmd
-            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
         ):
@@ -728,11 +756,7 @@ class SameRunDispatchProof:
             or head_sha != self.head_sha
             or live_head_sha != self.head_sha
             or live_head_sha != self.reviewed_head_sha
-            or cfg.verify_cmd != self.verify_cmd
-            or runtime.resolve_verify_cmd(spec, stage=cfg.stage) != self.verify_cmd
-            or runtime.resolve_verify_profile(spec, stage=cfg.stage) != self.verify_profile
-            or not runtime.verify_executor_allows_same_host_reuse()
-            or _effective_fast_verify_cmd(runtime, spec, cfg) != self.fast_verify_cmd
+            or not self._matches_verification(runtime, spec, cfg)
             or not _boundary_inputs_match(recheck, self.boundary_check)
             or not _boundary_inputs_match(boundary, self.boundary_check)
             or run.boundary_check is None
@@ -810,13 +834,6 @@ def build_same_run_dispatch_proof(
     if (
         not runtime.verify_executor_allows_same_host_reuse()
         or spec.is_promotion
-        or (
-            outcome.verified_identity
-            and verify_profile
-            != runtime.resolve_verify_profile(
-                spec, stage="dispatch", verified_identity=outcome.verified_identity
-            )
-        )
         or dispatch_cfg.stage != "dispatch"
         or dispatch_cfg.skip_review
         or not outcome.passed
@@ -826,6 +843,15 @@ def build_same_run_dispatch_proof(
         or outcome.reviewed_head_sha != outcome.head_sha
     ):
         return None
+    if outcome.verified_identity:
+        try:
+            live_profile = runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=outcome.verified_identity
+            )
+        except VerifyProfileError:
+            return None
+        if verify_profile != live_profile:
+            return None
     resolved_wt = worktree_path.resolve()
     if run.worktree_path and Path(run.worktree_path).resolve() != resolved_wt:
         return None
@@ -1012,6 +1038,38 @@ def _finalize_dispatch_handoff(
             spec_sha=spec_sha,
         )
 
+    if runtime.store.has_pending_control_intent(spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)):
+        return runtime.pause_cb(
+            spec,
+            run,
+            (
+                f"Stale dispatch verification rejected for {spec.id}: pending "
+                "set_verify_profile intent requires re-verification before handoff."
+            ),
+            handoff_stage=HandoffStage.DISPATCH,
+        )
+    try:
+        live_dispatch_vprof = runtime.resolve_verify_profile(
+            spec, stage="dispatch", verified_identity=out.verified_identity
+        )
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
+    last_verified = runtime.get_last_verified_profile(run.id)
+    if (
+        last_verified is None
+        or last_verified[0] != head_sha
+        or last_verified[1] != live_dispatch_vprof
+    ):
+        return runtime.pause_cb(
+            spec,
+            run,
+            (
+                f"Stale dispatch verification rejected for {spec.id}: verify profile "
+                "escalated before handoff publication."
+            ),
+            handoff_stage=HandoffStage.DISPATCH,
+        )
+
     dispatch_pr_ctx = build_post_convergence_pr_context(
         runtime,
         spec=spec,
@@ -1048,9 +1106,7 @@ def _finalize_dispatch_handoff(
             ade_session_ref=run.coding_session_ref,
             reviewed_head_sha=out.reviewed_head_sha,
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
-            verify_profile=runtime.resolve_verify_profile(
-                spec, stage="dispatch", verified_identity=out.verified_identity
-            ),
+            verify_profile=live_dispatch_vprof,
             publish_state=False,
             force_push=run.boundary_approval is None,
             expected_remote_sha=expected_remote_sha,
@@ -1109,6 +1165,34 @@ def _finalize_dispatch_handoff(
 
     if runtime.handoff_enabled():
         assert runtime.handoff_channel is not None
+        if runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        ):
+            return runtime.pause_cb(
+                spec,
+                run,
+                (
+                    f"Stale dispatch verification rejected for {spec.id}: pending "
+                    "set_verify_profile intent requires re-verification before handoff."
+                ),
+                handoff_stage=HandoffStage.DISPATCH,
+            )
+        try:
+            recheck_vprof = runtime.resolve_verify_profile(
+                spec, stage="dispatch", verified_identity=out.verified_identity
+            )
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
+        if recheck_vprof != live_dispatch_vprof:
+            return runtime.pause_cb(
+                spec,
+                run,
+                (
+                    f"Stale dispatch verification rejected for {spec.id}: verify profile "
+                    "escalated before fc/state handoff publication."
+                ),
+                handoff_stage=HandoffStage.DISPATCH,
+            )
         try:
             envelope = runtime.handoff_channel.publish_envelope(envelope, execution_id=run.id)
         except Exception as exc:
@@ -1193,7 +1277,10 @@ def run_dispatch_stage(
     if wt is None or base_sha is None or guard is None:
         return run
 
-    d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+    try:
+        d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
     skip_review = bool(spec.is_promotion and not spec.integration_review)
     conv_cfg = ConvergenceConfig(
         stage="dispatch",
@@ -1261,9 +1348,13 @@ def run_full_stage(
     if wt is None or base_sha is None or guard is None:
         return run
 
-    d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
-    c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
-    fast_cmd = runtime.resolve_fast_verify_cmd(spec) or ""
+    try:
+        d_plan = runtime.resolve_verify_plan(spec, stage="dispatch")
+        c_plan = runtime.resolve_verify_plan(spec, stage="converge")
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
+    d_cmd = d_plan.display_command
+    c_cmd = c_plan.display_command
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
     d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
@@ -1272,9 +1363,11 @@ def run_full_stage(
     # fingerprints apply only to reuse, but explicitly stage-dependent commands
     # still need both launch environments.
     profiles_match = (
-        d_cmd == c_cmd
-        and "FORGECRUISE_VERIFY_STAGE" not in d_cmd
-        and "FORGECRUISE_VERIFY_STAGE" not in fast_cmd
+        d_plan.commands == c_plan.commands
+        and d_plan.profile_name == c_plan.profile_name
+        and d_plan.timeout_sec == c_plan.timeout_sec
+        and not d_plan.reads_stage
+        and not c_plan.reads_stage
         and d_rev_prof == c_rev_prof
         and d_code_prof == c_code_prof
         and runtime.converge_runner is runtime.runner
@@ -1323,8 +1416,11 @@ def run_full_stage(
             post_review_comments=False,
             commit_scope="dispatch",
         )
-        d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
-        d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
+        try:
+            d_ver_prof = runtime.resolve_verify_profile(spec, stage="dispatch")
+            d_fast_cmd = _effective_fast_verify_cmd(runtime, spec, dispatch_cfg)
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
         pre_dispatch_snapshot = capture_verify_execution_snapshot(
             runtime, spec=spec, cfg=dispatch_cfg, worktree_path=wt
         )
@@ -1340,7 +1436,10 @@ def run_full_stage(
         )
         if not d_out.passed:
             return d_out.run
-        c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+        try:
+            c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, d_out.run, str(exc), handoff_stage=HandoffStage.CONVERGE)
         dispatch_proof = build_same_run_dispatch_proof(
             runtime,
             spec=spec,
@@ -1466,12 +1565,15 @@ def run_boundary_resumed_spec(
         )
     prev_head_sha = _lookup_paused_prev_head_sha(runtime, run)
     if live_spec.is_promotion:
-        return promotion.resume_promotion_after_boundary_approval(
-            live_spec,
-            run,
-            initial_prev_head_sha=prev_head_sha,
-            stop_event=stop_event,
-        )
+        try:
+            return promotion.resume_promotion_after_boundary_approval(
+                live_spec,
+                run,
+                initial_prev_head_sha=prev_head_sha,
+                stop_event=stop_event,
+            )
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(live_spec, run, str(exc), handoff_stage=h_stage)
 
     if not run.worktree_path or not run.base_sha:
         return runtime.pause_cb(
@@ -1560,7 +1662,10 @@ def run_boundary_resumed_spec(
         )
 
     if run.stage == RunStage.DISPATCH:
-        d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+        try:
+            d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+        except VerifyProfileError as exc:
+            return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.DISPATCH)
         conv_cfg = ConvergenceConfig(
             stage="dispatch",
             handoff_stage=HandoffStage.DISPATCH,
@@ -1604,7 +1709,10 @@ def run_boundary_resumed_spec(
     post_conflict = has_committed_conflict_resolution(
         runtime, spec_id=spec.id, branch_name=run.branch_name
     )
-    c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    try:
+        c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    except VerifyProfileError as exc:
+        return runtime.pause_cb(spec, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
     coding_runner = runtime.converge_runner
     review_runner = runtime.converge_review_runner
     commit_scope = "converge" if run.stage == RunStage.CONVERGE else "full"

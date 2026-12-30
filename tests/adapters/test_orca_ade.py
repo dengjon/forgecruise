@@ -3524,3 +3524,228 @@ def test_orca_poll_agent_show_fallback_and_terminal_error_fast_fail(tmp_path: Pa
         runner.run_coding(req, [])
     assert not isinstance(exc_direct.value, OrcaCancellationUnconfirmedError)
     assert [c[1:3] for c in calls] == [["agent", "launch"], ["agent", "read"]]
+
+
+def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_checkouts(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-075: OrcaWorktreeSandbox assembles pinned OIDs in prepare/existing/promotion paths."""
+    from forgecruise.config import SubmoduleMode
+
+    sub_src = tmp_path / "orca-sub-mirror"
+    sub_src.mkdir()
+    _git(sub_src, "init", "-b", "main")
+    _git(sub_src, "config", "user.name", "Test")
+    _git(sub_src, "config", "user.email", "test@example.com")
+    (sub_src / "lib.txt").write_text("orca-v1\n", encoding="utf-8")
+    _git(sub_src, "add", "lib.txt")
+    _git(sub_src, "commit", "-m", "v1")
+    oid_v1 = _git(sub_src, "rev-parse", "HEAD")
+
+    (sub_src / "lib.txt").write_text("orca-v2\n", encoding="utf-8")
+    _git(sub_src, "add", "lib.txt")
+    _git(sub_src, "commit", "-m", "v2")
+    oid_v2 = _git(sub_src, "rev-parse", "HEAD")
+
+    _git(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{oid_v1},vendor/libA")
+    _git(temp_repo, "commit", "-m", "pin v1")
+
+    _git(temp_repo, "checkout", "-b", "feat/orca-v2")
+    _git(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{oid_v2},vendor/libA")
+    _git(temp_repo, "commit", "-m", "pin v2")
+    _git(temp_repo, "checkout", "main")
+
+    orca_wt_root = tmp_path / "orca-wts"
+    orca_wt_root.mkdir()
+    listed_root = tmp_path / "linked-wts"
+    listed_root.symlink_to(orca_wt_root, target_is_directory=True)
+    created_wts: dict[str, Path] = {}
+
+    class _SubmoduleFakeOrcaClient(OrcaCLIClient):
+        def __init__(self) -> None:
+            self.environment = "local"
+
+        def repo_list(self) -> list[dict[str, Any]]:
+            return [{"id": "repo_sub", "path": str(temp_repo.resolve())}]
+
+        def worktree_list_payload(
+            self, *, repo_selector: str | None = None, limit: int | None = None
+        ) -> dict[str, Any]:
+            _ = repo_selector, limit
+            items = []
+            for wt_id, wt_path in created_wts.items():
+                if wt_path.is_dir():
+                    br = _git(wt_path, "symbolic-ref", "--short", "-q", "HEAD")
+                    items.append(
+                        {
+                            "id": wt_id,
+                            "repoId": "repo_sub",
+                            "path": str(listed_root / wt_path.name),
+                            "branch": br,
+                        }
+                    )
+            return {"ok": True, "result": {"worktrees": items}}
+
+        def worktree_create(
+            self,
+            *,
+            repo_selector: str,
+            name: str,
+            base_branch: str | None = None,
+            branch: str | None = None,
+            setup_policy: str | None = None,
+        ) -> dict[str, Any]:
+            _ = repo_selector, setup_policy
+            wt_path = orca_wt_root / name
+            if branch:
+                _git(
+                    temp_repo, "worktree", "add", "-b", branch, str(wt_path), base_branch or "HEAD"
+                )
+            else:
+                _git(temp_repo, "worktree", "add", "--detach", str(wt_path), base_branch or "HEAD")
+            wt_id = f"repo_sub::{wt_path}"
+            created_wts[wt_id] = wt_path
+            return {
+                "ok": True,
+                "result": {"worktree": {"id": wt_id, "repoId": "repo_sub", "path": str(wt_path)}},
+            }
+
+        def worktree_rm(self, selector: str, *, force: bool = False) -> dict[str, Any]:
+            _ = force
+            wt_id = selector.removeprefix("id:")
+            wt_path = created_wts.pop(wt_id, None)
+            if wt_path and wt_path.exists():
+                subprocess.run(
+                    [
+                        "/usr/bin/git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--force",
+                        str(wt_path),
+                    ],
+                    cwd=temp_repo,
+                    check=False,
+                    capture_output=True,
+                )
+            return {"ok": True}
+
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=_SubmoduleFakeOrcaClient(),
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/libA": str(sub_src)},
+    )
+
+    with monkeypatch.context() as patch:
+
+        def fail_assembly(*args: Any, **kwargs: Any) -> None:
+            raise WorkspaceError("assembly failed")
+
+        patch.setattr(sb, "_assemble_submodules_for_worktree", fail_assembly)
+        with pytest.raises(WorkspaceError, match="assembly failed"):
+            sb.prepare_worktree("FEAT-075-FAIL", "fc/FEAT-075-fail", "main")
+        assert not created_wts
+        assert not (orca_wt_root / "FEAT-075-FAIL").exists()
+        assert not sb._worktree_refs
+
+    # 1. prepare_worktree -> oid_v1
+    wt1, _ = sb.prepare_worktree("FEAT-075-O1", "fc/FEAT-075-o1", "main")
+    try:
+        assert (wt1 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v1\n"
+        assert _git(wt1 / "vendor/libA", "rev-parse", "HEAD") == oid_v1
+    finally:
+        sb.cleanup_worktree(wt1)
+
+    # 2. checkout_existing_branch -> oid_v2
+    wt2, _ = sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
+    try:
+        reused, _ = sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
+        assert reused.samefile(wt2)
+        assert (wt2 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v2\n"
+        assert _git(wt2 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
+        _git(wt2, "config", "diff.ignoreSubmodules", "all")
+        edited = wt2 / "vendor/libA/lib.txt"
+        edited.write_text("local edits")
+        assert _git(wt2, "status", "--porcelain") == ""
+        with pytest.raises(WorkspaceError, match="dirty Orca"):
+            sb.checkout_existing_branch("FEAT-075-O2", "feat/orca-v2", "main")
+        assert edited.read_text() == "local edits"
+        assert wt2 in created_wts.values()
+        _git(wt2, "config", "--unset", "diff.ignoreSubmodules")
+    finally:
+        sb.cleanup_worktree(wt2)
+
+    # 3. prepare_promotion_worktree -> oid_v2
+    wt3, _, _ = sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("HOME", str(tmp_path))
+            listed_root = Path("~/linked-wts")
+            reused, _, _ = sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
+            assert reused.samefile(wt3)
+        listed_root = tmp_path / "linked-wts"
+        assert (wt3 / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "orca-v2\n"
+        assert _git(wt3 / "vendor/libA", "rev-parse", "HEAD") == oid_v2
+        (wt3 / "vendor").rename(wt3 / "real-vendor")
+        (wt3 / "vendor").symlink_to("real-vendor", target_is_directory=True)
+        with pytest.raises(WorkspaceError, match="Refusing symlinked submodule"):
+            sb.prepare_promotion_worktree("PROMOTE-075-O3", "feat/orca-v2", "main")
+    finally:
+        sb.cleanup_worktree(wt3)
+
+    # 4. Reusing an Orca worktree after a submodule is removed/relocated cleans stale nested .git
+    sub_b = tmp_path / "orca-sub-b"
+    sub_b.mkdir()
+    _git(sub_b, "init", "-b", "main")
+    _git(sub_b, "config", "user.name", "Test")
+    _git(sub_b, "config", "user.email", "test@example.com")
+    (sub_b / "b.txt").write_text("sub-b\n", encoding="utf-8")
+    _git(sub_b, "add", "b.txt")
+    _git(sub_b, "commit", "-m", "b1")
+    oid_b = _git(sub_b, "rev-parse", "HEAD")
+
+    sb_reuse = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=_SubmoduleFakeOrcaClient(),
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/libA": str(sub_src), "vendor/libB": str(sub_b)},
+    )
+    wt_reuse, _ = sb_reuse.prepare_worktree("FEAT-075-REUSE", "fc/FEAT-075-reuse", "main")
+    try:
+        assert (wt_reuse / "vendor/libA/.git").is_dir()
+        # Add a read-only file inside the old submodule to ensure clean -ffd + chmod handles it
+        ro_file = wt_reuse / "vendor/libA/readonly.txt"
+        ro_file.write_text("ro\n", encoding="utf-8")
+        ro_file.chmod(0o444)
+
+        # Target branch drops vendor/libA and adds vendor/libB
+        _git(temp_repo, "rm", "--cached", "vendor/libA")
+        (temp_repo / "vendor/libB").mkdir(parents=True, exist_ok=True)
+        _git(temp_repo, "update-index", "--add", "--cacheinfo", f"160000,{oid_b},vendor/libB")
+        _git(temp_repo, "commit", "-m", "drop libA add libB")
+
+        # Re-run prepare_worktree reusing the existing Orca worktree
+        wt_again, _ = sb_reuse.prepare_worktree("FEAT-075-REUSE", "fc/FEAT-075-reuse", "main")
+        assert wt_again.resolve() == wt_reuse.resolve()
+        assert not (wt_again / "vendor/libA").exists()
+        assert (wt_again / "vendor/libB/b.txt").read_text(encoding="utf-8") == "sub-b\n"
+        assert _git(wt_again / "vendor/libB", "rev-parse", "HEAD") == oid_b
+        assert (
+            _git(
+                wt_again,
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            )
+            == ""
+        )
+    finally:
+        sb_reuse.cleanup_worktree(wt_reuse)

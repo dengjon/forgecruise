@@ -232,6 +232,8 @@ export interface components {
             offending_count: number;
             /** Offending Paths */
             offending_paths?: string[];
+            /** Pause Digest */
+            pause_digest?: string | null;
             /**
              * Remote Owned
              * @default false
@@ -1199,6 +1201,8 @@ export interface components {
              * @default
              */
             file_path: string;
+            /** Forced Verify Profile */
+            forced_verify_profile?: string | null;
             /**
              * Gate Reason
              * @default
@@ -1207,6 +1211,12 @@ export interface components {
             handoff?: components["schemas"]["HandoffEnvelope"] | null;
             handoff_stage?: components["schemas"]["HandoffStage"] | null;
             handoff_state?: components["schemas"]["HandoffState"] | null;
+            /** Held */
+            held?: boolean;
+            /** Held By */
+            held_by?: string | null;
+            /** Hold Reason */
+            hold_reason?: string | null;
             /** Id */
             id: string;
             /**

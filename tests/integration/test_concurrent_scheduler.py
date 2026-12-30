@@ -483,3 +483,465 @@ def test_process_file_lock_rejects_symlinks_and_non_regular_files_without_trunca
     dir_lock.mkdir()
     with pytest.raises(OrchestratorLockError, match="unsafe lock file"):
         ProcessFileLock(dir_lock, mode="daemon").acquire()
+
+
+def test_undecodable_origin_is_unavailable(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.scheduler import _read_project_origin_url
+
+    def undecodable(*args: object, **kwargs: object) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
+
+    monkeypatch.setattr(subprocess, "run", undecodable)
+    assert _read_project_origin_url(temp_repo) is None
+
+
+def test_scheduler_targeted_webhook_hints_both_binding_paths_independent_clock_and_stall_retention(
+    tmp_path: Path,
+    git_repo_factory,  # type: ignore[no-untyped-def]
+) -> None:
+    """Verify hint routing across both bindings, lock-free signals, full-scan clock & stalls."""
+    import hashlib
+    import hmac
+    import http.client
+
+    from forgecruise.config import WebhookTriggerConfig
+    from forgecruise.ports import NotificationEvent
+    from forgecruise.scheduler import ScheduledProject
+    from forgecruise.webhook import WebhookWakeupHint, WebhookWakeupServer
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    store_a = RuntimeStore(repo_a / ".forgecruise" / "state" / "runtime.db")
+    store_b = RuntimeStore(repo_b / ".forgecruise" / "state" / "runtime.db")
+    secret = "sched-wh-secret"
+
+    def _post_github(port: int, payload: bytes) -> int:
+        sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.request(
+                "POST",
+                "/webhook",
+                body=payload,
+                headers={"X-Hub-Signature-256": sig, "X-GitHub-Event": "push"},
+            )
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    try:
+        cfg_a = ProjectConfig(
+            project_name="proj-a",
+            repo_url="https://github.com/org/alpha.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        cfg_b = ProjectConfig(
+            project_name="proj-b",
+            repo_url="https://github.com/org/beta.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        engine_a, ss_a = _build_engine(repo_a, store_a, config=cfg_a)
+        engine_b, ss_b = _build_engine(repo_b, store_b, config=cfg_b)
+        ss_a.ensure_dirs()
+        ss_b.ensure_dirs()
+        engine_a.project_id = "proj-a"
+        engine_b.project_id = "proj-b"
+
+        # 1. Targeted routing works identically across both webhook binding paths
+        def _run_binding_case(use_factory: bool) -> None:
+            polled: list[str] = []
+            fetched_targets: list[frozenset[str] | None] = []
+            cycle1_done = threading.Event()
+            cycle2_done = threading.Event()
+
+            orig_poll_a = engine_a.poll_approved_prs
+            orig_poll_b = engine_b.poll_approved_prs
+
+            def _track_poll(pid: str, orig_fn):  # type: ignore[no-untyped-def]
+                def _wrapped(*args, **kwargs):  # type: ignore[no-untyped-def]
+                    polled.append(pid)
+                    if len(polled) == 2:
+                        cycle1_done.set()
+                    elif len(polled) == 3:
+                        cycle2_done.set()
+                    return orig_fn(*args, **kwargs)
+
+                return _wrapped
+
+            engine_a.poll_approved_prs = _track_poll("proj-a", orig_poll_a)  # type: ignore[method-assign]
+            engine_b.poll_approved_prs = _track_poll("proj-b", orig_poll_b)  # type: ignore[method-assign]
+
+            wh_cfg = WebhookTriggerConfig(
+                enabled=True,
+                provider="github",
+                secret_env="S",
+                bind_port=0,
+                debounce_sec=0.0,
+            )
+            server_holder: list[WebhookWakeupServer] = []
+
+            def _make_server(_cb=None) -> WebhookWakeupServer:  # type: ignore[no-untyped-def]
+                srv = WebhookWakeupServer(wh_cfg, secret=secret, on_wakeup=_cb)
+                server_holder.append(srv)
+                return srv
+
+            now = [100.0]
+            sched = ConcurrentScheduler(
+                projects=[
+                    ScheduledProject(project_id="proj-a", engine=engine_a),
+                    ScheduledProject(project_id="proj-b", engine=engine_b),
+                ],
+                interval=10.0,
+                fetch_projects_fn=fetched_targets.append,
+                webhook_server=None if use_factory else _make_server(),
+                webhook_server_factory=_make_server if use_factory else None,
+                clock=lambda: now[0],
+            )
+
+            def _drive_webhooks() -> None:
+                assert cycle1_done.wait(timeout=3.0)
+                deadline = time.monotonic() + 3.0
+                while (not server_holder or not server_holder[0].is_running) and (
+                    time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                port = server_holder[0].bound_port
+                # Cycle 2 (t=102 < 110): targeted webhook for proj-a ONLY
+                now[0] = 102.0
+                assert (
+                    _post_github(
+                        port,
+                        json.dumps({"repository": {"full_name": "org/alpha"}}).encode("utf-8"),
+                    )
+                    == 202
+                )
+                assert cycle2_done.wait(timeout=3.0)
+                # Cycle 3 (t=110 >= 110): independent full-scan deadline fires under proj-a burst
+                now[0] = 110.0
+                assert (
+                    _post_github(
+                        port,
+                        json.dumps({"repository": {"full_name": "org/alpha"}}).encode("utf-8"),
+                    )
+                    == 202
+                )
+
+            driver = threading.Thread(target=_drive_webhooks, daemon=True)
+            driver.start()
+            summary = sched.run_forever(max_cycles=3)
+            driver.join(timeout=3.0)
+
+            engine_a.poll_approved_prs = orig_poll_a  # type: ignore[method-assign]
+            engine_b.poll_approved_prs = orig_poll_b  # type: ignore[method-assign]
+
+            assert summary.cycles == 3
+            # Cycle 1: full scan (None), Cycle 2: targeted (proj-a only), Cycle 3: full scan (None)
+            assert fetched_targets == [None, frozenset({"proj-a"}), None]
+            # Cycle 1 polled both (2), Cycle 2 polled ONLY proj-a (1), Cycle 3 polled both (2)
+            assert len(polled) == 5
+            assert set(polled[:2]) == {"proj-a", "proj-b"}
+            assert polled[2] == "proj-a"
+            assert set(polled[3:]) == {"proj-a", "proj-b"}
+
+        for use_factory in (False, True):
+            _run_binding_case(use_factory)
+
+        # A second hint arriving during event polling belongs to the next pipe wakeup.
+        sched_race = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=20.0,
+            clock=lambda: 100.0,
+        )
+        hint = WebhookWakeupHint("github", "push", ("github.com/org/alpha",), ("org/alpha",))
+        polls = 0
+        original_poll = sched_race._poll_committed_events
+
+        def inject_during_poll() -> None:
+            nonlocal polls
+            polls += 1
+            if polls == 3:
+                sched_race.notify_wakeup_hints([hint])
+            original_poll()
+
+        targets: list[frozenset[str] | None] = []
+        sched_race._poll_committed_events = inject_during_poll  # type: ignore[method-assign]
+        sched_race._fetch_projects_fn = targets.append
+        sched_race.notify_wakeup_hints([hint])
+        original_wait = sched_race._wait_step
+
+        def wake_after_first(*args: object, **kwargs: object) -> None:
+            if len(targets) == 1:
+                sched_race.notify_wakeup_hints([hint])
+            assert sched_race._wakeup_pipe and sched_race._wakeup_pipe.wait(0)
+            original_wait(*args, **kwargs)
+
+        sched_race._wait_step = wake_after_first  # type: ignore[method-assign]
+        sched_race.run_forever(max_cycles=3)
+        assert targets == [None, frozenset({"proj-a"}), frozenset({"proj-a"})]
+
+        # 2. Ambiguity & partial mismatch collapse cleanly to None (full-workspace scan)
+        sched_match = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+        )
+        # Single valid hint matches proj-a
+        assert sched_match._resolve_hint_project_ids(
+            frozenset(
+                {WebhookWakeupHint("github", "push", ("github.com/org/alpha",), ("org/alpha",))}
+            )
+        ) == frozenset({"proj-a"})
+        # Partial mismatch (one known + one unknown) collapses to None
+        assert (
+            sched_match._resolve_hint_project_ids(
+                frozenset(
+                    {
+                        WebhookWakeupHint(
+                            "github", "push", ("github.com/org/alpha",), ("org/alpha",)
+                        ),
+                        WebhookWakeupHint(
+                            "github", "push", ("github.com/org/unknown",), ("org/unknown",)
+                        ),
+                    }
+                )
+            )
+            is None
+        )
+        # Ambiguous slug across two hosts collapses to None, while exact URL disambiguates
+        repo_c = git_repo_factory(tmp_path / "repo-c")
+        store_c = RuntimeStore(repo_c / ".forgecruise" / "state" / "runtime.db")
+        try:
+            cfg_c = ProjectConfig(
+                project_name="proj-c",
+                repo_url="https://gitlab.com/org/alpha.git",
+                default_branch="main",
+                default_verify_cmd="true",
+            )
+            engine_c, _ss_c = _build_engine(repo_c, store_c, config=cfg_c)
+            engine_c.project_id = "proj-c"
+            sched_ambig = ConcurrentScheduler(
+                projects=[
+                    ScheduledProject(project_id="proj-a", engine=engine_a),
+                    ScheduledProject(project_id="proj-c", engine=engine_c),
+                ]
+            )
+            assert (
+                sched_ambig._resolve_hint_project_ids(
+                    frozenset({WebhookWakeupHint("github", "push", (), ("org/alpha",))})
+                )
+                is None
+            )
+            assert sched_ambig._resolve_hint_project_ids(
+                frozenset(
+                    {WebhookWakeupHint("github", "push", ("github.com/org/alpha",), ("org/alpha",))}
+                )
+            ) == frozenset({"proj-a"})
+            # Manually injected file:// URL fails closed to None
+            assert (
+                sched_ambig._resolve_hint_project_ids(
+                    frozenset({WebhookWakeupHint("github", "push", ("file:///tmp/repo.git",), ())})
+                )
+                is None
+            )
+        finally:
+            store_c.close()
+        # Lock-free signals: request_drain & request_stop succeed while hint lock is held
+        with sched_match._wakeup_hints_lock:
+            sched_match.request_drain()
+            sched_match.request_stop()
+        assert sched_match.draining is True
+        assert sched_match._is_stop_requested() is True
+
+        # 3. Unsampled quiet project retains stall timer across targeted bursts for another project
+        class _CapNotifier:
+            def __init__(self) -> None:
+                self.events: list[NotificationEvent] = []
+
+            def notify(self, event: NotificationEvent) -> None:
+                self.events.append(event)
+
+            def close(self, timeout_sec: float = 5.0) -> None:
+                pass
+
+        stall_now = [500.0]
+        stall_notif = _CapNotifier()
+        sched_stall = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            global_max_concurrent_runs=2,
+            notifier=stall_notif,
+            stall_threshold_sec=60.0,
+            clock=lambda: stall_now[0],
+        )
+        # Full scan at t=500 starts stall timer for quiet proj-b
+        sched_stall._evaluate_queue_stall({"proj-b": ["FIX-001"]}, sampled_project_ids=None)
+        assert sched_stall._stall_since == {"proj-b": 500.0}
+
+        # Targeted ticks for proj-a at t=520 & t=540 MUST retain proj-b's stall timer
+        stall_now[0] = 520.0
+        sched_stall._evaluate_queue_stall({}, sampled_project_ids=frozenset({"proj-a"}))
+        assert sched_stall._stall_since == {"proj-b": 500.0}
+        stall_now[0] = 540.0
+        sched_stall._evaluate_queue_stall({}, sampled_project_ids=frozenset({"proj-a"}))
+        assert sched_stall._stall_since == {"proj-b": 500.0}
+        assert stall_notif.events == []
+
+        # Periodic full scan at t=565 samples proj-b and fires queue_stalled using original t=500
+        stall_now[0] = 565.0
+        sched_stall._evaluate_queue_stall({"proj-b": ["FIX-001"]}, sampled_project_ids=None)
+        assert len(stall_notif.events) == 1
+        assert stall_notif.events[0].event_type == "scheduler.queue_stalled"
+        assert stall_notif.events[0].project_id == "proj-b"
+        assert stall_notif.events[0].spec_owner is None
+        assert ss_a is not None and ss_b is not None
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_scheduler_concurrent_wildcard_webhook_and_periodic_full_scan_never_skip_fetch(
+    tmp_path: Path,
+    git_repo_factory,  # type: ignore[no-untyped-def]
+) -> None:
+    """Verify concurrent wildcard webhooks and periodic full_scan_due never drop full fetches."""
+    from forgecruise.scheduler import ScheduledProject
+    from forgecruise.webhook import WebhookWakeupHint
+
+    repo_a = git_repo_factory(tmp_path / "repo-a")
+    repo_b = git_repo_factory(tmp_path / "repo-b")
+    store_a = RuntimeStore(repo_a / ".forgecruise" / "state" / "runtime.db")
+    store_b = RuntimeStore(repo_b / ".forgecruise" / "state" / "runtime.db")
+    try:
+        cfg_a = ProjectConfig(
+            project_name="proj-a",
+            repo_url="https://github.com/org/alpha.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        cfg_b = ProjectConfig(
+            project_name="proj-b",
+            repo_url="https://github.com/org/beta.git",
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        engine_a, ss_a = _build_engine(repo_a, store_a, config=cfg_a)
+        engine_b, ss_b = _build_engine(repo_b, store_b, config=cfg_b)
+        ss_a.ensure_dirs()
+        ss_b.ensure_dirs()
+        engine_a.project_id = "proj-a"
+        engine_b.project_id = "proj-b"
+
+        # 1. Regression for concurrent wildcard webhook arriving between hint drain & targeted fetch
+        now_race = [100.0]
+        fetched_race: list[frozenset[str] | None] = []
+        cycle0_done = threading.Event()
+        injected_wildcard = False
+
+        def _fetch_race(project_ids: frozenset[str] | None) -> None:
+            fetched_race.append(project_ids)
+            if len(fetched_race) == 1:
+                cycle0_done.set()
+
+        sched_race = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=10.0,
+            fetch_projects_fn=_fetch_race,
+            clock=lambda: now_race[0],
+        )
+        orig_resolve = sched_race._resolve_hint_project_ids
+
+        def _resolve_with_concurrent_wildcard(
+            hints: frozenset[WebhookWakeupHint],
+        ) -> frozenset[str] | None:
+            nonlocal injected_wildcard
+            resolved = orig_resolve(hints)
+            if not injected_wildcard and resolved == frozenset({"proj-a"}):
+                injected_wildcard = True
+                # Simulate wildcard webhook arriving BEFORE Cycle 1's targeted _maybe_fetch runs
+                sched_race.notify_wakeup_hints(None)
+            return resolved
+
+        sched_race._resolve_hint_project_ids = _resolve_with_concurrent_wildcard  # type: ignore[method-assign]
+
+        def _send_targeted() -> None:
+            assert cycle0_done.wait(timeout=3.0)
+            now_race[0] = 102.0
+            sched_race.notify_wakeup_hints(
+                frozenset(
+                    {
+                        WebhookWakeupHint(
+                            provider="github",
+                            event_name="push",
+                            repo_urls=("github.com/org/alpha",),
+                            repo_slugs=("org/alpha",),
+                        )
+                    }
+                )
+            )
+
+        t_race = threading.Thread(target=_send_targeted, daemon=True)
+        t_race.start()
+        summary_race = sched_race.run_forever(max_cycles=3)
+        t_race.join(timeout=3.0)
+
+        assert summary_race.cycles == 3
+        assert injected_wildcard is True
+        # Cycle 0: full (None), Cycle 1: targeted (proj-a), Cycle 2: concurrent wildcard full (None)
+        assert fetched_race == [None, frozenset({"proj-a"}), None]
+
+        # 2. Regression for periodic full_scan_due after mid-interval wildcard fetch & clock jitter
+        now_phase = [100.0]
+        fetched_phase: list[frozenset[str] | None] = []
+        phase_cycle0 = threading.Event()
+        phase_cycle1 = threading.Event()
+
+        def _fetch_phase(project_ids: frozenset[str] | None) -> None:
+            fetched_phase.append(project_ids)
+            if len(fetched_phase) == 1:
+                phase_cycle0.set()
+            elif len(fetched_phase) == 2:
+                phase_cycle1.set()
+
+        sched_phase = ConcurrentScheduler(
+            projects=[
+                ScheduledProject(project_id="proj-a", engine=engine_a),
+                ScheduledProject(project_id="proj-b", engine=engine_b),
+            ],
+            interval=10.0,
+            fetch_projects_fn=_fetch_phase,
+            clock=lambda: now_phase[0],
+        )
+
+        def _drive_phase() -> None:
+            assert phase_cycle0.wait(timeout=3.0)
+            # Mid-interval wildcard webhook at t=101 stamps _last_fetch_monotonic=101
+            now_phase[0] = 101.0
+            sched_phase.notify_wakeup_hints(None)
+            assert phase_cycle1.wait(timeout=3.0)
+            # Advance to periodic full_scan_deadline t=110 (110 - 101 = 9 < 10): MUST still fetch!
+            now_phase[0] = 110.0
+
+        t_phase = threading.Thread(target=_drive_phase, daemon=True)
+        t_phase.start()
+        summary_phase = sched_phase.run_forever(max_cycles=3)
+        t_phase.join(timeout=3.0)
+
+        assert summary_phase.cycles == 3
+        assert fetched_phase == [None, None, None]
+        assert sched_phase._last_fetch_monotonic == 110.0
+    finally:
+        store_a.close()
+        store_b.close()

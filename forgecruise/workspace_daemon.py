@@ -730,41 +730,56 @@ class WorkspaceDaemon:
                 (ctx.project_id or ctx.config.project_name): ctx for ctx in contexts
             }
 
-            def _fetch_all() -> None:
+            def _fetch_all(project_ids: frozenset[str] | None = None) -> None:
+                target_contexts = (
+                    contexts
+                    if project_ids is None
+                    else [
+                        ctx
+                        for ctx in contexts
+                        if (ctx.project_id or ctx.config.project_name) in project_ids
+                    ]
+                )
                 try:
-                    self.sync_control_plane(contexts)
+                    self.sync_control_plane(target_contexts)
                 except Exception as exc:
                     logger.warning("Control plane sync failed: %s", exc)
                     if on_error is not None:
                         with contextlib.suppress(Exception):
                             on_error(str(exc))
-                active = {project.project_id for project in scheduled}
-                for key, missing in ctx_by_project_id.items():
-                    if key in active:
-                        continue
-                    retry_errors: dict[str, str] = {}
-                    recovered, stores = self._open_scheduled_projects(
-                        [missing],
-                        worker_role=worker_role,
-                        owner_filter=owner_filter,
-                        errors=retry_errors,
-                    )
-                    if not recovered:
-                        errors.update(retry_errors)
-                        continue
-                    project = recovered[0]
-                    try:
-                        if reconcile:
-                            project.engine.reconcile_interrupted_runs()
-                    except Exception as exc:
-                        stores[0].close()
-                        errors[key] = str(exc)
-                        continue
-                    scheduler.register_recovered_project(project)
-                    scheduled.append(project)
-                    opened_stores.extend(stores)
-                    errors.pop(key, None)
-                for proj in scheduled:
+                if project_ids is None:
+                    active = {project.project_id for project in scheduled}
+                    for key, missing in ctx_by_project_id.items():
+                        if key in active:
+                            continue
+                        retry_errors: dict[str, str] = {}
+                        recovered, stores = self._open_scheduled_projects(
+                            [missing],
+                            worker_role=worker_role,
+                            owner_filter=owner_filter,
+                            errors=retry_errors,
+                        )
+                        if not recovered:
+                            errors.update(retry_errors)
+                            continue
+                        project = recovered[0]
+                        try:
+                            if reconcile:
+                                project.engine.reconcile_interrupted_runs()
+                        except Exception as exc:
+                            stores[0].close()
+                            errors[key] = str(exc)
+                            continue
+                        scheduler.register_recovered_project(project)
+                        scheduled.append(project)
+                        opened_stores.extend(stores)
+                        errors.pop(key, None)
+                target_projects = (
+                    scheduled
+                    if project_ids is None
+                    else [proj for proj in scheduled if proj.project_id in project_ids]
+                )
+                for proj in target_projects:
                     ctx = ctx_by_project_id.get(proj.project_id)
                     if self._ensure_repos and ctx is not None and ctx.is_managed_checkout:
                         try:
@@ -794,6 +809,7 @@ class WorkspaceDaemon:
                 global_max_concurrent_runs=global_cap,
                 interval=interval,
                 fetch_fn=_fetch_all,
+                fetch_projects_fn=_fetch_all,
                 on_run_complete=on_run_complete,
                 on_error=on_error,
                 on_project_error=on_project_error,

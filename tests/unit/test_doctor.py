@@ -634,3 +634,108 @@ def test_doctor_docker_exec_healthy_and_failure_diagnostics(
     assert ve_orca["verify_scratch_root_mapped"] is True
     assert ve_orca["worktrees_dir_mapped"] is None
     assert ve_orca["orca_worktree_root_note"] is not None
+
+
+def test_doctor_submodule_mirror_validation_and_zero_overhead_when_none(
+    tmp_path: Path,
+) -> None:
+    """FEAT-075: `doctor` skips mirrors in `none` mode and validates mirrors when enabled."""
+    from forgecruise.config import SubmoduleMode
+
+    repo = _init_git_repo(tmp_path / "sub-doc-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="sub-doc",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            submodules=SubmoduleMode.NONE,
+        ),
+    )
+
+    # 1. submodules == none -> zero mirror checks, ok=True
+    res_none = run_doctor(repo)
+    assert res_none.exit_code == 0
+    assert res_none.report["submodules_ok"] is True
+    assert res_none.report["submodules"]["mode"] == "none"
+    assert res_none.report["submodules"]["checked"] is False
+
+    # 2. submodules == init with valid regular & bare Git mirrors -> ok=True & rendered in Rich
+    mirror_reg = _init_git_repo(tmp_path / "mirrors" / "libA")
+    mirror_bare = tmp_path / "mirrors" / "libB.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(mirror_reg), str(mirror_bare)],
+        check=True,
+        capture_output=True,
+    )
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="sub-doc",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            submodules=SubmoduleMode.INIT,
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "submodule_mirrors": {
+                    "vendor/libA": str(mirror_reg),
+                    "vendor/libB": str(mirror_bare),
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_ok = run_doctor(repo)
+    assert res_ok.exit_code == 0, res_ok.report
+    assert res_ok.report["ok"] is True
+    assert res_ok.report["submodules_ok"] is True
+    sub_ok = res_ok.report["submodules"]
+    assert sub_ok["mode"] == "init"
+    assert sub_ok["checked"] is True
+    assert len(sub_ok["mirrors"]) == 2
+    assert all(m["ok"] and m["exists"] and m["is_git_repo"] for m in sub_ok["mirrors"])
+
+    buf_ok = io.StringIO()
+    render_doctor_table(res_ok, Console(file=buf_ok, width=160, force_terminal=False))
+    rendered_ok = buf_ok.getvalue()
+    assert "Submodules" in rendered_ok
+    assert "OK (mode=init, mirrors=2 validated)" in rendered_ok
+
+    # 3. Missing directory and non-git directory fail closed in JSON and Rich
+    non_git_dir = tmp_path / "mirrors" / "plain-dir"
+    non_git_dir.mkdir(parents=True)
+    missing_dir = tmp_path / "mirrors" / "does-not-exist"
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "submodule_mirrors": {
+                    "vendor/missing": str(missing_dir),
+                    "vendor/nongit": str(non_git_dir),
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    res_bad = run_doctor(repo)
+    assert res_bad.exit_code == 1
+    assert res_bad.report["ok"] is False
+    assert res_bad.report["submodules_ok"] is False
+    sub_bad = res_bad.report["submodules"]
+    assert len(sub_bad["errors"]) == 2
+    by_path = {m["path"]: m for m in sub_bad["mirrors"]}
+    assert by_path["vendor/missing"]["exists"] is False
+    assert by_path["vendor/nongit"]["exists"] is True
+    assert by_path["vendor/nongit"]["is_git_repo"] is False
+
+    buf_bad = io.StringIO()
+    render_doctor_table(res_bad, Console(file=buf_bad, width=160, force_terminal=False))
+    rendered_bad = buf_bad.getvalue()
+    assert "Submodules" in rendered_bad
+    assert "FAIL" in rendered_bad

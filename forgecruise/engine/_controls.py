@@ -16,16 +16,21 @@ from forgecruise.config import (
     HandoffMode,
     ProjectConfig,
     WorkerRole,
+    authorize_control_actor,
 )
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._git_ops import PromotionRefMissing
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
+    VerifyProfileError,
     _matches_owner,
     _normalize_worker_role,
     build_handoff_envelope,
     check_merge_after_prerequisites,
+    find_verify_profile_by_name,
     format_merge_after_hold_reason,
+    profile_authoritative_verify_cmd,
+    validate_verify_profile_escalation,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
@@ -68,9 +73,11 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecControls,
     SpecKind,
     SpecStatus,
     StepOutcomeCode,
+    compute_boundary_pause_digest,
     compute_spec_sha,
     utc_now_iso,
 )
@@ -90,6 +97,35 @@ if TYPE_CHECKING:
 
 _TERMINAL_OR_DRAFT = frozenset({SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT})
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_PAUSE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def format_spec_hold_pause(
+    spec_id: str,
+    controls: SpecControls,
+    *,
+    pending_hold_intent: bool = False,
+    cli_flag: str = "",
+) -> tuple[str, str, dict[str, object]]:
+    """Build deterministic `(reason, suggested_cli, event_payload)` for an active/pending hold."""
+    if controls.held:
+        raw_reason = redact_text((controls.hold_reason or "").strip()) or "operator hold active"
+        actor_part = (
+            f" (by {redact_text(controls.held_by)})"
+            if controls.held_by and controls.held_by.strip()
+            else ""
+        )
+        message = f"spec_held: Landing paused for {spec_id}{actor_part}: {raw_reason}"
+    else:
+        message = f"spec_held: Landing paused for {spec_id} due to pending hold intent."
+    suggested_cli = f"forgecruise run unhold {spec_id}{cli_flag}"
+    payload: dict[str, object] = {
+        "reason_code": "spec_held",
+        "hold_reason": redact_text(controls.hold_reason) if controls.hold_reason else None,
+        "held_by": redact_text(controls.held_by) if controls.held_by else None,
+        "pending_hold_intent": pending_hold_intent,
+    }
+    return message, suggested_cli, payload
 
 
 def reconcile_run_lessons_from_steps(runtime: EngineRuntime, run: RunRecord) -> RunRecord:
@@ -427,6 +463,54 @@ def run_poll_approved_prs(
                 continue
             if runtime.has_stale_spike_approval(spec, latest, pr):
                 continue
+            controls = runtime.store.get_spec_controls(spec.id)
+            pending_hold = runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.HOLD,)
+            )
+            if controls.held or pending_hold:
+                hold_msg, unhold_cli, _hold_payload = format_spec_hold_pause(
+                    spec.id,
+                    controls,
+                    pending_hold_intent=pending_hold,
+                    cli_flag=runtime.cli_flag,
+                )
+                if latest.status_reason != hold_msg or latest.suggested_cli != unhold_cli:
+                    runtime.store.update_run(
+                        latest.model_copy(
+                            update={"status_reason": hold_msg, "suggested_cli": unhold_cli}
+                        )
+                    )
+                continue
+            pending_profile = runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+            )
+            if pending_profile:
+                continue
+            if controls.forced_verify_profile and latest.head_sha:
+                try:
+                    expected_fp = runtime.verification_fingerprint(
+                        spec, latest.head_sha, boundary_approval=latest.boundary_approval
+                    )
+                except VerifyProfileError as exc:
+                    if latest.status_reason != str(exc):
+                        processed.append(runtime.pause_cb(spec, latest, str(exc)))
+                    continue
+                if not runtime.store.verification_matches(latest.id, expected_fp):
+                    continue
+            if (
+                latest.status_reason.startswith("spec_held:")
+                and pr.state == PullRequestState.OPEN
+                and not runtime.is_pr_ready_to_merge(spec.target_branch, pr)
+                and runtime.requires_human_approval(spec.target_branch)
+                and not pr.approved
+            ):
+                prompt, cli = runtime.branch_approval_prompt(
+                    spec, pr.number, checks_passed=(pr.checks_status == CheckStatus.PASSED)
+                )
+                runtime.store.update_run(
+                    latest.model_copy(update={"status_reason": prompt, "suggested_cli": cli})
+                )
+                continue
             # Once required CI clears, replace the polling hint with the outstanding
             # approval action without re-pausing the run or changing its evidence.
             if (
@@ -487,6 +571,24 @@ def _allow_resumable_needs_human(
             live = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
             if live and live != latest.head_sha:
                 return True
+            if latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                controls = runtime.store.get_spec_controls(spec.id)
+                if (
+                    controls.forced_verify_profile
+                    and not controls.held
+                    and not runtime.store.has_pending_control_intent(
+                        spec.id,
+                        (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE),
+                    )
+                ):
+                    try:
+                        expected_fp = runtime.verification_fingerprint(
+                            spec, latest.head_sha, boundary_approval=latest.boundary_approval
+                        )
+                    except VerifyProfileError:
+                        return False
+                    if not runtime.store.verification_matches(latest.id, expected_fp):
+                        return True
     env = runtime.read_handoff_envelopes(pull_first=False).get(spec.id.upper())
     return bool(
         env is not None
@@ -739,8 +841,33 @@ def run_request_boundary_approval(
     run_id: str | None = None,
     expected_sha: str,
     requester: str | None = None,
+    expected_pause_digest: str | None = None,
+    actor: str | None = None,
+    request_id: str | None = None,
 ) -> ControlIntent:
     """Validate Gate #2 pause, snapshot literal blobs, and enqueue `APPROVE_BOUNDARY` intent."""
+    authorized_actor = authorize_control_actor(
+        runtime.config, ControlIntentKind.APPROVE_BOUNDARY, actor
+    )
+    normalized_spec_id = spec_id.strip().upper()
+    if not normalized_spec_id:
+        raise ValueError("spec_id cannot be empty")
+    if request_id is not None:
+        existing = runtime.store.find_intent_by_request_id_immediate(
+            ControlIntentKind.APPROVE_BOUNDARY, normalized_spec_id, request_id
+        )
+        if existing is not None:
+            return existing
+
+    norm_expected_digest: str | None = None
+    if expected_pause_digest is not None:
+        norm_expected_digest = expected_pause_digest.strip().lower()
+        if not _PAUSE_DIGEST_RE.fullmatch(norm_expected_digest):
+            raise ValueError(
+                "--expected-pause-digest must be formatted as 'sha256:<64-hex>', "
+                f"got {expected_pause_digest!r}."
+            )
+
     (
         spec,
         latest,
@@ -759,6 +886,15 @@ def run_request_boundary_approval(
         pull_handoff=False,
     )
     assert latest.base_sha is not None
+    pause_digest = compute_boundary_pause_digest(latest)
+    if norm_expected_digest is not None and (
+        pause_digest is None or pause_digest != norm_expected_digest
+    ):
+        raise ValueError(
+            f"Pause digest mismatch for {spec.id} ({latest.id}): "
+            f"expected {norm_expected_digest}, live pause_digest is {pause_digest!r}."
+        )
+
     normalized_sha = expected_sha.strip().lower()
     entries = runtime.sandbox.snapshot_path_blobs(
         wt_path,
@@ -777,26 +913,369 @@ def run_request_boundary_approval(
     dedupe_key = (
         f"approve-boundary:{latest.id}:{latest.pause_revision}:{normalized_sha}:{policy_digest}"
     )
+    intent_payload: dict[str, object] = {
+        "run_id": latest.id,
+        "pause_revision": latest.pause_revision,
+        "base_sha": latest.base_sha,
+        "spec_sha": effective_spec_sha,
+        "policy_digest": policy_digest,
+        "pause_digest": pause_digest,
+        "grant": grant.model_dump(mode="json"),
+        # Durable correlation for recovery if the process exits between Git CAS and COMMIT.
+        "transition_id": uuid4().hex,
+        "handoff_required": runtime.handoff_enabled(),
+    }
+    if norm_expected_digest is not None:
+        intent_payload["expected_pause_digest"] = norm_expected_digest
     return runtime.store.enqueue_intent(
         kind=ControlIntentKind.APPROVE_BOUNDARY,
         spec_id=spec.id,
-        payload={
-            "run_id": latest.id,
-            "pause_revision": latest.pause_revision,
-            "base_sha": latest.base_sha,
-            "spec_sha": effective_spec_sha,
-            "policy_digest": policy_digest,
-            "grant": grant.model_dump(mode="json"),
-            # Durable correlation for recovery if the process exits between Git CAS and COMMIT.
-            "transition_id": uuid4().hex,
-            "handoff_required": runtime.handoff_enabled(),
-        },
+        payload=intent_payload,
         project_id=runtime.project_id,
         expected_run_id=latest.id,
         head_sha=normalized_sha,
-        requester=requester,
+        requester=requester or authorized_actor,
         dedupe_key=dedupe_key,
+        request_id=request_id,
+        actor=authorized_actor,
     )
+
+
+def _resolve_direct_hold_pending_intent(
+    runtime: EngineRuntime,
+    *,
+    kind: ControlIntentKind,
+    normalized_spec_id: str,
+    request_id: str | None,
+) -> tuple[ControlIntent | None, ControlIntent | None]:
+    """Return `(settled_replay, pending_to_apply)` for a direct `HOLD`/`UNHOLD` `request_id`."""
+    if request_id is None:
+        return None, None
+    existing = runtime.store.find_intent_by_request_id_immediate(
+        kind, normalized_spec_id, request_id
+    )
+    if existing is None:
+        return None, None
+    if existing.status != ControlIntentStatus.PENDING:
+        return existing, None
+    raw_expires = existing.payload.get("expires_at")
+    if raw_expires is not None:
+        from datetime import UTC, datetime
+
+        exp_dt = parse_iso_utc(str(raw_expires))
+        if exp_dt is None or exp_dt <= datetime.now(UTC):
+            failed = runtime.store.complete_intent(
+                existing.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Intent {existing.id} expired at {raw_expires!r}.",
+            )
+            return failed or existing, None
+    latest = runtime.store.get_latest_run_for_spec(normalized_spec_id)
+    try:
+        authorize_control_actor(runtime.config, kind, existing.actor)
+        for key, actual in (
+            ("project_id", runtime.project_id),
+            ("expected_run_id", latest.id if latest else None),
+            ("head_sha", latest.head_sha if latest else None),
+        ):
+            expected = existing.payload.get(key)
+            if isinstance(expected, str) and expected.strip() and expected.strip() != actual:
+                raise ValueError(f"Stale {key} {expected!r}; current value is {actual!r}.")
+        field = {
+            ControlIntentKind.HOLD: "reason",
+            ControlIntentKind.SET_VERIFY_PROFILE: "profile",
+        }.get(kind)
+        if field:
+            value = existing.payload.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Intent is missing a non-empty {field}.")
+    except ValueError as exc:
+        failed = runtime.store.complete_intent(
+            existing.id, status=ControlIntentStatus.FAILED, error=str(exc)
+        )
+        return failed or existing, None
+    return None, existing
+
+
+def run_hold_spec(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    reason: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> tuple[SpecControls, ControlIntent | None]:
+    """Validate authorization and durably place an orthogonal hold on `spec_id`."""
+    authorized_actor = authorize_control_actor(runtime.config, ControlIntentKind.HOLD, actor)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Hold --reason cannot be empty or whitespace-only.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reason.strip()):
+        raise ValueError("Hold --reason cannot contain control characters.")
+    normalized_spec_id = spec_id.strip().upper()
+    if not normalized_spec_id:
+        raise ValueError("spec_id cannot be empty")
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.HOLD,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent
+
+    def _fail_or_raise(msg: str) -> tuple[SpecControls, ControlIntent | None]:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id, status=ControlIntentStatus.FAILED, error=msg
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise ValueError(msg)
+
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if (
+        spec.archived
+        or spec.status == SpecStatus.MERGED
+        or (latest is not None and latest.phase == RunPhase.MERGED)
+    ):
+        return _fail_or_raise(f"already_merged: Cannot hold {spec.id}: Spec is already merged.")
+    if spec.status == SpecStatus.CLOSED:
+        return _fail_or_raise(f"Cannot hold {spec.id}: Spec is closed.")
+
+    raw_pending_reason = (
+        pending_intent.payload.get("reason") if pending_intent is not None else None
+    )
+    effective_reason = (
+        raw_pending_reason.strip()
+        if isinstance(raw_pending_reason, str) and raw_pending_reason.strip()
+        else reason.strip()
+    )
+    controls, applied_intent, _event = runtime.store.apply_spec_hold(
+        spec_id=spec.id,
+        held=True,
+        reason=effective_reason,
+        actor=pending_intent.actor if pending_intent else authorized_actor,
+        request_id=request_id,
+        intent_id=pending_intent.id if pending_intent is not None else None,
+        run_id=latest.id if latest is not None else None,
+        supersede_pending=True,
+    )
+    return controls, applied_intent
+
+
+def run_unhold_spec(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> tuple[SpecControls, ControlIntent | None]:
+    """Validate authorization and durably clear an orthogonal hold on `spec_id`."""
+    authorized_actor = authorize_control_actor(runtime.config, ControlIntentKind.UNHOLD, actor)
+    normalized_spec_id = spec_id.strip().upper()
+    if not normalized_spec_id:
+        raise ValueError("spec_id cannot be empty")
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.UNHOLD,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    controls, applied_intent, _event = runtime.store.apply_spec_hold(
+        spec_id=spec.id,
+        held=False,
+        reason=None,
+        actor=pending_intent.actor if pending_intent else authorized_actor,
+        request_id=request_id,
+        intent_id=pending_intent.id if pending_intent is not None else None,
+        run_id=latest.id if latest is not None else None,
+        supersede_pending=True,
+    )
+    return controls, applied_intent
+
+
+def run_hold_spec_checked(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    reason: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> SpecControls:
+    """Apply `run_hold_spec` and raise `ValueError` if an existing replayed intent failed."""
+    controls, intent = run_hold_spec(
+        runtime, spec_id, reason=reason, actor=actor, request_id=request_id
+    )
+    if intent is not None and intent.status == ControlIntentStatus.FAILED:
+        raise ValueError(intent.error or f"Hold intent #{intent.id} failed for {spec_id}.")
+    return controls
+
+
+def run_unhold_spec_checked(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> SpecControls:
+    """Apply `run_unhold_spec` and raise `ValueError` if an existing replayed intent failed."""
+    controls, intent = run_unhold_spec(runtime, spec_id, actor=actor, request_id=request_id)
+    if intent is not None and intent.status == ControlIntentStatus.FAILED:
+        raise ValueError(intent.error or f"Unhold intent #{intent.id} failed for {spec_id}.")
+    return controls
+
+
+def run_set_verify_profile(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    profile: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> tuple[SpecControls, ControlIntent | None, bool]:
+    """Validate authorization & monotonic rank, then durably persist `forced_verify_profile`."""
+    authorized_actor = authorize_control_actor(
+        runtime.config, ControlIntentKind.SET_VERIFY_PROFILE, actor
+    )
+    if not isinstance(profile, str) or not profile.strip():
+        raise VerifyProfileError("Verify --profile cannot be empty or whitespace-only.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in profile):
+        raise VerifyProfileError("Verify --profile cannot contain control characters.")
+    clean_profile = profile.strip()
+    normalized_spec_id = spec_id.strip().upper()
+    if not normalized_spec_id:
+        raise ValueError("spec_id cannot be empty")
+    settled_intent, pending_intent = _resolve_direct_hold_pending_intent(
+        runtime,
+        kind=ControlIntentKind.SET_VERIFY_PROFILE,
+        normalized_spec_id=normalized_spec_id,
+        request_id=request_id,
+    )
+    if settled_intent is not None:
+        return runtime.store.get_spec_controls(normalized_spec_id), settled_intent, False
+
+    def _fail_or_raise(exc: Exception) -> tuple[SpecControls, ControlIntent | None, bool]:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id, status=ControlIntentStatus.FAILED, error=str(exc)
+            )
+            return (
+                runtime.store.get_spec_controls(normalized_spec_id),
+                failed or pending_intent,
+                False,
+            )
+        raise exc
+
+    try:
+        spec = runtime.spec_store.get_spec(normalized_spec_id)
+    except Exception as exc:
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id,
+                status=ControlIntentStatus.FAILED,
+                error=f"Target Spec {normalized_spec_id} not found: {exc}",
+            )
+            return (
+                runtime.store.get_spec_controls(normalized_spec_id),
+                failed or pending_intent,
+                False,
+            )
+        raise
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if (
+        spec.archived
+        or spec.status == SpecStatus.MERGED
+        or (latest is not None and latest.phase == RunPhase.MERGED)
+    ):
+        return _fail_or_raise(
+            ValueError(
+                f"already_merged: Cannot escalate verify profile for {spec.id}: "
+                "Spec is already merged."
+            )
+        )
+    if spec.status == SpecStatus.CLOSED:
+        return _fail_or_raise(
+            ValueError(f"Cannot escalate verify profile for {spec.id}: Spec is closed.")
+        )
+
+    raw_pending_profile = (
+        pending_intent.payload.get("profile") if pending_intent is not None else None
+    )
+    effective_profile = (
+        raw_pending_profile.strip()
+        if isinstance(raw_pending_profile, str) and raw_pending_profile.strip()
+        else clean_profile
+    )
+
+    def _pending_rank_resolver(name: str) -> int | None:
+        rule = find_verify_profile_by_name(runtime.config, name)
+        if rule is None or profile_authoritative_verify_cmd(rule) is None:
+            return None
+        return rule.rank
+
+    try:
+        controls, applied_intent, _event, changed = runtime.store.apply_spec_verify_profile(
+            spec_id=spec.id,
+            profile_name=effective_profile,
+            validator=lambda current_forced: validate_verify_profile_escalation(
+                runtime.config,
+                spec,
+                effective_profile,
+                current_forced_profile=current_forced,
+            ),
+            actor=pending_intent.actor if pending_intent else authorized_actor,
+            request_id=request_id,
+            intent_id=pending_intent.id if pending_intent is not None else None,
+            run_id=latest.id if latest is not None else None,
+            supersede_pending=True,
+            pending_rank_resolver=_pending_rank_resolver,
+        )
+    except (VerifyProfileError, ValueError) as exc:
+        return _fail_or_raise(exc)
+    return controls, applied_intent, changed
+
+
+def run_set_verify_profile_checked(
+    runtime: EngineRuntime,
+    spec_id: str,
+    *,
+    profile: str,
+    actor: str | None = None,
+    request_id: str | None = None,
+) -> SpecControls:
+    """Apply `run_set_verify_profile` and raise `ValueError` if a replayed intent failed."""
+    controls, intent, _changed = run_set_verify_profile(
+        runtime, spec_id, profile=profile, actor=actor, request_id=request_id
+    )
+    if intent is not None and intent.status == ControlIntentStatus.FAILED:
+        raise ValueError(
+            intent.error or f"Set-verify-profile intent #{intent.id} failed for {spec_id}."
+        )
+    return controls
 
 
 def boundary_claim_marker(intent: ControlIntent) -> str:
@@ -951,6 +1430,12 @@ def _claim_boundary_resume_plan(
     if not restore_interrupted_boundary_claim(runtime, intent):
         return None
 
+    try:
+        authorize_control_actor(runtime.config, ControlIntentKind.APPROVE_BOUNDARY, intent.actor)
+    except ValueError as exc:
+        _fail_intent(str(exc))
+        return None
+
     if (
         not isinstance(raw_run_id, str)
         or not isinstance(raw_sha, str)
@@ -1016,6 +1501,20 @@ def _claim_boundary_resume_plan(
         return None
 
     normalized_sha = raw_sha.strip().lower()
+    raw_expected_digest = payload.get("expected_pause_digest")
+    if raw_expected_digest is not None:
+        live_digest = compute_boundary_pause_digest(latest)
+        if (
+            not isinstance(raw_expected_digest, str)
+            or live_digest is None
+            or live_digest != raw_expected_digest.strip().lower()
+        ):
+            _fail_intent(
+                f"Pause digest mismatch for intent #{intent.id} ({spec.id}, {latest.id}): "
+                f"expected {raw_expected_digest!r}, live pause_digest is {live_digest!r}."
+            )
+            return None
+
     if (
         latest.pause_revision != raw_rev
         or effective_spec_sha != raw_spec_sha
@@ -1110,6 +1609,8 @@ def _claim_boundary_resume_plan(
             expected_pause_revision=raw_rev,
             expected_head_sha=normalized_sha,
             grant=grant,
+            actor=intent.actor,
+            request_id=intent.request_id,
         )
     except Exception:
         # Leave the intent pending if SQLite or compensation fails. A later pickup
@@ -1297,7 +1798,10 @@ def run_approve_pr(
                     )
                 )
     if reason := runtime.approval_error(spec, run):
-        runtime.pause_cb(spec, run, reason)
+        if not runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+        ):
+            runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)
     if spec.is_promotion:
         # Re-confirm live PR identity and head right before host approval.

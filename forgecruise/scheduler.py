@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -35,9 +35,13 @@ from forgecruise._safe_files import (
     read_json_nofollow,
     validate_state_file_target,
 )
-from forgecruise.config import WorkerRole
+from forgecruise.config import WorkerRole, authorize_control_actor
 from forgecruise.engine._controls import restore_interrupted_boundary_claim
-from forgecruise.engine._helpers import _normalize_worker_role
+from forgecruise.engine._helpers import (
+    VerifyProfileError,
+    _normalize_worker_role,
+    validate_verify_profile_escalation,
+)
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
@@ -52,6 +56,7 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
     SpecStatus,
+    compute_boundary_pause_digest,
     utc_now_iso,
 )
 from forgecruise.notifications import (
@@ -61,6 +66,14 @@ from forgecruise.notifications import (
 from forgecruise.ports import EventNotifier
 from forgecruise.projections import parse_iso_utc
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, RuntimeStore
+from forgecruise.webhook import (
+    MAX_WAKEUP_HINTS,
+    WebhookWakeupHint,
+    canonical_repo_url_key,
+    extract_repo_slug_from_url,
+    normalize_webhook_repo_slug,
+    normalize_webhook_repo_url,
+)
 
 if TYPE_CHECKING:
     from forgecruise.engine.workflow import WorkflowEngine
@@ -673,6 +686,79 @@ class _InFlightEntry:
     last_lease_renew_monotonic: float = field(default_factory=time.monotonic)
 
 
+@dataclass(frozen=True)
+class _ProjectRepoIdentity:
+    exact_urls: frozenset[str]
+    canonical_urls: frozenset[str]
+    slugs: frozenset[str]
+
+
+def _read_project_origin_url(repo_root: Path) -> str | None:
+    """Read `origin` remote URL with hooks disabled and bounded timeout."""
+    if not (repo_root / ".git").exists():
+        return None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(repo_root),
+                "remote",
+                "get-url",
+                "origin",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _normalize_hint_url_entry(raw: str) -> str | None:
+    """Normalize either a raw remote URL or an already-normalized `<host>/<path>` key."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned)
+        or "\\" in cleaned
+    ):
+        return None
+    if cleaned.startswith(("/", ".", "~")):
+        return None
+    if "://" in cleaned or "@" in cleaned:
+        return normalize_webhook_repo_url(cleaned)
+    if "/" not in cleaned:
+        return None
+    host_part, path_part = cleaned.split("/", 1)
+    if ":" in host_part and not host_part.startswith("["):
+        host_only, port_str = host_part.rsplit(":", 1)
+        if not host_only or not (port_str.isascii() and port_str.isdigit()):
+            return normalize_webhook_repo_url(cleaned)
+        if len(host_only) < 2:
+            return None
+    elif not host_part.startswith("[") and len(host_part) < 2:
+        return None
+    norm_path = path_part.strip("/").lower().removesuffix(".git").strip("/")
+    segments = [seg for seg in norm_path.split("/") if seg]
+    if not segments or any(seg in {".", ".."} for seg in segments):
+        return None
+    return f"{host_part.lower()}/{'/'.join(segments)}"
+
+
 class _WakeupPipe:
     """Async-signal-safe and thread-safe wakeup notification backed by a non-blocking pipe."""
 
@@ -756,6 +842,7 @@ class ConcurrentScheduler:
         global_max_concurrent_runs: int | None = None,
         interval: float = 5.0,
         fetch_fn: Callable[[], None] | None = None,
+        fetch_projects_fn: Callable[[frozenset[str] | None], None] | None = None,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
         spec_id: str | None = None,
@@ -811,6 +898,7 @@ class ConcurrentScheduler:
 
         self.interval = max(0.05, float(interval))
         self._fetch_fn = fetch_fn
+        self._fetch_projects_fn = fetch_projects_fn
         self._worker_role = worker_role
         self._owner_filter = owner_filter
         self._start_index = max(0, int(start_index))
@@ -887,8 +975,8 @@ class ConcurrentScheduler:
         self._admitted_boundary_intents: set[tuple[str, int]] = set()
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
+        self._applied_boundary_digests: dict[tuple[str, str, str, str], str | None] = {}
         self._last_fetch_monotonic: float | None = None
-        self._fetch_requested = threading.Event()
         self._last_deferred: dict[tuple[str, str], str] = {}
         self._completed_runs: list[RunRecord] = []
         self._executed_runs = 0
@@ -904,6 +992,11 @@ class ConcurrentScheduler:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._event_cursors: dict[str, int] = {}
         self._stall_since: dict[str, float] = {}
+        self._wakeup_hints_lock = threading.Lock()
+        self._pending_wakeup_hints: set[WebhookWakeupHint] = set()
+        self._pending_wakeup_wildcard = False
+        self._has_pending_webhook_wakeup = False
+        self._project_repo_identities: dict[str, _ProjectRepoIdentity] = {}
 
     @property
     def completed_runs(self) -> list[RunRecord]:
@@ -948,11 +1041,130 @@ class ConcurrentScheduler:
             pipe.notify_from_signal()
 
     def notify_wakeup(self) -> None:
-        """Wake the scheduling loop safely from a background thread (e.g. webhook listener)."""
-        pipe = self._wakeup_pipe
-        if pipe is not None:
-            self._fetch_requested.set()
-            pipe.notify_from_thread()
+        """Wake the scheduling loop safely from a background thread (wildcard full-workspace)."""
+        self.notify_wakeup_hints(None)
+
+    def notify_wakeup_hints(self, hints: Iterable[WebhookWakeupHint] | None) -> None:
+        """Merge bounded wakeup hints from a background thread, then signal `_WakeupPipe`."""
+        with self._wakeup_hints_lock:
+            self._has_pending_webhook_wakeup = True
+            if hints is None:
+                self._pending_wakeup_wildcard = True
+                self._pending_wakeup_hints.clear()
+            else:
+                hint_list = list(hints)
+                if not hint_list:
+                    self._pending_wakeup_wildcard = True
+                    self._pending_wakeup_hints.clear()
+                elif not self._pending_wakeup_wildcard:
+                    for hint in hint_list:
+                        if not hint.is_usable:
+                            self._pending_wakeup_wildcard = True
+                            self._pending_wakeup_hints.clear()
+                            break
+                        if (
+                            hint not in self._pending_wakeup_hints
+                            and len(self._pending_wakeup_hints) >= MAX_WAKEUP_HINTS
+                        ):
+                            self._pending_wakeup_wildcard = True
+                            self._pending_wakeup_hints.clear()
+                            break
+                        self._pending_wakeup_hints.add(hint)
+            pipe = self._wakeup_pipe
+            if pipe is not None:
+                pipe.notify_from_thread()
+
+    def _drain_pending_wakeup_hints(self) -> tuple[bool, bool, frozenset[WebhookWakeupHint]]:
+        """Atomically drain pending webhook wakeup hints after waking from `_WakeupPipe`."""
+        with self._wakeup_hints_lock:
+            # Pair each batch with its pipe bytes. Signal handlers never take this lock.
+            if self._wakeup_pipe is not None:
+                self._wakeup_pipe.drain()
+            has_wakeup = self._has_pending_webhook_wakeup
+            wildcard = self._pending_wakeup_wildcard
+            hints = frozenset(self._pending_wakeup_hints)
+            self._has_pending_webhook_wakeup = False
+            self._pending_wakeup_wildcard = False
+            self._pending_wakeup_hints.clear()
+        return has_wakeup, wildcard, hints
+
+    def _project_repo_identity(self, project: ScheduledProject) -> _ProjectRepoIdentity:
+        cached = self._project_repo_identities.get(project.project_id)
+        if cached is not None:
+            return cached
+        exact_urls: set[str] = set()
+        canonical_urls: set[str] = set()
+        slugs: set[str] = set()
+        candidates: list[str] = []
+        raw_cfg_url = getattr(project.engine.config, "repo_url", None)
+        if isinstance(raw_cfg_url, str) and raw_cfg_url.strip():
+            candidates.append(raw_cfg_url)
+        repo_root = getattr(project.engine, "repo_root", None)
+        if isinstance(repo_root, Path):
+            origin_url = _read_project_origin_url(repo_root)
+            if origin_url:
+                candidates.append(origin_url)
+        for raw_url in candidates:
+            norm = normalize_webhook_repo_url(raw_url)
+            if not norm:
+                continue
+            exact_urls.add(norm)
+            canonical_urls.add(canonical_repo_url_key(norm))
+            slug = extract_repo_slug_from_url(norm)
+            if slug:
+                slugs.add(slug)
+        identity = _ProjectRepoIdentity(
+            exact_urls=frozenset(exact_urls),
+            canonical_urls=frozenset(canonical_urls),
+            slugs=frozenset(slugs),
+        )
+        self._project_repo_identities[project.project_id] = identity
+        return identity
+
+    def _resolve_hint_project_ids(
+        self, hints: frozenset[WebhookWakeupHint]
+    ) -> frozenset[str] | None:
+        """Resolve hints to matched project IDs, or `None` on ambiguity/mismatch/empty."""
+        if not hints or not self._projects:
+            return None
+        identities = {proj.project_id: self._project_repo_identity(proj) for proj in self._projects}
+        matched: set[str] = set()
+        for hint in hints:
+            if not hint.is_usable:
+                return None
+            hint_exact = {
+                norm for raw in hint.repo_urls if (norm := _normalize_hint_url_entry(raw))
+            }
+            hint_canonical = {canonical_repo_url_key(u) for u in hint_exact}
+            hint_slugs = {
+                slug for raw in hint.repo_slugs if (slug := normalize_webhook_repo_slug(raw))
+            }
+            if not hint_exact and not hint_slugs:
+                return None
+
+            pid_matches: set[str] = set()
+            if hint_exact:
+                pid_matches = {
+                    pid for pid, ident in identities.items() if hint_exact & ident.exact_urls
+                }
+                if len(pid_matches) > 1:
+                    return None
+                if not pid_matches and hint_canonical:
+                    pid_matches = {
+                        pid
+                        for pid, ident in identities.items()
+                        if hint_canonical & ident.canonical_urls
+                    }
+                    if len(pid_matches) > 1:
+                        return None
+            if not pid_matches and hint_slugs:
+                pid_matches = {pid for pid, ident in identities.items() if hint_slugs & ident.slugs}
+                if len(pid_matches) > 1:
+                    return None
+            if len(pid_matches) != 1:
+                return None
+            matched.update(pid_matches)
+        return frozenset(matched) if matched else None
 
     def _init_event_cursor(self, project: ScheduledProject) -> None:
         if self._notifier is None:
@@ -999,7 +1211,22 @@ class ConcurrentScheduler:
                     if ev.run_id:
                         with contextlib.suppress(Exception):
                             run_rec = proj.engine.store.get_run(ev.run_id)
-                    notif = map_runtime_event_to_notification(proj_id, ev, run=run_rec)
+                    spec_owner: str | None = None
+                    if ev.spec_id:
+                        try:
+                            indexed_spec = proj.engine.store.get_indexed_spec(ev.spec_id)
+                            if indexed_spec is not None and indexed_spec.owner:
+                                spec_owner = indexed_spec.owner
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed resolving spec_owner for %s/%s: %s",
+                                proj_id,
+                                ev.spec_id,
+                                exc,
+                            )
+                    notif = map_runtime_event_to_notification(
+                        proj_id, ev, run=run_rec, spec_owner=spec_owner
+                    )
                     if notif is not None:
                         with contextlib.suppress(Exception):
                             self._notifier.notify(notif)
@@ -1015,7 +1242,12 @@ class ConcurrentScheduler:
             return float(notif_cfg.stall_threshold_sec)
         return 600.0
 
-    def _evaluate_queue_stall(self, dispatchable: dict[str, list[str]]) -> None:
+    def _evaluate_queue_stall(
+        self,
+        dispatchable: dict[str, list[str]],
+        *,
+        sampled_project_ids: frozenset[str] | None = None,
+    ) -> None:
         """Advance monotonic per-project stall timers ONLY when idle with dispatchable work."""
         if self._notifier is None:
             return
@@ -1031,6 +1263,9 @@ class ConcurrentScheduler:
             proj_id = proj.project_id
             if live_by_project.get(proj_id, 0) > 0:
                 self._stall_since.pop(proj_id, None)
+                continue
+            if sampled_project_ids is not None and proj_id not in sampled_project_ids:
+                # Retain existing stall timer untouched for unsampled quiet projects.
                 continue
             spec_ids = dispatchable.get(proj_id)
             if not spec_ids:
@@ -1204,23 +1439,41 @@ class ConcurrentScheduler:
             raise ValueError(f"Duplicate project {project.project_id}")
         self._projects.append(project)
         self._managed_stores.append(project.engine.store)
+        self._project_repo_identities.pop(project.project_id, None)
         self._init_event_cursor(project)
         self._write_heartbeat()
 
-    def _maybe_fetch(self) -> None:
-        if self._fetch_fn is None:
+    def _maybe_fetch(
+        self,
+        *,
+        target_project_ids: frozenset[str] | None = None,
+        force_fetch: bool = False,
+    ) -> None:
+        if self._fetch_projects_fn is None and self._fetch_fn is None:
             return
-        now = time.monotonic()
+        if target_project_ids is not None:
+            try:
+                if self._fetch_projects_fn is not None:
+                    self._fetch_projects_fn(target_project_ids)
+                elif self._fetch_fn is not None:
+                    self._fetch_fn()
+            except Exception as exc:
+                self._report_error(f"Daemon fetch error: {exc}")
+            return
+
+        now = self._clock()
         if (
-            not self._fetch_requested.is_set()
+            not force_fetch
             and self._last_fetch_monotonic is not None
             and (now - self._last_fetch_monotonic) < self.interval
         ):
             return
-        self._fetch_requested.clear()
         self._last_fetch_monotonic = now
         try:
-            self._fetch_fn()
+            if self._fetch_projects_fn is not None:
+                self._fetch_projects_fn(None)
+            elif self._fetch_fn is not None:
+                self._fetch_fn()
         except Exception as exc:
             self._report_error(f"Daemon fetch error: {exc}")
 
@@ -1524,6 +1777,13 @@ class ConcurrentScheduler:
         key = self._dedupe_tuple(project_id, intent)
         if key is not None:
             self._applied_dedupe_keys.add(key)
+            if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                raw_digest = intent.payload.get("pause_digest")
+                self._applied_boundary_digests[key] = (
+                    raw_digest.strip().lower()
+                    if isinstance(raw_digest, str) and raw_digest.strip()
+                    else None
+                )
 
     def _fail_intent(self, project: ScheduledProject, intent: ControlIntent, error: str) -> None:
         if project.engine.store.complete_intent(
@@ -1640,6 +1900,32 @@ class ConcurrentScheduler:
     ) -> bool:
         """Return True and mark APPLIED if a previously-applied dedupe key has converged."""
         kind = intent.kind
+        if kind == ControlIntentKind.APPROVE_BOUNDARY:
+            raw_expected_digest = intent.payload.get("expected_pause_digest")
+            if raw_expected_digest is not None:
+                key = self._dedupe_tuple(proj.project_id, intent)
+                expected_norm = (
+                    raw_expected_digest.strip().lower()
+                    if isinstance(raw_expected_digest, str)
+                    else ""
+                )
+                applied_digest = (
+                    self._applied_boundary_digests.get(key) if key is not None else None
+                )
+                live_digest = compute_boundary_pause_digest(latest)
+                reference_digest = live_digest or applied_digest
+                if (
+                    not expected_norm
+                    or reference_digest is None
+                    or reference_digest != expected_norm
+                ):
+                    self._fail_intent(
+                        proj,
+                        intent,
+                        f"Pause digest mismatch for {spec.id} "
+                        f"({latest.id if latest is not None else 'none'}).",
+                    )
+                    return True
         converged = (
             (
                 kind == ControlIntentKind.ABORT
@@ -1663,6 +1949,13 @@ class ConcurrentScheduler:
                 and latest is not None
                 and latest.id == intent.payload.get("run_id")
                 and (latest.boundary_approval is not None or latest.phase != RunPhase.NEEDS_HUMAN)
+            )
+            or (
+                kind == ControlIntentKind.HOLD and proj.engine.store.get_spec_controls(spec.id).held
+            )
+            or (
+                kind == ControlIntentKind.UNHOLD
+                and not proj.engine.store.get_spec_controls(spec.id).held
             )
         )
         if converged:
@@ -1738,6 +2031,13 @@ class ConcurrentScheduler:
         latest: RunRecord | None,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
+        try:
+            authorize_control_actor(
+                proj.engine.config, ControlIntentKind.APPROVE_BOUNDARY, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
         if (
             spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
@@ -1770,12 +2070,186 @@ class ConcurrentScheduler:
                 proj, intent, f"Stale or non-waivable approve_boundary intent for {spec.id}."
             )
             return
+        raw_expected_digest = payload.get("expected_pause_digest")
+        if raw_expected_digest is not None:
+            live_digest = compute_boundary_pause_digest(latest)
+            if (
+                not isinstance(raw_expected_digest, str)
+                or live_digest is None
+                or live_digest != raw_expected_digest.strip().lower()
+            ):
+                self._fail_intent(
+                    proj,
+                    intent,
+                    f"Pause digest mismatch for {spec.id} ({latest.id}).",
+                )
+                return
         if in_flight_entry is not None:
             return
         if policy_err := proj.engine.runtime.branch_policy_error(spec):
             self._fail_intent(proj, intent, policy_err)
             return
         self._admitted_boundary_intents.add((proj.project_id, intent.id))
+
+    def _handle_hold_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.HOLD, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        raw_reason = intent.payload.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            self._fail_intent(proj, intent, "Hold intent is missing a non-empty reason.")
+            return
+        if (
+            spec.archived
+            or spec.status == SpecStatus.MERGED
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"already_merged: Cannot hold {spec.id}: Spec is already merged.",
+            )
+            return
+        if spec.status == SpecStatus.CLOSED:
+            self._fail_intent(proj, intent, f"Cannot hold {spec.id}: Spec is closed.")
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Defer while merge RPC is already in flight so this intent settles honestly
+            # as `already_merged` if the merge lands, or applies HOLD if the merge fails.
+            return
+        try:
+            _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
+                spec_id=spec.id,
+                held=True,
+                reason=raw_reason.strip(),
+                actor=authorized_actor,
+                request_id=intent.request_id,
+                intent_id=intent.id,
+                run_id=latest.id if latest is not None else None,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
+
+    def _handle_unhold_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.UNHOLD, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Preserve strict FIFO ordering with HOLD while a merge RPC is in flight.
+            return
+        try:
+            _controls, applied_intent, _event = proj.engine.store.apply_spec_hold(
+                spec_id=spec.id,
+                held=False,
+                reason=None,
+                actor=authorized_actor,
+                request_id=intent.request_id,
+                intent_id=intent.id,
+                run_id=latest.id if latest is not None else None,
+            )
+        except Exception as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
+
+    def _handle_set_verify_profile_intent(
+        self,
+        proj: ScheduledProject,
+        intent: ControlIntent,
+        spec: SpecContract,
+        latest: RunRecord | None,
+    ) -> None:
+        try:
+            authorized_actor = authorize_control_actor(
+                proj.engine.config, ControlIntentKind.SET_VERIFY_PROFILE, intent.actor
+            )
+        except ValueError as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        raw_profile = intent.payload.get("profile")
+        if not isinstance(raw_profile, str) or not raw_profile.strip():
+            self._fail_intent(
+                proj, intent, "Set-verify-profile intent is missing a non-empty profile name."
+            )
+            return
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_profile):
+            self._fail_intent(
+                proj, intent, "Set-verify-profile intent profile contains control characters."
+            )
+            return
+        clean_profile = raw_profile.strip()
+        if (
+            spec.archived
+            or spec.status == SpecStatus.MERGED
+            or (latest is not None and latest.phase == RunPhase.MERGED)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"already_merged: Cannot escalate verify profile for {spec.id}: "
+                "Spec is already merged.",
+            )
+            return
+        if spec.status == SpecStatus.CLOSED:
+            self._fail_intent(
+                proj,
+                intent,
+                f"Cannot escalate verify profile for {spec.id}: Spec is closed.",
+            )
+            return
+        if latest is not None and latest.phase == RunPhase.MERGING:
+            # Defer while merge RPC is already in flight so this intent settles honestly
+            # as `already_merged` if the merge lands, or applies escalation if the merge fails.
+            return
+        try:
+            _controls, applied_intent, _event, _changed = (
+                proj.engine.store.apply_spec_verify_profile(
+                    spec_id=spec.id,
+                    profile_name=clean_profile,
+                    validator=lambda current_forced: validate_verify_profile_escalation(
+                        proj.engine.config,
+                        spec,
+                        clean_profile,
+                        current_forced_profile=current_forced,
+                    ),
+                    actor=authorized_actor,
+                    request_id=intent.request_id,
+                    intent_id=intent.id,
+                    run_id=latest.id if latest is not None else None,
+                )
+            )
+        except (VerifyProfileError, Exception) as exc:
+            self._fail_intent(proj, intent, str(exc))
+            return
+        if applied_intent is not None:
+            self._intents_applied += 1
+            self._remember_dedupe(proj.project_id, intent)
 
     def _handle_approve_pr_intent(
         self,
@@ -1896,6 +2370,7 @@ class ConcurrentScheduler:
                         self._fail_intent(proj, intent, str(exc))
 
         # Pass 2: Non-DRAIN intents in FIFO order per project.
+        deferred_hold_specs: set[tuple[str, str]] = set()
         for proj, pending in pending_by_project:
             for intent in pending:
                 if intent.kind == ControlIntentKind.DRAIN:
@@ -1944,6 +2419,29 @@ class ConcurrentScheduler:
                         and intent.kind == ControlIntentKind.ABORT
                         and in_flight_entry is None
                     ):
+                        continue
+
+                    if intent.kind in {
+                        ControlIntentKind.APPROVE_BOUNDARY,
+                        ControlIntentKind.HOLD,
+                        ControlIntentKind.UNHOLD,
+                        ControlIntentKind.SET_VERIFY_PROFILE,
+                    }:
+                        try:
+                            authorize_control_actor(proj.engine.config, intent.kind, intent.actor)
+                        except ValueError as exc:
+                            self._fail_intent(proj, intent, str(exc))
+                            continue
+
+                    if intent.kind in {
+                        ControlIntentKind.HOLD,
+                        ControlIntentKind.UNHOLD,
+                        ControlIntentKind.SET_VERIFY_PROFILE,
+                    } and (
+                        (proj.project_id, spec.id) in deferred_hold_specs
+                        or (latest is not None and latest.phase == RunPhase.MERGING)
+                    ):
+                        deferred_hold_specs.add((proj.project_id, spec.id))
                         continue
 
                     dedupe_key = self._dedupe_tuple(proj.project_id, intent)
@@ -1997,6 +2495,12 @@ class ConcurrentScheduler:
                         dispatched += self._handle_approve_pr_intent(
                             proj, intent, spec, latest, in_flight_entry, executor, notify_done
                         )
+                    elif intent.kind == ControlIntentKind.HOLD:
+                        self._handle_hold_intent(proj, intent, spec, latest)
+                    elif intent.kind == ControlIntentKind.UNHOLD:
+                        self._handle_unhold_intent(proj, intent, spec, latest)
+                    elif intent.kind == ControlIntentKind.SET_VERIFY_PROFILE:
+                        self._handle_set_verify_profile_intent(proj, intent, spec, latest)
                 except Exception as exc:
                     self._report_error(
                         f"Failed processing intent {intent.id}: {exc}",
@@ -2013,11 +2517,19 @@ class ConcurrentScheduler:
         offset = (self._start_index + cycle_idx) % len(self._projects)
         return [*self._projects[offset:], *self._projects[:offset]]
 
-    def _wait_step(self, wakeup_pipe: _WakeupPipe, max_timeout: float) -> None:
-        """Sleep up to `max_timeout`, waking promptly for external stop_event or lease renewal."""
+    def _wait_step(
+        self,
+        wakeup_pipe: _WakeupPipe,
+        max_timeout: float,
+        *,
+        full_scan_deadline: float | None = None,
+    ) -> None:
+        """Sleep up to `max_timeout`, waking promptly for stop, lease renewal, or full scan."""
         deadline = time.monotonic() + max(0.0, max_timeout)
         slice_cap = 0.05 if (self._external_stop_provided or self._in_flight) else 0.25
         while not self._is_stop_requested() and not self._is_drain_requested():
+            if full_scan_deadline is not None and self._clock() >= full_scan_deadline:
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -2355,6 +2867,11 @@ class ConcurrentScheduler:
         self._clean_drained = False
         self._event_cursors = {}
         self._stall_since = {}
+        self._project_repo_identities = {}
+        with self._wakeup_hints_lock:
+            self._pending_wakeup_hints.clear()
+            self._pending_wakeup_wildcard = False
+            self._has_pending_webhook_wakeup = False
 
         # Validate state/receipt targets upfront (reject symlinks / parent traversal) and emit
         # initial heartbeat before entering the scheduling loop. Release managed resources on error.
@@ -2397,25 +2914,34 @@ class ConcurrentScheduler:
         def _notify_worker_done(_fut: Future[RunRecord | None]) -> None:
             wakeup_pipe.notify_from_thread()
 
+        def _bind_and_start_webhook_server(server: WebhookWakeupServer) -> None:
+            bind_hints = getattr(server, "bind_wakeup_hints", None)
+            if callable(bind_hints):
+                bind_hints(self.notify_wakeup_hints)
+            else:
+                server.bind_wakeup(self.notify_wakeup)
+            server.start()
+
         try:
             # Start WebhookWakeupServer ONLY after _WakeupPipe is created.
             if self._webhook_server is not None:
                 active_webhook_server = self._webhook_server
-                active_webhook_server.bind_wakeup(self.notify_wakeup)
-                active_webhook_server.start()
+                _bind_and_start_webhook_server(active_webhook_server)
             elif self._webhook_server_factory is not None:
                 built_server = self._webhook_server_factory(self.notify_wakeup)
                 if built_server is not None:
                     active_webhook_server = built_server
-                    active_webhook_server.bind_wakeup(self.notify_wakeup)
-                    active_webhook_server.start()
+                    _bind_and_start_webhook_server(active_webhook_server)
 
             self._write_heartbeat(
                 state="draining" if self._is_drain_requested() else "running",
                 strict=True,
             )
+            next_full_scan_at = self._clock()
             while not self._is_stop_requested() and not self._is_drain_requested():
-                wakeup_pipe.drain()
+                has_webhook_wakeup, hint_wildcard, pending_hints = (
+                    self._drain_pending_wakeup_hints()
+                )
                 if self._is_stop_requested() or self._is_drain_requested():
                     break
 
@@ -2432,18 +2958,38 @@ class ConcurrentScheduler:
                 ):
                     break
 
+                now_clock = self._clock()
+                full_scan_due = cycles == 0 or now_clock >= next_full_scan_at
+                if full_scan_due:
+                    next_full_scan_at = now_clock + self.interval
+                    target_project_ids: frozenset[str] | None = None
+                elif self._multi_project and has_webhook_wakeup and not hint_wildcard:
+                    target_project_ids = self._resolve_hint_project_ids(pending_hints)
+                else:
+                    target_project_ids = None
+
                 approved_runs: list[RunRecord] = []
                 dispatched_count = 0
                 dispatchable: dict[str, list[str]] = {}
                 ordered_projects = self._ordered_projects_for_cycle(cycles)
+                cycle_projects = (
+                    ordered_projects
+                    if target_project_ids is None
+                    else [
+                        proj for proj in ordered_projects if proj.project_id in target_project_ids
+                    ]
+                )
 
                 try:
                     if not self._is_drain_requested():
-                        self._maybe_fetch()
+                        self._maybe_fetch(
+                            target_project_ids=target_project_ids,
+                            force_fetch=(full_scan_due or has_webhook_wakeup),
+                        )
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
 
                     if not self._is_stop_requested() and not self._is_drain_requested():
-                        for proj in ordered_projects:
+                        for proj in cycle_projects:
                             if self._is_stop_requested() or self._is_drain_requested():
                                 break
                             effective_role = _normalize_worker_role(
@@ -2488,7 +3034,7 @@ class ConcurrentScheduler:
                             else None
                         )
                         spec_dispatched, dispatchable = self._dispatch_round_robin(
-                            ordered_projects=ordered_projects,
+                            ordered_projects=cycle_projects,
                             executor=executor,
                             notify_done=_notify_worker_done,
                             remaining_budget=remaining_budget,
@@ -2501,7 +3047,7 @@ class ConcurrentScheduler:
                     self._report_error(f"Daemon tick error: {exc}")
 
                 self._poll_committed_events()
-                self._evaluate_queue_stall(dispatchable)
+                self._evaluate_queue_stall(dispatchable, sampled_project_ids=target_project_ids)
 
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
@@ -2513,7 +3059,12 @@ class ConcurrentScheduler:
                     break
 
                 self._write_heartbeat()
-                self._wait_step(wakeup_pipe, self.interval)
+                sleep_timeout = min(self.interval, max(0.0, next_full_scan_at - self._clock()))
+                self._wait_step(
+                    wakeup_pipe,
+                    sleep_timeout,
+                    full_scan_deadline=next_full_scan_at,
+                )
         except BaseException:
             had_exception = True
             raise

@@ -16,12 +16,15 @@ from forgecruise.engine._controls import (
     run_approve_pr,
     run_claim_spec,
     run_handoff_worktree,
+    run_hold_spec_checked,
     run_poll_approved_prs,
     run_request_boundary_approval,
     run_retry_spec,
     run_review_worktree,
+    run_set_verify_profile_checked,
+    run_unhold_spec_checked,
 )
-from forgecruise.engine._helpers import LessonProvider
+from forgecruise.engine._helpers import LessonProvider, VerifyProfileError
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine._stages import (
     dispatch_claimed_spec,
@@ -39,6 +42,7 @@ from forgecruise.models import (
     CommandExecutionResult,
     ControlIntent,
     HandoffEnvelope,
+    HandoffStage,
     Lesson,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -46,6 +50,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecControls,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.review import ReviewOrchestrator
@@ -295,22 +300,8 @@ class WorkflowEngine:
         )
         return [p.spec for p in plans], deferred
 
-    def poll_approved_prs(
-        self,
-        *,
-        spec_id: str | None = None,
-        exclude_spec_ids: Collection[str] | None = None,
-        worker_role: WorkerRole | str | None = None,
-        owner_filter: str | None = None,
-    ) -> list[RunRecord]:
-        return run_poll_approved_prs(
-            self.runtime,
-            self.merge_queue,
-            spec_id=spec_id,
-            exclude_spec_ids=exclude_spec_ids,
-            worker_role=worker_role,
-            owner_filter=owner_filter,
-        )
+    def poll_approved_prs(self, **kwargs: Any) -> list[RunRecord]:
+        return run_poll_approved_prs(self.runtime, self.merge_queue, **kwargs)
 
     def claim_spec_run(
         self,
@@ -393,35 +384,24 @@ class WorkflowEngine:
             self.runtime, self.convergence, self.merge_queue, spec=spec, **kwargs
         )
 
-    def execute_promotion(
-        self,
-        spec: SpecContract,
-        *,
-        claimed_run: RunRecord | None = None,
-        stop_event: threading.Event | None = None,
-    ) -> RunRecord:
-        return self.promotion.execute_promotion(
-            spec, claimed_run=claimed_run, stop_event=stop_event
-        )
+    def execute_promotion(self, spec: SpecContract, **kwargs: Any) -> RunRecord:
+        try:
+            return self.promotion.execute_promotion(spec, **kwargs)
+        except VerifyProfileError as exc:
+            claimed = kwargs.get("claimed_run")
+            active = (
+                self.store.get_run(claimed.id)
+                if claimed is not None
+                else self.store.get_latest_run_for_spec(spec.id)
+            )
+            if active is not None:
+                return self.runtime.pause_cb(
+                    spec, active, str(exc), handoff_stage=HandoffStage.CONVERGE
+                )
+            raise
 
-    def approve_pr(
-        self,
-        spec_id: str,
-        *,
-        approver: str = "engineer",
-        expected_run_id: str | None = None,
-        expected_head_sha: str | None = None,
-        stop_event: threading.Event | None = None,
-    ) -> RunRecord:
-        return run_approve_pr(
-            self.runtime,
-            self.merge_queue,
-            spec_id,
-            approver=approver,
-            expected_run_id=expected_run_id,
-            expected_head_sha=expected_head_sha,
-            stop_event=stop_event,
-        )
+    def approve_pr(self, spec_id: str, **kwargs: Any) -> RunRecord:
+        return run_approve_pr(self.runtime, self.merge_queue, spec_id, **kwargs)
 
     def request_boundary_approval(
         self,
@@ -430,6 +410,9 @@ class WorkflowEngine:
         run_id: str | None = None,
         expected_sha: str,
         requester: str | None = None,
+        expected_pause_digest: str | None = None,
+        actor: str | None = None,
+        request_id: str | None = None,
     ) -> ControlIntent:
         return run_request_boundary_approval(
             self.runtime,
@@ -438,7 +421,19 @@ class WorkflowEngine:
             run_id=run_id,
             expected_sha=expected_sha,
             requester=requester,
+            expected_pause_digest=expected_pause_digest,
+            actor=actor,
+            request_id=request_id,
         )
+
+    def hold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_hold_spec_checked(self.runtime, spec_id, **kwargs)
+
+    def unhold_spec(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_unhold_spec_checked(self.runtime, spec_id, **kwargs)
+
+    def set_verify_profile(self, spec_id: str, **kwargs: Any) -> SpecControls:
+        return run_set_verify_profile_checked(self.runtime, spec_id, **kwargs)
 
     def retry_spec(self, spec_id: str) -> SpecContract:
         self.planner.invalidate_plan(spec_id)

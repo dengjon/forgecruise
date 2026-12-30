@@ -35,11 +35,13 @@ from forgecruise.models import (
     RunStage,
     RuntimeEvent,
     SpecContract,
+    SpecControls,
     SpecKind,
     SpecStatus,
     SpecView,
     StepStatus,
     TimelineStep,
+    compute_boundary_pause_digest,
 )
 
 if TYPE_CHECKING:
@@ -222,6 +224,7 @@ def _build_boundary_pause_summary(
                 offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
                 offending_count=len(all_offending),
                 has_active_approval=has_approval,
+                pause_digest=compute_boundary_pause_digest(latest_run),
             )
         return BoundaryPauseSummary(
             run_id="",
@@ -232,6 +235,7 @@ def _build_boundary_pause_summary(
             offending_paths=[],
             offending_count=0,
             has_active_approval=False,
+            pause_digest=None,
         )
 
     if latest_run is None:
@@ -248,6 +252,7 @@ def _build_boundary_pause_summary(
             offending_paths=[],
             offending_count=0,
             has_active_approval=False,
+            pause_digest=None,
         )
 
     all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
@@ -261,6 +266,7 @@ def _build_boundary_pause_summary(
         offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
         offending_count=len(all_offending),
         has_active_approval=has_approval,
+        pause_digest=compute_boundary_pause_digest(latest_run),
     )
 
 
@@ -270,6 +276,7 @@ def project_spec_views(
     latest_runs_by_spec: dict[str, RunRecord],
     run_counts_by_spec: dict[str, int],
     spec_updated_by_id: dict[str, str],
+    spec_controls_by_spec: dict[str, SpecControls] | None = None,
     cli_project_flag: str = "",
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
@@ -288,6 +295,10 @@ def project_spec_views(
     if handoff_envelopes:
         for key, env in handoff_envelopes.items():
             envelope_map[key.strip().upper()] = env
+    controls_map: dict[str, SpecControls] = {}
+    if spec_controls_by_spec:
+        for key, ctrl in spec_controls_by_spec.items():
+            controls_map[key.strip().upper()] = ctrl
 
     by_id = {spec.id: spec for spec in specs}
     dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
@@ -523,6 +534,17 @@ def project_spec_views(
             effective_updated_at = pick_newer_iso(effective_updated_at, latest_run.updated_at)
         if use_handoff and envelope is not None:
             effective_updated_at = pick_newer_iso(effective_updated_at, envelope.updated_at)
+        controls = controls_map.get(spec_key)
+        if controls is not None:
+            effective_updated_at = pick_newer_iso(effective_updated_at, controls.updated_at)
+        held = bool(controls.held) if controls is not None else False
+        hold_reason = (
+            redact_optional_text(controls.hold_reason) if controls is not None and held else None
+        )
+        held_by = redact_optional_text(controls.held_by) if controls is not None and held else None
+        forced_verify_profile = (
+            redact_optional_text(controls.forced_verify_profile) if controls is not None else None
+        )
 
         boundary_pause = (
             _build_boundary_pause_summary(
@@ -616,9 +638,62 @@ def project_spec_views(
                 needs_you=needs_you,
                 project_default_branch=default_branch,
                 boundary_pause=boundary_pause,
+                held=held,
+                hold_reason=hold_reason,
+                held_by=held_by,
+                forced_verify_profile=forced_verify_profile,
             )
         )
     return views
+
+
+def _fetch_spec_controls_readonly(
+    store: RuntimeStore,
+    specs: Sequence[SpecContract],
+) -> dict[str, SpecControls]:
+    """Batch-load `spec_controls` in O(1) SQL queries, degrading cleanly on v7 `mode=ro` DBs."""
+    conn = getattr(store, "_conn", None)
+    lock = getattr(store, "_lock", None)
+    if conn is not None and lock is not None:
+        with lock:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT spec_id, held, hold_reason, held_by, forced_verify_profile, updated_at
+                    FROM spec_controls
+                    """
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return {}
+                raise
+        controls_by_spec: dict[str, SpecControls] = {}
+        for row in rows:
+            item = SpecControls(
+                spec_id=str(row["spec_id"]),
+                held=bool(row["held"]),
+                hold_reason=row["hold_reason"],
+                held_by=row["held_by"],
+                forced_verify_profile=row["forced_verify_profile"],
+                updated_at=str(row["updated_at"]),
+            )
+            controls_by_spec[item.spec_id] = item
+        return controls_by_spec
+
+    getter = getattr(store, "get_spec_controls", None)
+    if not callable(getter):
+        return {}
+    fallback_controls: dict[str, SpecControls] = {}
+    for spec in specs:
+        try:
+            item = getter(spec.id)
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+        if isinstance(item, SpecControls):
+            fallback_controls[item.spec_id] = item
+    return fallback_controls
 
 
 def build_spec_views(
@@ -638,11 +713,13 @@ def build_spec_views(
     latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
         store.fetch_spec_projection_inputs()
     )
+    spec_controls_by_spec = _fetch_spec_controls_readonly(store, specs)
     return project_spec_views(
         specs,
         latest_runs_by_spec=latest_runs_by_spec,
         run_counts_by_spec=run_counts_by_spec,
         spec_updated_by_id=spec_updated_by_id,
+        spec_controls_by_spec=spec_controls_by_spec,
         cli_project_flag=cli_project_flag,
         default_branch=default_branch,
         handoff_envelopes=handoff_envelopes,
@@ -827,6 +904,9 @@ def redact_spec_view(view: SpecView) -> SpecView:
                 if view.boundary_pause is not None
                 else None
             ),
+            "hold_reason": redact_optional_text(view.hold_reason),
+            "held_by": redact_optional_text(view.held_by),
+            "forced_verify_profile": redact_optional_text(view.forced_verify_profile),
         }
     )
 

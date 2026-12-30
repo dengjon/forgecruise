@@ -25,7 +25,12 @@ import {
 } from "../utils/format";
 import { MarkdownContent } from "../utils/markdown";
 import { isLiveRun } from "../utils/specPartitions";
-import { BoundaryPausePanel } from "./BoundarySignals";
+import {
+  BoundaryPausePanel,
+  SpecControlBadges,
+  SpecHoldCallout,
+  formatSuggestedBoundaryCli,
+} from "./BoundarySignals";
 import { CopyCommand } from "./CopyCommand";
 import { AdeContextBadges, SpecStageBadge } from "./StageBadges";
 import { StatusBadge } from "./StatusBadge";
@@ -167,6 +172,10 @@ export function SpecDrawer({
   const hasSafePrUrl = isSafeHttpUrl(activeSpec.pr_url);
   const reviewers = activeSpec.reviewers ?? [];
   const dispatchMode = activeSpec.dispatch_mode ?? "any";
+  const effectiveSuggestedCli = formatSuggestedBoundaryCli(
+    activeSpec.suggested_cli,
+    activeSpec.boundary_pause,
+  );
 
   return (
     <div
@@ -211,6 +220,7 @@ export function SpecDrawer({
                 <StatusBadge value={activeSpec.active_gate} variant="gate" />
               ) : null}
               <SpecStageBadge spec={activeSpec} />
+              <SpecControlBadges spec={activeSpec} />
               {activeSpec.status === "merged" &&
               activeSpec.landed_on_default_branch === false ? (
                 <span className="fc-pill fc-pill-amber">
@@ -233,10 +243,17 @@ export function SpecDrawer({
           </button>
         </div>
 
+        {/* Orthogonal Read-Only Spec Hold Callout */}
+        {activeSpec.held ? (
+          <div className="mt-4">
+            <SpecHoldCallout spec={activeSpec} />
+          </div>
+        ) : null}
+
         {/* Human Gate / Remote Dispatch Failure / Suggested CLI Callout */}
         {(activeSpec.active_gate ||
           activeSpec.boundary_pause ||
-          activeSpec.suggested_cli ||
+          effectiveSuggestedCli ||
           errorExcerpt) && (
           <div className="mt-4 space-y-2 rounded-md border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] p-3">
             {activeSpec.active_gate ? (
@@ -262,8 +279,8 @@ export function SpecDrawer({
                 {errorExcerpt}
               </pre>
             ) : null}
-            {activeSpec.suggested_cli ? (
-              <CopyCommand command={activeSpec.suggested_cli} />
+            {effectiveSuggestedCli ? (
+              <CopyCommand command={effectiveSuggestedCli} />
             ) : null}
           </div>
         )}
@@ -709,6 +726,16 @@ export function SpecDrawer({
                   Verify override:{" "}
                 </span>
                 <code className="fc-mono">{activeSpec.verify_cmd}</code>
+              </div>
+            ) : null}
+            {activeSpec.forced_verify_profile ? (
+              <div>
+                <span className="text-[var(--fc-text-muted)]">
+                  Forced verify profile:{" "}
+                </span>
+                <code className="fc-mono">
+                  {activeSpec.forced_verify_profile}
+                </code>
               </div>
             ) : null}
           </div>
