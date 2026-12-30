@@ -2240,6 +2240,7 @@ class EngineRuntime:
         *,
         handoff_stage: HandoffStage | None = None,
         error_excerpt: str = "",
+        extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
         return self.pause_needs_human(
             spec=spec,
@@ -2249,6 +2250,7 @@ class EngineRuntime:
             suggested_cli=self.build_retry_cli(spec.id),
             handoff_stage=handoff_stage,
             error_excerpt=_excerpt(error_excerpt or reason),
+            extra_event_payload=extra_event_payload,
         )
 
     def should_check_remote_publication(self) -> bool:
