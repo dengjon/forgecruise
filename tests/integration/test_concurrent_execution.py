@@ -1526,3 +1526,300 @@ def test_conflict_resolution_aborts_cleanly_on_stop_event_and_lease_loss(
         assert _git(wt, "status", "--porcelain") == ""
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_optimistic_trial_merge_releases_branch_lock_allowing_concurrent_landing(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Slow trial-merge verify releases `merge_branch` so a sibling targeting B lands."""
+    from forgecruise.engine.merge_queue import MergeOutcome
+
+    branch = "feat/opt-trial-lock"
+    _create_branch(temp_repo, branch)
+
+    spec_a_in_trial = threading.Event()
+    spec_b_merged = threading.Event()
+    trial_targets: list[str] = []
+    trial_lock = threading.Lock()
+    spec_b_merge_sha = ""
+
+    class _CoordinatedSandbox(GitWorktreeSandbox):
+        def run_verify(  # type: ignore[override]
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+            verify_context: object = None,
+            timeout_sec: int | None = None,
+        ) -> CommandExecutionResult:
+            stage = getattr(verify_context, "verify_stage", None)
+            spec_id = getattr(verify_context, "spec_id", None)
+            target_sha = getattr(verify_context, "target_sha", None)
+            if stage == "merge_trial" and spec_id == "FIX-001":
+                with trial_lock:
+                    attempt = len(trial_targets) + 1
+                    assert isinstance(target_sha, str)
+                    trial_targets.append(target_sha)
+                if attempt == 1:
+                    # Signal Spec B that Spec A is inside unlocked trial-merge verify.
+                    spec_a_in_trial.set()
+                    # Deadlocks if Spec A still holds merge_branch(branch)!
+                    assert spec_b_merged.wait(timeout=15.0), "Sibling blocked on merge_branch lock!"
+                    return CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=35)
+                return CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=45)
+            return super().run_verify(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=verify_context,  # type: ignore[arg-type]
+                timeout_sec=timeout_sec,
+            )
+
+    class _TrackingHost(LocalGitAdapter):
+        def merge_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal spec_b_merge_sha
+            sha = super().merge_pull_request(**kwargs)
+            pr = self.store.get_local_pr(pr_number=kwargs["pr_number"])
+            if pr is not None and pr.branch_name.startswith("fc/FIX-002-"):
+                spec_b_merge_sha = sha
+                spec_b_merged.set()
+            return sha
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "max_concurrent_runs": 2,
+            "max_concurrent_verify": 2,
+            "path_overlap_policy": PathOverlapPolicy.ALLOW,
+            "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+            "default_verify_cmd": "true",
+        }
+    )
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/opt_a.py": "A = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/opt_b.py": "B = 2\n"}),
+        }
+    )
+    sandbox = _CoordinatedSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _TrackingHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, sandbox=sandbox, host=host
+    )
+
+    spec_a = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="opt-a",
+        title="Spec A with slow trial-merge verify",
+        target_branch=branch,
+        allowed_paths=["app/opt_a.py"],
+    )
+    spec_store.mark_ready(spec_a.id)
+    engine.hold_spec(spec_a.id, reason="stage landing")
+    run_a = engine.execute_spec(spec_a)
+    assert run_a.phase == RunPhase.NEEDS_HUMAN and run_a.pr_number is not None
+
+    # Advance target branch once so Spec A requires trial-merge verify, while Spec B starts fresh.
+    t1_sha = _commit_files_on_branch(
+        temp_repo, branch, {"app/drift_seed.py": "SEED = 1\n"}, "feat: drift seed"
+    )
+    spec_b = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="opt-b",
+        title="Spec B landing concurrently on same branch",
+        target_branch=branch,
+        allowed_paths=["app/opt_b.py"],
+    )
+    spec_store.mark_ready(spec_b.id)
+    engine.hold_spec(spec_b.id, reason="stage landing")
+    run_b = engine.execute_spec(spec_b)
+    assert run_b.phase == RunPhase.NEEDS_HUMAN and run_b.pr_number is not None
+
+    engine.unhold_spec(spec_a.id)
+    engine.unhold_spec(spec_b.id)
+    pr_a = host.get_pull_request(branch_name=run_a.branch_name, pr_number=run_a.pr_number)
+    pr_b = host.get_pull_request(branch_name=run_b.branch_name, pr_number=run_b.pr_number)
+    assert pr_a is not None and pr_b is not None
+
+    base_verify_ms_a = run_a.verify_ms
+    outcomes: dict[str, MergeOutcome] = {}
+
+    def _land_a() -> None:
+        outcomes["A"] = engine.merge_queue.land(spec_a, run_a, pr_a, allow_drift_autofix=False)
+
+    def _land_b() -> None:
+        assert spec_a_in_trial.wait(timeout=15.0)
+        outcomes["B"] = engine.merge_queue.land(spec_b, run_b, pr_b, allow_drift_autofix=False)
+
+    ta = threading.Thread(target=_land_a)
+    tb = threading.Thread(target=_land_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=30.0)
+    tb.join(timeout=30.0)
+    assert not ta.is_alive() and not tb.is_alive()
+
+    out_a = outcomes["A"]
+    out_b = outcomes["B"]
+    assert out_b.merged is True
+    assert out_b.run.phase == RunPhase.MERGED
+    assert out_a.merged is True
+    assert out_a.run.phase == RunPhase.MERGED
+    assert spec_b_merge_sha
+    assert trial_targets == [t1_sha, spec_b_merge_sha]
+    expected_verify_ms = base_verify_ms_a + 35 + 45
+    assert out_a.run.verify_ms == expected_verify_ms
+    persisted_a = runtime_store.get_run(run_a.id)
+    assert persisted_a is not None and persisted_a.verify_ms == expected_verify_ms
+    assert "A = 1" in _git(temp_repo, "show", f"{branch}:app/opt_a.py")
+    assert "B = 2" in _git(temp_repo, "show", f"{branch}:app/opt_b.py")
+
+
+def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_and_external_merge(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Unlocked failure disposition discards stale failures on target move, HOLD, or ext merge."""
+    b_adv, b_hold, b_ext = "feat/stale-adv", "feat/stale-hold", "feat/stale-ext"
+    for br in (b_adv, b_hold, b_ext):
+        _create_branch(temp_repo, br)
+
+    t2_adv_sha = ""
+    adv_targets: list[str] = []
+    hold_cleanups: list[Path] = []
+    hold_spec_id = ""
+    ext_pr_number = 0
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+            "default_verify_cmd": "true",
+        }
+    )
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/adv.py": "ADV = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/hold.py": "HOLD = 1\n"}),
+            "FIX-003": MockScenario(initial_files={"app/ext.py": "EXT = 1\n"}),
+        }
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    class _RacingFailureSandbox(GitWorktreeSandbox):
+        def run_verify(  # type: ignore[override]
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+            verify_context: object = None,
+            timeout_sec: int | None = None,
+        ) -> CommandExecutionResult:
+            nonlocal t2_adv_sha
+            stage = getattr(verify_context, "verify_stage", None)
+            spec_id = getattr(verify_context, "spec_id", None)
+            target_sha = getattr(verify_context, "target_sha", None)
+            if stage == "merge_trial" and spec_id == "FIX-001":
+                assert isinstance(target_sha, str)
+                adv_targets.append(target_sha)
+                if len(adv_targets) == 1:
+                    t2_adv_sha = _commit_files_on_branch(
+                        temp_repo, b_adv, {"app/adv_fix.py": "FIXED = 1\n"}, "feat: target move"
+                    )
+                    return CommandExecutionResult(
+                        command=verify_cmd,
+                        exit_code=1,
+                        stderr="STALE_FAILURE_SHOULD_BE_DISCARDED",
+                        duration_ms=25,
+                    )
+                return CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=30)
+            if stage == "merge_trial" and spec_id == "FIX-002":
+                engine.hold_spec(hold_spec_id, reason="freeze during trial fail")
+                return CommandExecutionResult(
+                    command=verify_cmd, exit_code=1, stderr="HOLD_RACE_FAIL", duration_ms=20
+                )
+            if stage == "merge_trial" and spec_id == "FIX-003":
+                host.merge_pull_request(
+                    pr_number=ext_pr_number,
+                    target_branch=b_ext,
+                    commit_title="external merge during trial fail",
+                )
+                return CommandExecutionResult(
+                    command=verify_cmd, exit_code=1, stderr="EXT_MERGE_RACE_FAIL", duration_ms=15
+                )
+            return super().run_verify(
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+                verify_context=verify_context,  # type: ignore[arg-type]
+                timeout_sec=timeout_sec,
+            )
+
+        def cleanup_worktree(self, worktree_path: Path) -> None:
+            if hold_spec_id and worktree_path.name == hold_spec_id:
+                hold_cleanups.append(worktree_path)
+            super().cleanup_worktree(worktree_path)
+
+    sandbox = _RacingFailureSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, sandbox=sandbox, host=host
+    )
+
+    from forgecruise.models import PullRequestInfo, SpecContract
+
+    def _stage_drifted_spec(
+        slug: str, branch: str, path: str
+    ) -> tuple[SpecContract, RunRecord, PullRequestInfo, str]:
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=slug,
+            title=f"Stale failure test {slug}",
+            target_branch=branch,
+            allowed_paths=[path],
+        )
+        spec_store.mark_ready(spec.id)
+        engine.hold_spec(spec.id, reason="stage")
+        paused = engine.execute_spec(spec)
+        assert paused.phase == RunPhase.NEEDS_HUMAN and paused.pr_number is not None
+        engine.unhold_spec(spec.id)
+        t1 = _commit_files_on_branch(
+            temp_repo, branch, {f"app/{slug}_drift.py": "D = 1\n"}, f"feat: drift {slug}"
+        )
+        pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+        assert pr is not None
+        return spec, paused, pr, t1
+
+    # (a) Target advance during failing unlocked trial discards stale log & retries cleanly.
+    spec1, run1, pr1, t1_adv = _stage_drifted_spec("stale-adv", b_adv, "app/adv.py")
+    base_ms_1 = run1.verify_ms
+    out1 = engine.merge_queue.land(spec1, run1, pr1, allow_drift_autofix=True)
+    assert out1.merged is True
+    assert out1.drift_verify_failure is None
+    assert out1.run.phase == RunPhase.MERGED
+    assert adv_targets == [t1_adv, t2_adv_sha]
+    assert out1.run.verify_ms == base_ms_1 + 25 + 30
+
+    # (b) HOLD arriving during failing unlocked trial pauses spec_held without Auto-Fix or cleanup.
+    spec2, run2, pr2, _t1_hold = _stage_drifted_spec("stale-hold", b_hold, "app/hold.py")
+    hold_spec_id = spec2.id
+    base_ms_2 = run2.verify_ms
+    out2 = engine.merge_queue.land(spec2, run2, pr2, allow_drift_autofix=True)
+    assert out2.merged is False
+    assert out2.drift_verify_failure is None
+    assert out2.run.phase == RunPhase.NEEDS_HUMAN
+    assert out2.run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "spec_held" in out2.run.status_reason
+    assert hold_cleanups == []
+    assert run2.worktree_path is not None and Path(run2.worktree_path).is_dir()
+    assert out2.run.verify_ms == base_ms_2 + 20
+
+    # (c) External merge arriving during failing unlocked trial records MERGED cleanly.
+    spec3, run3, pr3, _t1_ext = _stage_drifted_spec("stale-ext", b_ext, "app/ext.py")
+    ext_pr_number = pr3.number
+    base_ms_3 = run3.verify_ms
+    out3 = engine.merge_queue.land(spec3, run3, pr3, allow_drift_autofix=True)
+    assert out3.merged is True
+    assert out3.drift_verify_failure is None
+    assert out3.run.phase == RunPhase.MERGED
+    assert out3.run.verify_ms == base_ms_3 + 15
