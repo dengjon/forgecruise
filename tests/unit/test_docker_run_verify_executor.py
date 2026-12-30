@@ -1635,3 +1635,75 @@ def test_docker_run_per_slot_env_export_write_ahead_quarantine_and_cross_process
         assert not marker_a.exists()
     finally:
         sb1.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("exit_code", [-9, 125, 1])
+def test_per_slot_lock_covers_inspection_through_abnormal_client_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    from dataclasses import replace
+
+    state = tmp_path / "state"
+    state.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    mounts = [
+        VerifyCacheMount(name=name, target=f"/cache/{name}", scope=VerifyCacheMountScope.PER_SLOT)
+        for name in ("b", "a")
+    ]
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE, cache_mounts=mounts
+    )
+    request = VerifyExecutionRequest(
+        checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=5, verify_slot_id=0
+    )
+    monkeypatch.setattr("forgecruise.verify_executors.resolve_docker_bin", lambda _: "/bin/docker")
+    calls: list[str] = []
+    absent = False
+
+    def assert_busy() -> None:
+        # Independent executors sharing even one mount must fail before inspecting Docker.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "forgecruise.workspace.run_subprocess_bounded",
+                lambda *a, **kw: pytest.fail("contender reached Docker"),
+            )
+            for mount in mounts:
+                other = cfg.model_copy(update={"cache_mounts": [mount]})
+                with pytest.raises(WorkspaceError, match="slot-0.*in use"):
+                    DockerRunVerifyExecutor(other, state_dir=state).execute(request)
+
+    def docker(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        calls.append(cmd[1])
+        if cmd[1] == "image":
+            if len(calls) == 1:
+                assert_busy()
+            return BoundedSubprocessResult(0, IMAGE_ID_V1, "", 1)
+        if cmd[1] == "run":
+            return BoundedSubprocessResult(exit_code, "", "client failed", 1)
+        if cmd[1] == "rm":
+            if not absent:
+                assert_busy()
+            return BoundedSubprocessResult(1, "", "daemon unavailable", 1)
+        assert cmd[1] == "inspect"
+        if absent:
+            return BoundedSubprocessResult(1, "", f"Error: No such object: {cmd[2]}", 1)
+        return BoundedSubprocessResult(0, "still running", "", 1)
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", docker)
+    executor = DockerRunVerifyExecutor(cfg, state_dir=state)
+    result = executor.execute(request)
+    assert calls == ["image", "run", "rm", "inspect"]
+    assert result.returncode == exit_code and "cleanup unconfirmed" in result.stderr
+    markers = list(state.rglob(".slot-0.quarantined.json"))
+    assert len(markers) == 2
+    with pytest.raises(WorkspaceError, match="quarantined"):
+        DockerRunVerifyExecutor(cfg, state_dir=state).execute(request)
+    assert calls.count("run") == 1
+    absent = True
+    assert executor.execute(replace(request, verify_slot_id=1)).returncode == exit_code
+    assert all(marker.exists() for marker in markers)
+    retry = executor.execute(request)
+    assert retry.returncode == exit_code and retry.stderr == "client failed"
+    assert not list(state.rglob("*.quarantined.json"))

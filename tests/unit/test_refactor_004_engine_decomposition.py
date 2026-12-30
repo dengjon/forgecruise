@@ -6888,3 +6888,59 @@ def test_optimistic_trial_merge_honors_hold_profile_and_promotion_envelope_on_re
     # Synced at least on initial lock, failure disposition lock, retry lock, and cache-hit re-entry.
     assert len(sync_calls) >= 3
     assert out_h.run.verify_ms == base_ms_h + 17 + 19
+
+
+@pytest.mark.parametrize("cancel_at", ["envelope", "reservation"])
+def test_cancel_during_final_promotion_authorization_retains_worktree(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, cancel_at: str
+) -> None:
+    source = "feat/cancel-promotion"
+    _create_branch(temp_repo, source)
+    cfg = _init_fc_repo(temp_repo, protected_branches=[], default_verify_cmd="true")
+    engine, specs, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    member = specs.create_spec(
+        kind=SpecKind.FIX, slug="member", target_branch=source, allowed_paths=["app/"]
+    )
+    specs.mark_ready(member.id)
+    assert engine.execute_spec(member).phase == RunPhase.MERGED
+    spec = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="cancel-promotion",
+        target_branch="main",
+        promote_from=source,
+        allowed_paths=["app/"],
+        spec_review=False,
+        integration_review=False,
+        base_sync_strategy=fc_models.BaseSyncStrategy.TRIAL_MERGE,
+    )
+    specs.mark_ready(spec.id)
+    engine.hold_spec(spec.id, reason="stage promotion")
+    run = engine.execute_promotion(spec)
+    assert run.pr_number and run.worktree_path and Path(run.worktree_path).is_dir()
+    engine.unhold_spec(spec.id)
+    pr = host.get_pull_request(branch_name=run.branch_name, pr_number=run.pr_number)
+    assert pr is not None
+    stop = threading.Event()
+    matches = engine.runtime.promotion_envelope_matches
+    reserve = runtime_store.reserve_merge
+
+    def check_envelope(*args: Any) -> bool:
+        assert matches(*args)
+        if cancel_at == "envelope":
+            stop.set()
+        return True
+
+    def reserve_and_cancel(*args: Any, **kwargs: Any) -> RunRecord | None:
+        assert cancel_at == "reservation", "reserved merge after cancellation"
+        reserved = reserve(*args, **kwargs)
+        assert reserved is not None
+        stop.set()
+        return reserved
+
+    monkeypatch.setattr(engine.runtime, "promotion_envelope_matches", check_envelope)
+    monkeypatch.setattr(runtime_store, "reserve_merge", reserve_and_cancel)
+    outcome = engine.merge_queue.land(spec, run, pr, stop_event=stop)
+    assert stop.is_set() and not outcome.merged
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.status_reason == "Landing cancelled"
+    assert Path(run.worktree_path).is_dir()

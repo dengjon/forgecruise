@@ -1681,7 +1681,8 @@ def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_a
 ) -> None:
     """Unlocked failure disposition discards stale failures on target move, HOLD, or ext merge."""
     b_adv, b_hold, b_ext = "feat/stale-adv", "feat/stale-hold", "feat/stale-ext"
-    for br in (b_adv, b_hold, b_ext):
+    b_current, b_ci = "feat/current", "feat/ci"
+    for br in (b_adv, b_hold, b_ext, b_current, b_ci):
         _create_branch(temp_repo, br)
 
     t2_adv_sha = ""
@@ -1693,6 +1694,8 @@ def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_a
     cfg = load_config(temp_repo).model_copy(
         update={
             "protected_branches": [],
+            "publish_commit_status": True,
+            "require_checks_on_unprotected": True,
             "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
             "default_verify_cmd": "true",
         }
@@ -1702,6 +1705,8 @@ def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_a
             "FIX-001": MockScenario(initial_files={"app/adv.py": "ADV = 1\n"}),
             "FIX-002": MockScenario(initial_files={"app/hold.py": "HOLD = 1\n"}),
             "FIX-003": MockScenario(initial_files={"app/ext.py": "EXT = 1\n"}),
+            "FIX-004": MockScenario(initial_files={"app/current.py": "CURRENT = 1\n"}),
+            "FIX-005": MockScenario(initial_files={"app/ci.py": "CI = 1\n"}),
         }
     )
     host = LocalGitAdapter(temp_repo, runtime_store)
@@ -1747,6 +1752,14 @@ def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_a
                 )
                 return CommandExecutionResult(
                     command=verify_cmd, exit_code=1, stderr="EXT_MERGE_RACE_FAIL", duration_ms=15
+                )
+            if stage == "merge_trial" and spec_id in {"FIX-004", "FIX-005"}:
+                if spec_id == "FIX-005":
+                    head = getattr(verify_context, "head_sha", None)
+                    assert isinstance(head, str)
+                    host.set_commit_status(head, "failure", "ci/test")
+                return CommandExecutionResult(
+                    command=verify_cmd, exit_code=1, stderr="CURRENT_FAILURE", duration_ms=10
                 )
             return super().run_verify(
                 worktree_path,
@@ -1823,3 +1836,18 @@ def test_optimistic_trial_merge_stale_failure_discarded_on_target_advance_hold_a
     assert out3.drift_verify_failure is None
     assert out3.run.phase == RunPhase.MERGED
     assert out3.run.verify_ms == base_ms_3 + 15
+
+    # A current failure reaches Auto-Fix and still publishes the failed trial.
+    spec4, run4, pr4, target4 = _stage_drifted_spec("current", b_current, "app/current.py")
+    out4 = engine.merge_queue.land(spec4, run4, pr4, allow_drift_autofix=True)
+    assert not out4.merged and "CURRENT_FAILURE" in (out4.drift_verify_failure or "")
+    assert run4.head_sha
+    statuses = host.pr_store.list_local_commit_statuses(sha=run4.head_sha)
+    assert len(statuses) == 1 and statuses[0]["state"] == "failure"
+    assert target4[:8] in statuses[0]["description"]
+
+    # Independent CI failure during verification must still block Auto-Fix.
+    spec5, run5, pr5, _ = _stage_drifted_spec("ci", b_ci, "app/ci.py")
+    out5 = engine.merge_queue.land(spec5, run5, pr5, allow_drift_autofix=True)
+    assert not out5.merged and out5.drift_verify_failure is None
+    assert "no longer ready" in out5.run.status_reason

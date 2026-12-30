@@ -7,8 +7,9 @@ import inspect
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -263,6 +264,7 @@ def _run_trial_merge_verify_with_timeout(
     str,
     TransientVerifyFailure | None,
     Literal["idle", "ceiling"] | None,
+    Callable[[], bool] | None,
 ]:
     pre_forced_profile = runtime.get_forced_verify_profile(spec.id)
     verify_plan = runtime.resolve_verify_plan(
@@ -361,7 +363,7 @@ def _run_trial_merge_verify_with_timeout(
         run = runtime.store.update_run(
             run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
         )
-        return run, False, stale_msg, None, None
+        return run, False, stale_msg, None, None, None
     transient = extract_transient_verify_failure(res)
     timeout_reason = extract_verify_timeout_reason(res) if transient is None else None
     if res.succeeded:
@@ -434,6 +436,7 @@ def _run_trial_merge_verify_with_timeout(
         run_id=run.id,
         payload=event_payload,
     )
+    publish_failure = None
     if effective_head_sha:
         trial_status_detail = (
             f"Trial-merge verification passed ({display_cmd})"
@@ -448,7 +451,8 @@ def _run_trial_merge_verify_with_timeout(
                 )
             )
         )
-        runtime.safe_publish_commit_status(
+        publish_status = partial(
+            runtime.safe_publish_commit_status,
             effective_head_sha,
             "success" if res.succeeded else "failure",
             description=trial_status_detail,
@@ -458,7 +462,12 @@ def _run_trial_merge_verify_with_timeout(
             spec_id=spec.id,
             run_id=run.id,
         )
-    return run, res.succeeded, fail_log, transient, timeout_reason
+        if res.succeeded:
+            publish_status()
+        else:
+            # A failed status would block our own live PR check during locked disposition.
+            publish_failure = publish_status
+    return run, res.succeeded, fail_log, transient, timeout_reason, publish_failure
 
 
 def run_trial_merge_verify(
@@ -474,18 +483,22 @@ def run_trial_merge_verify(
     trial: MergeTrial | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
-    run, passed, fail_log, transient, _timeout_reason = _run_trial_merge_verify_with_timeout(
-        runtime,
-        spec,
-        run,
-        worktree_path,
-        cur_target_sha,
-        head_sha,
-        verify_cmd,
-        round_num,
-        trial=trial,
-        stop_event=stop_event,
+    run, passed, fail_log, transient, _timeout_reason, publish_failure = (
+        _run_trial_merge_verify_with_timeout(
+            runtime,
+            spec,
+            run,
+            worktree_path,
+            cur_target_sha,
+            head_sha,
+            verify_cmd,
+            round_num,
+            trial=trial,
+            stop_event=stop_event,
+        )
     )
+    if publish_failure is not None:
+        publish_failure()
     return run, passed, fail_log, transient
 
 
@@ -518,6 +531,7 @@ class DeferredTrialOutcome:
     cancelled: bool = False
     control_changed: bool = False
     verified_key: TrialMergeKey | None = None
+    publish_failure: Callable[[], bool] | None = None
     trial: MergeTrial | None = None
     pending_verify_profile: bool = False
     in_lock_pr_error: str | None = None
@@ -829,7 +843,7 @@ def evaluate_branch_freshness_in_lock(
             )
         pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
         try:
-            run, passed, trial_fail, trial_transient, trial_timeout_reason = (
+            run, passed, trial_fail, trial_transient, trial_timeout_reason, publish_failure = (
                 _run_trial_merge_verify_with_timeout(
                     runtime,
                     spec,
@@ -852,6 +866,8 @@ def evaluate_branch_freshness_in_lock(
                 in_lock_pr_error=str(exc),
             )
         if not passed:
+            if publish_failure is not None:
+                publish_failure()
             post_trial_forced = runtime.get_forced_verify_profile(spec.id)
             pending_after_trial = runtime.store.has_pending_control_intent(
                 spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
@@ -927,7 +943,7 @@ def run_deferred_trial_merge_verify(
         )
 
     try:
-        updated_run, passed, trial_fail, trial_transient, trial_timeout_reason = (
+        updated_run, passed, trial_fail, trial_transient, trial_timeout_reason, publish_failure = (
             _run_trial_merge_verify_with_timeout(
                 runtime,
                 spec,
@@ -987,6 +1003,7 @@ def run_deferred_trial_merge_verify(
         run=updated_run,
         launched=True,
         trial=deferred.trial,
+        publish_failure=publish_failure,
         verify_failure=trial_fail,
         verify_transient=trial_transient,
         verify_timeout_reason=trial_timeout_reason,
@@ -1132,7 +1149,12 @@ def finalize_ready_merge_in_lock(
     strategy = runtime.resolve_merge_strategy(spec)
     if error := runtime.merge_strategy_error(strategy):
         return LockedMergeStepResult(run=run, pause_reason=error)
-    run = reserve_merge_or_pause(runtime, spec, run, handoff_stage=handoff_stage)
+    reserved = reserve_merge_or_pause(
+        runtime, spec, run, handoff_stage=handoff_stage, stop_event=stop_event
+    )
+    if reserved is None:
+        return LockedMergeStepResult(run=run, pause_reason="Landing cancelled")
+    run = reserved
     if run.phase != RunPhase.MERGING:
         return LockedMergeStepResult(run=run, paused_run=run)
     merged_run, merged_summary, merge_err, cancelled_in_merge = execute_merge_step_in_lock(
@@ -1446,13 +1468,16 @@ def reserve_merge_or_pause(
     run: RunRecord,
     *,
     handoff_stage: HandoffStage,
-) -> RunRecord:
-    """Pin the profile before approval and recheck controls in the phase transition."""
+    stop_event: threading.Event | None = None,
+) -> RunRecord | None:
+    """Pin the profile and recheck controls before reservation. None signals cancellation."""
     expected_profile = runtime.get_forced_verify_profile(spec.id)
     if paused := pause_run_for_control_gate(runtime, spec, run, handoff_stage=handoff_stage):
         return paused
     if paused := pause_on_landing_approval_error(runtime, spec, run, handoff_stage=handoff_stage):
         return paused
+    if stop_event is not None and stop_event.is_set():
+        return None
     reserved = runtime.store.reserve_merge(run, expected_profile=expected_profile)
     if reserved is not None:
         runtime.record_phase_change(reserved)
@@ -1571,6 +1596,9 @@ def execute_merge_step_in_lock(
             duration_measured=True,
         )
 
+    if stop_event is not None and stop_event.is_set():
+        _end_merge(StepStatus.FAILED, "Landing cancelled", StepOutcomeCode.MERGE_CANCELLED)
+        return None, "", "Landing cancelled", True
     cleanup_worktrees()
     merge_sha: str | None = None
     merge_err: str | None = None

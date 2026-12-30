@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -1751,7 +1752,7 @@ def _validate_env_file_entry(key: str, value: str) -> None:
 
 def _is_confirmed_container_absent(inspect_res: BoundedSubprocessResult) -> bool:
     """Return True iff `docker inspect` unambiguously proves the container does not exist."""
-    if inspect_res.timed_out or inspect_res.cancelled or inspect_res.returncode == 0:
+    if inspect_res.timed_out or inspect_res.cancelled or inspect_res.returncode != 1:
         return False
     combined = f"{inspect_res.stderr}\n{inspect_res.stdout}".strip().lower()
     if not combined:
@@ -1961,6 +1962,12 @@ class DockerRunVerifyExecutor:
 
     def execute(self, request: VerifyExecutionRequest) -> BoundedSubprocessResult:
         """Execute `request.verify_cmd` in a hardened ephemeral Git-free `docker run` container."""
+        with contextlib.ExitStack() as slot_locks:
+            return self._execute(request, slot_locks)
+
+    def _execute(
+        self, request: VerifyExecutionRequest, slot_locks: contextlib.ExitStack
+    ) -> BoundedSubprocessResult:
         from forgecruise import workspace as _workspace_mod
         from forgecruise.workspace import WorkspaceError
 
@@ -2097,6 +2104,17 @@ class DockerRunVerifyExecutor:
         inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
         if per_slot_mounts:
             assert verified_slot_id is not None
+            # Lock the stable directory inode, not the marker replaced at each launch.
+            # Acquire all mounts before inspecting or clearing any previous quarantine.
+            for slot_dir in sorted({path for _, path, _ in per_slot_mounts}):
+                try:
+                    fd = os.open(slot_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    slot_locks.callback(os.close, fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise WorkspaceError(f"Verify cache {slot_dir} is already in use.") from exc
+                except OSError as exc:
+                    raise WorkspaceError(f"Cannot lock verify cache {slot_dir}: {exc}") from exc
             confirmed_absent_containers: set[str] = set()
             docker_cli_env = build_docker_cli_env()
             for cm, _slot_host_dir, marker_path in per_slot_mounts:
@@ -2363,7 +2381,9 @@ class DockerRunVerifyExecutor:
                     _clear_provisional_markers()
                 raise
 
-            if res.timed_out or res.cancelled:
+            # Nonzero docker run exits can come from the client itself, even when
+            # the daemon-managed container is still writing to the slot.
+            if res.timed_out or res.cancelled or (written_markers and res.returncode != 0):
                 cleanup_err = self._confirm_container_cleanup(
                     docker_bin, container_name, nonce=nonce
                 )

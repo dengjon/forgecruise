@@ -335,6 +335,8 @@ class MergeQueue:
                 if trial_launches < max_trial_launches:
                     continue
                 return pause("Target changed during merge verification, retry required")
+            if outcome.publish_failure is not None:
+                outcome.publish_failure()
             drift_failure = disp.verify_failure
             drift_transient = disp.verify_transient
             drift_timeout_reason = disp.verify_timeout_reason
