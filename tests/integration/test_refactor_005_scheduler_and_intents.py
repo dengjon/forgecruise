@@ -1929,3 +1929,44 @@ def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_
     assert runtime_store.get_intent(i_decide.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
     final_att = runtime_store.get_research_attempt(att.attempt_id)
     assert final_att is not None and final_att.substate == "cancelled"
+
+    # Round 2 (r1-f3): Daemon-queued RESEARCH_CANCEL succeeds even when spec.md is deleted!
+    spike_missing = spec_store.save_spec(
+        spec_store.create_spec(
+            kind=SpecKind.SPIKE,
+            slug="missing-spec-cancel",
+            title="Missing Spec Cancel",
+            target_branch="main",
+            allowed_paths=["app/service.py"],
+        ).model_copy(update={"research": spike.research, "spec_review": True})
+    )
+    claimed_m = runtime_store.claim_research_attempt(
+        project_id="demo",
+        spec_id=spike_missing.id,
+        spec_sha="1" * 64,
+        base_oid="1" * 40,
+        policy_sha=policy_sha,
+        backend="local-sim",
+        budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+        branch_name=f"fc/research-{spike_missing.id}",
+        target_branch="main",
+    )
+    assert claimed_m is not None
+    _run_m, att_m = claimed_m
+    assert spike_missing.file_path is not None
+    (temp_repo / spike_missing.file_path).unlink()
+    i_cancel_missing = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_CANCEL,
+        spec_id=spike_missing.id,
+        actor="bob",
+        payload={
+            "attempt_id": att_m.attempt_id,
+            "epoch": att_m.epoch,
+            "reason": "cancel with missing spec.md",
+        },
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scheduler._drain_control_intents(pool, lambda _f: None)
+    assert runtime_store.get_intent(i_cancel_missing.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+    final_att_m = runtime_store.get_research_attempt(att_m.attempt_id)
+    assert final_att_m is not None and final_att_m.substate == "cancelled"

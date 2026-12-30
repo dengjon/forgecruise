@@ -1445,3 +1445,270 @@ def test_round1_outbox_isolation_rewrite_clamp_path_hardening_and_projections(
         )
     finally:
         store.close()
+
+
+def test_round2_spawn_failure_lookup_uncertain_recovery_resume_and_missing_spec_cancel(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Cover r1-f1, r1-f2, r1-f3: spawn fail->DROP, lookup_uncertain->failed, resume, cancel."""
+    from forgecruise.research.process import ResearchLaunchError
+
+    class _Round2Backend:
+        def __init__(self) -> None:
+            self.fail_spawn = False
+            self.lookup_state: str = "failed"
+            self.cancelled_handles: list[str] = []
+
+        def ensure_started(self, request: ResearchRequest) -> ResearchJob:
+            if self.fail_spawn:
+                self.lookup_state = "failed"
+                raise ResearchLaunchError("subprocess.Popen OSError: ENOENT")
+            return ResearchJob(
+                attempt_id=request.attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{request.attempt_id}",
+                request_sha=compute_research_request_sha(request),
+                state="running",
+            )
+
+        def lookup(
+            self, attempt_id: str, *, request_sha: str | None = None, epoch: int | None = None
+        ) -> ResearchJob | None:
+            _ = epoch
+            return ResearchJob(
+                attempt_id=attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{attempt_id}",
+                request_sha=request_sha or DIGEST_A,
+                state=self.lookup_state,  # type: ignore[arg-type]
+            )
+
+        def events(
+            self, job_handle: str, *, after_seq: int = 0
+        ) -> Sequence[ResearchProgress | ExperimentTrial]:
+            _ = (job_handle, after_seq)
+            return []
+
+        def status(self, job_handle: str) -> ResearchJob:
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state=self.lookup_state,  # type: ignore[arg-type]
+            )
+
+        def collect(self, job_handle: str) -> ResearchArtifactBundle:
+            raise AssertionError("not called")
+
+        def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:
+            _ = reason
+            self.cancelled_handles.append(job_handle)
+            self.lookup_state = "cancelled"
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state="cancelled",
+            )
+
+    stub = _Round2Backend()
+    engine, spec_store, store, _paths, _plan, spec = _setup_research_env(
+        tmp_path, temp_repo, extra_backends={"local-sim": stub}
+    )
+    try:
+        allocator = ResearchBudgetAllocator(store, engine.config.research_policy, project_id="demo")
+
+        # r1-f1 (A): Post-prelaunch spawn failure with lookup() == ResearchJob(state='failed')
+        # settles budget and pauses as `infra_aborted` (so DROP works cleanly!)
+        stub.fail_spawn = True
+        run_spawn = engine.execute_spec(spec)
+        assert run_spawn.phase == RunPhase.NEEDS_HUMAN
+        assert run_spawn.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+        att_spawn = store.get_latest_research_attempt(spec.id, project_id="demo")
+        assert att_spawn is not None and att_spawn.substate == "failed"
+        assert json.loads(att_spawn.verdict_json or "{}")["outcome"] == "infra_aborted"
+        prev_spawn = engine.research_lane.preview(spec.id, action="drop", reason="spawn failed")
+        drop_spawn = engine.research_lane.decide(
+            spec.id,
+            action="drop",
+            expected_revision=prev_spawn.active_revision,
+            expected_decision_sha=prev_spawn.decision_sha,
+            reason="spawn failed",
+            actor="alice",
+        )
+        assert drop_spawn.run_phase == RunPhase.RESEARCH_CLOSED.value
+
+        # r1-f1 (B): Attempt previously paused as `lookup_uncertain` transitions verdict_json
+        # cleanly to `infra_aborted` once reconcile confirms `job.state == 'failed'`!
+        spike_unc = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="uncertain-then-failed",
+                title="Uncertain then failed",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(spike_unc.id)
+        spike_unc = spec_store.approve_spec(spike_unc.id)
+        claimed_unc = engine.claim_spec_run(spike_unc)
+        assert claimed_unc is not None
+        run_unc, _ = claimed_unc
+        att_unc = store.get_active_research_attempt("demo", spike_unc.id)
+        assert att_unc is not None
+        store.finalize_research_prelaunch(
+            att_unc.attempt_id,
+            att_unc.epoch,
+            request_sha=DIGEST_A,
+            job_handle=f"job-{att_unc.attempt_id}",
+        )
+        store.update_research_attempt(att_unc.attempt_id, att_unc.epoch, substate="executing")
+        store.record_research_infra_pause(
+            attempt_id=att_unc.attempt_id,
+            epoch=att_unc.epoch,
+            run_id=run_unc.id,
+            spec_id=spike_unc.id,
+            reason="temporary lookup failure",
+            suggested_cli=f"forgecruise research cancel {spike_unc.id}",
+            outcome="lookup_uncertain",
+            new_substate=None,
+        )
+        stub.lookup_state = "failed"
+        rec_unc = engine.research_lane.reconcile_research_state()
+        assert any(r.id == run_unc.id for r in rec_unc)
+        att_unc_after = store.get_research_attempt(att_unc.attempt_id)
+        assert att_unc_after is not None and att_unc_after.substate == "failed"
+        assert json.loads(att_unc_after.verdict_json or "{}")["outcome"] == "infra_aborted"
+        prev_unc = engine.research_lane.preview(spike_unc.id, action="drop", reason="recovered")
+        drop_unc = engine.research_lane.decide(
+            spike_unc.id,
+            action="drop",
+            expected_revision=prev_unc.active_revision,
+            expected_decision_sha=prev_unc.decision_sha,
+            reason="recovered",
+            actor="alice",
+        )
+        assert drop_unc.run_phase == RunPhase.RESEARCH_CLOSED.value
+
+        # r1-f2: `resume_recovered_research_attempt` with unrecoverable request while job is live
+        # MUST NOT mark substate='failed'/infra_aborted; retains budget & stays active for deadline!
+        spike_live = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="live-unrecoverable-req",
+                title="Live unrecoverable request",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(spike_live.id)
+        spike_live = spec_store.approve_spec(spike_live.id)
+        claimed_live = engine.claim_spec_run(spike_live)
+        assert claimed_live is not None
+        run_live, _ = claimed_live
+        att_live = store.get_active_research_attempt("demo", spike_live.id)
+        assert att_live is not None
+        store.finalize_research_prelaunch(
+            att_live.attempt_id,
+            att_live.epoch,
+            request_sha=DIGEST_A,
+            job_handle=f"job-{att_live.attempt_id}",
+        )
+        att_live = (
+            store.update_research_attempt(att_live.attempt_id, att_live.epoch, substate="executing")
+            or att_live
+        )
+        stub.lookup_state = "running"
+        resumed_run = engine.research_lane.resume_recovered_research_attempt(spike_live, att_live)
+        assert resumed_run.phase == RunPhase.NEEDS_HUMAN
+        assert resumed_run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        live_after = store.get_research_attempt(att_live.attempt_id)
+        assert live_after is not None and live_after.substate == "executing"
+        assert json.loads(live_after.verdict_json or "{}")["outcome"] == "lookup_uncertain"
+        assert any(
+            a.attempt_id == att_live.attempt_id
+            for a in store.list_active_research_attempts(project_id="demo")
+        )
+        assert (
+            len(allocator.summarize_attempt_budget(att_live.attempt_id)["unknown_allocations"]) == 2
+        )
+        # When deadline later expires, reconcile STILL revisits and cancels the live job!
+        with store._write_tx():  # noqa: SLF001
+            store._conn.execute(  # noqa: SLF001
+                "UPDATE research_attempts SET deadline_at = ? WHERE attempt_id = ?",
+                ("2020-01-01T00:00:00Z", att_live.attempt_id),
+            )
+        rec_deadline = engine.research_lane.reconcile_research_state()
+        assert any(r.id == run_live.id and r.phase == RunPhase.ABORTED for r in rec_deadline)
+        assert f"job-{att_live.attempt_id}" in stub.cancelled_handles
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+
+        # r1-f3: cancel_research_spec rejects cross-project attempt_id AND succeeds when spec.md
+        # is deleted/missing while backend job is live!
+        spike_del = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="deleted-spec-cancel",
+                title="Deleted spec cancel",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(spike_del.id)
+        spike_del = spec_store.approve_spec(spike_del.id)
+        claimed_del = engine.claim_spec_run(spike_del)
+        assert claimed_del is not None
+        _run_del, _ = claimed_del
+        att_del = store.get_active_research_attempt("demo", spike_del.id)
+        assert att_del is not None
+        store.finalize_research_prelaunch(
+            att_del.attempt_id,
+            att_del.epoch,
+            request_sha=DIGEST_A,
+            job_handle=f"job-{att_del.attempt_id}",
+        )
+        store.update_research_attempt(att_del.attempt_id, att_del.epoch, substate="executing")
+
+        # Cross-project attempt_id rejected (seeded under `other-proj` for same spec_id check)
+        other_claimed = store.claim_research_attempt(
+            project_id="other-proj",
+            spec_id="SPIKE-999",
+            spec_sha=DIGEST_B,
+            base_oid="1" * 40,
+            policy_sha=DIGEST_A,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=30, trials=4, parallelism=1),
+            branch_name="fc/research-other",
+            target_branch="main",
+        )
+        assert other_claimed is not None
+        _other_run, other_att = other_claimed
+        with pytest.raises(ResearchCloseoutError, match="not found"):
+            engine.research_lane.cancel_research_spec(
+                "SPIKE-999",
+                attempt_id=other_att.attempt_id,
+                epoch=other_att.epoch,
+                actor="ops",
+            )
+
+        # Delete spec.md from disk, then cancel MUST still terminate backend job & settle budget!
+        assert spike_del.file_path is not None
+        spec_file = temp_repo / spike_del.file_path
+        spec_file.unlink()
+        stub.lookup_state = "running"
+        cancel_res = engine.research_lane.cancel_research_spec(
+            spike_del.id,
+            attempt_id=att_del.attempt_id,
+            epoch=att_del.epoch,
+            actor="ops",
+            reason="emergency cancel after spec deletion",
+        )
+        assert cancel_res.substate == "cancelled"
+        assert cancel_res.run_phase == RunPhase.ABORTED.value
+        assert f"job-{att_del.attempt_id}" in stub.cancelled_handles
+        assert allocator.outstanding_usage()["wall_seconds"] == 0
+    finally:
+        store.close()

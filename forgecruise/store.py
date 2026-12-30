@@ -4734,13 +4734,16 @@ class RuntimeStore:
                     """
                     UPDATE research_attempts
                     SET substate = ?,
-                        verdict_json = COALESCE(verdict_json, ?),
+                        verdict_json = CASE
+                            WHEN audit_sha IS NULL THEN ?
+                            ELSE COALESCE(verdict_json, ?)
+                        END,
                         updated_at = ?
                     WHERE attempt_id = ?
                       AND epoch = ?
                       AND substate NOT IN ('decided', 'cancelled', 'closed')
                     """,
-                    (new_substate, meta_json, now, attempt_id, int(epoch)),
+                    (new_substate, meta_json, meta_json, now, attempt_id, int(epoch)),
                 )
             else:
                 cur = self._conn.execute(

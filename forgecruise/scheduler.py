@@ -2454,7 +2454,7 @@ class ConcurrentScheduler:
         self,
         proj: ScheduledProject,
         intent: ControlIntent,
-        spec: SpecContract,
+        spec_id: str,
         in_flight_entry: _InFlightEntry | None,
     ) -> None:
         try:
@@ -2496,7 +2496,7 @@ class ConcurrentScheduler:
 
         if in_flight_entry is not None:
             # Verify cancel targets the active attempt before signalling cooperative stop.
-            active_att = proj.engine.store.get_active_research_attempt(proj.project_id, spec.id)
+            active_att = proj.engine.store.get_active_research_attempt(proj.project_id, spec_id)
             if (
                 active_att is not None
                 and active_att.attempt_id == attempt_id
@@ -2505,7 +2505,7 @@ class ConcurrentScheduler:
                 in_flight_entry.abort_event.set()
         try:
             proj.engine.research_lane.cancel_research_spec(
-                spec.id,
+                spec_id,
                 attempt_id=attempt_id,
                 epoch=epoch,
                 actor=authorized_actor,
@@ -2675,6 +2675,15 @@ class ConcurrentScheduler:
                                 f"{intent.kind.value} for {intent.spec_id}.",
                             )
                             continue
+                        if intent.kind == ControlIntentKind.RESEARCH_CANCEL:
+                            norm_cancel_spec_id = intent.spec_id.strip().upper()
+                            in_flight_entry = self._in_flight_entry_for_spec(
+                                proj.project_id, norm_cancel_spec_id
+                            )
+                            self._handle_research_cancel_intent(
+                                proj, intent, norm_cancel_spec_id, in_flight_entry
+                            )
+                            continue
                         try:
                             spec = proj.engine.spec_store.get_spec(intent.spec_id)
                         except Exception as exc:
@@ -2683,10 +2692,7 @@ class ConcurrentScheduler:
                             )
                             continue
                         in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
-                        if intent.kind == ControlIntentKind.RESEARCH_CANCEL:
-                            self._handle_research_cancel_intent(proj, intent, spec, in_flight_entry)
-                        else:
-                            self._handle_research_decide_intent(proj, intent, spec, in_flight_entry)
+                        self._handle_research_decide_intent(proj, intent, spec, in_flight_entry)
                         continue
 
                     try:
