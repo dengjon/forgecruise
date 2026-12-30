@@ -3759,8 +3759,13 @@ def test_cli_doctor_table_binary_path_sanitization_unverified_and_partial_codex(
         app, ["doctor", "--path", str(repo)], env={"COLUMNS": "240"}
     )
     assert unverified_table.exit_code == 0, unverified_table.stdout
-    assert "Found (unverified)" in unverified_table.stdout
-    assert "Optional (not found)" not in unverified_table.stdout
+    for row_label in ("Antigravity CLI (agy)", "Codex CLI (codex)"):
+        matching_rows = [line for line in unverified_table.stdout.splitlines() if row_label in line]
+        assert len(matching_rows) == 1, unverified_table.stdout
+        row = matching_rows[0]
+        assert "Found (unverified)" in row
+        assert "Available" not in row
+        assert "Optional (not found)" not in row
 
 
 def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
