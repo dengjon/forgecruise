@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,7 +39,12 @@ from forgecruise.config import (
     validate_submodule_mirror_path,
     validate_worktree_root,
 )
-from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
+from forgecruise.detect import (
+    RunnerCapabilities,
+    _run_probe_command,
+    build_probe_env,
+    probe_runner_capabilities,
+)
 from forgecruise.engine._helpers import (
     RunnerStage,
     classify_runner_identity_relation,
@@ -46,7 +54,7 @@ from forgecruise.engine._helpers import (
 from forgecruise.factory import _default_headless_review_kind
 from forgecruise.harness.diagnostics import collect_review_and_coverage_advisories
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubAppVerification
-from forgecruise.models import ReviewFinding, RunRecord, RuntimeEvent
+from forgecruise.models import MergeStrategy, ReviewFinding, RunRecord, RuntimeEvent
 from forgecruise.projections import (
     _HARNESS_EVENT_TYPES,
     open_readonly_runtime_store,
@@ -77,6 +85,113 @@ class DoctorResult:
     ctx: WorkspaceContext | None
     cfg: ProjectConfig | None
     verification: GitHubAppVerification | None
+
+
+_MERGE_TREE_HELP_RE = re.compile(r"^\s*usage:\s*git\s+merge-tree\b", re.IGNORECASE | re.MULTILINE)
+_MERGE_TREE_MERGE_BASE_OPT_RE = re.compile(
+    r"^\s*(?:-[A-Za-z0-9],\s*)?--(?:\[no-\])?merge-base(?:\s|=|$)",
+    re.MULTILINE,
+)
+
+
+def _resolve_existing_probe_dir(*candidates: Path | None) -> Path:
+    """Return the first existing directory from `candidates`, falling back safely."""
+    for candidate in candidates:
+        if candidate is not None:
+            with contextlib.suppress(OSError):
+                if candidate.is_dir():
+                    return candidate
+    with contextlib.suppress(OSError):
+        cwd = Path.cwd()
+        if cwd.is_dir():
+            return cwd
+    return Path(tempfile.gettempdir())
+
+
+def _parse_merge_tree_help_supports_merge_base(stdout: str, stderr: str) -> bool | None:
+    """Inspect `git merge-tree -h` output for `--merge-base` support (`True`/`False`/`None`)."""
+    combined = f"{stdout}\n{stderr}"
+    if not _MERGE_TREE_HELP_RE.search(combined):
+        return None
+    return bool(_MERGE_TREE_MERGE_BASE_OPT_RE.search(combined))
+
+
+def _probe_git_merge_tree_merge_base_support(git_bin: str, *, cwd: Path) -> bool | None:
+    """Run read-only hook-disabled `git merge-tree -h` with `LC_ALL=C`."""
+    res = _run_probe_command(
+        [
+            git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "merge-tree",
+            "-h",
+        ],
+        cwd=cwd,
+        env=build_probe_env(extra_env={"LC_ALL": "C"}),
+    )
+    if res.timed_out or res.returncode not in {0, 129}:
+        return None
+    return _parse_merge_tree_help_supports_merge_base(res.stdout, res.stderr)
+
+
+def _configured_rebase_sources(cfg: ProjectConfig | None) -> list[str]:
+    """Return config entries enabling `MergeStrategy.REBASE` (config-only, no spec scan)."""
+    if cfg is None:
+        return []
+    sources: list[str] = []
+    if cfg.default_merge_strategy == MergeStrategy.REBASE:
+        sources.append("default_merge_strategy")
+    if cfg.default_promotion_merge_strategy == MergeStrategy.REBASE:
+        sources.append("default_promotion_merge_strategy")
+    for rule in cfg.branch_policies:
+        branches_desc = ", ".join(rule.branches)
+        if rule.merge_strategy == MergeStrategy.REBASE and (
+            rule.allowed_kinds is None or bool(rule.allowed_kinds)
+        ):
+            sources.append(f"branch_policies[{branches_desc}].merge_strategy")
+        if rule.allow_promotion and rule.promotion_merge_strategy == MergeStrategy.REBASE:
+            sources.append(f"branch_policies[{branches_desc}].promotion_merge_strategy")
+    return sources
+
+
+def _format_git_rebase_support_status(
+    supported: bool | None,
+    *,
+    git_available: bool,
+    rebase_sources: Sequence[str],
+) -> str:
+    """Format Rich-escaped `Git Rebase Support` cell for `render_doctor_table`."""
+    per_spec_note = "per-Spec merge_strategy: rebase overrides are enforced at replay time"
+    if not git_available:
+        return rich_escape(f"SKIP (Git CLI unavailable; {per_spec_note})")
+    if supported is True:
+        if rebase_sources:
+            return rich_escape("OK (git merge-tree --merge-base supported)")
+        return rich_escape(
+            f"OK (git merge-tree --merge-base supported; rebase not configured; {per_spec_note})"
+        )
+    if supported is False:
+        if rebase_sources:
+            sources_desc = ", ".join(rebase_sources)
+            return rich_escape(
+                "FAIL (git merge-tree lacks --merge-base; rebase configured in "
+                f"{sources_desc} — upgrade to Git 2.40+ or switch to 'squash'/'merge')"
+            )
+        return rich_escape(
+            "WARN (git merge-tree lacks --merge-base; upgrade to Git 2.40+ for rebase; "
+            f"{per_spec_note})"
+        )
+    if rebase_sources:
+        sources_desc = ", ".join(rebase_sources)
+        return rich_escape(
+            "WARN (unable to verify git merge-tree --merge-base; rebase configured in "
+            f"{sources_desc} — Git 2.40+ required; {per_spec_note})"
+        )
+    return rich_escape(f"WARN (unable to verify git merge-tree --merge-base; {per_spec_note})")
 
 
 def _runner_binary_ok(
@@ -1009,10 +1124,20 @@ def run_doctor(
     git_ok = False
     git_repo_ok = False
     managed_repo_synced: bool | None = None
+    git_merge_tree_merge_base_supported: bool | None = None
     target_check_dir = ctx.target_repo if ctx is not None else (path or Path(".")).resolve()
     if git_bin:
         ver_proc = subprocess.run([git_bin, "--version"], capture_output=True, text=True)
         git_ok = ver_proc.returncode == 0
+        if git_ok:
+            probe_cwd = _resolve_existing_probe_dir(
+                target_check_dir,
+                ctx.workspace_root if ctx is not None else None,
+                (path or Path(".")).resolve(),
+            )
+            git_merge_tree_merge_base_supported = _probe_git_merge_tree_merge_base_support(
+                git_bin, cwd=probe_cwd
+            )
 
         if ctx is not None and ctx.is_managed_checkout:
             if (target_check_dir / ".git").exists():
@@ -1319,11 +1444,14 @@ def run_doctor(
 
     verify_executor_ok, verify_executor_report = _evaluate_verify_executor_readiness(ctx, cfg)
     submodules_ok, submodules_report = _evaluate_submodule_readiness(cfg, git_bin=git_bin)
+    rebase_configured = bool(_configured_rebase_sources(cfg))
+    git_rebase_ok = not (rebase_configured and git_merge_tree_merge_base_supported is False)
 
     healthy = (
         py_ok
         and git_ok
         and git_repo_ok
+        and git_rebase_ok
         and config_ok
         and engine_version_ok
         and runner_bin_ok
@@ -1355,6 +1483,7 @@ def run_doctor(
         "python_ok": py_ok,
         "git_available": git_ok,
         "git_worktree_ok": git_repo_ok,
+        "git_merge_tree_merge_base_supported": git_merge_tree_merge_base_supported,
         "gh_available": gh_bin is not None,
         "openssl_available": openssl_bin is not None,
         "codex_available": effective_codex_bin is not None,
@@ -1460,6 +1589,14 @@ def render_doctor_table(
     else:
         git_ok = bool(rep["git_available"] and rep["git_worktree_ok"])
         table.add_row("Git CLI & Worktree", "OK" if git_ok else "FAIL")
+    table.add_row(
+        "Git Rebase Support",
+        _format_git_rebase_support_status(
+            rep.get("git_merge_tree_merge_base_supported"),
+            git_available=bool(rep["git_available"]),
+            rebase_sources=_configured_rebase_sources(cfg),
+        ),
+    )
     table.add_row(
         "Configuration",
         "OK" if rep["config_valid"] else rich_escape(str(rep["config_error"] or "invalid")),

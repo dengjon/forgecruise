@@ -13,6 +13,7 @@ import pytest
 import yaml
 from forgecruise.ade.orca import OrcaCLIClient
 from forgecruise.config import (
+    BranchPolicyRule,
     HostKind,
     ProjectConfig,
     RunnerKind,
@@ -21,10 +22,21 @@ from forgecruise.config import (
     VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
+    WorkspaceConfig,
     local_overrides_path,
     save_config,
+    save_project_config,
+    save_workspace_config,
 )
-from forgecruise.doctor import render_doctor_table, run_doctor
+from forgecruise.doctor import (
+    _parse_merge_tree_help_supports_merge_base,
+    _probe_git_merge_tree_merge_base_support,
+    render_doctor_table,
+    run_doctor,
+)
+from forgecruise.models import MergeStrategy, SpecKind
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.workspace import BoundedSubprocessResult
 from rich.console import Console
 
 PINNED_ID = "sha256:" + "a" * 64
@@ -858,3 +870,276 @@ def test_doctor_per_slot_cache_mounts_read_only_scope_symlink_and_quarantine_che
     assert "fc-verify-deadbeef" in (quar_by_name["cmake-build"]["error"] or "")
     assert "quarantined" in (quar_by_name["cmake-build"]["error"] or "").lower()
     assert marker_path.is_file()
+
+
+def test_doctor_merge_tree_help_parsing_and_probe_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parse `--merge-base` / `--[no-]merge-base` / missing / unparseable and timeout."""
+    git240_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --write-tree          do a real merge\n"
+        "    --[no-]merge-base <commit>\n"
+        "                          specify a merge-base for the merge\n"
+    )
+    plain_flag_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --merge-base <commit> specify a merge-base\n"
+    )
+    git238_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --write-tree          do a real merge\n"
+        "    --allow-unrelated-histories\n"
+    )
+
+    assert _parse_merge_tree_help_supports_merge_base(git240_help, "") is True
+    assert _parse_merge_tree_help_supports_merge_base("", git240_help) is True
+    assert _parse_merge_tree_help_supports_merge_base(plain_flag_help, "") is True
+    assert _parse_merge_tree_help_supports_merge_base("", plain_flag_help) is True
+    assert _parse_merge_tree_help_supports_merge_base(git238_help, "") is False
+    assert _parse_merge_tree_help_supports_merge_base("", git238_help) is False
+    assert _parse_merge_tree_help_supports_merge_base("", "") is None
+    assert _parse_merge_tree_help_supports_merge_base("fatal: unexpected", "") is None
+
+    captured: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
+
+    def _fake_probe_ok(
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> BoundedSubprocessResult:
+        captured.append((list(argv), cwd, dict(env) if env is not None else None))
+        return BoundedSubprocessResult(
+            returncode=129,
+            stdout="",
+            stderr=git240_help,
+            duration_ms=5,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr("forgecruise.doctor._run_probe_command", _fake_probe_ok)
+    assert _probe_git_merge_tree_merge_base_support("/usr/bin/git", cwd=tmp_path) is True
+    assert len(captured) == 1
+    argv, cwd, env = captured[0]
+    assert argv[:1] == ["/usr/bin/git"]
+    assert "core.hooksPath=/dev/null" in argv
+    assert argv[-2:] == ["merge-tree", "-h"]
+    assert cwd == tmp_path
+    assert env is not None and env.get("LC_ALL") == "C"
+
+    def _fake_probe_timeout(
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> BoundedSubprocessResult:
+        return BoundedSubprocessResult(
+            returncode=124, stdout="", stderr="", duration_ms=5000, timed_out=True
+        )
+
+    monkeypatch.setattr("forgecruise.doctor._run_probe_command", _fake_probe_timeout)
+    assert _probe_git_merge_tree_merge_base_support("/usr/bin/git", cwd=tmp_path) is None
+
+
+def test_doctor_rebase_capability_config_matrix_and_exit_code_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail exit 1 only when rebase is configured and `--merge-base` is confirmed absent."""
+    repo = _init_git_repo(tmp_path / "doctor-rebase-repo")
+
+    def _render(res: Any) -> str:
+        buf = io.StringIO()
+        render_doctor_table(res, Console(file=buf, width=200, force_terminal=False))
+        return buf.getvalue()
+
+    # 1. Default non-rebase config + capability False -> non-blocking WARN (exit 0),
+    #    even if an active Spec in specs/active/ overrides merge_strategy: rebase (no spec scan).
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="rebase-warn",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="per-spec-rebase",
+        title="Per-spec rebase override",
+        target_branch="main",
+        merge_strategy=MergeStrategy.REBASE,
+        allowed_paths=["README.md"],
+    )
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_default = run_doctor(repo)
+    assert res_default.exit_code == 0, res_default.report
+    assert res_default.report["ok"] is True
+    assert res_default.report["git_available"] is True
+    assert res_default.report["git_merge_tree_merge_base_supported"] is False
+    rendered_default = _render(res_default)
+    assert "Git Rebase Support" in rendered_default
+    assert "WARN" in rendered_default
+    assert "replay time" in rendered_default
+
+    # 2. Disabled promotion rule (`allow_promotion: False`) with `promotion_merge_strategy: rebase`
+    #    is skipped -> still non-blocking exit 0.
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="rebase-disabled-promo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(
+                    branches=["main"],
+                    allow_promotion=False,
+                    promotion_merge_strategy=MergeStrategy.REBASE,
+                )
+            ],
+        ),
+    )
+    res_disabled_promo = run_doctor(repo)
+    assert res_disabled_promo.exit_code == 0, res_disabled_promo.report
+    assert res_disabled_promo.report["git_merge_tree_merge_base_supported"] is False
+
+    # 3. Configured rebase (`default_merge_strategy`, `default_promotion_merge_strategy`,
+    #    active `branch_policies`) + capability False -> exit 1 & FAIL row.
+    configured_rebase_cfgs = [
+        ProjectConfig(
+            project_name="rebase-default",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_merge_strategy=MergeStrategy.REBASE,
+        ),
+        ProjectConfig(
+            project_name="rebase-promo-default",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_promotion_merge_strategy=MergeStrategy.REBASE,
+        ),
+        ProjectConfig(
+            project_name="rebase-policy-ordinary",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(branches=["feat/*"], merge_strategy=MergeStrategy.REBASE)
+            ],
+        ),
+        ProjectConfig(
+            project_name="rebase-policy-promo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(
+                    branches=["main"],
+                    allow_promotion=True,
+                    promotion_merge_strategy=MergeStrategy.REBASE,
+                )
+            ],
+        ),
+    ]
+    for cfg in configured_rebase_cfgs:
+        save_config(repo, cfg)
+        res_fail = run_doctor(repo)
+        assert res_fail.exit_code == 1, (cfg.project_name, res_fail.report)
+        assert res_fail.report["ok"] is False
+        assert res_fail.report["git_available"] is True
+        assert res_fail.report["git_merge_tree_merge_base_supported"] is False
+        rendered_fail = _render(res_fail)
+        assert "Git Rebase Support" in rendered_fail
+        assert "FAIL" in rendered_fail
+        assert "Git 2.40+" in rendered_fail
+
+    # 4. Configured rebase + capability None (unknown/timeout) -> non-blocking WARN (exit 0).
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: None,
+    )
+    res_unknown = run_doctor(repo)
+    assert res_unknown.exit_code == 0, res_unknown.report
+    assert res_unknown.report["ok"] is True
+    assert res_unknown.report["git_merge_tree_merge_base_supported"] is None
+    rendered_unknown = _render(res_unknown)
+    assert "Git Rebase Support" in rendered_unknown
+    assert "WARN" in rendered_unknown
+    assert "replay time" in rendered_unknown
+
+    # 5. Preserve `exit_code == 2` precedence when config is invalid or Git is missing.
+    (repo / ".forgecruise" / "config.yaml").write_text(":::invalid-yaml\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_bad_cfg = run_doctor(repo)
+    assert res_bad_cfg.exit_code == 2
+    assert res_bad_cfg.report["git_available"] is True
+
+
+def test_doctor_rebase_capability_independent_of_unsynced_managed_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsynced managed checkouts still probe `git merge-tree -h` in an existing directory."""
+    ws_root = tmp_path / "control-plane"
+    ws_root.mkdir()
+    save_workspace_config(
+        ws_root,
+        WorkspaceConfig(
+            defaults=ProjectConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL),
+        ),
+    )
+    save_project_config(
+        ws_root / "projects" / "svc",
+        ProjectConfig(
+            project_name="svc",
+            repo_url="https://example.com/org/svc.git",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_merge_strategy=MergeStrategy.REBASE,
+        ),
+    )
+
+    probed_cwds: list[Path] = []
+    real_probe = _probe_git_merge_tree_merge_base_support
+
+    def _spy_probe(git_bin: str, *, cwd: Path) -> bool | None:
+        probed_cwds.append(cwd)
+        return real_probe(git_bin, cwd=cwd)
+
+    monkeypatch.setattr("forgecruise.doctor._probe_git_merge_tree_merge_base_support", _spy_probe)
+
+    res = run_doctor(ws_root, project="svc")
+    assert res.ctx is not None
+    assert res.ctx.is_managed_checkout is True
+    assert not res.ctx.target_repo.exists()
+    assert res.report["managed_repo_synced"] is False
+    assert len(probed_cwds) == 1
+    assert probed_cwds[0].is_dir()
+    assert probed_cwds[0] != res.ctx.target_repo
+    # On capable Git (2.40+), unsynced managed checkout probes True and stays healthy.
+    assert res.report["git_merge_tree_merge_base_supported"] is True
+    assert res.exit_code == 0, res.report
+
+    # When capability is confirmed False on an unsynced managed checkout with rebase configured,
+    # readiness still fails with exit_code == 1.
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_unsupported = run_doctor(ws_root, project="svc")
+    assert res_unsupported.report["managed_repo_synced"] is False
+    assert res_unsupported.report["git_merge_tree_merge_base_supported"] is False
+    assert res_unsupported.exit_code == 1

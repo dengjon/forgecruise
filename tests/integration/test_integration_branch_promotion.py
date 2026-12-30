@@ -2239,3 +2239,170 @@ def test_promotion_preflight_non_sensitive_drift_remediation_merge_base_and_no_r
             engine.runtime._review_merge_signals(  # noqa: SLF001
                 w_run, budget_spec, checkout, w_trial, src_budget, mrg_budget
             )
+
+
+def test_rebase_replay_classifies_merge_tree_errors_vs_conflicts_and_preserves_promo_wrapper(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Rebase replay distinguishes conflicts (1) from errors (128/129/malformed 0) cleanly."""
+    import pytest
+    from forgecruise.workspace import WorkspaceError
+
+    engine, spec_store, _runner, _sandbox = _build_engine(temp_repo, runtime_store)
+
+    _git(temp_repo, "branch", "feat/rebase-err", "main")
+    base_sha = _git(temp_repo, "rev-parse", "main")
+    head_sha = _commit_on_branch(
+        temp_repo,
+        "feat/rebase-err",
+        {"app/replay_ok.py": "VAL = 42\n"},
+        "feat: branch commit for rebase replay",
+    )
+    target_sha = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/main_other.py": "OTHER = 1\n"},
+        "chore: advance main independently",
+    )
+
+    # Compute genuine expected merged tree via real git merge-tree (baseline on capable Git)
+    probe = engine.sandbox.probe_merge_tree(target_sha, head_sha)
+    assert probe.status == "clean" and probe.tree_oid is not None
+    expected_tree = probe.tree_oid
+    engine.runtime._verify_promotion_rebase_replay_tree(  # noqa: SLF001
+        target_sha, head_sha, expected_tree
+    )
+    assert _git(temp_repo, "rev-parse", "refs/heads/main") == target_sha
+
+    real_run_target_git = engine.runtime.run_target_git
+    injected: list[subprocess.CompletedProcess[str]] = []
+
+    def _stub_run_target_git(
+        args: list[str], *, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "merge-tree" and injected:
+            return injected.pop(0)
+        return real_run_target_git(args, check=check)
+
+    engine.runtime.run_target_git = _stub_run_target_git  # type: ignore[method-assign]
+
+    cases = [
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"],
+                1,
+                f"{'e' * 40}\napp/replay_ok.py\n\nCONFLICT (content): Merge conflict\n",
+                "",
+            ),
+            ("Rebase replay conflict", "CONFLICT (content)"),
+            ("Promotion rebase replay", "Git 2.40+"),
+        ),
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"],
+                129,
+                "",
+                "error: unknown option `merge-base'\n"
+                "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n",
+            ),
+            ("Rebase replay failed", "exit 129", "Git 2.40+", "'squash'"),
+            ("Promotion rebase replay", "conflict"),
+        ),
+        (
+            subprocess.CompletedProcess(
+                ["merge-tree"],
+                129,
+                "",
+                "error: unknown option `bogus-opt'\n"
+                "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+                "    --[no-]merge-base <commit>\n",
+            ),
+            ("Rebase replay failed", "exit 129", "bogus-opt"),
+            ("Promotion rebase replay", "Git 2.40+", "conflict"),
+        ),
+        (
+            subprocess.CompletedProcess(["merge-tree"], 128, "", "fatal: corrupt object\n"),
+            ("Rebase replay failed", "exit 128", "fatal: corrupt object"),
+            ("Promotion rebase replay", "conflict", "Git 2.40+"),
+        ),
+        (
+            subprocess.CompletedProcess(["merge-tree"], 0, "malformed-output\n", ""),
+            ("Rebase replay failed", "malformed tree OID"),
+            ("Promotion rebase replay", "conflict"),
+        ),
+    ]
+
+    for fake_proc, expected_substrings, forbidden_substrings in cases:
+        injected.append(fake_proc)
+        with pytest.raises(WorkspaceError) as exc_info:
+            engine.runtime._verify_promotion_rebase_replay_tree(  # noqa: SLF001
+                target_sha, head_sha, expected_tree
+            )
+        msg = str(exc_info.value)
+        for sub in expected_substrings:
+            assert sub in msg, f"Expected {sub!r} in {msg!r}"
+        for forbidden in forbidden_substrings:
+            assert forbidden.lower() not in msg.lower(), f"Unexpected {forbidden!r} in {msg!r}"
+        assert _git(temp_repo, "rev-parse", "refs/heads/main") == target_sha
+
+    # Verify Promotion outer wrapper preserves `"Cannot audit Promotion rebase replay: ..."`
+    _git(temp_repo, "branch", "feat/promo-wrap", target_sha)
+    wrap_a = _commit_on_branch(
+        temp_repo,
+        "feat/promo-wrap",
+        {"app/wrap_a.py": "A = 1\n"},
+        "feat: wrap commit A",
+    )
+    _git(temp_repo, "branch", "feat/promo-wrap-side", target_sha)
+    wrap_side = _commit_on_branch(
+        temp_repo,
+        "feat/promo-wrap-side",
+        {"app/wrap_b.py": "B = 2\n"},
+        "feat: wrap commit B",
+    )
+    _git(temp_repo, "checkout", "feat/promo-wrap")
+    _git(temp_repo, "merge", "--no-ff", wrap_side, "-m", "merge side into promo-wrap")
+    wrap_head = _git(temp_repo, "rev-parse", "HEAD")
+    _git(temp_repo, "checkout", "main")
+    assert wrap_a != wrap_head
+
+    promo_spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-wrap-check",
+        title="Promotion rebase wrapper check",
+        target_branch="main",
+        promote_from="feat/promo-wrap",
+        merge_strategy=MergeStrategy.REBASE,
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(promo_spec.id)
+    promo_run = RunRecord(
+        id="run-promo-wrap",
+        spec_id=promo_spec.id,
+        phase=RunPhase.VERIFYING,
+        branch_name="feat/promo-wrap",
+        target_branch="main",
+        base_sha=target_sha,
+        head_sha=wrap_head,
+    )
+    runtime_store.upsert_spec(spec_store.get_spec(promo_spec.id))
+    runtime_store.create_run(promo_run)
+    injected.append(
+        subprocess.CompletedProcess(
+            ["merge-tree"],
+            129,
+            "",
+            "error: unknown option `merge-base'\nusage: git merge-tree\n",
+        )
+    )
+    paused = engine.runtime.audit_promotion(promo_spec, promo_run, target_sha, stop_event=None)
+    assert isinstance(paused, RunRecord)
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert paused.status_reason is not None
+    assert "Cannot audit Promotion rebase replay:" in paused.status_reason
+    assert "Rebase replay failed" in paused.status_reason
+    assert "Git 2.40+" in paused.status_reason
+    assert "conflict" not in paused.status_reason.lower()
+    assert _git(temp_repo, "rev-parse", "refs/heads/main") == target_sha
+    assert base_sha != target_sha

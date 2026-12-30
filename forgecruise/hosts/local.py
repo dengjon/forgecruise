@@ -30,7 +30,11 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.store import RuntimeStore, enable_sqlite_wal_mode
-from forgecruise.workspace import GitRepoLocks, build_sanitized_env
+from forgecruise.workspace import (
+    GitRepoLocks,
+    build_sanitized_env,
+    classify_merge_tree_write_result,
+)
 
 LOCAL_HOST_DB_FILENAME = "local_host.db"
 LOCAL_PR_SCHEMA_VERSION = 1
@@ -925,13 +929,20 @@ class LocalGitAdapter:
                                 commit_oid,
                             ]
                         merge_tree = self._run_git(merge_tree_cmd, check=False)
-                        if merge_tree.returncode != 0:
-                            detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
+                        mt_result = classify_merge_tree_write_result(
+                            merge_tree.returncode, merge_tree.stdout, merge_tree.stderr
+                        )
+                        if mt_result.status == "conflict":
                             raise LocalGitError(
                                 f"Rebase conflict replaying {commit_oid[:8]} "
-                                f"onto {target_branch}: {detail}"
+                                f"onto {target_branch}: {mt_result.detail}"
                             )
-                        tree_sha = merge_tree.stdout.splitlines()[0].strip()
+                        if mt_result.status != "clean" or mt_result.tree_oid is None:
+                            raise LocalGitError(
+                                f"Rebase replay failed replaying {commit_oid[:8]} "
+                                f"onto {target_branch}: {mt_result.detail}"
+                            )
+                        tree_sha = mt_result.tree_oid
                         meta = self._run_git(
                             [
                                 "show",
@@ -985,13 +996,20 @@ class LocalGitAdapter:
                         ["merge-tree", "--write-tree", target_sha, source_sha],
                         check=False,
                     )
-                    if merge_tree.returncode != 0:
-                        detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
+                    mt_result = classify_merge_tree_write_result(
+                        merge_tree.returncode, merge_tree.stdout, merge_tree.stderr
+                    )
+                    if mt_result.status == "conflict":
                         raise LocalGitError(
                             f"Merge conflict merging {pr.branch_name} "
-                            f"into {target_branch}: {detail}"
+                            f"into {target_branch}: {mt_result.detail}"
                         )
-                    tree_sha = merge_tree.stdout.splitlines()[0].strip()
+                    if mt_result.status != "clean" or mt_result.tree_oid is None:
+                        raise LocalGitError(
+                            f"Merge failed merging {pr.branch_name} "
+                            f"into {target_branch}: {mt_result.detail}"
+                        )
+                    tree_sha = mt_result.tree_oid
 
                     parent_args = ["-p", target_sha]
                     if merge_strategy == MergeStrategy.MERGE and source_sha != target_sha:
