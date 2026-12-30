@@ -648,6 +648,81 @@ def test_local_adapter_launch_intent_before_spawn_crash_recovery_and_uncertain_l
     cleanup_staged_exchange(staged.root)
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_local_cancel_reaps_child_despite_unrelated_inaccessible_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    from forgecruise.research import process
+
+    if platform == "linux" and sys.platform != "linux":
+        pytest.skip("Requires Linux procfs")
+    repo = tmp_path / "repo"
+    req = _make_request(_init_repo(repo))
+    staged = stage_research_exchange(
+        tmp_path / "exchange", request=req, repo_root=repo, program_md="test", public_plan={}
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+        executable="/bin/sleep",
+        fixed_argv=["30"],
+    )
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner",
+        binding=binding,
+        policy=ResearchPolicyConfig(
+            enabled=True,
+            allowed_backends=["sandbox-runner"],
+            require_isolated_for_untrusted=False,
+            backend_bindings={"sandbox-runner": binding},
+        ),
+        state_root=tmp_path / "state",
+        exchange_paths={req.attempt_id: staged},
+        cancel_grace_sec=0.3,
+    )
+    # No background poller to reap a zombie on behalf of cancel().
+    monkeypatch.setattr(adapter, "_watch_process", lambda **kw: None)
+    monkeypatch.setattr(sys, "platform", platform)
+    job = adapter.ensure_started(req)
+    worker = adapter._procs[req.attempt_id]
+    unrelated = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        if platform == "linux":
+            read_bytes = Path.read_bytes
+
+            def restricted(path: Path) -> bytes:
+                if path == Path(f"/proc/{unrelated.pid}/environ"):
+                    raise PermissionError("non-dumpable peer")
+                return read_bytes(path)
+
+            monkeypatch.setattr(Path, "read_bytes", restricted)
+            record = adapter._read_record_by_handle(job.job_handle)
+            # A restart between spawn and PID persistence must still find the supervisor.
+            record.update(pid=None, start_marker=None)
+            assert process._recover_process(record)
+            assert record["pid"] == worker.pid
+        assert adapter.cancel(job.job_handle).state == "cancelled"
+        assert worker.returncode is not None
+        assert unrelated.poll() is None
+        assert adapter.cancel(job.job_handle).state == "cancelled"
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+        if worker.poll() is None:
+            worker.terminate()
+        worker.wait(timeout=5)
+        cleanup_staged_exchange(staged.root)
+
+
+def test_proc_stat_racing_exit_is_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forgecruise.research import process
+
+    def vanished(*args: object, **kwargs: object) -> str:
+        raise ProcessLookupError("process exited during read")
+
+    monkeypatch.setattr(Path, "read_text", vanished)
+    assert process._read_linux_proc_stat(123) is None
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_CHILD_SUBREAPER test")
 def test_local_adapter_supervise_reaps_detached_grandchild_and_sanitizes_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1013,6 +1088,23 @@ def test_container_adapter_capabilities_hardened_argv_uncertain_lookup_and_cance
             assert cli.wait() == 125
             adapter._procs[req.attempt_id] = cli
             assert adapter.status(rec["job_handle"]).state == "running"
+            with mp.context() as posix:
+                posix.setattr(sys, "platform", "darwin")
+                adapter._write_record(rec)
+                adapter._procs[req.attempt_id] = cli
+                assert adapter.status(rec["job_handle"]).state == "running"
+                # The persisted CLI exit remains authoritative on a later poll.
+                assert adapter.status(rec["job_handle"]).state == "running"
+                # After restart with only a dead PID, consult the daemon directly.
+                adapter._write_record({**rec, "pid": cli.pid})
+                assert adapter.status(rec["job_handle"]).state == "running"
+                adapter._write_record(rec)
+                with pytest.raises(ResearchLookupUncertainError, match="/proc"):
+                    adapter.lookup(req.attempt_id)
+                adapter._write_record({**rec, "cli_exit_code": False})
+                with pytest.raises(ResearchLookupUncertainError, match="invalid cli_exit_code"):
+                    adapter.lookup(req.attempt_id)
+                adapter._write_record({**rec, "cli_exit_code": 125})
         state.update(Status="exited", Running=False, ExitCode=True)
         with pytest.raises(ResearchLookupUncertainError):
             adapter.lookup(req.attempt_id)

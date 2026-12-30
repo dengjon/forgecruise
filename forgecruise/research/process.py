@@ -149,7 +149,7 @@ def _read_linux_proc_stat(pid: int) -> tuple[str, int, str] | None:
     stat_path = Path(f"/proc/{pid}/stat")
     try:
         raw = stat_path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
     except OSError as exc:
         raise ResearchLookupUncertainError(f"Cannot inspect {stat_path}: {exc}") from exc
@@ -247,7 +247,9 @@ def _scan_proc_for_handle(record: Mapping[str, Any]) -> tuple[list[int], bool]:
                 continue
             if _has_host_handle(pid, job_handle):
                 found.append(pid)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # A same-UID peer can deny environ reads (e.g. a non-dumpable agent).
+            # The recorded PID is checked separately by start time, without environ.
             continue
         except (OSError, ResearchLookupUncertainError) as exc:
             logger.debug("Unable to inspect process %d: %s", pid, exc)
@@ -259,8 +261,10 @@ def _recover_process(record: dict[str, Any]) -> bool:
     """Resolve the host supervisor or Docker CLI after losing its Popen object."""
     pid = record.get("pid")
     marker = record.get("start_marker")
-    if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, marker):
-        return True
+    if isinstance(pid, int) and pid > 1:
+        alive = _is_pid_matching_alive(pid, marker)
+        if alive or sys.platform != "linux":
+            return alive
 
     handle = record["job_handle"]
     matches, proc_ok = _scan_proc_for_handle(record)
@@ -298,19 +302,25 @@ def _record_spawned_process(record: dict[str, Any], pid: int) -> None:
     record.update(pid=pid, start_marker=marker, state="running", substate="executing")
 
 
-def _stop_host_processes(record: Mapping[str, Any], grace: float) -> None:
+def _stop_host_processes(
+    record: Mapping[str, Any], grace: float, proc: subprocess.Popen[bytes] | None = None
+) -> None:
     """Stop pinned host processes and handle-bearing survivors before confirming cleanup."""
     pid = record.get("pid")
     marker = record.get("start_marker")
     handle = record["job_handle"]
 
     def live_targets() -> set[int]:
+        if sys.platform != "linux" and proc is not None:
+            # kill(pid, 0) also succeeds for zombies. Reap our child during each grace loop.
+            return {proc.pid} if proc.poll() is None else set()
         matches, ok = _scan_proc_for_handle(record)
-        if not ok and (sys.platform == "linux" or not isinstance(pid, int) or pid <= 1):
-            raise ResearchCancelError(f"Cannot cancel {handle!r}: /proc handle scan unavailable")
         targets = set(matches)
         if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, marker):
             targets.add(pid)
+        elif not ok and (sys.platform == "linux" or not isinstance(pid, int) or pid <= 1):
+            # Still signal a pinned live worker, but never confirm cleanup without a scan.
+            raise ResearchCancelError(f"Cannot cancel {handle!r}: /proc handle scan unavailable")
         return targets
 
     try:
@@ -321,7 +331,10 @@ def _stop_host_processes(record: Mapping[str, Any], grace: float) -> None:
             for target in targets:
                 with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
                     if sys.platform != "linux":
-                        os.kill(target, sig)
+                        if proc is not None:
+                            proc.send_signal(sig)
+                        else:
+                            os.kill(target, sig)
                         continue
                     # Pin before rechecking identity so PID recycling cannot redirect the signal.
                     fd = os.pidfd_open(target)
@@ -365,6 +378,10 @@ def _parse_job_record(raw: Mapping[str, Any], *, attempt_id: str) -> dict[str, A
     if raw["state"] not in {"launching", "running", "succeeded", "failed", "cancelled"}:
         raise ResearchLookupUncertainError(
             f"Corrupt research job metadata for {attempt_id!r}: invalid state {raw['state']!r}"
+        )
+    if "cli_exit_code" in raw and type(raw["cli_exit_code"]) is not int:
+        raise ResearchLookupUncertainError(
+            f"Corrupt research job metadata for {attempt_id!r}: invalid cli_exit_code"
         )
     epoch = raw.get("epoch")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
@@ -1045,8 +1062,8 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                 return _record_to_research_job(record)
 
             attempt_id = str(record["attempt_id"])
-            _stop_host_processes(record, self._cancel_grace_sec)
             proc = self._procs.get(attempt_id)
+            _stop_host_processes(record, self._cancel_grace_sec, proc)
             if proc is not None:
                 try:
                     proc.wait(timeout=0.5)
@@ -1684,7 +1701,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 )
 
             # Check the host before the daemon: an orphaned CLI can still create the container.
-            cli_alive = _recover_process(record)
+            cli_alive = "cli_exit_code" not in record and _recover_process(record)
             kind, payload, detail = self._inspect_container_raw(docker_bin, container_name)
             if kind == "present" and payload is not None:
                 state = payload.get("State")
@@ -1802,7 +1819,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                         "client process refused to terminate."
                     )
                 self._procs.pop(attempt_id, None)
-            else:
+            elif "cli_exit_code" not in record:
                 _stop_host_processes(record, self._cancel_grace_sec)
 
             docker_env = build_docker_cli_env()
