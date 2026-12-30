@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import subprocess
 import threading
 import time
 from collections.abc import Sequence
@@ -24,7 +25,7 @@ from forgecruise.engine._helpers import (
     requires_human_approval,
     run_verify_commands_supervised,
 )
-from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._pr_guard import pre_merge_error, validate_pr_branch_identity
 from forgecruise.engine._runtime import PENDING_VERIFY_PROFILE_ERROR, EngineRuntime, MergeTrial
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -183,15 +184,7 @@ def _execute_scratch_trial_merge(
 ) -> CommandExecutionResult:
     commands = (verify_cmd,) if isinstance(verify_cmd, str) else tuple(verify_cmd)
     display_cmd = format_verify_commands(commands)
-    sandbox_sha: str | None = None
-    with contextlib.suppress(WorkspaceError):
-        sandbox_sha = runtime.sandbox.resolve_branch_sha(spec.target_branch)
-    if (
-        isinstance(runtime.host, LocalGitAdapter)
-        and isinstance(runtime.sandbox, GitWorktreeSandbox)
-        and sandbox_sha != cur_target_sha
-        and head_sha
-    ):
+    if isinstance(runtime.sandbox, GitWorktreeSandbox) and head_sha:
         git_sandbox = runtime.sandbox
         return run_verify_commands_supervised(
             commands,
@@ -497,6 +490,70 @@ def run_trial_merge_verify(
 
 
 @dataclass(frozen=True)
+class TrialMergeKey:
+    """Canonical identity of an audited trial-merge verification target."""
+
+    target_sha: str
+    head_sha: str | None
+    forced_verify_profile: str | None
+    spec_sha: str
+    trial_tree_oid: str | None
+    envelope_digest: str | None
+
+
+@dataclass(frozen=True)
+class DeferredTrialMerge:
+    """Pinned trial-merge verification inputs deferred outside the per-branch lock."""
+
+    key: TrialMergeKey
+    trial: MergeTrial | None
+
+
+@dataclass(frozen=True)
+class DeferredTrialOutcome:
+    """Result of executing deferred trial-merge verification outside the branch lock."""
+
+    run: RunRecord
+    launched: bool = False
+    cancelled: bool = False
+    control_changed: bool = False
+    verified_key: TrialMergeKey | None = None
+    trial: MergeTrial | None = None
+    pending_verify_profile: bool = False
+    in_lock_pr_error: str | None = None
+    verify_failure: str | None = None
+    verify_transient: TransientVerifyFailure | None = None
+    verify_timeout_reason: Literal["idle", "ceiling"] | None = None
+
+
+@dataclass(frozen=True)
+class FailedTrialDisposition:
+    """In-lock adjudication of a failed out-of-lock trial-merge verification."""
+
+    run: RunRecord
+    already_merged_pr: PullRequestInfo | None = None
+    paused_run: RunRecord | None = None
+    pause_reason: str | None = None
+    retry_stale: bool = False
+    verify_failure: str | None = None
+    verify_transient: TransientVerifyFailure | None = None
+    verify_timeout_reason: Literal["idle", "ceiling"] | None = None
+
+
+@dataclass(frozen=True)
+class LockedMergeStepResult:
+    """Outcome of final in-lock pre-merge checks and `execute_merge_step_in_lock`."""
+
+    run: RunRecord
+    already_merged_pr: PullRequestInfo | None = None
+    paused_run: RunRecord | None = None
+    pause_reason: str | None = None
+    merged_run: RunRecord | None = None
+    merged_summary: str = ""
+    merge_err: str | None = None
+
+
+@dataclass(frozen=True)
 class BranchFreshnessResult:
     """Outcome of sampling target-branch drift inside `MergeQueue`'s branch lock."""
 
@@ -515,6 +572,39 @@ class BranchFreshnessResult:
     held: bool = False
     pending_verify_profile: bool = False
     verify_timeout_reason: Literal["idle", "ceiling"] | None = None
+    deferred_trial_verify: DeferredTrialMerge | None = None
+
+
+def _sync_target_branch_in_lock(runtime: EngineRuntime, target_branch: str) -> None:
+    if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
+        runtime.fetch_target_origin()
+    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+        runtime.sync_local_target_branch_from_origin(target_branch)
+
+
+def _build_trial_merge_key(
+    runtime: EngineRuntime,
+    *,
+    spec_id: str,
+    cur_target_sha: str,
+    pinned_head_sha: str | None,
+    trial: MergeTrial | None,
+) -> TrialMergeKey:
+    trial_tree_oid: str | None = None
+    envelope_digest: str | None = None
+    if trial is not None:
+        trial_tree_oid = runtime.run_target_git(
+            ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
+        ).stdout.strip()
+        envelope_digest = trial.envelope_digest
+    return TrialMergeKey(
+        target_sha=cur_target_sha,
+        head_sha=pinned_head_sha,
+        forced_verify_profile=runtime.get_forced_verify_profile(spec_id),
+        spec_sha=compute_spec_sha(runtime.spec_store.get_spec(spec_id)),
+        trial_tree_oid=trial_tree_oid,
+        envelope_digest=envelope_digest,
+    )
 
 
 def evaluate_branch_freshness_in_lock(
@@ -529,14 +619,13 @@ def evaluate_branch_freshness_in_lock(
     verify_cmd: str,
     step_round: int,
     stop_event: threading.Event | None = None,
+    defer_trial_merge_verify: bool = False,
+    verified_trial_key: TrialMergeKey | None = None,
 ) -> BranchFreshnessResult:
     """Check in-lock PR state, target drift, mergeability, and optional trial-merge verify."""
     from forgecruise.config import MergeFreshnessPolicy
 
-    if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
-        runtime.fetch_target_origin()
-    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-        runtime.sync_local_target_branch_from_origin(spec.target_branch)
+    _sync_target_branch_in_lock(runtime, spec.target_branch)
 
     in_lock_pr = runtime.safe_get_pull_request(
         branch_name=run.branch_name,
@@ -695,6 +784,49 @@ def evaluate_branch_freshness_in_lock(
                 pending_verify_profile=pending,
                 in_lock_pr_error=None if pending else reason,
             )
+        try:
+            current_key = _build_trial_merge_key(
+                runtime,
+                spec_id=spec.id,
+                cur_target_sha=cur_target_sha,
+                pinned_head_sha=pinned_head_sha,
+                trial=trial,
+            )
+        except (WorkspaceError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                trial=trial,
+                in_lock_pr_error=f"Cannot audit trial-merge tree: {exc}",
+            )
+        if (
+            verified_trial_key is not None
+            and verified_trial_key == current_key
+            and (
+                not spec.is_promotion
+                or (
+                    trial is not None
+                    and verified_trial_key.envelope_digest is not None
+                    and runtime.promotion_envelope_matches(run, trial)
+                )
+            )
+        ):
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                trial=trial,
+                trial_verify_ran=True,
+            )
+        if defer_trial_merge_verify:
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                trial=trial,
+                deferred_trial_verify=DeferredTrialMerge(key=current_key, trial=trial),
+            )
         pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
         try:
             run, passed, trial_fail, trial_transient, trial_timeout_reason = (
@@ -764,6 +896,421 @@ def evaluate_branch_freshness_in_lock(
         cur_target_sha=cur_target_sha,
         in_lock_pr=in_lock_pr,
         trial=trial,
+    )
+
+
+def run_deferred_trial_merge_verify(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    deferred: DeferredTrialMerge,
+    active_wt: Path | None,
+    verify_cmd: str,
+    step_round: int,
+    stop_event: threading.Event | None = None,
+) -> DeferredTrialOutcome:
+    """Execute pinned trial-merge verification outside `merge_branch(spec.target_branch)`."""
+    if stop_event is not None and stop_event.is_set():
+        return DeferredTrialOutcome(run=run, launched=False, cancelled=True, trial=deferred.trial)
+
+    pre_trial_forced = runtime.get_forced_verify_profile(spec.id)
+    if (
+        pre_trial_forced != deferred.key.forced_verify_profile
+        or runtime.store.get_spec_controls(spec.id).held
+        or runtime.store.has_pending_control_intent(
+            spec.id, (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE)
+        )
+    ):
+        return DeferredTrialOutcome(
+            run=run, launched=False, control_changed=True, trial=deferred.trial
+        )
+
+    try:
+        updated_run, passed, trial_fail, trial_transient, trial_timeout_reason = (
+            _run_trial_merge_verify_with_timeout(
+                runtime,
+                spec,
+                run,
+                active_wt,
+                deferred.key.target_sha,
+                deferred.key.head_sha,
+                verify_cmd,
+                step_round,
+                trial=deferred.trial,
+                stop_event=stop_event,
+            )
+        )
+    except VerifyProfileError as exc:
+        return DeferredTrialOutcome(
+            run=run,
+            launched=True,
+            trial=deferred.trial,
+            in_lock_pr_error=str(exc),
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return DeferredTrialOutcome(
+            run=updated_run,
+            launched=True,
+            cancelled=True,
+            trial=deferred.trial,
+        )
+
+    if passed:
+        return DeferredTrialOutcome(
+            run=updated_run,
+            launched=True,
+            verified_key=deferred.key,
+            trial=deferred.trial,
+        )
+
+    post_trial_forced = runtime.get_forced_verify_profile(spec.id)
+    pending_after_trial = runtime.store.has_pending_control_intent(
+        spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
+    )
+    if pending_after_trial:
+        return DeferredTrialOutcome(
+            run=updated_run,
+            launched=True,
+            trial=deferred.trial,
+            pending_verify_profile=True,
+        )
+    if post_trial_forced != pre_trial_forced:
+        return DeferredTrialOutcome(
+            run=updated_run,
+            launched=True,
+            trial=deferred.trial,
+            in_lock_pr_error=trial_fail,
+        )
+    return DeferredTrialOutcome(
+        run=updated_run,
+        launched=True,
+        trial=deferred.trial,
+        verify_failure=trial_fail,
+        verify_transient=trial_transient,
+        verify_timeout_reason=trial_timeout_reason,
+    )
+
+
+def adjudicate_deferred_trial_failure_in_lock(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    deferred: DeferredTrialMerge,
+    outcome: DeferredTrialOutcome,
+    handoff_stage: HandoffStage,
+    stop_event: threading.Event | None = None,
+) -> FailedTrialDisposition:
+    """Re-enter the branch lock briefly to adjudicate a failed unlocked trial-merge verify."""
+    _sync_target_branch_in_lock(runtime, spec.target_branch)
+    if stop_event is not None and stop_event.is_set():
+        return FailedTrialDisposition(run=run, pause_reason="Landing cancelled")
+
+    in_lock_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name,
+        pr_number=pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
+    )
+    if (
+        in_lock_pr is not None
+        and in_lock_pr.number == pr_number
+        and in_lock_pr.state == PullRequestState.MERGED
+    ):
+        return FailedTrialDisposition(run=run, already_merged_pr=in_lock_pr)
+
+    if pr_err := validate_in_lock_pr_before_drift(runtime, spec, run, pr_number, in_lock_pr):
+        return FailedTrialDisposition(run=run, pause_reason=pr_err)
+
+    if paused := pause_run_for_control_gate(
+        runtime,
+        spec,
+        run,
+        handoff_stage=handoff_stage,
+        force_profile=outcome.pending_verify_profile,
+    ):
+        return FailedTrialDisposition(run=paused, paused_run=paused)
+
+    if outcome.in_lock_pr_error is not None:
+        return FailedTrialDisposition(run=run, pause_reason=outcome.in_lock_pr_error)
+
+    live_forced = runtime.get_forced_verify_profile(spec.id)
+    if live_forced != deferred.key.forced_verify_profile:
+        prev_prof = deferred.key.forced_verify_profile or "default"
+        return FailedTrialDisposition(
+            run=run,
+            pause_reason=(
+                f"Stale trial-merge verification rejected for {spec.id}: verify profile escalated "
+                f"({prev_prof} -> {live_forced or 'default'})."
+            ),
+        )
+
+    if paused := pause_on_landing_approval_error(runtime, spec, run, handoff_stage=handoff_stage):
+        return FailedTrialDisposition(run=paused, paused_run=paused)
+
+    if stop_event is not None and stop_event.is_set():
+        return FailedTrialDisposition(run=run, pause_reason="Landing cancelled")
+
+    locked_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
+    locked_spec_sha = compute_spec_sha(runtime.spec_store.get_spec(spec.id))
+    is_ordinary_failure = (
+        outcome.verify_transient is None
+        and outcome.verify_timeout_reason is None
+        and outcome.in_lock_pr_error is None
+        and not outcome.pending_verify_profile
+    )
+    if is_ordinary_failure and (
+        locked_target_sha != deferred.key.target_sha or locked_spec_sha != deferred.key.spec_sha
+    ):
+        return FailedTrialDisposition(run=run, retry_stale=True)
+
+    return FailedTrialDisposition(
+        run=run,
+        verify_failure=outcome.verify_failure,
+        verify_transient=outcome.verify_transient,
+        verify_timeout_reason=outcome.verify_timeout_reason,
+    )
+
+
+def finalize_ready_merge_in_lock(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    fresh: BranchFreshnessResult,
+    pr_number: int,
+    step_round: int,
+    handoff_stage: HandoffStage,
+    cleanup_worktrees: Any,
+    stop_event: threading.Event | None = None,
+) -> LockedMergeStepResult:
+    """Run final pre-merge checks, reserve `MERGING`, and execute the merge inside the lock."""
+    cur_target_sha = fresh.cur_target_sha
+    final_pr = (
+        runtime.safe_get_pull_request(
+            branch_name=run.branch_name,
+            pr_number=pr_number,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
+        if fresh.trial_verify_ran
+        else fresh.in_lock_pr
+    )
+    if (
+        final_pr is not None
+        and final_pr.number == pr_number
+        and final_pr.state == PullRequestState.MERGED
+    ):
+        return LockedMergeStepResult(run=run, already_merged_pr=final_pr)
+    if reason := pre_merge_error(runtime, spec, run, pr_number, final_pr):
+        return LockedMergeStepResult(run=run, pause_reason=reason)
+    if paused := pause_on_landing_approval_error(runtime, spec, run, handoff_stage=handoff_stage):
+        return LockedMergeStepResult(run=paused, paused_run=paused)
+    if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
+        try:
+            runtime.git_ops.verify_remote_target(spec.target_branch, cur_target_sha)
+        except WorkspaceError as exc:
+            return LockedMergeStepResult(run=run, pause_reason=str(exc))
+    if runtime.resolve_target_branch_sha(spec.target_branch) != cur_target_sha:
+        return LockedMergeStepResult(
+            run=run, pause_reason="Target changed during merge verification, retry required"
+        )
+    if stop_event is not None and stop_event.is_set():
+        return LockedMergeStepResult(run=run, pause_reason="Landing cancelled")
+    if spec.is_promotion and (
+        fresh.trial is None or not runtime.promotion_envelope_matches(run, fresh.trial)
+    ):
+        return LockedMergeStepResult(
+            run=run,
+            pause_reason=(
+                "Promotion member envelope changed during verification. Retry to re-audit."
+            ),
+        )
+    strategy = runtime.resolve_merge_strategy(spec)
+    if error := runtime.merge_strategy_error(strategy):
+        return LockedMergeStepResult(run=run, pause_reason=error)
+    run = reserve_merge_or_pause(runtime, spec, run, handoff_stage=handoff_stage)
+    if run.phase != RunPhase.MERGING:
+        return LockedMergeStepResult(run=run, paused_run=run)
+    merged_run, merged_summary, merge_err, cancelled_in_merge = execute_merge_step_in_lock(
+        runtime,
+        spec=spec,
+        run=run,
+        pr_number=pr_number,
+        step_round=step_round,
+        cur_target_sha=cur_target_sha,
+        strategy=strategy,
+        cleanup_worktrees=cleanup_worktrees,
+        stop_event=stop_event,
+    )
+    if cancelled_in_merge:
+        return LockedMergeStepResult(run=run, pause_reason="Landing cancelled")
+    return LockedMergeStepResult(
+        run=run,
+        merged_run=merged_run,
+        merged_summary=merged_summary,
+        merge_err=merge_err,
+    )
+
+
+def check_landing_spec_prerequisites(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    by_id: dict[str, SpecContract],
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Block landing on SPIKE specs, branch policy errors, unmet depends_on, or merge_after."""
+    from forgecruise.engine._helpers import (
+        check_merge_after_prerequisites,
+        format_merge_after_hold_reason,
+        format_spike_pause,
+    )
+    from forgecruise.models import SpecKind, SpecStatus
+
+    if spec.kind == SpecKind.SPIKE:
+        spike_reason, spike_cli = format_spike_pause(spec.id, runtime.cli_flag)
+        return pause_awaiting_pr_approval(
+            runtime,
+            spec,
+            run,
+            spike_reason,
+            suggested_cli=spike_cli,
+            handoff_stage=handoff_stage,
+            extra_payload={"reason_code": "spike_non_mergeable"},
+        )
+    if policy_err := runtime.branch_policy_error(spec):
+        return runtime.pause_cb(spec, run, policy_err, handoff_stage=handoff_stage)
+    if not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin():
+        runtime.fetch_target_origin()
+    unmet = [
+        dep for dep in spec.depends_on if dep not in by_id or by_id[dep].status != SpecStatus.MERGED
+    ]
+    if unmet:
+        return pause_awaiting_pr_approval(
+            runtime,
+            spec,
+            run,
+            f"Refusing to merge {spec.id}: unmet dependencies ({', '.join(unmet)}).",
+            suggested_cli=f"forgecruise run once --spec {spec.id}{runtime.cli_flag}",
+            handoff_stage=handoff_stage,
+        )
+    closed_ma, pending_ma = check_merge_after_prerequisites(spec, by_id)
+    if closed_ma or pending_ma:
+        ma_reason, ma_payload = format_merge_after_hold_reason(spec.id, closed_ma, pending_ma)
+        return pause_awaiting_pr_approval(
+            runtime,
+            spec,
+            run,
+            ma_reason,
+            suggested_cli=f"forgecruise run once --spec {spec.id}{runtime.cli_flag}",
+            handoff_stage=handoff_stage,
+            extra_payload=ma_payload,
+        )
+    return None
+
+
+def cleanup_active_worktrees(runtime: EngineRuntime, spec_id: str, active_wt: Path | None) -> None:
+    """Clean up active and canonical worktrees registered for `spec_id`."""
+    checker = getattr(runtime.sandbox, "is_registered_worktree", None)
+    if active_wt is not None and (not callable(checker) or checker(active_wt)):
+        runtime.sandbox.cleanup_worktree(active_wt)
+    canonical = runtime.sandbox.worktree_path_for(spec_id)
+    if (
+        canonical != active_wt
+        and canonical.exists()
+        and (not callable(checker) or checker(canonical))
+    ):
+        runtime.sandbox.cleanup_worktree(canonical)
+
+
+def pause_awaiting_pr_approval(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    message: str,
+    *,
+    suggested_cli: str,
+    handoff_stage: HandoffStage,
+    extra_payload: dict[str, object] | None = None,
+) -> RunRecord:
+    """Pause (or idempotently update reason/CLI) at `AWAITING_PR_APPROVAL`."""
+    if (
+        run.phase == RunPhase.NEEDS_HUMAN
+        and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    ):
+        if run.status_reason == message and run.suggested_cli == suggested_cli:
+            return run
+        return runtime.store.update_run(
+            run.model_copy(update={"status_reason": message, "suggested_cli": suggested_cli})
+        )
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason=message,
+        suggested_cli=suggested_cli,
+        handoff_stage=handoff_stage,
+        extra_event_payload=extra_payload,
+    )
+
+
+def pause_if_pr_not_ready_for_landing(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    live_pr: PullRequestInfo,
+    *,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Return a paused/unchanged run when PR head_sha, approval, or checks are not ready."""
+    head_sha_lagging = bool(live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha)
+    stale_spike_approval = runtime.has_stale_spike_approval(spec, run, live_pr)
+    if (
+        not head_sha_lagging
+        and not stale_spike_approval
+        and is_pr_checks_and_approval_ready(runtime, spec.target_branch, live_pr)
+    ):
+        return None
+    if not run.phase.is_transient:
+        return run
+    needs_approval = runtime.requires_human_approval(spec.target_branch)
+    if head_sha_lagging:
+        reason = (
+            f"Waiting for host PR #{live_pr.number} head_sha to catch up "
+            f"and CI checks to settle on {spec.target_branch!r}."
+        )
+    elif stale_spike_approval:
+        reason = (
+            f"Prior SPIKE PR #{live_pr.number} approval was invalidated on "
+            f"conversion; fresh human PR approval required on {spec.target_branch!r}."
+        )
+    elif needs_approval and not live_pr.approved:
+        reason = (
+            f"All checks and review passed; awaiting human PR approval on "
+            f"{spec.target_branch!r} (PR #{live_pr.number})."
+        )
+    else:
+        reason = (
+            f"Waiting for PR #{live_pr.number} readiness on "
+            f"{spec.target_branch!r} (checks={live_pr.checks_status.value})."
+        )
+    cli = (
+        f"forgecruise pr approve {spec.id}{runtime.cli_flag}"
+        if needs_approval and not head_sha_lagging
+        else f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
+    )
+    return runtime.pause_needs_human(
+        spec=spec,
+        run=run,
+        gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+        reason=reason,
+        suggested_cli=cli,
+        handoff_stage=handoff_stage,
     )
 
 
