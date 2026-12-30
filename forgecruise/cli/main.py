@@ -1043,6 +1043,23 @@ def cmd_spec_list(
     console.print(table)
 
 
+def _format_spec_display_path(ctx: WorkspaceContext, file_path: str) -> str:
+    """Format a Spec path so it is directly openable from the current working directory."""
+    if not file_path:
+        return file_path
+    raw = Path(file_path)
+    if raw.is_absolute():
+        return file_path
+    abs_path = ctx.control_root / raw
+    cwd = Path.cwd()
+    if cwd.is_relative_to(ctx.workspace_root):
+        try:
+            return Path(os.path.relpath(abs_path, cwd)).as_posix()
+        except ValueError:
+            return str(abs_path)
+    return str(abs_path)
+
+
 @spec_app.command("show")
 def cmd_spec_show(
     spec_id: str,
@@ -1079,6 +1096,7 @@ def cmd_spec_show(
         _emit_json(view.model_dump(mode="json"))
         return
 
+    display_path = _format_spec_display_path(ctx, view.file_path)
     console.print(f"[bold]{rich_escape(view.id)}[/bold] — {rich_escape(view.title)}")
     console.print(
         f"Kind: [cyan]{rich_escape(view.kind.value)}[/cyan] | "
@@ -1086,7 +1104,8 @@ def cmd_spec_show(
         f"Owner: {rich_escape(view.owner or '-')} | "
         f"Dispatch: {rich_escape(view.dispatch_mode.value)} | "
         f"Target: `{rich_escape(view.target_branch)}` | "
-        f"File: `{rich_escape(view.file_path)}`"
+        f"File: `{rich_escape(display_path)}`",
+        soft_wrap=True,
     )
     if view.promote_from:
         promo_parts = [
@@ -1338,9 +1357,11 @@ def cmd_spec_new(
     if json_mode:
         _emit_json(created.model_dump(mode="json"))
     else:
+        display_path = _format_spec_display_path(ctx, created.file_path)
         console.print(
             f"[green]Created[/green] [bold]{rich_escape(created.id)}[/bold] "
-            f"at `{rich_escape(created.file_path)}`"
+            f"at `{rich_escape(display_path)}`",
+            soft_wrap=True,
         )
 
 
@@ -1539,12 +1560,14 @@ def cmd_spec_promote(
     if json_mode:
         _emit_json(created.model_dump(mode="json"))
     else:
+        display_path = _format_spec_display_path(ctx, created.file_path)
         console.print(
             f"[green]Created Promotion Spec[/green] [bold]{rich_escape(created.id)}[/bold] "
             f"(`{rich_escape(str(created.promote_from))}` -> "
             f"`{rich_escape(created.target_branch)}`, "
             f"status={rich_escape(created.status.value)}, members={len(created.depends_on)}) "
-            f"at `{rich_escape(created.file_path)}`"
+            f"at `{rich_escape(display_path)}`",
+            soft_wrap=True,
         )
 
 
