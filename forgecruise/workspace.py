@@ -2328,6 +2328,26 @@ def _extract_submodule_tar_safely(
         )
 
 
+class _VerifySlotAllocator:
+    """Thread-safe lowest-free non-negative verification slot allocator."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_use: set[int] = set()
+
+    def acquire(self) -> int:
+        with self._lock:
+            slot_id = 0
+            while slot_id in self._in_use:
+                slot_id += 1
+            self._in_use.add(slot_id)
+            return slot_id
+
+    def release(self, slot_id: int) -> None:
+        with self._lock:
+            self._in_use.discard(slot_id)
+
+
 class GitWorktreeSandbox:
     """Control-plane isolated Git worktree sandbox enforcing hook disabling & clean env."""
 
@@ -2450,6 +2470,7 @@ class GitWorktreeSandbox:
         self.author_email = author_email
         self.repo_locks = repo_locks or GitRepoLocks()
         self.verify_semaphore = verify_semaphore
+        self._verify_slot_allocator = _VerifySlotAllocator()
 
     def _run_git(
         self,
@@ -6373,7 +6394,7 @@ class GitWorktreeSandbox:
         stable_env = {
             k: v
             for k, v in sorted(env.items())
-            if k != "FORGECRUISE_CHANGED_FILES_FILE"
+            if k not in {"FORGECRUISE_CHANGED_FILES_FILE", "FORGECRUISE_VERIFY_SLOT_ID"}
             and not (
                 k in {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}
                 and (v == sentinel or v.startswith(f"{sentinel}/"))
@@ -6894,7 +6915,9 @@ class GitWorktreeSandbox:
                     timeout_reason="ceiling",
                 )
 
+            slot_id: int | None = None
             try:
+                slot_id = self._verify_slot_allocator.acquire()
                 attempt_timeout: float = float(effective_timeout_sec)
                 budget_capped = False
                 if budget_deadline is not None:
@@ -6960,9 +6983,12 @@ class GitWorktreeSandbox:
                         prepend_worktree_pythonpath=self.prepend_worktree_pythonpath,
                         changed_files_manifest=manifest_path,
                         verify_scratch_root=self.verify_scratch_root,
+                        verify_slot_id=slot_id,
                     )
                     res = self.verify_executor.execute(request)
             finally:
+                if slot_id is not None:
+                    self._verify_slot_allocator.release(slot_id)
                 if self.verify_semaphore is not None:
                     self.verify_semaphore.release()
 

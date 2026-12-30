@@ -17,6 +17,7 @@ from forgecruise.config import (
     HostReadOnlyMount,
     ProjectConfig,
     VerifyCacheMount,
+    VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
     WorkspaceContext,
@@ -1557,3 +1558,87 @@ def test_verify_env_equivalence_snapshot_excludes_manifest_and_host_executor_del
     run = engine.tick(spec_id=spec.id)[0]
     assert run.phase == RunPhase.MERGED, run.status_reason
     assert sum(step.kind == StepKind.VERIFY for step in runtime_store.list_steps(run.id)) == 1
+
+
+def test_verify_cache_mount_scope_validation_fingerprint_and_host_slot_env(
+    temp_repo: Path,
+) -> None:
+    """FEAT-089: Validate cache_mounts.scope, fingerprint stability, and HostVerifyExecutor slot."""
+    # 1. Default scope is SHARED; explicit shared/per_slot accepted; invalid scope/extra rejected
+    legacy_mount = VerifyCacheMount(name="pip", target="/cache/pip")
+    assert legacy_mount.scope == VerifyCacheMountScope.SHARED
+    shared_mount = VerifyCacheMount(
+        name="pip", target="/cache/pip", scope=VerifyCacheMountScope.SHARED
+    )
+    per_slot_mount = VerifyCacheMount(
+        name="pip", target="/cache/pip", scope=VerifyCacheMountScope.PER_SLOT
+    )
+    assert per_slot_mount.scope == VerifyCacheMountScope.PER_SLOT
+
+    for bad_mount in (
+        {"name": "pip", "target": "/cache/pip", "scope": "global"},
+        {"name": "pip", "target": "/cache/pip", "scope": None},
+        {"name": "pip", "target": "/cache/pip", "scope": "per_slot", "unknown": 1},
+    ):
+        with pytest.raises(ValidationError):
+            VerifyCacheMount.model_validate(bad_mount)
+
+    # 2. Pre-change byte-identical fingerprint fixture for shared vs distinct for per_slot
+    pre_change_shared_fp = "sha256:5a993039d9b1f9db9634411375f88418392935ff72f1b1fcb2e8a79dcc55b7b4"
+    cfg_default = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        cache_mounts=[legacy_mount],
+    )
+    cfg_explicit_shared = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        cache_mounts=[shared_mount],
+    )
+    cfg_per_slot = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        cache_mounts=[per_slot_mount],
+    )
+    assert verify_executor_config_fingerprint(cfg_default) == pre_change_shared_fp
+    assert verify_executor_config_fingerprint(cfg_explicit_shared) == pre_change_shared_fp
+    assert verify_executor_config_fingerprint(cfg_per_slot) != pre_change_shared_fp
+
+    # 3. HostVerifyExecutor exports FORGECRUISE_VERIFY_SLOT_ID & overrides/strips spoofed host env
+    executor = HostVerifyExecutor()
+    cmd = 'python3 -c \'import os; print(os.environ.get("FORGECRUISE_VERIFY_SLOT_ID", "ABSENT"))\''
+    res_slot = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=temp_repo,
+            verify_cmd=cmd,
+            env={"PATH": "/usr/bin:/bin", "FORGECRUISE_VERIFY_SLOT_ID": "999"},
+            timeout_sec=30.0,
+            verify_slot_id=2,
+        )
+    )
+    assert res_slot.returncode == 0
+    assert res_slot.stdout.strip() == "2"
+
+    res_none = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=temp_repo,
+            verify_cmd=cmd,
+            env={"PATH": "/usr/bin:/bin", "FORGECRUISE_VERIFY_SLOT_ID": "999"},
+            timeout_sec=30.0,
+            verify_slot_id=None,
+        )
+    )
+    assert res_none.returncode == 0
+    assert res_none.stdout.strip() == "ABSENT"
+
+    for bad_slot in (-1, True):
+        with pytest.raises(WorkspaceError, match="verify_slot_id"):
+            executor.execute(
+                VerifyExecutionRequest(
+                    checkout_path=temp_repo,
+                    verify_cmd="true",
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout_sec=30.0,
+                    verify_slot_id=bad_slot,  # type: ignore[arg-type]
+                )
+            )
