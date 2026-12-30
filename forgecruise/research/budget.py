@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -430,6 +430,14 @@ class ResearchBudgetAllocator:
             usage={dim: 0 for dim in BUDGET_DIMENSIONS},
         )
 
+    @staticmethod
+    def _closed_allocations(entries: Sequence[Mapping[str, Any]]) -> set[str]:
+        return {
+            str(row["allocation_id"])
+            for row in entries
+            if str(row.get("entry_kind")) in {"settle", "release"}
+        }
+
     def release_all_for_attempt(
         self,
         attempt_id: str,
@@ -439,7 +447,14 @@ class ResearchBudgetAllocator:
     ) -> None:
         """Idempotently release every open reservation belonging to `attempt_id`."""
         entries = self.store.list_research_budget_entries(attempt_id)
-        alloc_ids = sorted({str(row["allocation_id"]) for row in entries})
+        closed = self._closed_allocations(entries)
+        alloc_ids = sorted(
+            {
+                str(row["allocation_id"])
+                for row in entries
+                if str(row["allocation_id"]) not in closed
+            }
+        )
         for alloc_id in alloc_ids:
             self.release(
                 attempt_id,
@@ -456,9 +471,12 @@ class ResearchBudgetAllocator:
         replay_usage: BudgetUsage | None = None,
         settlement_suffix: str = "final",
     ) -> None:
-        """Idempotently settle search + replay allocations for `attempt_id`."""
+        """Idempotently settle open search + replay allocations for `attempt_id`."""
         entries = self.store.list_research_budget_entries(attempt_id)
-        alloc_ids = {str(row["allocation_id"]) for row in entries}
+        closed = self._closed_allocations(entries)
+        alloc_ids = {
+            str(row["allocation_id"]) for row in entries if str(row["allocation_id"]) not in closed
+        }
         search_alloc = search_allocation_id_for(attempt_id)
         replay_alloc = replay_allocation_id_for(attempt_id)
         if search_alloc in alloc_ids:
@@ -504,17 +522,26 @@ class ResearchBudgetAllocator:
     ) -> None:
         """Retain active reservations on `unknown` status so ceilings cannot be oversubscribed."""
         entries = self.store.list_research_budget_entries(attempt_id)
+        closed = self._closed_allocations(entries)
         target_allocs = (
             [allocation_id]
             if allocation_id is not None
             else sorted(
-                {str(row["allocation_id"]) for row in entries if row["entry_kind"] == "reserve"}
+                {
+                    str(row["allocation_id"])
+                    for row in entries
+                    if row["entry_kind"] == "reserve" and str(row["allocation_id"]) not in closed
+                }
             )
         )
         by_alloc = {
-            str(row["allocation_id"]): row for row in entries if row["entry_kind"] == "reserve"
+            str(row["allocation_id"]): row
+            for row in entries
+            if row["entry_kind"] == "reserve" and str(row["allocation_id"]) not in closed
         }
         for alloc_id in target_allocs:
+            if alloc_id in closed:
+                continue
             reserve_row = by_alloc.get(alloc_id)
             if reserve_row is None:
                 continue

@@ -448,6 +448,8 @@ def build_research_paths(ctx: WorkspaceContext) -> ResearchPathsContext | None:
 
 def build_research_backend_factory(
     ctx: WorkspaceContext,
+    *,
+    store: RuntimeStore | None = None,
 ) -> Callable[[str], ResearchBackend]:
     """Wire `local_process` & `container` research adapters from `local.yaml` bindings."""
     policy = ctx.config.research_policy
@@ -458,7 +460,7 @@ def build_research_backend_factory(
             backend_name=backend_name,
             policy=policy,
             state_root=state_root,
-            store=None,
+            store=store,
         )
 
     return _create
@@ -615,7 +617,7 @@ def build_engine(
     host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
     injector = LessonInjector(resolved_lesson_store, policy=cfg.lesson_policy)
     research_paths = build_research_paths(ctx)
-    research_backend_factory = build_research_backend_factory(ctx)
+    research_backend_factory = build_research_backend_factory(ctx, store=store)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
         config=cfg,

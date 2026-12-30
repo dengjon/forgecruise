@@ -1898,6 +1898,12 @@ def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_
             "reason": "drop it",
         },
     )
+    i_unbound_cancel = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.RESEARCH_CANCEL,
+        spec_id=spike.id,
+        actor="bob",
+        payload={"reason": "missing attempt_id and epoch"},
+    )
     i_stale_cancel = runtime_store.enqueue_intent(
         kind=ControlIntentKind.RESEARCH_CANCEL,
         spec_id=spike.id,
@@ -1916,6 +1922,7 @@ def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_
         scheduler._drain_control_intents(pool, lambda _f: None)
 
     assert runtime_store.get_intent(i_bot.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
+    assert runtime_store.get_intent(i_unbound_cancel.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
     assert runtime_store.get_intent(i_stale_cancel.id).status == ControlIntentStatus.FAILED  # type: ignore[union-attr]
     # CANCEL ran FIRST ahead of DECIDE, so CANCEL succeeded and DECIDE then failed cleanly!
     assert runtime_store.get_intent(i_cancel.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]

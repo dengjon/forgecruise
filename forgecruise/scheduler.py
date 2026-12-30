@@ -1561,6 +1561,13 @@ class ConcurrentScheduler:
                             att.epoch,
                             lease_ttl_sec=self._lease_ttl_sec,
                             lease_owner_pid=owner_pid,
+                            expected_substates=(
+                                "staging",
+                                "launching",
+                                "executing",
+                                "collecting",
+                                "auditing",
+                            ),
                         )
             entry.last_lease_renew_monotonic = now
             renewed_any = True
@@ -1648,10 +1655,23 @@ class ConcurrentScheduler:
         ):
             att = engine.store.get_active_research_attempt(entry.project.project_id, entry.spec.id)
             if att is not None and att.run_id == latest.id:
+                allocator = engine.research_lane._allocator()
+                if att.substate == "staging" and att.request_sha is None:
+                    allocator.release_all_for_attempt(
+                        att.attempt_id, settlement_suffix="worker_crash_staging"
+                    )
+                    return engine.research_lane._pause_infra_aborted(
+                        spec=entry.spec,
+                        attempt=att,
+                        reason=message,
+                    )
+                allocator.retain_unknown(att.attempt_id, settlement_id="unknown:worker_crash")
                 return engine.research_lane._pause_infra_aborted(
                     spec=entry.spec,
                     attempt=att,
                     reason=message,
+                    outcome="lookup_uncertain",
+                    new_substate=None,
                 )
             return latest
         h_stage = (
@@ -2452,14 +2472,26 @@ class ConcurrentScheduler:
             if isinstance(raw_attempt_id, str) and raw_attempt_id.strip()
             else None
         )
-        epoch: int | None = None
-        if raw_epoch is not None:
-            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 1:
-                self._fail_intent(
-                    proj, intent, f"Invalid epoch {raw_epoch!r} in research_cancel intent."
-                )
-                return
-            epoch = raw_epoch
+        if attempt_id is None:
+            self._fail_intent(
+                proj,
+                intent,
+                "Malformed research_cancel intent: requires bound attempt_id and epoch.",
+            )
+            return
+        if (
+            raw_epoch is None
+            or isinstance(raw_epoch, bool)
+            or not isinstance(raw_epoch, int)
+            or raw_epoch < 1
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Malformed research_cancel intent: invalid or missing epoch {raw_epoch!r}.",
+            )
+            return
+        epoch = raw_epoch
         reason = str(payload.get("reason") or "")
 
         if in_flight_entry is not None:
@@ -2467,8 +2499,8 @@ class ConcurrentScheduler:
             active_att = proj.engine.store.get_active_research_attempt(proj.project_id, spec.id)
             if (
                 active_att is not None
-                and (attempt_id is None or active_att.attempt_id == attempt_id)
-                and (epoch is None or active_att.epoch == epoch)
+                and active_att.attempt_id == attempt_id
+                and active_att.epoch == epoch
             ):
                 in_flight_entry.abort_event.set()
         try:
@@ -2907,8 +2939,25 @@ class ConcurrentScheduler:
             raise pending_exc
         return interrupted, (clean_drained and interrupted == 0)
 
-    def _revisit_expired_research(self, projects: Sequence[ScheduledProject]) -> None:
-        """Periodically revisit pending research outbox rows and expired/uncertain leases."""
+    def _run_research_monitor_worker(
+        self,
+        project: ScheduledProject,
+        spec: SpecContract,
+        attempt: Any,
+        worker_stop: _WorkerCancellationEvent,
+    ) -> RunRecord | None:
+        return project.engine.research_lane.resume_recovered_research_attempt(
+            spec, attempt, stop_event=worker_stop
+        )
+
+    def _revisit_expired_research(
+        self,
+        projects: Sequence[ScheduledProject],
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        notify_done: Callable[[Future[RunRecord | None]], None] | None = None,
+    ) -> None:
+        """Periodically revisit pending outbox rows, expired leases/deadlines, and live jobs."""
         now_dt = datetime.now(UTC)
         for proj in projects:
             in_flight_run_ids = {e.run.id for e in self._in_flight_for_project(proj.project_id)}
@@ -2918,7 +2967,7 @@ class ConcurrentScheduler:
                         project_id=proj.project_id
                     )
                 )
-                has_expired = False
+                needs_reconcile = False
                 if proj.engine.config.research_policy.enabled:
                     for att in proj.engine.store.list_active_research_attempts(
                         project_id=proj.project_id
@@ -2926,11 +2975,58 @@ class ConcurrentScheduler:
                         if att.run_id in in_flight_run_ids or att.substate == "awaiting_decision":
                             continue
                         exp = parse_iso_utc(att.lease_until) if att.lease_until else None
-                        if exp is None or exp <= now_dt:
-                            has_expired = True
+                        ddl = parse_iso_utc(att.deadline_at) if att.deadline_at else None
+                        if exp is None or exp <= now_dt or (ddl is not None and ddl <= now_dt):
+                            needs_reconcile = True
                             break
-                if has_outbox or has_expired:
-                    proj.engine.research_lane.reconcile_research_state()
+                if has_outbox or needs_reconcile:
+                    proj.engine.research_lane.reconcile_research_state(
+                        exclude_run_ids=in_flight_run_ids
+                    )
+
+                if (
+                    executor is not None
+                    and notify_done is not None
+                    and proj.engine.config.research_policy.enabled
+                    and not self._is_stop_requested()
+                    and not self._is_drain_requested()
+                ):
+                    in_flight_run_ids = {
+                        e.run.id for e in self._in_flight_for_project(proj.project_id)
+                    }
+                    for att in proj.engine.store.list_active_research_attempts(
+                        project_id=proj.project_id
+                    ):
+                        if att.run_id in in_flight_run_ids:
+                            continue
+                        if att.substate not in {"launching", "executing"}:
+                            continue
+                        run = proj.engine.store.get_run(att.run_id)
+                        if run is None or run.phase != RunPhase.RESEARCHING:
+                            continue
+                        try:
+                            spec = proj.engine.spec_store.get_spec(att.spec_id)
+                        except Exception:
+                            continue
+                        spec_abort = threading.Event()
+                        worker_stop = self._make_worker_stop_event(spec_abort)
+                        fut = executor.submit(
+                            self._run_research_monitor_worker,
+                            proj,
+                            spec,
+                            att,
+                            worker_stop,
+                        )
+                        self._in_flight[(proj.project_id, run.id)] = _InFlightEntry(
+                            project=proj,
+                            spec=spec,
+                            run=run,
+                            future=fut,
+                            abort_event=spec_abort,
+                            kind="spec",
+                        )
+                        fut.add_done_callback(notify_done)
+                        in_flight_run_ids.add(run.id)
             except Exception as exc:
                 self._report_error(
                     f"Research revisit error ({proj.project_id}): {exc}", project=proj
@@ -3288,7 +3384,11 @@ class ConcurrentScheduler:
                         )
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
                     if full_scan_due and not self._is_stop_requested():
-                        self._revisit_expired_research(cycle_projects)
+                        self._revisit_expired_research(
+                            cycle_projects,
+                            executor=executor,
+                            notify_done=_notify_worker_done,
+                        )
 
                     if not self._is_stop_requested() and not self._is_drain_requested():
                         for proj in cycle_projects:

@@ -279,3 +279,88 @@ def test_simultaneous_claims_aggregate_ceiling_settlement_unknown_retention_and_
         # Only att2 (unknown-retained) remains outstanding!
         assert outstanding["wall_seconds"] == 60
         assert outstanding["parallelism"] == 1
+
+
+def test_closed_allocation_rejects_second_settlement_or_release_across_distinct_ids(
+    tmp_path: Path,
+) -> None:
+    """Once an allocation is settled/released, distinct settlement_ids cannot double-charge it."""
+    policy = _policy(ResearchBudget(wall_seconds=120, trials=20, parallelism=2))
+    t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    with RuntimeStore(tmp_path / "runtime.db") as store:
+        allocator = ResearchBudgetAllocator(store, policy, project_id="demo")
+        res = allocator.reserve_attempt(
+            spec_id="SPIKE-010",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_B,
+            backend="local-sim",
+            contract_budget=ResearchBudget(wall_seconds=60, trials=8, parallelism=1),
+            branch_name="fc/research-SPIKE-010",
+            target_branch="main",
+            replay_pairs=1,
+            now=t0,
+        )
+        assert res is not None
+        _run, att, _bres = res
+
+        search_alloc = search_allocation_id_for(att.attempt_id)
+        replay_alloc = replay_allocation_id_for(att.attempt_id)
+        usage1 = BudgetUsage(wall_seconds=15, cpu_seconds=10, trials=3, parallelism=1)
+        assert (
+            allocator.settle(
+                att.attempt_id,
+                allocation_id=search_alloc,
+                settlement_id="settle:search",
+                phase="search",
+                usage=usage1,
+            )
+            is True
+        )
+        # Distinct settlement_id on settled search_alloc MUST return False (no double charge)
+        assert (
+            allocator.settle(
+                att.attempt_id,
+                allocation_id=search_alloc,
+                settlement_id="settle:cancelled",
+                phase="search",
+                usage=BudgetUsage(wall_seconds=99, trials=99, parallelism=1),
+            )
+            is False
+        )
+        assert (
+            allocator.release(
+                att.attempt_id,
+                allocation_id=search_alloc,
+                settlement_id="release:late",
+            )
+            is False
+        )
+        # `settle_all_for_attempt` settles ONLY the still-open replay_alloc (releases it here)
+        allocator.settle_all_for_attempt(
+            att.attempt_id,
+            search_usage=BudgetUsage(wall_seconds=50, trials=10, parallelism=1),
+            replay_usage=None,
+            settlement_suffix="cancelled",
+        )
+        # `retain_unknown` on already-closed allocations inserts nothing
+        allocator.retain_unknown(att.attempt_id, settlement_id="unknown:after_close")
+        summary = allocator.summarize_attempt_budget(att.attempt_id)
+        assert summary["settled"]["wall_seconds"] == 15
+        assert summary["settled"]["trials"] == 3
+        assert summary["retained_allocations"] == []
+        assert summary["unknown_allocations"] == []
+        # Verify replay_alloc was released once and search_alloc settled once
+        entries = store.list_research_budget_entries(att.attempt_id)
+        search_terminals = [
+            e
+            for e in entries
+            if e["allocation_id"] == search_alloc and e["entry_kind"] in {"settle", "release"}
+        ]
+        replay_terminals = [
+            e
+            for e in entries
+            if e["allocation_id"] == replay_alloc and e["entry_kind"] in {"settle", "release"}
+        ]
+        assert len(search_terminals) == 1
+        assert len(replay_terminals) == 1

@@ -5380,8 +5380,12 @@ def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
         SpecProposalConflictError,
         apply_reserved_spec_proposal,
         prepare_reserved_spec_proposal,
+        write_create_only_markdown_artifact,
     )
     from forgecruise.specs import FilesystemSpecStore
+
+    # Untrusted LLM JSON schema must NOT expose provenance_from (prevents dedupe bypass/forgery)
+    assert "provenance_from" not in SpecProposal.model_json_schema().get("properties", {})
 
     ctx = _make_workspace_context(tmp_path / "ws-prop", target_repo=tmp_path / "repo-prop")
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
@@ -5402,13 +5406,13 @@ def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
         goal="Implement clean follow-up without patch import.",
         in_scope=["Rewrite cleanly inside app/algo.py."],
         acceptance_criteria=["Review and verify pass."],
-        provenance_from=source_spike.id,
     )
     prepared = prepare_reserved_spec_proposal(
         spec_store,
         proposal,
         watch_branch="main",
         reserved_spec_id="FEAT-050",
+        provenance_from=source_spike.id,
     )
     assert prepared.spec.id == "FEAT-050"
     assert prepared.spec.status == SpecStatus.REVIEW_REQUIRED
@@ -5453,3 +5457,20 @@ def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
             expected_digest=prepared.digest,
             expected_provenance_from=source_spike.id,
         )
+
+    # Ancestor symlink escape is rejected BEFORE mkdir in create-only markdown writer
+    import hashlib
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    symlinked_docs = tmp_path / "docs-symlink"
+    symlinked_docs.symlink_to(outside)
+    content = b"# Report\n"
+    with pytest.raises(SpecProposalConflictError, match="symlink"):
+        write_create_only_markdown_artifact(
+            symlinked_docs / "experiments",
+            filename="2026-12-SPIKE-001.md",
+            content_bytes=content,
+            expected_digest=hashlib.sha256(content).hexdigest(),
+        )
+    assert not (outside / "experiments").exists()

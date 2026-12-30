@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+import secrets
+import stat
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -13,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise._safe_files import replace_checked
+from forgecruise._safe_files import fsync_dir, replace_checked
 from forgecruise._safe_files import validate_state_file_target as _validate_state_file_target
 from forgecruise.config import WorkspaceContext
 from forgecruise.harness.lessons import (
@@ -154,7 +157,6 @@ class SpecProposal(BaseModel):
     out_of_scope: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(min_length=1)
     rationale: str = Field(default="")
-    provenance_from: str | None = Field(default=None)
 
     @field_validator("title", "goal", "slug")
     @classmethod
@@ -276,15 +278,18 @@ def _is_duplicate_spec(
     clean_slug: str,
     normalized_paths: list[str],
     existing_active: list[SpecContract],
+    *,
+    exclude_spec_id: str | None = None,
 ) -> str | None:
     prop_title_key = _normalize_dedupe_key(proposal.title)
     prop_tokens = _word_tokens(f"{proposal.title} {proposal.goal}")
     path_set = set(normalized_paths)
+    clean_exclude = exclude_spec_id.strip().upper() if exclude_spec_id else None
 
     for spec in existing_active:
         if spec.status == SpecStatus.CLOSED:
             continue
-        if proposal.provenance_from and spec.id == proposal.provenance_from:
+        if clean_exclude is not None and spec.id == clean_exclude:
             continue
         if spec.slug and spec.slug.strip().lower() == clean_slug:
             return f"Duplicates existing active Spec {spec.id} slug ({clean_slug!r})"
@@ -680,7 +685,6 @@ def materialize_review_required_specs(
                     spec_review=True,
                     spec_approved=False,
                     allowed_paths=narrow_paths,
-                    provenance_from=proposal.provenance_from,
                     body_markdown=rendered_body,
                     archived=False,
                 )
@@ -770,12 +774,123 @@ class PreparedSpecProposal:
     digest: str
 
 
+def _assert_no_symlink_ancestors(path: Path, *, label: str) -> None:
+    """Reject any symlink component along `path` (existing or missing tail) BEFORE `mkdir`."""
+    raw = Path(path).expanduser()
+    abs_raw = raw if raw.is_absolute() else (Path.cwd() / raw)
+    # Walk normalized lexical parts (rejecting '..' traversal explicitly).
+    if ".." in abs_raw.parts:
+        raise SpecProposalConflictError(f"Path traversal forbidden in {label}: {path}")
+    cur = Path(abs_raw.anchor)
+    for part in abs_raw.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise SpecProposalConflictError(
+                f"Unable to inspect {label} component {cur}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise SpecProposalConflictError(f"Refusing symlink component in {label}: {cur}")
+
+
+def _read_regular_file_nofollow(path: Path) -> bytes:
+    """Read an existing regular file with `O_NOFOLLOW` on both parent directory and leaf."""
+    _assert_no_symlink_ancestors(path, label="create-only file")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        parent_fd = os.open(path.parent, dir_flags)
+    except OSError as exc:
+        raise SpecProposalConflictError(
+            f"Refusing unsafe parent directory for {path}: {exc}"
+        ) from exc
+    file_fd = -1
+    try:
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            file_fd = os.open(path.name, file_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SpecProposalConflictError(f"Refusing symlink file: {path}") from exc
+            raise SpecProposalConflictError(f"Unable to open existing file {path}: {exc}") from exc
+        fst = os.fstat(file_fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise SpecProposalConflictError(f"Destination exists and is not a regular file: {path}")
+        with os.fdopen(file_fd, "rb") as stream:
+            file_fd = -1
+            return stream.read()
+    finally:
+        if file_fd >= 0:
+            with suppress(OSError):
+                os.close(file_fd)
+        with suppress(OSError):
+            os.close(parent_fd)
+
+
+def _write_file_create_only(
+    dest: Path,
+    *,
+    content_bytes: bytes,
+    expected_digest: str,
+) -> bool:
+    """Atomic create-only write via `O_CREAT|O_EXCL` temp + `os.link`; adopt exact digest match."""
+    _assert_no_symlink_ancestors(dest, label="create-only destination")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        parent_fd = os.open(dest.parent, dir_flags)
+    except OSError as exc:
+        raise SpecProposalConflictError(
+            f"Refusing unsafe destination directory {dest.parent}: {exc}"
+        ) from exc
+
+    tmp_name = f".fc-create-{secrets.token_hex(12)}"
+    tmp_created = False
+    try:
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+            dir_fd=parent_fd,
+        )
+        tmp_created = True
+        with os.fdopen(tmp_fd, "wb") as stream:
+            stream.write(content_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(tmp_name, dest.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except FileExistsError:
+            existing_bytes = _read_regular_file_nofollow(dest)
+            existing_digest = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_digest == expected_digest:
+                return False
+            raise SpecProposalConflictError(
+                f"File {dest} already exists with conflicting digest "
+                f"({existing_digest} != {expected_digest})."
+            ) from None
+        except OSError as exc:
+            raise SpecProposalConflictError(
+                f"Create-only placement failed for {dest}: {exc}"
+            ) from exc
+        fsync_dir(dest.parent)
+        return True
+    finally:
+        if tmp_created:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        with suppress(OSError):
+            os.close(parent_fd)
+
+
 def prepare_reserved_spec_proposal(
     spec_store: FilesystemSpecStore,
     proposal: SpecProposal,
     *,
     watch_branch: str,
     reserved_spec_id: str | None = None,
+    provenance_from: str | None = None,
     extra_occupied_ids: Collection[str] = (),
     default_target_branch: str | None = None,
     max_pending_proposals: int | None = None,
@@ -795,6 +910,11 @@ def prepare_reserved_spec_proposal(
                 f"max_pending={max_pending_proposals})."
             )
 
+    clean_provenance = (
+        provenance_from.strip().upper()
+        if isinstance(provenance_from, str) and provenance_from.strip()
+        else None
+    )
     clean_slug = slugify(proposal.slug)
     narrow_paths = _validate_narrow_allowed_paths(proposal.allowed_paths)
     target_branch, base_branch = _resolve_proposal_branches(
@@ -804,7 +924,13 @@ def prepare_reserved_spec_proposal(
         default_target_branch=default_target_branch,
     )
     if (
-        dup_reason := _is_duplicate_spec(proposal, clean_slug, narrow_paths, active_specs)
+        dup_reason := _is_duplicate_spec(
+            proposal,
+            clean_slug,
+            narrow_paths,
+            active_specs,
+            exclude_spec_id=clean_provenance,
+        )
     ) is not None:
         raise SpecValidationError(dup_reason)
 
@@ -843,7 +969,7 @@ def prepare_reserved_spec_proposal(
             spec_review=True,
             spec_approved=False,
             allowed_paths=narrow_paths,
-            provenance_from=proposal.provenance_from,
+            provenance_from=clean_provenance,
             body_markdown=rendered_body,
             archived=False,
         )
@@ -890,17 +1016,11 @@ def apply_reserved_spec_proposal(
         )
 
     with ProcessFileLock(state_dir / "specs.lock", mode=lock_mode), spec_store.locked():
+        _assert_no_symlink_ancestors(spec_store.specs_root, label="specs root")
+        _assert_no_symlink_ancestors(dest_file, label="spec destination")
         validated_dest = _validate_state_file_target(dest_file, state_dir=spec_store.specs_root)
-        if validated_dest.is_symlink():
-            raise SpecProposalConflictError(
-                f"Refusing to write spec through symlink: {validated_dest}"
-            )
         if os.path.lexists(validated_dest):
-            if not validated_dest.is_file():
-                raise SpecProposalConflictError(
-                    f"Spec destination exists and is not a regular file: {validated_dest}"
-                )
-            existing_bytes = validated_dest.read_bytes()
+            existing_bytes = _read_regular_file_nofollow(validated_dest)
             existing_digest = hashlib.sha256(existing_bytes).hexdigest()
             if existing_digest == expected_digest:
                 return validated_dest, False
@@ -947,24 +1067,24 @@ def apply_reserved_spec_proposal(
         created_dir = not validated_dest.parent.exists()
         wrote_file = False
         try:
+            _assert_no_symlink_ancestors(validated_dest.parent, label="spec parent directory")
             validated_dest.parent.mkdir(parents=True, exist_ok=True)
-            replace_checked(
-                validated_dest.parent,
-                Path(validated_dest.name),
-                rendered_bytes,
-                fsync=True,
+            created = _write_file_create_only(
+                validated_dest,
+                content_bytes=rendered_bytes,
+                expected_digest=expected_digest,
             )
-            wrote_file = True
-            if post_issues := spec_store.check_spec(parsed.id):
+            wrote_file = created
+            if created and (post_issues := spec_store.check_spec(parsed.id)):
                 raise SpecValidationError("; ".join(post_issues))
         except Exception:
-            if wrote_file or validated_dest.is_file():
+            if wrote_file:
                 _cleanup_created_spec_file(validated_dest, created_dir=created_dir)
             elif created_dir:
                 with suppress(OSError):
                     validated_dest.parent.rmdir()
             raise
-        return validated_dest, True
+        return validated_dest, created
 
 
 def write_create_only_markdown_artifact(
@@ -981,19 +1101,21 @@ def write_create_only_markdown_artifact(
             f"Rendered artifact digest mismatch for {filename!r}: "
             f"expected {expected_digest}, got {actual_digest}."
         )
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or ".." in Path(filename).parts
+    ):
+        raise SpecProposalConflictError(f"Invalid artifact filename: {filename!r}")
     safe_dir = Path(root_dir).expanduser()
-    if safe_dir.is_symlink():
-        raise SpecProposalConflictError(f"Refusing symlinked artifact directory: {safe_dir}")
+    _assert_no_symlink_ancestors(safe_dir, label="artifact directory")
     safe_dir.mkdir(parents=True, exist_ok=True)
     target = _validate_state_file_target(safe_dir / filename, state_dir=safe_dir)
-    if target.is_symlink():
-        raise SpecProposalConflictError(f"Refusing symlinked artifact target: {target}")
+    _assert_no_symlink_ancestors(target, label="artifact target")
     if os.path.lexists(target):
-        if not target.is_file():
-            raise SpecProposalConflictError(
-                f"Artifact destination exists and is not a regular file: {target}"
-            )
-        existing_bytes = target.read_bytes()
+        existing_bytes = _read_regular_file_nofollow(target)
         existing_digest = hashlib.sha256(existing_bytes).hexdigest()
         if existing_digest == expected_digest:
             return target, False
@@ -1001,5 +1123,9 @@ def write_create_only_markdown_artifact(
             f"Artifact {target} already exists with conflicting digest "
             f"({existing_digest} != {expected_digest})."
         )
-    replace_checked(target.parent, Path(target.name), content_bytes, fsync=True)
-    return target, True
+    created = _write_file_create_only(
+        target,
+        content_bytes=content_bytes,
+        expected_digest=expected_digest,
+    )
+    return target, created

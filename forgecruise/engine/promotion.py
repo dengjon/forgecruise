@@ -7,7 +7,7 @@ import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
-from forgecruise.engine._planner_rules import promotion_members_ready
+from forgecruise.engine._planner_rules import promotion_members_ready_for_runtime
 from forgecruise.engine._promotion_ops import (
     _invalidate_promotion_approvals,
     build_promotion_merge_base_hook,
@@ -123,7 +123,7 @@ class PromotionEnvelope:
         if (
             not source_branch
             or self.runtime.branch_policy_error(spec) is not None
-            or not promotion_members_ready(spec, all_specs)
+            or not promotion_members_ready_for_runtime(self.runtime, spec, all_specs)
             or not self.runtime.sandbox.branch_exists(source_branch)
             or not self.runtime.sandbox.branch_exists(spec.target_branch)
         ):

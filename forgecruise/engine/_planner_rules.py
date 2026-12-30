@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from forgecruise.config import (
@@ -66,22 +66,48 @@ def _is_research_or_inadmissible_seed(runtime: EngineRuntime, spec: SpecContract
 PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
 
 
-def pending_promotion_members(spec: SpecContract, specs: list[SpecContract]) -> list[str]:
+def pending_promotion_members(
+    spec: SpecContract,
+    specs: list[SpecContract],
+    *,
+    research_managed_ids: Collection[str] | None = None,
+) -> list[str]:
     """Return delivery members still blocking branch drain for the planner and CLI."""
     if not spec.wait_for_branch_specs:
         return []
+    managed_ids = {sid.strip().upper() for sid in (research_managed_ids or ())}
     return [
         member.id
         for member in specs
         if member.id != spec.id
         and member.target_branch == spec.promote_from
         and member.research is None
+        and member.id.strip().upper() not in managed_ids
         and member.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
     ]
 
 
-def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bool:
-    return bool(spec.promote_from) and not pending_promotion_members(spec, specs)
+def promotion_members_ready(
+    spec: SpecContract,
+    specs: list[SpecContract],
+    *,
+    research_managed_ids: Collection[str] | None = None,
+) -> bool:
+    return bool(spec.promote_from) and not pending_promotion_members(
+        spec, specs, research_managed_ids=research_managed_ids
+    )
+
+
+def promotion_members_ready_for_runtime(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    specs: list[SpecContract],
+) -> bool:
+    """Check promotion branch drain excluding both YAML research specs and durable attempts."""
+    getter = getattr(runtime.store, "list_research_managed_spec_ids", None)
+    raw = getter(project_id=runtime.project_id) if callable(getter) else None
+    managed_ids = raw if isinstance(raw, set) else None
+    return promotion_members_ready(spec, specs, research_managed_ids=managed_ids)
 
 
 ConflictProbe = Callable[[str, str], MergeTreeProbeResult | None]
@@ -391,8 +417,12 @@ def plan_ready_phase2(
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Research, Promotion, verified resume, Dispatch, Full)."""
     if spec.kind == SpecKind.SPIKE and spec.research is not None and not spec.is_promotion:
+        if runtime.branch_policy_error(spec) is not None:
+            return None
+        if not runtime.are_dependencies_merged(spec, by_id):
+            return None
         lane = runtime.research_lane
-        if lane is not None and lane.can_plan_research(spec, latest=latest):
+        if lane is not None and lane.can_plan_research(spec, latest=latest, specs_by_id=by_id):
             return make_plan(
                 spec,
                 "research",

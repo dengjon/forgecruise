@@ -52,7 +52,7 @@ from forgecruise.models import (
     TimelineStep,
     utc_now_iso,
 )
-from forgecruise.projections import parse_iso_utc, redact_text
+from forgecruise.projections import parse_iso_utc, redact_payload, redact_text
 from forgecruise.research.models import (
     DIGEST_RE,
     GIT_OID_RE,
@@ -4216,6 +4216,16 @@ class RuntimeStore:
             ).fetchone()
             if existing is not None:
                 return False
+            closed = self._conn.execute(
+                """
+                SELECT 1 FROM research_budget_ledger
+                WHERE allocation_id = ? AND entry_kind IN ('settle', 'release')
+                LIMIT 1
+                """,
+                (allocation_id,),
+            ).fetchone()
+            if closed is not None:
+                return False
             self._conn.execute(
                 """
                 INSERT INTO research_budget_ledger (
@@ -4241,6 +4251,25 @@ class RuntimeStore:
                 ),
             )
             return True
+
+    def list_research_managed_spec_ids(self, *, project_id: str | None = None) -> set[str]:
+        """Return uppercase spec IDs with any durable row in `research_attempts`."""
+        with self._lock:
+            try:
+                if project_id is not None:
+                    rows = self._conn.execute(
+                        "SELECT DISTINCT spec_id FROM research_attempts WHERE project_id = ?",
+                        (project_id.strip(),),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT DISTINCT spec_id FROM research_attempts"
+                    ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return set()
+                raise
+        return {str(row["spec_id"]).strip().upper() for row in rows if row["spec_id"]}
 
     def has_research_attempts(self, spec_id: str, *, project_id: str | None = None) -> bool:
         """Return True iff durable `research_attempts` contains any row for `spec_id`."""
@@ -4422,7 +4451,11 @@ class RuntimeStore:
         lease_until = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
         owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
 
-        where = ["attempt_id = ?", "epoch = ?"]
+        where = [
+            "attempt_id = ?",
+            "epoch = ?",
+            "substate NOT IN ('decided', 'cancelled', 'failed', 'closed', 'awaiting_decision')",
+        ]
         params: list[Any] = [lease_until, now, attempt_id, int(epoch)]
         if expected_substates is not None:
             clean_subs = list(expected_substates)
@@ -4581,8 +4614,8 @@ class RuntimeStore:
         """Atomically persist audit verdict, pause at Gate #5, and emit redacted events."""
         now = utc_now_iso()
         redacted_reason = _bound_redacted_excerpt(reason, 1200)
-        redacted_verdict_json = redact_text(
-            json.dumps(dict(verdict_payload), sort_keys=True, ensure_ascii=False)
+        redacted_verdict_json = json.dumps(
+            redact_payload(dict(verdict_payload)), sort_keys=True, ensure_ascii=False
         )
         with self._write_tx():
             cur = self._conn.execute(
@@ -4625,7 +4658,8 @@ class RuntimeStore:
                         "lease_expires_at": None,
                         "lease_owner_pid": None,
                     }
-                )
+                ),
+                preserve_newer_lease=False,
             )
             att_row = self._conn.execute(
                 "SELECT * FROM research_attempts WHERE attempt_id = ?",
@@ -4689,12 +4723,10 @@ class RuntimeStore:
         """Pause a research run at `CIRCUIT_BREAKER_TRIPPED` with tagged `outcome`."""
         now = utc_now_iso()
         redacted_reason = _bound_redacted_excerpt(reason, 1200)
-        meta_json = redact_text(
-            json.dumps(
-                {"outcome": outcome, "reason": redacted_reason, "recorded_at": now},
-                sort_keys=True,
-                ensure_ascii=False,
-            )
+        meta_json = json.dumps(
+            redact_payload({"outcome": outcome, "reason": redacted_reason, "recorded_at": now}),
+            sort_keys=True,
+            ensure_ascii=False,
         )
         with self._write_tx():
             if new_substate is not None:
@@ -4739,7 +4771,8 @@ class RuntimeStore:
                         "lease_expires_at": None,
                         "lease_owner_pid": None,
                     }
-                )
+                ),
+                preserve_newer_lease=False,
             )
             att_row = self._conn.execute(
                 "SELECT * FROM research_attempts WHERE attempt_id = ?",
@@ -4793,6 +4826,15 @@ class RuntimeStore:
         clean_action = action.strip().upper()
         redacted_reason = _bound_redacted_excerpt(reason, 1200)
         redacted_actor = redact_text(actor) if actor else None
+        try:
+            parsed_verdict = json.loads(verdict_json)
+            safe_verdict_json = json.dumps(
+                redact_payload(parsed_verdict), sort_keys=True, ensure_ascii=False
+            )
+        except Exception:
+            safe_verdict_json = json.dumps(
+                {"raw": redact_text(verdict_json)}, sort_keys=True, ensure_ascii=False
+            )
         event_to_broadcast: RuntimeEvent | None = None
         subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
 
@@ -4862,7 +4904,7 @@ class RuntimeStore:
                         decision_sha,
                         redacted_actor,
                         redacted_reason,
-                        redact_text(verdict_json),
+                        safe_verdict_json,
                         now,
                         now,
                     ),
@@ -4920,7 +4962,7 @@ class RuntimeStore:
                         target_kind,
                         redacted_actor,
                         redacted_reason,
-                        redact_text(verdict_json),
+                        safe_verdict_json,
                         json.dumps(dict(rendered_digests), sort_keys=True),
                         now,
                     ),
@@ -5154,7 +5196,8 @@ class RuntimeStore:
                         "lease_owner_pid": None,
                         "finished_at": run.finished_at or now,
                     }
-                )
+                ),
+                preserve_newer_lease=False,
             )
             att_row = self._conn.execute(
                 "SELECT * FROM research_attempts WHERE attempt_id = ?",
@@ -5257,7 +5300,8 @@ class RuntimeStore:
                         "lease_owner_pid": None,
                         "finished_at": run.finished_at or now,
                     }
-                )
+                ),
+                preserve_newer_lease=False,
             )
             refreshed_row = self._conn.execute(
                 "SELECT * FROM research_attempts WHERE attempt_id = ?",
@@ -5296,13 +5340,14 @@ class RuntimeStore:
     # Projection Query Support & Compatibility Shim
     # ------------------------------------------------------------------
 
-    def fetch_spec_projection_inputs(
+    def fetch_spec_projection_bundle(
         self,
-    ) -> tuple[dict[str, RunRecord], dict[str, int], dict[str, str]]:
-        """Fetch latest runs, run counts, and spec timestamps in two batch SQL queries."""
+    ) -> tuple[dict[str, RunRecord], dict[str, int], dict[str, str], set[str]]:
+        """Fetch latest runs, run counts, spec timestamps, and research IDs in 2 SQL queries."""
         latest_runs_by_spec: dict[str, RunRecord] = {}
         run_counts_by_spec: dict[str, int] = {}
         spec_updated_by_id: dict[str, str] = {}
+        research_managed_ids: set[str] = set()
         with self._lock:
             run_rows = self._conn.execute(
                 """
@@ -5318,16 +5363,42 @@ class RuntimeStore:
                 JOIN runs AS r ON r.rowid = agg.latest_rowid
                 """
             ).fetchall()
-            spec_ts_rows = self._conn.execute("SELECT id, updated_at FROM specs_index").fetchall()
+            try:
+                spec_rows = self._conn.execute(
+                    """
+                    SELECT id, updated_at, 0 AS is_research FROM specs_index
+                    UNION ALL
+                    SELECT DISTINCT UPPER(spec_id) AS id, '' AS updated_at, 1 AS is_research
+                    FROM research_attempts
+                    """
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
+                spec_rows = self._conn.execute(
+                    "SELECT id, updated_at, 0 AS is_research FROM specs_index"
+                ).fetchall()
 
         for row in run_rows:
             run = self._row_to_run(row)
             spec_key = run.spec_id.strip().upper()
             latest_runs_by_spec[spec_key] = run
             run_counts_by_spec[spec_key] = int(row["runs_count"])
-        for ts_row in spec_ts_rows:
-            spec_updated_by_id[str(ts_row["id"]).strip().upper()] = str(ts_row["updated_at"])
-        return latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id
+        for srow in spec_rows:
+            sid = str(srow["id"]).strip().upper()
+            if int(srow["is_research"]) == 1:
+                if sid:
+                    research_managed_ids.add(sid)
+            else:
+                spec_updated_by_id[sid] = str(srow["updated_at"])
+        return latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id, research_managed_ids
+
+    def fetch_spec_projection_inputs(
+        self,
+    ) -> tuple[dict[str, RunRecord], dict[str, int], dict[str, str]]:
+        """Fetch latest runs, run counts, and spec timestamps in two batch SQL queries."""
+        latest_runs, run_counts, spec_updated, _research_ids = self.fetch_spec_projection_bundle()
+        return latest_runs, run_counts, spec_updated
 
     @staticmethod
     def _project_review_gate_status(spec: SpecContract) -> SpecContract:

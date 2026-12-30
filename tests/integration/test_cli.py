@@ -5985,3 +5985,78 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
     )
     assert ok_cancel.exit_code == 0, ok_cancel.stdout
     assert json.loads(ok_cancel.stdout)["substate"] == "cancelled"
+
+    # 7. Round 1 CLI hardening (f18/f20): clean --json errors, cross-spec --attempt, claim guard
+    bad_req_id = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "drop",
+            "--revision",
+            "1",
+            "--decision-sha",
+            "a" * 64,
+            "--actor",
+            "alice",
+            "--request-id",
+            "   ",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert bad_req_id.exit_code == 1
+    parsed_bad = json.loads(bad_req_id.stdout)
+    assert parsed_bad.get("error")
+
+    # Cross-spec --attempt rejected cleanly under --json
+    other_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="other-cli-spike",
+        title="Other CLI Spike",
+        target_branch="main",
+        allowed_paths=["app/service.py"],
+    )
+    cross_cancel = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "cancel",
+            other_spike.id,
+            "--attempt",
+            att.attempt_id,
+            "--actor",
+            "bob",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert cross_cancel.exit_code == 1
+    assert json.loads(cross_cancel.stdout).get("error")
+
+    # Durable research_attempts blocks `spec claim` even if YAML `research:` is absent!
+    stripped_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="stripped-claim-spike",
+        title="Stripped Claim Spike",
+        target_branch="main",
+        allowed_paths=["app/service.py"],
+    )
+    spec_store.mark_ready(stripped_spike.id)
+    with RuntimeStore(temp_repo / ".forgecruise" / "state" / "runtime.db") as rw_store:
+        rw_store.claim_research_attempt(
+            project_id=loaded_cfg.project_name,
+            spec_id=stripped_spike.id,
+            spec_sha=compute_spec_sha(stripped_spike),
+            base_oid="1" * 40,
+            policy_sha=expected_psha,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name=f"fc/research-{stripped_spike.id}",
+            target_branch="main",
+        )
+    blocked_claim = cli_runner.invoke(app, ["spec", "claim", stripped_spike.id, *p_args, "--json"])
+    assert blocked_claim.exit_code == 1
+    assert "research" in json.loads(blocked_claim.stdout)["error"].lower()

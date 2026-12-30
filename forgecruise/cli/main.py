@@ -1678,6 +1678,14 @@ def _run_spec_state_command(
     with _spec_lock(ctx, mode=mode, json_mode=json_mode):
         store_res = open_readonly_runtime_store(ctx.runtime_db)
         try:
+            if store_res.store is None and ctx.runtime_db.exists():
+                _fail(
+                    f"Cannot update status for {norm_id}: runtime database is unavailable "
+                    f"({store_res.error or store_res.status}); refusing to bypass research guards.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
             if store_res.store is not None:
                 proj_id = ctx.project_id or ctx.config.project_name
                 if store_res.store.has_research_attempts(norm_id, project_id=proj_id):
@@ -1964,6 +1972,35 @@ def cmd_spec_claim(
             )
             return
 
+        claim_proj_id = ctx.project_id or ctx.config.project_name
+        research_managed_ids: set[str] = set()
+        claim_store_res = open_readonly_runtime_store(ctx.runtime_db)
+        try:
+            if claim_store_res.store is None and ctx.runtime_db.exists():
+                _fail(
+                    f"Cannot claim {spec.id}: runtime database is unavailable "
+                    f"({claim_store_res.error or claim_store_res.status}); refusing to bypass "
+                    "research guards.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+            if claim_store_res.store is not None:
+                if claim_store_res.store.has_research_attempts(spec.id, project_id=claim_proj_id):
+                    _fail(
+                        f"Spec {spec.id} has durable research attempts and cannot be claimed for "
+                        "ordinary coding/PR execution.",
+                        json_mode=json_mode,
+                        exit_code=1,
+                    )
+                    return
+                research_managed_ids = claim_store_res.store.list_research_managed_spec_ids(
+                    project_id=claim_proj_id
+                )
+        finally:
+            if claim_store_res.store is not None:
+                claim_store_res.store.close()
+
         if spec.seed_binding is not None:
             from forgecruise.research.seed import is_seeded_spec_admissible
 
@@ -2021,7 +2058,11 @@ def cmd_spec_claim(
 
         # Verify Promotion Spec branch drain under lock.
         if spec.is_promotion and spec.promote_from:
-            pending_members = sorted(pending_promotion_members(spec, all_specs))
+            pending_members = sorted(
+                pending_promotion_members(
+                    spec, all_specs, research_managed_ids=research_managed_ids
+                )
+            )
             if pending_members:
                 _fail(
                     f"Promotion Spec {spec.id} cannot be claimed until all branch Specs on "
@@ -6888,7 +6929,14 @@ def cmd_research_show(
                     project_id=proj_id,
                     spec_id=spec_id,
                 )
-            except (SpecNotFoundError, SpecValidationError, ValueError) as exc:
+            except (
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+                ConfigError,
+                sqlite3.Error,
+                OSError,
+            ) as exc:
                 _fail(str(exc), json_mode=json_mode, exit_code=1)
                 return
     finally:
@@ -7056,29 +7104,30 @@ def cmd_research_cancel(
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
         if not lock.skipped:
-            with RuntimeStore(ctx.runtime_db) as store:
-                if request_id is not None:
-                    existing = store.find_intent_by_request_id_immediate(
-                        ControlIntentKind.RESEARCH_CANCEL, norm_id, request_id
-                    )
-                    if existing is not None and existing.status == ControlIntentStatus.APPLIED:
-                        resp_replay = {
-                            "ok": True,
-                            "replayed": True,
-                            "spec_id": norm_id,
-                            "intent_id": existing.id,
-                            "status": existing.status.value,
-                        }
-                        if json_mode:
-                            _emit_json(resp_replay)
-                        else:
-                            console.print(
-                                f"[yellow]Replayed research cancel[/yellow] for "
-                                f"{rich_escape(norm_id)} (request_id={rich_escape(request_id)})."
-                            )
-                        return
-                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                try:
+            try:
+                with RuntimeStore(ctx.runtime_db) as store:
+                    if request_id is not None:
+                        existing = store.find_intent_by_request_id_immediate(
+                            ControlIntentKind.RESEARCH_CANCEL, norm_id, request_id
+                        )
+                        if existing is not None and existing.status == ControlIntentStatus.APPLIED:
+                            resp_replay = {
+                                "ok": True,
+                                "replayed": True,
+                                "spec_id": norm_id,
+                                "intent_id": existing.id,
+                                "status": existing.status.value,
+                            }
+                            if json_mode:
+                                _emit_json(resp_replay)
+                            else:
+                                console.print(
+                                    f"[yellow]Replayed research cancel[/yellow] for "
+                                    f"{rich_escape(norm_id)} "
+                                    f"(request_id={rich_escape(request_id)})."
+                                )
+                            return
+                    engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
                     result = engine.research_lane.cancel_research_spec(
                         norm_id,
                         attempt_id=attempt,
@@ -7100,15 +7149,17 @@ def cmd_research_cancel(
                             request_id=request_id,
                         )
                         store.complete_intent(recorded.id, status=ControlIntentStatus.APPLIED)
-                except (
-                    ResearchCloseoutError,
-                    SpecNotFoundError,
-                    SpecValidationError,
-                    ValueError,
-                    ConfigError,
-                ) as exc:
-                    _fail(str(exc), json_mode=json_mode, exit_code=1)
-                    return
+            except (
+                ResearchCloseoutError,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+                ConfigError,
+                sqlite3.Error,
+                OSError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
             if json_mode:
                 _emit_json({"ok": True, **result.to_dict()})
             else:
@@ -7129,55 +7180,95 @@ def cmd_research_cancel(
             return
 
         # Capture current `(attempt_id, epoch)` at enqueue so stale cancels never hit replacements!
-        captured_attempt_id = attempt
+        captured_attempt_id = attempt.strip() if attempt is not None else None
         captured_epoch = epoch
-        with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
-            latest_att = inspect_store.get_latest_research_attempt(norm_id, project_id=proj_id)
-            if captured_attempt_id is None:
-                if latest_att is None:
+        try:
+            with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
+                latest_att = inspect_store.get_latest_research_attempt(norm_id, project_id=proj_id)
+                if captured_attempt_id is None:
+                    if latest_att is None:
+                        _fail(
+                            f"Spec {norm_id} has no research attempt to cancel.",
+                            json_mode=json_mode,
+                            exit_code=1,
+                        )
+                        return
+                    captured_attempt_id = latest_att.attempt_id
+                    resolved_att = latest_att
+                else:
+                    looked_up = inspect_store.get_research_attempt(captured_attempt_id)
+                    if (
+                        looked_up is None
+                        or looked_up.spec_id != norm_id
+                        or looked_up.project_id != proj_id
+                    ):
+                        _fail(
+                            f"Research attempt {captured_attempt_id!r} not found for "
+                            f"{norm_id} (project={proj_id!r}).",
+                            json_mode=json_mode,
+                            exit_code=1,
+                        )
+                        return
+                    resolved_att = looked_up
+                if captured_epoch is None:
+                    captured_epoch = resolved_att.epoch
+                elif resolved_att.epoch != captured_epoch:
                     _fail(
-                        f"Spec {norm_id} has no research attempt to cancel.",
+                        f"Stale research cancel: attempt {resolved_att.attempt_id!r} has epoch "
+                        f"{resolved_att.epoch}, not requested epoch {captured_epoch}.",
                         json_mode=json_mode,
                         exit_code=1,
                     )
                     return
-                captured_attempt_id = latest_att.attempt_id
-            if captured_epoch is None:
-                att_obj = inspect_store.get_research_attempt(captured_attempt_id)
-                if att_obj is None:
+                if latest_att is not None and (
+                    latest_att.attempt_id != resolved_att.attempt_id
+                    or latest_att.epoch != resolved_att.epoch
+                ):
                     _fail(
-                        f"Research attempt {captured_attempt_id!r} not found for {norm_id}.",
+                        f"Stale research cancel targeting ({resolved_att.attempt_id}, "
+                        f"epoch={resolved_att.epoch}); current attempt is "
+                        f"({latest_att.attempt_id}, epoch={latest_att.epoch}).",
                         json_mode=json_mode,
                         exit_code=1,
                     )
                     return
-                captured_epoch = att_obj.epoch
 
-        with (
-            _resource_lock(
-                ctx.state_dir / "intents.lock",
-                mode="control",
-                scope="intents",
-                json_mode=json_mode,
-            ),
-            RuntimeStore(ctx.runtime_db) as store,
-        ):
-            intent = store.enqueue_intent(
-                kind=ControlIntentKind.RESEARCH_CANCEL,
-                spec_id=norm_id,
-                project_id=proj_id,
-                payload={
-                    "attempt_id": captured_attempt_id,
-                    "epoch": captured_epoch,
-                    "reason": reason,
-                },
-                actor=authorized_actor,
-                request_id=request_id,
-                dedupe_key=f"research-cancel:{captured_attempt_id}:{captured_epoch}",
-            )
-        if wait > 0:
-            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
-                intent, _ = _poll_intent_until_settled(reader, intent, wait)
+            with (
+                _resource_lock(
+                    ctx.state_dir / "intents.lock",
+                    mode="control",
+                    scope="intents",
+                    json_mode=json_mode,
+                ),
+                RuntimeStore(ctx.runtime_db) as store,
+            ):
+                intent = store.enqueue_intent(
+                    kind=ControlIntentKind.RESEARCH_CANCEL,
+                    spec_id=norm_id,
+                    project_id=proj_id,
+                    payload={
+                        "attempt_id": captured_attempt_id,
+                        "epoch": captured_epoch,
+                        "reason": reason,
+                    },
+                    actor=authorized_actor,
+                    request_id=request_id,
+                    dedupe_key=f"research-cancel:{captured_attempt_id}:{captured_epoch}",
+                )
+            if wait > 0:
+                with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                    intent, _ = _poll_intent_until_settled(reader, intent, wait)
+        except (
+            ResearchCloseoutError,
+            SpecNotFoundError,
+            SpecValidationError,
+            ValueError,
+            ConfigError,
+            sqlite3.Error,
+            OSError,
+        ) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
 
     if intent.status == ControlIntentStatus.FAILED:
         _fail(
@@ -7271,6 +7362,27 @@ def cmd_research_decide(
             exit_code=1,
         )
         return
+    if clean_action not in {"REWRITE", "DROP", "DEFER"}:
+        _fail(
+            f"Unsupported research decision action: {action!r}. Expected rewrite, drop, or defer.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+    if clean_action == "REWRITE" and to is None:
+        _fail(
+            "Action 'REWRITE' requires `--to <kind>` (e.g. feat, fix, perf, refactor, spike).",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+    if clean_action != "REWRITE" and to is not None:
+        _fail(
+            f"--to is only valid for action 'rewrite', not {clean_action.lower()!r}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
     try:
         authorized_actor = authorize_control_actor(
             ctx.config, ControlIntentKind.RESEARCH_DECIDE, actor
@@ -7283,36 +7395,33 @@ def cmd_research_decide(
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
         if not lock.skipped:
-            with RuntimeStore(ctx.runtime_db) as store:
-                if request_id is not None:
-                    existing = store.find_intent_by_request_id_immediate(
-                        ControlIntentKind.RESEARCH_DECIDE, norm_id, request_id
-                    )
-                    if existing is not None and existing.status == ControlIntentStatus.APPLIED:
-                        replay_out = {
-                            "ok": True,
-                            "replayed": True,
-                            "spec_id": norm_id,
-                            "intent_id": existing.id,
-                            "status": existing.status.value,
-                            "decision_sha": existing.payload.get("decision_sha"),
-                        }
-                        if json_mode:
-                            _emit_json(replay_out)
-                        else:
-                            console.print(
-                                f"[green]Replayed research decision[/green] for "
-                                f"{rich_escape(norm_id)} (request_id={rich_escape(request_id)})."
-                            )
-                        return
-                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                if engine.research_lane.paths is None:
-                    try:
+            try:
+                with RuntimeStore(ctx.runtime_db) as store:
+                    if request_id is not None:
+                        existing = store.find_intent_by_request_id_immediate(
+                            ControlIntentKind.RESEARCH_DECIDE, norm_id, request_id
+                        )
+                        if existing is not None and existing.status == ControlIntentStatus.APPLIED:
+                            replay_out = {
+                                "ok": True,
+                                "replayed": True,
+                                "spec_id": norm_id,
+                                "intent_id": existing.id,
+                                "status": existing.status.value,
+                                "decision_sha": existing.payload.get("decision_sha"),
+                            }
+                            if json_mode:
+                                _emit_json(replay_out)
+                            else:
+                                console.print(
+                                    f"[green]Replayed research decision[/green] for "
+                                    f"{rich_escape(norm_id)} "
+                                    f"(request_id={rich_escape(request_id)})."
+                                )
+                            return
+                    engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                    if engine.research_lane.paths is None:
                         engine.research_lane.paths = _resolve_cli_research_docs(ctx)
-                    except ConfigError as exc:
-                        _fail(str(exc), json_mode=json_mode, exit_code=1)
-                        return
-                try:
                     res = engine.research_lane.decide(
                         norm_id,
                         action=clean_action,
@@ -7340,15 +7449,17 @@ def cmd_research_decide(
                             request_id=request_id,
                         )
                         store.complete_intent(recorded.id, status=ControlIntentStatus.APPLIED)
-                except (
-                    ResearchCloseoutError,
-                    SpecNotFoundError,
-                    SpecValidationError,
-                    ValueError,
-                    ConfigError,
-                ) as exc:
-                    _fail(str(exc), json_mode=json_mode, exit_code=1)
-                    return
+            except (
+                ResearchCloseoutError,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+                ConfigError,
+                sqlite3.Error,
+                OSError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
             if json_mode:
                 _emit_json({"ok": True, **res.to_dict()})
             else:
@@ -7369,34 +7480,96 @@ def cmd_research_decide(
         ):
             return
 
-        with (
-            _resource_lock(
-                ctx.state_dir / "intents.lock",
-                mode="control",
-                scope="intents",
-                json_mode=json_mode,
-            ),
-            RuntimeStore(ctx.runtime_db) as store,
-        ):
-            intent = store.enqueue_intent(
-                kind=ControlIntentKind.RESEARCH_DECIDE,
-                spec_id=norm_id,
-                project_id=proj_id,
-                payload={
+        clean_sha = decision_sha.strip().lower()
+        pinned_date: str | None = None
+        try:
+            from forgecruise.research.closeout import preview_research_decision
+
+            docs = _resolve_cli_research_docs(ctx)
+            with RuntimeStore.for_inspection(ctx.runtime_db) as inspect_store:
+                already = next(
+                    (
+                        d
+                        for d in inspect_store.list_research_decisions()
+                        if str(d["decision_sha"]) == clean_sha
+                    ),
+                    None,
+                )
+                if already is None:
+                    preview = preview_research_decision(
+                        store=inspect_store,
+                        spec_store=spec_store,
+                        config=ctx.config,
+                        docs=docs,
+                        project_id=proj_id,
+                        spec_id=norm_id,
+                        action=clean_action,
+                        target_kind=to,
+                        reason=reason,
+                        include_adr=adr,
+                    )
+                    if preview.active_revision != revision:
+                        _fail(
+                            f"Revision mismatch for {norm_id} ({preview.attempt_id}): "
+                            f"expected --revision {revision}, live active_revision is "
+                            f"{preview.active_revision}. Re-run `forgecruise research preview`.",
+                            json_mode=json_mode,
+                            exit_code=1,
+                        )
+                        return
+                    if preview.decision_sha != clean_sha:
+                        _fail(
+                            f"decision_sha mismatch for {norm_id} ({preview.attempt_id}): "
+                            f"expected {clean_sha}, computed {preview.decision_sha}. "
+                            "Re-run `forgecruise research preview` with identical options.",
+                            json_mode=json_mode,
+                            exit_code=1,
+                        )
+                        return
+                    pinned_date = preview.pinned_date
+
+            with (
+                _resource_lock(
+                    ctx.state_dir / "intents.lock",
+                    mode="control",
+                    scope="intents",
+                    json_mode=json_mode,
+                ),
+                RuntimeStore(ctx.runtime_db) as store,
+            ):
+                payload_dict: dict[str, Any] = {
                     "action": clean_action,
                     "revision": revision,
-                    "decision_sha": decision_sha.strip().lower(),
+                    "decision_sha": clean_sha,
                     "target_kind": to.value if to else None,
                     "reason": reason,
                     "include_adr": adr,
-                },
-                actor=authorized_actor,
-                request_id=request_id,
-                dedupe_key=f"research-decide:{decision_sha.strip().lower()}",
-            )
-        if wait > 0:
-            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
-                intent, _ = _poll_intent_until_settled(reader, intent, wait)
+                }
+                if pinned_date is not None:
+                    payload_dict["pinned_date"] = pinned_date
+                intent = store.enqueue_intent(
+                    kind=ControlIntentKind.RESEARCH_DECIDE,
+                    spec_id=norm_id,
+                    project_id=proj_id,
+                    payload=payload_dict,
+                    actor=authorized_actor,
+                    request_id=request_id,
+                    dedupe_key=f"research-decide:{clean_sha}",
+                )
+            if wait > 0:
+                with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                    intent, _ = _poll_intent_until_settled(reader, intent, wait)
+        except (
+            ResearchCloseoutError,
+            SpecNotFoundError,
+            SpecValidationError,
+            ValueError,
+            ConfigError,
+            sqlite3.Error,
+            OSError,
+        ) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
 
     if intent.status == ControlIntentStatus.FAILED:
         _fail(

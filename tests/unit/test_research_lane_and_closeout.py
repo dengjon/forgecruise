@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import stat
 import subprocess
 from collections.abc import Sequence
@@ -37,6 +38,7 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     SpecStatus,
+    compute_spec_sha,
 )
 from forgecruise.ports import ResearchLookupUncertainError
 from forgecruise.research.audit import ReplayEvaluationPlan, ScenarioFixture
@@ -66,6 +68,7 @@ from forgecruise.workspace import GitWorktreeSandbox
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
+DIGEST_C = "c" * 64
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -493,27 +496,61 @@ def test_research_outbox_crash_recovery_idempotent_single_spec(
         assert dec_row["status"] == "pending"
         assert len(outbox_rows) == 3
 
-        # Conflicting second decision on same target fails closed via SQLite unique index
+        # Conflicting second decision from a SECOND awaiting attempt on the SAME target
+        # MUST fail closed specifically via SQLite unique index (`sqlite3.IntegrityError`)!
         import sqlite3
 
-        with pytest.raises((ValueError, sqlite3.IntegrityError)):
+        spike2 = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="conflict-spike",
+                title="Conflict Spike",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        claimed2 = store.claim_research_attempt(
+            project_id="demo",
+            spec_id=spike2.id,
+            spec_sha=compute_spec_sha(spike2),
+            base_oid=attempt.base_oid,
+            policy_sha=attempt.policy_sha,
+            backend=attempt.backend,
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name="fc/research-SPIKE-002",
+            target_branch="main",
+        )
+        assert claimed2 is not None
+        _run2, att2 = claimed2
+        store.update_research_attempt(att2.attempt_id, att2.epoch, substate="awaiting_decision")
+        with pytest.raises(sqlite3.IntegrityError):
             store.commit_research_decision(
-                attempt_id=attempt.attempt_id,
-                epoch=attempt.epoch,
-                expected_revision=1,
+                attempt_id=att2.attempt_id,
+                epoch=att2.epoch,
+                expected_revision=0,
                 decision_sha="f" * 64,
                 action="DROP",
                 target_kind=None,
                 actor="bob",
-                reason="conflict",
+                reason="conflict on same canonical_target",
                 verdict_json=preview.verdict_json,
                 rendered_digests=preview.rendered_digests,
                 outbox_rows=preview.outbox_effects[:1],
                 project_id="demo",
-                spec_id=spec.id,
-                run_id=attempt.run_id,
-                owner=spec.owner,
+                spec_id=spike2.id,
+                run_id=att2.run_id,
+                owner=spike2.owner,
             )
+        # Clean up conflict probe attempt so recovery only inspects SPIKE-001
+        store.cancel_research_attempt_in_store(
+            attempt_id=att2.attempt_id,
+            epoch=att2.epoch,
+            project_id="demo",
+            spec_id=spike2.id,
+            owner=spike2.owner,
+            actor="ops",
+            reason="cleanup probe",
+        )
 
         # Simulate partial write before crash: companion experiment report written, spec.md missing!
         exp_path = paths.experiments_docs_dir / "2026-12-SPIKE-001-algo-speedup.md"
@@ -564,6 +601,41 @@ def test_research_outbox_crash_recovery_idempotent_single_spec(
             )
             == 1
         )
+
+        # Replay decide AFTER follow-up FEAT-001 is legitimately approved (mutating spec.md)
+        # MUST still succeed idempotently without failing on post-creation edits!
+        spec_store.approve_spec("FEAT-001")
+        replay_after_edit = engine.research_lane.decide(
+            spec.id,
+            action="rewrite",
+            target_kind=SpecKind.FEAT,
+            expected_revision=0,
+            expected_decision_sha=preview.decision_sha,
+            reason="Verified 2x speedup; rewrite cleanly",
+            actor="alice",
+            include_adr=True,
+            now_utc=datetime(2027, 1, 15, 0, 0, 0, tzinfo=UTC),
+        )
+        assert replay_after_edit.status == "applied"
+        assert replay_after_edit.created_spec_id == "FEAT-001"
+        assert replay_after_edit.run_phase == RunPhase.RESEARCH_CLOSED.value
+        # Replay with mismatched action/revision/PROMOTE MUST fail closed!
+        with pytest.raises(ResearchCloseoutError, match="FEAT-087"):
+            engine.research_lane.decide(
+                spec.id,
+                action="promote",
+                expected_revision=0,
+                expected_decision_sha=preview.decision_sha,
+                actor="alice",
+            )
+        with pytest.raises(ResearchDecisionConflictError):
+            engine.research_lane.decide(
+                spec.id,
+                action="drop",
+                expected_revision=0,
+                expected_decision_sha=preview.decision_sha,
+                actor="alice",
+            )
 
         # Exactly ONE research.decided event emitted for this decision_sha
         decided_events = [
@@ -873,5 +945,503 @@ def test_crash_recovery_staging_launching_takeover_uncertain_and_stale_cancel(
             if e.payload.get("action") == "CANCEL"
         ]
         assert len(cancel_events) == 1
+
+        # Cancelled research SPIKE MUST NOT relaunch on next tick for the same pinned spec_sha!
+        assert engine.inspect_pending_work(spec_id=spec.id) == []
+        assert engine.claim_spec_run(spec) is None
+    finally:
+        store.close()
+
+
+def test_round1_depends_on_branch_policy_adapter_store_and_cold_no_live_job(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Cover f1/f2/f4/f6: depends_on/branch policy, store-wired adapter, cold live-job check."""
+    from forgecruise.factory import build_research_backend_factory
+
+    engine, spec_store, store, paths, _plan, spec = _setup_research_env(tmp_path, temp_repo)
+    try:
+        # f6: Unmerged depends_on blocks research planning and claiming
+        dep_feat = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="upstream-dep",
+            title="Upstream feature",
+            target_branch="main",
+            allowed_paths=["app/service.py"],
+        )
+        dep_spike = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="dependent-research",
+                title="Dependent Research",
+                target_branch="main",
+                depends_on=[dep_feat.id],
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(dep_spike.id)
+        dep_spike = spec_store.approve_spec(dep_spike.id)
+        assert engine.inspect_pending_work(spec_id=dep_spike.id) == []
+        assert engine.claim_spec_run(dep_spike) is None
+
+        # f2: build_research_backend_factory(ctx, store=store) wires SQLite cross-check
+        from types import SimpleNamespace
+
+        ctx_like = SimpleNamespace(config=engine.config, state_dir=paths.state_dir)
+        bf = build_research_backend_factory(ctx_like, store=store)  # type: ignore[arg-type]
+        adapter = bf("local-sim")
+        assert getattr(adapter, "_store", None) is store
+        # Seed executing attempt in SQLite without local adapter JSON -> LookupUncertainError
+        claimed = store.claim_research_attempt(
+            project_id="demo",
+            spec_id=spec.id,
+            spec_sha=compute_spec_sha(spec),
+            base_oid="1" * 40,
+            policy_sha=spec.research.policy_sha,  # type: ignore[union-attr]
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name="fc/research-SPIKE-001",
+            target_branch="main",
+        )
+        assert claimed is not None
+        _run, att = claimed
+        store.finalize_research_prelaunch(
+            att.attempt_id, att.epoch, request_sha=DIGEST_A, job_handle="local:ghost"
+        )
+        with pytest.raises(ResearchLookupUncertainError):
+            adapter.lookup(att.attempt_id, request_sha=DIGEST_A)
+
+        # f4: Cold coordinator (`_backends == {}`) still resolves backend & blocks live job on drop
+        class _LiveBackend:
+            def lookup(
+                self, attempt_id: str, *, request_sha: str | None = None, epoch: int | None = None
+            ) -> ResearchJob | None:
+                _ = (request_sha, epoch)
+                return ResearchJob(
+                    attempt_id=attempt_id,
+                    backend="local-sim",
+                    job_handle="local:ghost",
+                    request_sha=DIGEST_A,
+                    state="running",
+                )
+
+        store.record_research_infra_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=att.run_id,
+            spec_id=spec.id,
+            reason="infra abort while job still alive",
+            suggested_cli="forgecruise research preview SPIKE-001 --action drop",
+            outcome="infra_aborted",
+            new_substate="failed",
+        )
+        cold_lane = engine.research_lane
+        cold_lane._backends.clear()
+        cold_lane._backend_factory = lambda _name: _LiveBackend()  # type: ignore[assignment,return-value]
+        prev = cold_lane.preview(spec.id, action="drop", reason="try drop")
+        with pytest.raises(ResearchCloseoutError, match="still 'running'"):
+            cold_lane.decide(
+                spec.id,
+                action="drop",
+                expected_revision=prev.active_revision,
+                expected_decision_sha=prev.decision_sha,
+                reason="try drop",
+                actor="alice",
+            )
+    finally:
+        store.close()
+
+
+def test_round1_recovered_deadline_scoped_reconcile_leases_redaction_and_cancel(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Cover f3/f5/f8/f9/f10/f11: deadline cancel, scoped reconcile, lease clear, JSON redact."""
+
+    class _FlexBackend:
+        def __init__(self) -> None:
+            self.cancel_return_state: str = "cancelled"
+            self.cancelled_handles: list[str] = []
+            self.raise_uncertain_on_start = False
+
+        def ensure_started(self, request: ResearchRequest) -> ResearchJob:
+            if self.raise_uncertain_on_start:
+                raise ResearchLookupUncertainError("spawn timeout uncertain")
+            return ResearchJob(
+                attempt_id=request.attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{request.attempt_id}",
+                request_sha=compute_research_request_sha(request),
+                state="running",
+            )
+
+        def lookup(
+            self, attempt_id: str, *, request_sha: str | None = None, epoch: int | None = None
+        ) -> ResearchJob | None:
+            _ = epoch
+            return ResearchJob(
+                attempt_id=attempt_id,
+                backend="local-sim",
+                job_handle=f"job-{attempt_id}",
+                request_sha=request_sha or DIGEST_A,
+                state="running",
+            )
+
+        def events(
+            self, job_handle: str, *, after_seq: int = 0
+        ) -> Sequence[ResearchProgress | ExperimentTrial]:
+            _ = (job_handle, after_seq)
+            return []
+
+        def status(self, job_handle: str) -> ResearchJob:
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state="running",
+            )
+
+        def collect(self, job_handle: str) -> ResearchArtifactBundle:
+            raise AssertionError("not called")
+
+        def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:
+            _ = reason
+            self.cancelled_handles.append(job_handle)
+            return ResearchJob(
+                attempt_id="att",
+                backend="local-sim",
+                job_handle=job_handle,
+                request_sha=DIGEST_A,
+                state=self.cancel_return_state,  # type: ignore[arg-type]
+            )
+
+    stub = _FlexBackend()
+    engine, spec_store, store, _paths, _plan, spec = _setup_research_env(
+        tmp_path, temp_repo, extra_backends={"local-sim": stub}
+    )
+    try:
+        # f5: Scoped reconcile excludes in-flight staging run!
+        claimed = engine.claim_spec_run(spec)
+        assert claimed is not None
+        run1, _ = claimed
+        att1 = store.get_active_research_attempt("demo", spec.id)
+        assert att1 is not None
+        rec_excluded = engine.research_lane.reconcile_research_state(exclude_run_ids={run1.id})
+        assert rec_excluded == []
+        still_staging = store.get_research_attempt(att1.attempt_id)
+        assert still_staging is not None and still_staging.substate == "staging"
+
+        # f3: Recovered live job past deadline_at cancels & settles instead of renewing 600s lease!
+        store.finalize_research_prelaunch(
+            att1.attempt_id, att1.epoch, request_sha=DIGEST_A, job_handle=f"job-{att1.attempt_id}"
+        )
+        store.update_research_attempt(att1.attempt_id, att1.epoch, substate="executing")
+        with store._write_tx():  # noqa: SLF001
+            store._conn.execute(  # noqa: SLF001
+                "UPDATE research_attempts SET deadline_at = ? WHERE attempt_id = ?",
+                ("2020-01-01T00:00:00Z", att1.attempt_id),
+            )
+        rec_expired = engine.research_lane.reconcile_research_state()
+        assert any(r.id == run1.id and r.phase == RunPhase.ABORTED for r in rec_expired)
+        assert f"job-{att1.attempt_id}" in stub.cancelled_handles
+        # f9: Lease cleared on terminal run (preserve_newer_lease=False) & renew refuses terminal!
+        final_run1 = store.get_run(run1.id)
+        assert final_run1 is not None and final_run1.lease_expires_at is None
+        assert store.renew_research_attempt_lease(att1.attempt_id, att1.epoch) is None
+
+        # f11: Non-terminal backend.cancel() return fails closed and retains unknown budget!
+        spike2 = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="nonterm-cancel",
+                title="Nonterminal Cancel",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(spike2.id)
+        spike2 = spec_store.approve_spec(spike2.id)
+        claimed2 = engine.claim_spec_run(spike2)
+        assert claimed2 is not None
+        run2, _ = claimed2
+        att2 = store.get_active_research_attempt("demo", spike2.id)
+        assert att2 is not None
+        store.finalize_research_prelaunch(
+            att2.attempt_id, att2.epoch, request_sha=DIGEST_A, job_handle=f"job-{att2.attempt_id}"
+        )
+        store.update_research_attempt(att2.attempt_id, att2.epoch, substate="executing")
+        stub.cancel_return_state = "running"
+        with pytest.raises(ResearchCloseoutError, match="non-terminal state"):
+            engine.research_lane.cancel_research_spec(
+                spike2.id, attempt_id=att2.attempt_id, epoch=att2.epoch, actor="ops"
+            )
+        allocator = ResearchBudgetAllocator(store, engine.config.research_policy, project_id="demo")
+        assert allocator.outstanding_usage()["wall_seconds"] > 0
+
+        # f8: Header-style secret in verdict rationale preserves valid JSON after redaction!
+        paused = store.record_research_audit_and_pause(
+            attempt_id=att2.attempt_id,
+            epoch=att2.epoch,
+            run_id=run2.id,
+            project_id="demo",
+            spec_id=spike2.id,
+            owner=None,
+            bundle_sha=DIGEST_A,
+            audit_sha=DIGEST_B,
+            auditor_report_sha=DIGEST_C,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "Leaked PRIVATE-TOKEN: super-secret-value here",
+                "admissible_actions": ["DROP", "DEFER"],
+            },
+            reason="Audit done PRIVATE-TOKEN: super-secret-value",
+            suggested_cli="forgecruise research show SPIKE-002",
+            finding="supported",
+            admissible_actions=["DROP", "DEFER"],
+        )
+        assert paused is not None
+        paused_run2, paused_att2 = paused
+        assert paused_run2.lease_expires_at is None
+        parsed_verdict = json.loads(paused_att2.verdict_json or "")
+        assert parsed_verdict["finding"] == "supported"
+        assert "super-secret-value" not in parsed_verdict["rationale"]
+        assert "[REDACTED]" in parsed_verdict["rationale"]
+        # f9: renew_research_attempt_lease refuses awaiting_decision attempts too
+        assert store.renew_research_attempt_lease(att2.attempt_id, att2.epoch) is None
+
+        # f10: ensure_started raising ResearchLookupUncertainError retains budget + lookup_uncertain
+        spike3 = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug="uncertain-start",
+                title="Uncertain Start",
+                target_branch="main",
+                allowed_paths=["app/algo.py"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        spec_store.mark_ready(spike3.id)
+        spike3 = spec_store.approve_spec(spike3.id)
+        stub.raise_uncertain_on_start = True
+        uncertain_run = engine.execute_spec(spike3)
+        assert uncertain_run.phase == RunPhase.NEEDS_HUMAN
+        assert uncertain_run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert uncertain_run.lease_expires_at is None
+        att3 = store.get_latest_research_attempt(spike3.id, project_id="demo")
+        assert att3 is not None
+        summary3 = allocator.summarize_attempt_budget(att3.attempt_id)
+        assert len(summary3["unknown_allocations"]) == 2
+    finally:
+        store.close()
+
+
+def test_round1_outbox_isolation_rewrite_clamp_path_hardening_and_projections(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Cover f14/f15/f17/f18/f19: outbox isolation, long REWRITE, traversal/symlink, projections."""
+    from forgecruise.engine._planner_rules import promotion_members_ready_for_runtime
+    from forgecruise.projections import build_spec_views
+    from forgecruise.research.closeout import recover_pending_research_outbox
+
+    engine, spec_store, store, paths, _plan, spec = _setup_research_env(tmp_path, temp_repo)
+    try:
+        # f15: REWRITE succeeds on long title (>150 chars), long slug (>75 chars), allowed=['*']
+        long_slug = "a" * 78
+        long_title = "T" * 155
+        spike_long = spec_store.save_spec(
+            spec_store.create_spec(
+                kind=SpecKind.SPIKE,
+                slug=long_slug,
+                title=long_title,
+                target_branch="main",
+                allowed_paths=["*"],
+            ).model_copy(update={"research": spec.research, "spec_review": True})
+        )
+        c_long = store.claim_research_attempt(
+            project_id="demo",
+            spec_id=spike_long.id,
+            spec_sha=compute_spec_sha(spike_long),
+            base_oid="1" * 40,
+            policy_sha=spec.research.policy_sha,  # type: ignore[union-attr]
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name=f"fc/research-{spike_long.id}",
+            target_branch="main",
+        )
+        assert c_long is not None
+        r_long, a_long = c_long
+        store.record_research_audit_and_pause(
+            attempt_id=a_long.attempt_id,
+            epoch=a_long.epoch,
+            run_id=r_long.id,
+            project_id="demo",
+            spec_id=spike_long.id,
+            owner=None,
+            bundle_sha=DIGEST_A,
+            audit_sha=DIGEST_B,
+            auditor_report_sha=DIGEST_C,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "ok",
+                "admissible_actions": ["REWRITE", "DROP", "DEFER"],
+            },
+            reason="ok",
+            suggested_cli="",
+            finding="supported",
+            admissible_actions=["REWRITE", "DROP", "DEFER"],
+        )
+        prev_long = engine.research_lane.preview(
+            spike_long.id, action="rewrite", target_kind=SpecKind.FEAT, reason="ok"
+        )
+        assert prev_long.reserved_spec_id is not None
+
+        # f17: Traversal pinned_date_override rejected fail-closed
+        with pytest.raises(ResearchCloseoutError, match="Invalid pinned_date"):
+            engine.research_lane.preview(
+                spike_long.id,
+                action="drop",
+                pinned_date_override="../../escape",
+            )
+
+        # f17: Symlinked in/request.json rejected in _load_request_for_recovery
+        ex_dir = paths.state_dir / "research" / "exchanges" / a_long.attempt_id / "in"
+        ex_dir.mkdir(parents=True, exist_ok=True)
+        outside_req = tmp_path / "outside-req.json"
+        outside_req.write_text("{}", encoding="utf-8")
+        (ex_dir / "request.json").symlink_to(outside_req)
+        assert engine.research_lane._load_request_for_recovery(a_long, spike_long) is None
+
+        # f14: Conflicted pending outbox #1 does NOT block recovery of pending outbox #2!
+        c1 = store.claim_research_attempt(
+            project_id="demo",
+            spec_id=spec.id,
+            spec_sha=compute_spec_sha(spec),
+            base_oid="1" * 40,
+            policy_sha=spec.research.policy_sha,  # type: ignore[union-attr]
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name=f"fc/research-{spec.id}",
+            target_branch="main",
+        )
+        assert c1 is not None
+        r1, a1 = c1
+        store.record_research_audit_and_pause(
+            attempt_id=a1.attempt_id,
+            epoch=a1.epoch,
+            run_id=r1.id,
+            project_id="demo",
+            spec_id=spec.id,
+            owner=None,
+            bundle_sha=DIGEST_A,
+            audit_sha=DIGEST_B,
+            auditor_report_sha=DIGEST_C,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "ok",
+                "admissible_actions": ["DROP", "DEFER"],
+            },
+            reason="ok",
+            suggested_cli="",
+            finding="supported",
+            admissible_actions=["DROP", "DEFER"],
+        )
+        prev1 = engine.research_lane.preview(spec.id, action="drop", reason="drop 1")
+        prev2 = engine.research_lane.preview(spike_long.id, action="drop", reason="drop 2")
+        # Commit both decisions as pending, then plant a conflicting file on disk for prev1!
+        store.commit_research_decision(
+            attempt_id=a1.attempt_id,
+            epoch=a1.epoch,
+            expected_revision=0,
+            decision_sha=prev1.decision_sha,
+            action="DROP",
+            target_kind=None,
+            actor="alice",
+            reason="drop 1",
+            verdict_json=prev1.verdict_json,
+            rendered_digests=prev1.rendered_digests,
+            outbox_rows=prev1.outbox_effects,
+            project_id="demo",
+            spec_id=spec.id,
+            run_id=r1.id,
+        )
+        store.commit_research_decision(
+            attempt_id=a_long.attempt_id,
+            epoch=a_long.epoch,
+            expected_revision=0,
+            decision_sha=prev2.decision_sha,
+            action="DROP",
+            target_kind=None,
+            actor="alice",
+            reason="drop 2",
+            verdict_json=prev2.verdict_json,
+            rendered_digests=prev2.rendered_digests,
+            outbox_rows=prev2.outbox_effects,
+            project_id="demo",
+            spec_id=spike_long.id,
+            run_id=r_long.id,
+        )
+        conflict_target = Path(next(iter(prev1.rendered_files.keys())))
+        conflict_target.parent.mkdir(parents=True, exist_ok=True)
+        conflict_target.write_text("# pre-existing conflicting content\n", encoding="utf-8")
+
+        recovered_outbox = recover_pending_research_outbox(
+            store=store,
+            spec_store=spec_store,
+            sandbox=engine.sandbox,
+            state_dir=paths.state_dir,
+            project_id="demo",
+        )
+        # Decision #2 succeeded even though Decision #1 hit conflict!
+        assert [r.spec_id for r in recovered_outbox] == [spike_long.id]
+        conflict_evs = store.list_events_by_types(["research.outbox_conflict"], run_ids=[r1.id])
+        assert len(conflict_evs) == 1
+
+        # f18 & f19: Durable attempts excluded from promotion draining/projections & Gate #5 CLI
+        spike_stripped = spec_store.create_spec(
+            kind=SpecKind.SPIKE,
+            slug="stripped-yaml",
+            title="Stripped YAML Research",
+            target_branch="feat/integration",
+            allowed_paths=["app/algo.py"],
+        )
+        c3 = store.claim_research_attempt(
+            project_id="demo",
+            spec_id=spike_stripped.id,
+            spec_sha=compute_spec_sha(spike_stripped),
+            base_oid="1" * 40,
+            policy_sha=DIGEST_A,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name=f"fc/research-{spike_stripped.id}",
+            target_branch="feat/integration",
+        )
+        assert c3 is not None
+        r3, a3 = c3
+        # Pause at Gate #5 with suggested_cli=None so projections.py fallback runs!
+        store.update_run(
+            r3.model_copy(
+                update={
+                    "phase": RunPhase.NEEDS_HUMAN,
+                    "needs_human_gate": NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+                    "suggested_cli": None,
+                    "lease_expires_at": None,
+                    "lease_owner_pid": None,
+                }
+            ),
+            preserve_newer_lease=False,
+        )
+        promo = spec_store.create_promotion_spec(
+            promote_from="feat/integration",
+            target_branch="main",
+            title="Promote integration",
+        )
+        all_specs = spec_store.list_specs(include_archived=True)
+        # Durable research attempt MUST NOT block promotion draining!
+        assert promotion_members_ready_for_runtime(engine.runtime, promo, all_specs) is True
+        views = {v.id: v for v in build_spec_views(store, all_specs)}
+        assert spike_stripped.id not in views[promo.id].branch_member_ids
+        assert (
+            views[spike_stripped.id].suggested_cli
+            == f"forgecruise research show {spike_stripped.id}"
+        )
     finally:
         store.close()

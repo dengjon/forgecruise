@@ -21,6 +21,7 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     compute_spec_sha,
+    validate_relative_repo_path,
 )
 from forgecruise.ports import WorkspaceSandbox
 from forgecruise.projections import redact_text
@@ -37,6 +38,8 @@ from forgecruise.store import ResearchAttemptRecord, RuntimeStore
 
 CLOSEOUT_TEMPLATE_VERSION = 1
 _ADR_FILE_RE = re.compile(r"^(\d{4})-.*\.md$")
+_PINNED_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_OVERLY_BROAD_PATHS: frozenset[str] = frozenset({"**", "*", ".", "./", "/"})
 _REWRITE_TARGET_KINDS: frozenset[SpecKind] = frozenset(
     {SpecKind.FEAT, SpecKind.FIX, SpecKind.PERF, SpecKind.REFACTOR, SpecKind.SPIKE}
 )
@@ -592,13 +595,20 @@ def preview_research_decision(
     verdict_json = attempt.verdict_json or json.dumps(
         {"outcome": outcome_tag}, sort_keys=True, ensure_ascii=False
     )
-    pinned_date = (
-        pinned_date_override
-        if pinned_date_override is not None
-        else (now_utc or datetime.now(UTC)).strftime("%Y-%m")
-    )
+    if pinned_date_override is not None:
+        clean_pinned = pinned_date_override.strip()
+        if not _PINNED_DATE_RE.fullmatch(clean_pinned):
+            raise ResearchCloseoutError(
+                f"Invalid pinned_date {pinned_date_override!r}: expected YYYY-MM."
+            )
+        pinned_date = clean_pinned
+    else:
+        pinned_date = (now_utc or datetime.now(UTC)).strftime("%Y-%m")
 
     spec_sha = compute_spec_sha(spec)
+    safe_spec_slug = (
+        slugify(spec.slug) if spec.slug and spec.slug.strip() else spec.id.lower()
+    ) or spec.id.lower()
     rendered_files: dict[str, str] = {}
     rendered_digests: dict[str, str] = {}
     outbox_effects: list[dict[str, Any]] = []
@@ -629,8 +639,25 @@ def preview_research_decision(
             )
 
             assert resolved_target_kind is not None
-            rewrite_slug = slugify(f"rewrite-{spec.slug}")
-            narrow_paths = list(spec.allowed_paths) if spec.allowed_paths else ["src/"]
+            rewrite_slug = (
+                slugify(f"rewrite-{safe_spec_slug}")[:80].rstrip("-")
+                or f"rewrite-{spec.id.lower()}"
+            )
+            title_suffix = f" (from {spec.id})"
+            max_title_base = max(1, 160 - len(title_suffix))
+            clamped_title = f"{spec.title.strip()[:max_title_base]}{title_suffix}"[:160]
+            narrow_paths: list[str] = []
+            for raw_path in spec.allowed_paths:
+                try:
+                    cleaned_path = validate_relative_repo_path(raw_path)
+                except ValueError:
+                    continue
+                if cleaned_path in _OVERLY_BROAD_PATHS or cleaned_path.startswith("*"):
+                    continue
+                if cleaned_path not in narrow_paths:
+                    narrow_paths.append(cleaned_path)
+            if not narrow_paths:
+                narrow_paths = ["src/"]
             rationale_text = str(
                 verdict_meta.get("rationale")
                 or clean_reason
@@ -639,7 +666,7 @@ def preview_research_decision(
             proposal = SpecProposal(
                 kind=resolved_target_kind,
                 slug=rewrite_slug,
-                title=f"{spec.title} (from {spec.id})",
+                title=clamped_title,
                 target_branch=spec.target_branch,
                 base_branch=spec.base_branch,
                 depends_on=[],
@@ -650,7 +677,7 @@ def preview_research_decision(
                 ),
                 in_scope=[
                     f"Translate validated findings from {spec.id} into clean production code.",
-                    f"Reference experiment report `{pinned_date}-{spec.id}-{spec.slug}.md`.",
+                    f"Reference experiment report `{pinned_date}-{spec.id}-{safe_spec_slug}.md`.",
                 ],
                 out_of_scope=[
                     f"Direct patch import from {spec.id} scratch artifacts.",
@@ -660,12 +687,12 @@ def preview_research_decision(
                     "All verification and independent review checks pass cleanly.",
                 ],
                 rationale=rationale_text,
-                provenance_from=spec.id,
             )
             prepared_spec = prepare_reserved_spec_proposal(
                 spec_store,
                 proposal,
                 watch_branch=config.default_branch,
+                provenance_from=spec.id,
                 extra_occupied_ids=occupied_reserved_ids,
                 default_target_branch=spec.target_branch,
                 max_pending_proposals=None,
@@ -674,7 +701,7 @@ def preview_research_decision(
             reserved_spec_id = prepared_spec.spec.id
 
         # 1. Companion experiment report (ALWAYS written BEFORE spec.md!)
-        report_filename = f"{pinned_date}-{spec.id}-{spec.slug}.md"
+        report_filename = f"{pinned_date}-{spec.id}-{safe_spec_slug}.md"
         report_path = (docs.experiments_docs_dir / report_filename).resolve(strict=False)
         report_text = _render_experiment_report(
             spec=spec,
@@ -712,7 +739,7 @@ def preview_research_decision(
         # 2. Optional companion proposed ADR (written BEFORE spec.md!)
         if clean_action == "REWRITE" and include_adr and reserved_spec_id is not None:
             adr_num = _next_adr_number(docs.adr_docs_dir, occupied_targets=occupied_targets)
-            adr_filename = f"{adr_num:04d}-{spec.slug}.md"
+            adr_filename = f"{adr_num:04d}-{safe_spec_slug}.md"
             adr_path = (docs.adr_docs_dir / adr_filename).resolve(strict=False)
             adr_text = _render_proposed_adr(
                 adr_num=adr_num,
@@ -860,7 +887,10 @@ def finalize_terminal_research_close(
         with suppress(Exception):
             cleanup_staged_exchange(staged_dir)
 
-    spec_store.archive_closed_spec(attempt.spec_id)
+    from forgecruise.scheduler import ProcessFileLock
+
+    with ProcessFileLock(state_dir / "specs.lock", mode="research_archive"):
+        spec_store.archive_closed_spec(attempt.spec_id)
     store.sync_specs(spec_store.list_specs(include_archived=True))
 
     reason = str(decision.get("reason") or f"Research closed via {action}.")
@@ -913,6 +943,13 @@ def apply_research_outbox_for_decision(
         effect_kind = str(row["effect_kind"])
         expected_digest = str(row["expected_digest"] or "")
         payload = json.loads(str(row["payload_json"] or "{}"))
+        if str(row.get("status") or "") == "applied":
+            canonical_target = row.get("canonical_target")
+            if isinstance(canonical_target, str) and canonical_target:
+                written_files.append(canonical_target)
+            if effect_kind == "spec_proposal" and payload.get("reserved_spec_id"):
+                created_spec_id = str(payload["reserved_spec_id"])
+            continue
 
         if effect_kind in {"experiment_report", "adr_doc"}:
             target_dir = Path(str(payload["dir"]))
@@ -999,15 +1036,36 @@ def recover_pending_research_outbox(
         owner: str | None = None
         with suppress(Exception):
             owner = spec_store.get_spec(attempt.spec_id).owner
-        res = apply_research_outbox_for_decision(
-            store=store,
-            spec_store=spec_store,
-            sandbox=sandbox,
-            state_dir=state_dir,
-            decision=dec,
-            attempt=attempt,
-            owner=owner,
-        )
+        try:
+            res = apply_research_outbox_for_decision(
+                store=store,
+                spec_store=spec_store,
+                sandbox=sandbox,
+                state_dir=state_dir,
+                decision=dec,
+                attempt=attempt,
+                owner=owner,
+            )
+        except ResearchDecisionConflictError as exc:
+            with suppress(Exception):
+                store.append_event(
+                    "research.outbox_conflict",
+                    redact_text(
+                        f"Halted pending research outbox recovery for {attempt.spec_id} "
+                        f"({dec['decision_sha']}): {exc}"
+                    ),
+                    spec_id=attempt.spec_id,
+                    run_id=attempt.run_id,
+                    payload={
+                        "project_id": attempt.project_id,
+                        "spec_id": attempt.spec_id,
+                        "run_id": attempt.run_id,
+                        "attempt_id": attempt.attempt_id,
+                        "decision_sha": str(dec["decision_sha"]),
+                        "error": redact_text(str(exc)),
+                    },
+                )
+            continue
         results.append(res)
     return results
 
@@ -1036,6 +1094,40 @@ def decide_research_spec(
     authorized_actor = authorize_control_actor(config, ControlIntentKind.RESEARCH_DECIDE, actor)
     norm_id = spec_id.strip().upper()
     clean_sha = expected_decision_sha.strip().lower()
+    clean_action = action.strip().upper()
+    if clean_action == "PROMOTE":
+        raise ResearchCloseoutError(
+            "Action 'PROMOTE' is not enabled until FEAT-087 (clean-seed consumer & 0-Lessons "
+            "auditor); use REWRITE, DROP, or DEFER."
+        )
+    if clean_action not in {"REWRITE", "DROP", "DEFER"}:
+        raise ResearchCloseoutError(
+            f"Unsupported research decision action: {action!r}. Expected rewrite, drop, or defer."
+        )
+    resolved_target_kind: SpecKind | None = None
+    if clean_action == "REWRITE":
+        if target_kind is None:
+            raise ResearchCloseoutError("Action 'REWRITE' requires `--to <kind>` (e.g. feat).")
+        resolved_target_kind = (
+            target_kind
+            if isinstance(target_kind, SpecKind)
+            else SpecKind(str(target_kind).strip().lower())
+        )
+        if resolved_target_kind not in _REWRITE_TARGET_KINDS:
+            raise ResearchCloseoutError(
+                f"Invalid --to target kind for REWRITE: {resolved_target_kind!r}"
+            )
+    elif target_kind is not None:
+        raise ResearchCloseoutError(
+            f"--to is only valid for action 'rewrite', not {clean_action.lower()!r}."
+        )
+    if pinned_date_override is not None and not _PINNED_DATE_RE.fullmatch(
+        pinned_date_override.strip()
+    ):
+        raise ResearchCloseoutError(
+            f"Invalid pinned_date {pinned_date_override!r}: expected YYYY-MM."
+        )
+    clean_reason = redact_text(reason.strip())
 
     # Check if this exact `decision_sha` was already committed (crash-idempotent replay).
     existing_decisions = store.list_research_decisions()
@@ -1044,9 +1136,20 @@ def decide_research_spec(
     )
     if matched_existing is not None:
         existing_att = store.get_research_attempt(str(matched_existing["attempt_id"]))
-        if existing_att is None or existing_att.spec_id != norm_id:
+        expected_tk = resolved_target_kind.value if resolved_target_kind else None
+        existing_tk = matched_existing.get("target_kind")
+        if (
+            existing_att is None
+            or existing_att.project_id != project_id
+            or existing_att.spec_id != norm_id
+            or str(matched_existing["action"]).upper() != clean_action
+            or int(matched_existing["revision"]) != int(expected_revision) + 1
+            or (existing_tk or None) != expected_tk
+            or str(matched_existing.get("reason") or "") != clean_reason
+        ):
             raise ResearchDecisionConflictError(
-                f"decision_sha {clean_sha!r} belongs to another Spec or missing attempt."
+                f"decision_sha {clean_sha!r} does not match requested project/spec/action/"
+                "revision/target_kind/reason."
             )
         if str(matched_existing["action"]).upper() == "DEFER":
             run = store.get_run(existing_att.run_id)
@@ -1059,6 +1162,28 @@ def decide_research_spec(
                 revision=int(matched_existing["revision"]),
                 status=str(matched_existing["status"]),
                 run_phase=run.phase.value if run else None,
+            )
+        if str(matched_existing["status"]) == "applied" and existing_att.substate == "closed":
+            run = store.get_run(existing_att.run_id)
+            outbox_rows = store.list_research_outbox(decision_sha=clean_sha)
+            written_files = tuple(
+                str(r["canonical_target"]) for r in outbox_rows if r.get("canonical_target")
+            )
+            created_spec_id = next(
+                (str(r["reserved_spec_id"]) for r in outbox_rows if r.get("reserved_spec_id")),
+                None,
+            )
+            return ResearchDecisionResult(
+                decision_sha=clean_sha,
+                action=clean_action,
+                attempt_id=existing_att.attempt_id,
+                spec_id=existing_att.spec_id,
+                run_id=existing_att.run_id,
+                revision=int(matched_existing["revision"]),
+                status="applied",
+                created_spec_id=created_spec_id,
+                written_files=written_files,
+                run_phase=run.phase.value if run else RunPhase.RESEARCH_CLOSED.value,
             )
         owner = None
         with suppress(Exception):
