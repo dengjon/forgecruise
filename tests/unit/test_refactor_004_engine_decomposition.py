@@ -3047,6 +3047,7 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         review_runner=RunnerKind.MOCK,
         review_model="shared-rev",
         converge_runner=RunnerKind.MOCK,
+        max_autofix_rounds=4,
         max_dispatch_autofix_rounds=1 if budget_mode == "available" else 0,
         default_verify_cmd="pytest -q",
         fast_verify_cmd="python3 -c 'import app.gate as g; assert g.FAST_OK'"
@@ -3057,6 +3058,7 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
     coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
     pr_created: list[int] = []
     pr_comments: list[str] = []
+    invoked_stages: list[str] = []
 
     class _DispatchCoder(MockRunner):
         def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
@@ -3119,6 +3121,15 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         converge_review_runner=review_runner,
         host=_Host(temp_repo, runtime_store),
     )
+    orig_conv_run = engine.convergence.run
+
+    def _recording_conv_run(*args: Any, **kwargs: Any) -> Any:
+        conv_cfg = kwargs["cfg"]
+        invoked_stages.append(conv_cfg.stage)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _recording_conv_run  # type: ignore[method-assign]
+
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug=f"dfail-{failure_kind.replace('_', '-')[:16]}-{budget_mode[:4]}",
@@ -3138,10 +3149,21 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         assert run.phase == RunPhase.NEEDS_HUMAN
         assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
         assert run.pr_number is None
+        assert run.max_autofix_rounds == 4
         assert pr_created == []
+        assert invoked_stages == ["dispatch"]
         assert coding_log == [("dispatch", 0, "dispatch-m", ReasoningEffort.LOW)]
+        assert "autofix disabled" in run.status_reason
+        assert "dispatch 0/0" in run.status_reason
+        assert "run max_autofix_rounds=4" in run.status_reason
+        assert "after 0 autofix round(s)" not in run.status_reason
+        if failure_kind == "review_blocker":
+            assert "unresolved review findings: Round 0 blocker" in run.status_reason
+        else:
+            assert "verification failed with autofix disabled" in run.status_reason
     else:
         assert run.phase == RunPhase.MERGED, run.status_reason
+        assert invoked_stages == ["dispatch", "converge"]
         assert coding_log == [
             ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
             ("dispatch", 1, "dispatch-m", ReasoningEffort.LOW),
@@ -3151,6 +3173,289 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         assert len(review_runner.review_calls) == expected_reviews
         assert review_runner.review_calls[-1].round_num == 1
         assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+
+@pytest.mark.parametrize("failure_kind", ["review_blocker", "fast_verify_fail", "full_verify_fail"])
+def test_fix_047_split_dispatch_exhausted_budget_reports_effective_stage_and_run_ceiling(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    failure_kind: str,
+) -> None:
+    """Split FULL dispatch exhaustion reports `dispatch 2/2` and `run max_autofix_rounds=4`."""
+    branch_name = f"feat/fix047-{failure_kind[:8]}"
+    _create_branch(temp_repo, branch_name)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_autofix_rounds=4,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="python3 -c 'import app.gate as g; assert g.FAST_OK'"
+        if failure_kind == "fast_verify_fail"
+        else None,
+    )
+
+    coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
+    pr_created: list[int] = []
+    invoked_stages: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("dispatch", request.round_num, request.model, request.effort))
+            assert pr_created == [], "Dispatch coding/autofix must execute before PR creation"
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("converge", request.round_num, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _Host(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            pr_created.append(pr.number)
+            return pr
+
+    initial_files: dict[str, str]
+    autofix_files: dict[int, dict[str, str]]
+    findings: dict[int, list[MockFindingSpec]] = {}
+    if failure_kind == "fast_verify_fail":
+        initial_files = {"app/gate.py": "FAST_OK = False\nSTEP = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "FAST_OK = False\nSTEP = 1\n"},
+            2: {"app/gate.py": "FAST_OK = False\nSTEP = 2\n"},
+        }
+    elif failure_kind == "full_verify_fail":
+        initial_files = {"app/gate.py": "FULL_OK = False\nSTEP = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "FULL_OK = False\nSTEP = 1\n"},
+            2: {"app/gate.py": "FULL_OK = False\nSTEP = 2\n"},
+        }
+    else:
+        initial_files = {"app/gate.py": "VAL = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "VAL = 1\n"},
+            2: {"app/gate.py": "VAL = 2\n"},
+        }
+        findings = {
+            0: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=1,
+                    title="Round 0 blocker",
+                    detail="Fix round 0.",
+                )
+            ],
+            1: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=2,
+                    title="Round 1 blocker",
+                    detail="Fix round 1.",
+                )
+            ],
+            2: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=3,
+                    title="Round 2 blocker",
+                    detail="Fix round 2.",
+                )
+            ],
+        }
+
+    dispatch_coder = _DispatchCoder(
+        {"FIX-001": MockScenario(initial_files=initial_files, autofix_files_by_round=autofix_files)}
+    )
+    converge_coder = _ConvergeCoder()
+    review_runner = MockRunner({"FIX-001": MockScenario(findings_by_round=findings)})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=review_runner,
+        converge_runner=converge_coder,
+        converge_review_runner=review_runner,
+        host=_Host(temp_repo, runtime_store),
+    )
+    orig_conv_run = engine.convergence.run
+
+    def _recording_conv_run(*args: Any, **kwargs: Any) -> Any:
+        invoked_stages.append(kwargs["cfg"].stage)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _recording_conv_run  # type: ignore[method-assign]
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"fix047-{failure_kind.replace('_', '-')[:16]}",
+        title="Split dispatch budget exhaustion reporting",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+        verify_cmd="python3 -c 'import app.gate as g; assert g.FULL_OK'"
+        if failure_kind == "full_verify_fail"
+        else "pytest -q",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert run.autofix_round == 2
+    assert run.max_autofix_rounds == 4
+    assert run.pr_number is None
+    assert pr_created == []
+    assert invoked_stages == ["dispatch"]
+    assert coding_log == [
+        ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
+        ("dispatch", 1, "dispatch-m", ReasoningEffort.LOW),
+        ("dispatch", 2, "dispatch-m", ReasoningEffort.LOW),
+    ]
+    assert "after 2 autofix round(s)" in run.status_reason
+    assert "dispatch 2/2" in run.status_reason
+    assert "run max_autofix_rounds=4" in run.status_reason
+    assert "autofix disabled" not in run.status_reason
+    if failure_kind == "review_blocker":
+        assert "unresolved review findings: Round 2 blocker" in run.status_reason
+    else:
+        assert "verification failed after 2 autofix round(s)" in run.status_reason
+
+
+def test_fix_047_circuit_breaker_distinguishes_disabled_autofix_and_equal_ceiling(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Disabled autofix (`allow_autofix=False`) and equal converge caps report cleanly."""
+    from forgecruise.engine import _convergence_ops as conv_ops
+
+    cfg = _init_fc_repo(temp_repo, max_autofix_rounds=4)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="fix047-gate-helpers",
+        title="Circuit breaker gate helper reporting",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    runtime_store.upsert_spec(spec)
+    finding = fc_models.ReviewFinding(
+        id="f-1",
+        run_id="run-disabled-eq",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/gate.py",
+        line=1,
+        title="Blocking defect",
+        detail="Must fix.",
+    )
+
+    # 1. allow_autofix=False with matching run ceiling=0 omits redundant run ceiling.
+    run_promo = runtime_store.create_run(
+        RunRecord(
+            id="run-disabled-eq",
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-promo",
+            target_branch="main",
+            max_autofix_rounds=0,
+        )
+    )
+    paused_rev_disabled = conv_ops.check_review_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_promo,
+        round_num=0,
+        blocking=[finding],
+        counts=[1],
+        fingerprints=[{"fp1"}],
+        allow_autofix=False,
+        max_autofix_rounds=0,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_rev_disabled is not None
+    assert paused_rev_disabled.status_reason == (
+        "Circuit breaker tripped: autofix disabled (converge 0/0); "
+        "unresolved review findings: Blocking defect"
+    )
+    assert paused_rev_disabled.max_autofix_rounds == 0
+
+    run_promo_v = runtime_store.create_run(
+        RunRecord(
+            id="run-disabled-verify",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-promo-v",
+            target_branch="main",
+            max_autofix_rounds=4,
+        )
+    )
+    paused_ver_disabled = conv_ops.check_verify_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_promo_v,
+        round_num=0,
+        failure_log="AssertionError",
+        verify_cmd="pytest -q",
+        allow_autofix=False,
+        max_autofix_rounds=2,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_ver_disabled is not None
+    assert paused_ver_disabled.status_reason == (
+        "Circuit breaker tripped: verification failed with autofix disabled "
+        "(converge 0/0, run max_autofix_rounds=4) (pytest -q)."
+    )
+    assert paused_ver_disabled.max_autofix_rounds == 4
+
+    # 2. Exhausted converge budget matching run ceiling=2 omits redundant run ceiling.
+    run_conv_eq = runtime_store.create_run(
+        RunRecord(
+            id="run-conv-eq",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-conv-eq",
+            target_branch="main",
+            max_autofix_rounds=2,
+        )
+    )
+    paused_ver_eq = conv_ops.check_verify_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_conv_eq,
+        round_num=2,
+        failure_log="AssertionError",
+        verify_cmd="pytest -q",
+        allow_autofix=True,
+        max_autofix_rounds=2,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_ver_eq is not None
+    assert paused_ver_eq.status_reason == (
+        "Circuit breaker tripped: verification failed after 2 autofix round(s) "
+        "(converge 2/2) (pytest -q)."
+    )
+    assert paused_ver_eq.max_autofix_rounds == 2
 
 
 @pytest.mark.parametrize(
