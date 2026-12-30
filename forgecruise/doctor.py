@@ -221,11 +221,19 @@ def _runner_binary_ok(
 def _serialize_runner_capabilities(caps: RunnerCapabilities) -> dict[str, Any]:
     """Serialize `RunnerCapabilities` for JSON output with secret redaction."""
     data = caps.model_dump(mode="json")
+    if isinstance(data.get("binary"), str):
+        data["binary"] = redact_text(data["binary"])
     if isinstance(data.get("version"), str):
         data["version"] = redact_text(data["version"])
     if isinstance(data.get("error"), str):
         data["error"] = redact_text(data["error"])
     return data
+
+
+def _sanitize_runner_display_text(raw: str) -> str:
+    """Redact secrets and replace nonprintable/control characters inline for Rich table cells."""
+    redacted = redact_text(raw)
+    return "".join(ch if ch.isprintable() else "?" for ch in redacted)
 
 
 def _format_runner_capability_status(
@@ -234,18 +242,22 @@ def _format_runner_capability_status(
     binary_found: bool,
 ) -> str:
     """Format a Rich-escaped single-line capability summary for `render_doctor_table`."""
-    if not isinstance(caps, dict) or not caps.get("binary"):
-        return "Available" if binary_found else "Optional (not found)"
+    raw_binary = caps.get("binary") if isinstance(caps, dict) else None
+    binary_str = raw_binary if isinstance(raw_binary, str) else ""
+    if not isinstance(caps, dict) or not binary_str.strip():
+        return "Found (unverified)" if binary_found else "Optional (not found)"
 
     available = bool(caps.get("available"))
     readonly = bool(caps.get("supports_readonly_review"))
     requires_consent = bool(caps.get("requires_explicit_consent"))
-    version = str(caps.get("version") or "").strip()
-    error = str(caps.get("error") or "").strip()
+    binary = _sanitize_runner_display_text(binary_str)
+    version = _sanitize_runner_display_text(str(caps.get("version") or "").strip())
+    error = _sanitize_runner_display_text(str(caps.get("error") or "").strip())
 
     details: list[str] = []
     if version:
         details.append(version)
+    details.append(f"binary={binary}")
     details.append(f"coding={'ready' if available else 'unavailable'}")
     details.append(f"review={'ready' if readonly else 'unavailable'}")
     if requires_consent:

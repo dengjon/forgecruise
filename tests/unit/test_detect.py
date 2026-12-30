@@ -511,6 +511,95 @@ def test_probe_unsupported_antigravity_version_cannot_opt_in_via_help(tmp_path: 
     assert caps.requires_explicit_consent
     assert not caps.available and not caps.supports_readonly_review
     assert caps.error and "version" in caps.error
+    assert "1.6.x" in caps.error
+    assert "PATH" in caps.error
+
+
+def test_probe_codex_0_174_coding_flag_mismatch_reports_version_range_and_path_guidance(
+    tmp_path: Path,
+) -> None:
+    codex_0_174 = _make_fake_cli(
+        tmp_path / "codex-0-174",
+        version_output="codex-cli 0.174.0",
+        help_args=["exec", "--help"],
+        help_output=textwrap.dedent(
+            """
+            Usage: codex exec [OPTIONS]
+            Options:
+              -s, --sandbox <SANDBOX_MODE>
+                      [possible values: read-only, workspace-write]
+                  --approve-for-me
+                      Automatic approval inside workspace-write sandbox
+            """
+        ),
+    )
+
+    caps = probe_runner_capabilities(RunnerKind.CODEX, binary=str(codex_0_174))
+    assert caps.version == "codex-cli 0.174.0"
+    assert caps.available is False
+    assert caps.coding_flags == []
+    assert caps.supports_readonly_review is True
+    assert caps.review_flags == ["--sandbox", "read-only"]
+    assert caps.error is not None
+    assert "coding flags" in caps.error.lower()
+    assert "codex-cli 0.174.0" in caps.error
+    assert "expected --full-auto" in caps.error
+    assert "--approve-for-me" in caps.error
+    assert "--full-auto" in caps.error
+    assert "0.178+" in caps.error
+    assert "0.x" in caps.error
+    assert "PATH" in caps.error
+
+
+def test_probe_codex_modern_refuses_legacy_full_auto_without_fallback(tmp_path: Path) -> None:
+    modern_full_auto_only = _make_fake_cli(
+        tmp_path / "codex-modern-legacy-flag",
+        version_output="codex-cli 0.178.0",
+        help_args=["exec", "--help"],
+        help_output=textwrap.dedent(
+            """
+            Usage: codex exec [OPTIONS]
+            Options:
+              -s, --sandbox <SANDBOX_MODE>
+                      [possible values: read-only, workspace-write]
+                  --full-auto
+                      Legacy automatic execution
+            """
+        ),
+    )
+
+    caps = probe_runner_capabilities(RunnerKind.CODEX, binary=str(modern_full_auto_only))
+    assert caps.version == "codex-cli 0.178.0"
+    assert caps.available is False
+    assert caps.coding_flags == []
+    assert caps.supports_readonly_review is True
+    assert caps.review_flags == ["--sandbox", "read-only"]
+    assert caps.error is not None
+    assert "expected --approve-for-me" in caps.error
+    assert "codex-cli 0.178.0" in caps.error
+    assert "0.178+" in caps.error
+    assert "PATH" in caps.error
+
+
+def test_probe_agy_1_5_26_reports_supported_1_6_x_range_and_path_guidance(tmp_path: Path) -> None:
+    old_agy = _make_fake_cli(
+        tmp_path / "agy-1-5-26",
+        version_output="1.5.26",
+        help_args=["--help"],
+        help_output="--dangerously-skip-permissions --sandbox",
+    )
+
+    caps = probe_runner_capabilities(RunnerKind.ANTIGRAVITY, binary=str(old_agy))
+    assert caps.version == "1.5.26"
+    assert caps.available is False
+    assert caps.supports_readonly_review is False
+    assert caps.coding_flags == []
+    assert caps.review_flags == []
+    assert caps.requires_explicit_consent is True
+    assert caps.error is not None
+    assert "1.5.26" in caps.error
+    assert "agy 1.6.x" in caps.error
+    assert "PATH" in caps.error
 
 
 def test_probe_mock_available_only_when_explicitly_requested() -> None:
