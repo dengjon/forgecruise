@@ -6,7 +6,7 @@ import contextlib
 import re
 import shlex
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -289,6 +289,7 @@ def project_spec_views(
     include_body: bool = True,
     handoff_mode: str = "none",
     local_host_id: str | None = None,
+    research_managed_ids: Collection[str] | None = None,
 ) -> list[SpecView]:
     """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
     if not specs:
@@ -306,6 +307,7 @@ def project_spec_views(
         for key, ctrl in spec_controls_by_spec.items():
             controls_map[key.strip().upper()] = ctrl
 
+    managed_research_ids = {sid.strip().upper() for sid in (research_managed_ids or ())}
     by_id = {spec.id: spec for spec in specs}
     dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
     promos_by_source: dict[str, list[SpecContract]] = {}
@@ -314,7 +316,10 @@ def project_spec_views(
         for dep_id in spec.depends_on:
             if dep_id in dependents_map:
                 dependents_map[dep_id].append(spec.id)
-        if spec.status != SpecStatus.CLOSED:
+        is_research_item = (
+            spec.research is not None or spec.id.strip().upper() in managed_research_ids
+        )
+        if spec.status != SpecStatus.CLOSED and not is_research_item:
             members_by_branch.setdefault(spec.target_branch, []).append(spec)
             if spec.is_promotion and spec.promote_from is not None:
                 promos_by_source.setdefault(spec.promote_from, []).append(spec)
@@ -497,7 +502,7 @@ def project_spec_views(
                 elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                     suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                 elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
-                    suggested_cli = f"forgecruise research status {quoted_spec}{safe_project_flag}"
+                    suggested_cli = f"forgecruise research show {quoted_spec}{safe_project_flag}"
                 else:
                     suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
             elif latest_run is not None:
@@ -519,7 +524,7 @@ def project_spec_views(
                         suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
                     elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
                         suggested_cli = (
-                            f"forgecruise research status {quoted_spec}{safe_project_flag}"
+                            f"forgecruise research show {quoted_spec}{safe_project_flag}"
                         )
                     else:
                         suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
@@ -718,13 +723,24 @@ def build_spec_views(
     include_body: bool = True,
     handoff_mode: str = "none",
     local_host_id: str | None = None,
+    research_managed_ids: Collection[str] | None = None,
 ) -> list[SpecView]:
     """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
     if not specs:
         return []
-    latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
-        store.fetch_spec_projection_inputs()
-    )
+    bundle_fn = getattr(store, "fetch_spec_projection_bundle", None)
+    if callable(bundle_fn):
+        (
+            latest_runs_by_spec,
+            run_counts_by_spec,
+            spec_updated_by_id,
+            research_managed_ids,
+        ) = bundle_fn()
+    else:
+        latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
+            store.fetch_spec_projection_inputs()
+        )
+        research_managed_ids = set()
     spec_controls_by_spec = _fetch_spec_controls_readonly(store, specs)
     return project_spec_views(
         specs,
@@ -738,6 +754,7 @@ def build_spec_views(
         include_body=include_body,
         handoff_mode=handoff_mode,
         local_host_id=local_host_id,
+        research_managed_ids=research_managed_ids,
     )
 
 

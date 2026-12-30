@@ -57,9 +57,18 @@ def run_converge_stage(
     resume_verified_head_sha: str | None = None,
 ) -> RunRecord:
     """Stage 2 Converge: checkout existing PR branch -> ConvergenceLoop -> `MergeQueue.land()`."""
-    if spec.research is not None:
+    if (
+        spec.research is not None
+        and not spec.is_promotion
+        and runtime.config.research_policy.enabled
+        and runtime.research_lane is not None
+    ):
+        return runtime.research_lane.execute_research_spec(
+            spec, claimed_run=claimed_run, stop_event=stop_event
+        )
+    if runtime.is_research_managed(spec.id, spec):
         raise ValueError(
-            f"Spec {spec.id} is research-enabled and cannot enter ordinary converge execution."
+            f"Spec {spec.id} is research-managed and cannot enter ordinary converge execution."
         )
     if spec.seed_binding is not None and not is_seeded_spec_admissible(
         spec, runtime.store, project_id=runtime.project_id

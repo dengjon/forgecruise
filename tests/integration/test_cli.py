@@ -5685,3 +5685,452 @@ def test_solo_do_optional_timeout_flag_defaults_and_heartbeat_formatting(
     assert bounded_hb
     assert any("/90s (rem " in line for line in bounded_hb)
     assert SoloStore(repo).get_task(bounded_data["task_id"]) is not None
+
+
+def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """CLI `research policy-sha|show|preview|decide|cancel` & alternate-path status guards."""
+    import yaml
+    from forgecruise.config import (
+        ApprovalPolicyConfig,
+        ControlPolicyConfig,
+        ResearchPolicyConfig,
+        local_overrides_path,
+    )
+    from forgecruise.models import SpecContract, SpecKind, SpecStatus, compute_spec_sha
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+        compute_research_policy_sha,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    cli_runner = CliRunner()
+
+    ext_docs = tmp_path / "ext-research-docs"
+    ext_docs.mkdir()
+    fake_bin = tmp_path / "fake_backend.sh"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "approval_policy": ApprovalPolicyConfig(bot_accounts=["fc-bot"]),
+            "control_policy": ControlPolicyConfig(
+                research_deciders=["alice"],
+                research_operators=["bob"],
+                require_actor=True,
+            ),
+            "research_policy": ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["local-sim"],
+                max_budget=ResearchBudget(wall_seconds=120, trials=10, parallelism=1),
+                require_isolated_for_untrusted=False,
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    local_overrides_path(temp_repo).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "experiments_docs_root": str(ext_docs),
+                    "backend_bindings": {
+                        "local-sim": {
+                            "isolation_mode": "trusted_local",
+                            "executable": str(fake_bin),
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p_args = ["--path", str(temp_repo)]
+    # 1. `forgecruise research policy-sha`
+    psha_res = cli_runner.invoke(app, ["research", "policy-sha", "local-sim", *p_args, "--json"])
+    assert psha_res.exit_code == 0, psha_res.stdout
+    psha_data = json.loads(psha_res.stdout)
+    loaded_cfg = load_config(temp_repo)
+    expected_psha = compute_research_policy_sha(
+        backend="local-sim", policy=loaded_cfg.research_policy
+    )
+    assert psha_data["policy_sha"] == expected_psha
+    assert psha_data["allowed"] is True
+    assert psha_data["has_binding"] is True
+
+    # 2. Create DRAFT research SPIKE -> initial `spec ready` & `spec approve` succeed!
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spike = SpecContract(
+        id="SPIKE-085",
+        slug="cli-research",
+        title="CLI research lifecycle",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.DRAFT,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=False,
+        allowed_paths=["app/service.py"],
+        research=ResearchContract(
+            version=1,
+            question="Does CLI closeout work?",
+            backend="local-sim",
+            policy_sha=expected_psha,
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="Baseline",
+                intervention_h1="Candidate",
+                falsifier="No gain",
+                evaluation_plan_sha="a" * 64,
+            ),
+        ),
+        body_markdown="## Goal\nTest research CLI.\n",
+    )
+    spec_store.save_spec(spike)
+    assert cli_runner.invoke(app, ["spec", "ready", spike.id, *p_args]).exit_code == 0
+    assert cli_runner.invoke(app, ["spec", "approve", spike.id, *p_args]).exit_code == 0
+    assert spec_store.get_spec(spike.id).status == SpecStatus.READY
+
+    # 3. Seed an audited Gate #5 attempt -> spec ready/approve/retarget/convert now rejected!
+    with RuntimeStore(temp_repo / ".forgecruise" / "state" / "runtime.db") as store:
+        claimed = store.claim_research_attempt(
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            spec_sha=compute_spec_sha(spec_store.get_spec(spike.id)),
+            base_oid="1" * 40,
+            policy_sha=expected_psha,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name="fc/research-SPIKE-085",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+        store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            owner=None,
+            bundle_sha="b" * 64,
+            audit_sha="c" * 64,
+            auditor_report_sha="d" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "Verified gain",
+                "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+            },
+            reason="Verified gain",
+            suggested_cli="forgecruise research preview SPIKE-085 --action drop",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+
+    assert cli_runner.invoke(app, ["spec", "ready", spike.id, *p_args]).exit_code == 1
+    assert cli_runner.invoke(app, ["spec", "approve", spike.id, *p_args]).exit_code == 1
+    assert (
+        cli_runner.invoke(
+            app, ["spec", "retarget", spike.id, "--target-branch", "feat/x", *p_args]
+        ).exit_code
+        == 1
+    )
+    assert (
+        cli_runner.invoke(app, ["spec", "convert", spike.id, "--to", "feat", *p_args]).exit_code
+        == 1
+    )
+
+    # 4. `research show` & strictly non-mutating `research preview` (no SHA/revision required!)
+    show_res = cli_runner.invoke(app, ["research", "show", spike.id, *p_args, "--json"])
+    assert show_res.exit_code == 0, show_res.stdout
+    show_data = json.loads(show_res.stdout)
+    assert show_data["attempt"]["substate"] == "awaiting_decision"
+
+    prev_res = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "preview",
+            spike.id,
+            "--action",
+            "defer",
+            "--reason",
+            "Wait for telemetry",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert prev_res.exit_code == 0, prev_res.stdout
+    prev_data = json.loads(prev_res.stdout)
+    assert prev_data["active_revision"] == 0
+    assert prev_data["decision_sha"]
+
+    # 5. Unauthorized actor & bot actor rejected; authorized `alice` succeeds with request-id replay
+    bad_actor = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "defer",
+            "--revision",
+            "0",
+            "--decision-sha",
+            prev_data["decision_sha"],
+            "--reason",
+            "Wait for telemetry",
+            "--actor",
+            "bob",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert bad_actor.exit_code == 1
+    ok_defer = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "defer",
+            "--revision",
+            "0",
+            "--decision-sha",
+            prev_data["decision_sha"],
+            "--reason",
+            "Wait for telemetry",
+            "--actor",
+            "alice",
+            "--request-id",
+            "req-defer-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_defer.exit_code == 0, ok_defer.stdout
+    assert json.loads(ok_defer.stdout)["revision"] == 1
+    # Replay same request_id succeeds idempotently
+    replay_defer = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "defer",
+            "--revision",
+            "0",
+            "--decision-sha",
+            prev_data["decision_sha"],
+            "--reason",
+            "Wait for telemetry",
+            "--actor",
+            "alice",
+            "--request-id",
+            "req-defer-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert replay_defer.exit_code == 0, replay_defer.stdout
+    assert json.loads(replay_defer.stdout)["replayed"] is True
+
+    # PROMOTE fails closed via CLI
+    bad_promote = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "promote",
+            "--revision",
+            "1",
+            "--decision-sha",
+            "a" * 64,
+            "--actor",
+            "alice",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert bad_promote.exit_code == 1
+    assert "FEAT-087" in bad_promote.stdout or "FEAT-087" in bad_promote.stderr
+
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus
+    from forgecruise.scheduler import ProcessFileLock
+
+    state = temp_repo / ".forgecruise" / "state"
+    with RuntimeStore(state / "runtime.db") as store:
+        pending = store.enqueue_intent(
+            kind=ControlIntentKind.RESEARCH_CANCEL,
+            spec_id=spike.id,
+            payload={"attempt_id": "original", "epoch": 42},
+            request_id="pending-cancel",
+            actor="bob",
+        )
+        failed = store.enqueue_intent(
+            kind=ControlIntentKind.RESEARCH_DECIDE,
+            spec_id=spike.id,
+            payload={"action": "DEFER", "decision_sha": prev_data["decision_sha"]},
+            request_id="failed-defer",
+            actor="alice",
+        )
+        store.complete_intent(failed.id, status=ControlIntentStatus.FAILED, error="already failed")
+
+    def assert_replayed() -> None:
+        replay = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "cancel",
+                spike.id,
+                "--request-id",
+                "pending-cancel",
+                "--actor",
+                "bob",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert replay.exit_code == 0
+        payload = json.loads(replay.stdout)
+        assert (
+            payload["intent_id"],
+            payload["status"],
+            payload["attempt_id"],
+            payload["epoch"],
+        ) == (pending.id, "pending", "original", 42)
+        failure = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "decide",
+                spike.id,
+                "--action",
+                "defer",
+                "--revision",
+                "0",
+                "--decision-sha",
+                prev_data["decision_sha"],
+                "--actor",
+                "alice",
+                "--request-id",
+                "failed-defer",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert failure.exit_code == 1
+        assert json.loads(failure.stdout)["error"] == "already failed"
+
+    assert_replayed()
+    with ProcessFileLock(state / "orchestrator.lock", mode="daemon"):
+        assert_replayed()
+    with RuntimeStore(state / "runtime.db") as store:
+        assert store.get_research_attempt(att.attempt_id).substate == "awaiting_decision"
+        store.complete_intent(pending.id, status=ControlIntentStatus.FAILED, error="stale")
+
+    # 6. `research cancel` enforces research_operators (`bob`) and rejects `alice`
+    bad_cancel = cli_runner.invoke(
+        app, ["research", "cancel", spike.id, "--actor", "alice", *p_args, "--json"]
+    )
+    assert bad_cancel.exit_code == 1
+    ok_cancel = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "cancel",
+            spike.id,
+            "--actor",
+            "bob",
+            "--reason",
+            "operator stop",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_cancel.exit_code == 0, ok_cancel.stdout
+    assert json.loads(ok_cancel.stdout)["substate"] == "cancelled"
+
+    # 7. Round 1 CLI hardening (f18/f20): clean --json errors, cross-spec --attempt, claim guard
+    bad_req_id = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "drop",
+            "--revision",
+            "1",
+            "--decision-sha",
+            "a" * 64,
+            "--actor",
+            "alice",
+            "--request-id",
+            "   ",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert bad_req_id.exit_code == 1
+    parsed_bad = json.loads(bad_req_id.stdout)
+    assert parsed_bad.get("error")
+
+    # Cross-spec --attempt rejected cleanly under --json
+    other_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="other-cli-spike",
+        title="Other CLI Spike",
+        target_branch="main",
+        allowed_paths=["app/service.py"],
+    )
+    cross_cancel = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "cancel",
+            other_spike.id,
+            "--attempt",
+            att.attempt_id,
+            "--actor",
+            "bob",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert cross_cancel.exit_code == 1
+    assert json.loads(cross_cancel.stdout).get("error")
+
+    # Durable research_attempts blocks `spec claim` even if YAML `research:` is absent!
+    stripped_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="stripped-claim-spike",
+        title="Stripped Claim Spike",
+        target_branch="main",
+        allowed_paths=["app/service.py"],
+    )
+    spec_store.mark_ready(stripped_spike.id)
+    with RuntimeStore(temp_repo / ".forgecruise" / "state" / "runtime.db") as rw_store:
+        rw_store.claim_research_attempt(
+            project_id=loaded_cfg.project_name,
+            spec_id=stripped_spike.id,
+            spec_sha=compute_spec_sha(stripped_spike),
+            base_oid="1" * 40,
+            policy_sha=expected_psha,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=6, parallelism=1),
+            branch_name=f"fc/research-{stripped_spike.id}",
+            target_branch="main",
+        )
+    blocked_claim = cli_runner.invoke(app, ["spec", "claim", stripped_spike.id, *p_args, "--json"])
+    assert blocked_claim.exit_code == 1
+    assert "research" in json.loads(blocked_claim.stdout)["error"].lower()

@@ -709,6 +709,32 @@ forgecruise run abort <ID> [--path .] [--json]
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
 ```
 
+### Opt-In Research Lane (`research`)
+
+```bash
+# Compute trusted policy_sha for a backend from tracked research_policy + local.yaml binding
+forgecruise research policy-sha <BACKEND> [--path .] [--project <id>] [--json]
+
+# Read-only status of attempts, audit verdict, budget ledger, and decisions
+forgecruise research show <ID> [--path .] [--project <id>] [--json]
+
+# Strictly non-mutating preview computing rendered artifacts, reserved Spec ID, revision, and decision_sha
+forgecruise research preview <ID> --action rewrite|drop|defer \
+  [--to feat|fix|perf|refactor|spike] [--reason "<TEXT>"] [--adr] \
+  [--path .] [--project <id>] [--json]
+
+# Confirmed cancellation bound to (attempt_id, epoch) (honors control_policy.research_operators)
+forgecruise research cancel <ID> [--attempt <ATTEMPT_ID>] [--epoch <N>] [--reason "<TEXT>"] \
+  [--actor <ACTOR>] [--request-id <ID>] [--wait <SEC>] [--path .] [--project <id>] [--json]
+
+# Commit & materialize a pinned synthesis decision (honors control_policy.research_deciders)
+# DROP supports both audited Gate #5 attempts and infra-aborted circuit-breaker attempts once no live job exists.
+# DEFER settles atomically in SQLite with zero outbox rows; PROMOTE fails closed until FEAT-087.
+forgecruise research decide <ID> --action rewrite|drop|defer [--to feat|fix|perf|refactor|spike] \
+  --revision <N> --decision-sha <SHA> [--reason "<TEXT>"] [--adr] \
+  [--actor <ACTOR>] [--request-id <ID>] [--wait <SEC>] [--path .] [--project <id>] [--json]
+```
+
 ### Harness Telemetry, Offline Review Eval & Lessons
 
 ```bash
