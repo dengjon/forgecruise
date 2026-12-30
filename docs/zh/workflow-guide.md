@@ -187,6 +187,13 @@ ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动�
 - **Fail-Closed 消费铁律**：当验证运行在脏工作树、非 Git 目录、缺少 `target_sha`、merge-base 为零或多个、或遇到不支持的 Git 状态/diff 错误时，控制面诚实标记 `complete: false` 并将不可证明的差异数组置为 `null`（绝不伪造 `[]`）。**下游 `verify_cmd` 脚本在 `FORGECRUISE_CHANGED_FILES_FILE` 未设置、文件不存在/不可读、JSON 非法或 `complete != true` 时，必须回退执行全量验证。**
 - **跨执行器投递**：`host` 导出宿主机临时清单路径（临时路径不计入 `verify_env_equivalence_snapshot`）；`docker_run` 保留 `/run/fc-meta/changed-files.json`（拒绝与 `workdir`、`cache_mounts` 或 `extra_ro_mounts` 重叠），在可遍历临时目录中以 `0444` 只读挂载 `:ro` 并在 `0600` `--env-file` 中导出该路径，同时保持 `<workdir>/.git:ro` 屏蔽不变；`docker_exec` 在经 `resolve_verified_docker_exec_workdir` 校验的 `verify_scratch_root` 同级临时目录落盘、导出容器内映射路径并在 `finally:` 清理，且保持零复用策略不变。
 
+### 按槽位隔离的验证缓存挂载（`cache_mounts[].scope`）与 `FORGECRUISE_VERIFY_SLOT_ID`
+
+为在高并发验证场景下安全复用 CMake、Cargo、Gradle、Bazel 等增量构建缓存而不引入构建工具耦合，`GitWorktreeSandbox` 在每次验证尝试获取 `verify_semaphore` 后按最小空闲非负整数（`0, 1, 2, ...`）分配确定性槽位 ID，并在 `finally:` 中先于 `verify_semaphore` 释放（包含瞬时重试退避期间），同时将该变量排除在 `verify_env_equivalence_snapshot` 之外，并向 `host`、`docker_run` 与 `docker_exec` 统一导出 `FORGECRUISE_VERIFY_SLOT_ID`（剥离宿主机伪造值）：
+
+- **`verify_executor.cache_mounts[].scope`（`shared` | `per_slot`，默认 `shared`）**：`shared` 完整保留既有 `<cache_root>/<name>` 布局与字节一致指纹；`per_slot` 严格落在保留前缀 `<cache_root>/.per-slot/<name>/...` 下（使用显式 `verify_cache_dir` 时附加按 `state_dir` 哈希隔离的 `proj-<project_id>-<state_hash>` 或 `ctx-<state_hash>` 命名空间，最终挂载 `slot-<id>`），杜绝与 `shared` 挂载、跨项目或同 `project_id` 不同工作区之间的路径重叠，并对每一级路径执行无符号链接与根目录约束校验。
+- **预写持久化槽位隔离标记（防未确认清理污染）**：`DockerRunVerifyExecutor` 在启动 `docker run` 前为每个 `per_slot` 挂载在容器挂载目录之外原子写入 `0600` 预写标记 `<per_slot_base>/.slot-<id>.quarantined.json`（含 `container_name`、`nonce`、`slot_id`；任一写入失败即回滚已写标记并拒绝启动），仅在容器正常退出或 `_confirm_container_cleanup` 确认容器不存在后删除。若清理未确认或进程被强杀，标记跨进程持久保留，后续运行（含新启动的 `forgecruise run once`）会通过 `docker inspect` 检查容器：确认不存在则自动清理并复用槽位，否则立即 fail-closed 并提示 `docker rm -f <container_name>` 恢复命令。`forgecruise doctor` 会以只读方式探测 `per_slot` 挂载（含 `slot-0` 与残留隔离标记）并输出 `scope`。
+
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：

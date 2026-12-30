@@ -26,6 +26,7 @@ from forgecruise.config import (
     RunnerKind,
     SandboxKind,
     SubmoduleMode,
+    VerifyCacheMountScope,
     VerifyExecutorMode,
     WorkspaceContext,
     _clean_git_env,
@@ -726,10 +727,13 @@ def _evaluate_verify_executor_readiness(
                 state_dir=ctx.state_dir if ctx is not None else None,
                 workdir=ve.workdir,
                 create=False,
+                slot_id=0 if cm.scope == VerifyCacheMountScope.PER_SLOT else None,
+                project_id=ctx.project_id if ctx is not None else None,
             )
             cache_mount_checks.append(
                 {
                     "name": cm.name,
+                    "scope": cm.scope.value,
                     "target": cm.target,
                     "host_path": str(host_cache),
                     "exists": host_cache.exists(),
@@ -744,6 +748,7 @@ def _evaluate_verify_executor_readiness(
             cache_mount_checks.append(
                 {
                     "name": cm.name,
+                    "scope": cm.scope.value,
                     "target": cm.target,
                     "host_path": None,
                     "exists": False,

@@ -20,12 +20,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from forgecruise._safe_files import fsync_dir, read_bytes_nofollow
+from forgecruise._safe_files import atomic_write_bytes_nofollow, fsync_dir, read_bytes_nofollow
 from forgecruise.config import (
+    _CONTAINER_NAME_RE,
     SENSITIVE_ENV_KEYS,
     ContainerMountMapping,
     HostReadOnlyMount,
     VerifyCacheMount,
+    VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
     _has_control_chars,
@@ -42,6 +44,8 @@ logger = logging.getLogger(__name__)
 _DIGEST_PINNED_IMAGE_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 _DOCKER_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _VERIFY_CACHE_MOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_PER_SLOT_CACHE_DIR_NAME = ".per-slot"
+_PER_SLOT_PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 _DOCKER_CLI_EXTRA_ENV: frozenset[str] = frozenset(
     {
@@ -77,6 +81,7 @@ _CONTAINER_EXCLUDED_HOST_ENV_KEYS: frozenset[str] = frozenset(
         "FORGECRUISE_REPO_DIR",
         "FORGECRUISE_STATE_DIR",
         "FORGECRUISE_CHANGED_FILES_FILE",
+        "FORGECRUISE_VERIFY_SLOT_ID",
     }
 )
 
@@ -541,7 +546,11 @@ def verify_executor_config_fingerprint(config: VerifyExecutorConfig) -> str:
             "network": config.network,
             "read_only_rootfs": config.read_only_rootfs,
             "cache_mounts": [
-                {"name": item.name, "target": item.target}
+                (
+                    {"name": item.name, "target": item.target}
+                    if item.scope == VerifyCacheMountScope.SHARED
+                    else {"name": item.name, "target": item.target, "scope": item.scope.value}
+                )
                 for item in sorted(config.cache_mounts, key=lambda x: (x.name, x.target))
             ],
             "tmpfs_size_mb": config.tmpfs_size_mb,
@@ -1203,6 +1212,121 @@ def resolve_cache_mount_base(
     )
 
 
+def _validate_verify_slot_id(slot_id: int | None, *, required: bool = False) -> int | None:
+    """Validate optional/required verification slot ID as a non-negative `int` (not `bool`)."""
+    from forgecruise.workspace import WorkspaceError
+
+    if slot_id is None:
+        if required:
+            raise WorkspaceError(
+                "Configured per_slot verify_executor.cache_mounts requires a non-negative "
+                "integer verify_slot_id."
+            )
+        return None
+    if isinstance(slot_id, bool) or not isinstance(slot_id, int) or slot_id < 0:
+        raise WorkspaceError(
+            f"Invalid verify_slot_id: expected a non-negative integer, got {slot_id!r}."
+        )
+    return slot_id
+
+
+def _per_slot_quarantine_marker_path(per_slot_base: Path, slot_id: int) -> Path:
+    """Return the outside-mount quarantine marker path for `slot_id`."""
+    return per_slot_base / f".slot-{slot_id}.quarantined.json"
+
+
+def _read_slot_quarantine_marker(
+    marker_path: Path,
+    *,
+    expected_slot_id: int,
+) -> tuple[dict[str, object] | None, bool, str | None]:
+    """Read and validate a `.slot-<id>.quarantined.json` marker without following symlinks.
+
+    Returns `(payload_or_none, exists, error_or_none)`.
+    """
+    raw_bytes, exists, err = read_bytes_nofollow(marker_path, max_bytes=64 * 1024)
+    if err is not None:
+        return None, exists, err
+    if not exists or raw_bytes is None:
+        return None, False, None
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+        parsed = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, True, f"corrupt quarantine marker JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, True, "corrupt quarantine marker: JSON root must be an object"
+
+    container_name = parsed.get("container_name")
+    if not isinstance(container_name, str) or not _CONTAINER_NAME_RE.fullmatch(container_name):
+        return None, True, f"corrupt quarantine marker: invalid container_name {container_name!r}"
+
+    nonce = parsed.get("nonce")
+    if (
+        not isinstance(nonce, str)
+        or not nonce
+        or _has_control_chars(nonce)
+        or any(ch.isspace() for ch in nonce)
+    ):
+        return None, True, f"corrupt quarantine marker: invalid nonce {nonce!r}"
+
+    marker_slot_id = parsed.get("slot_id")
+    if (
+        isinstance(marker_slot_id, bool)
+        or not isinstance(marker_slot_id, int)
+        or marker_slot_id != expected_slot_id
+    ):
+        return (
+            None,
+            True,
+            f"corrupt quarantine marker: slot_id {marker_slot_id!r} != {expected_slot_id}",
+        )
+
+    return parsed, True, None
+
+
+def _resolve_per_slot_namespace(
+    *,
+    state_dir: Path | None,
+    project_id: str | None,
+) -> str:
+    """Compute a collision-free namespace directory name under an explicit `verify_cache_dir`."""
+    from forgecruise.workspace import WorkspaceError
+
+    if state_dir is None:
+        raise WorkspaceError(
+            "Configured per_slot verify_executor.cache_mounts with explicit "
+            "`verify_cache_dir` requires `state_dir`."
+        )
+    state_path = Path(state_dir)
+    if not state_path.is_absolute():
+        raise WorkspaceError(f"Invalid state_dir for per_slot verify caches: {state_path}")
+    if ".." in state_path.parts:
+        raise WorkspaceError(
+            f"Invalid state_dir for per_slot verify caches (contains '..'): {state_path}"
+        )
+    _assert_no_symlink_components(state_path, label="state_dir")
+    if state_path.exists() and not state_path.is_dir():
+        raise WorkspaceError(
+            f"Invalid state_dir for per_slot verify caches (not a directory): {state_path}"
+        )
+    resolved_state_dir = state_path.resolve(strict=False)
+    state_hash = hashlib.sha256(str(resolved_state_dir).encode("utf-8")).hexdigest()[:12]
+
+    if project_id is None or project_id == "":
+        return f"ctx-{state_hash}"
+    if (
+        not isinstance(project_id, str)
+        or not _PER_SLOT_PROJECT_ID_RE.fullmatch(project_id)
+        or ".." in project_id
+    ):
+        raise WorkspaceError(
+            f"Invalid project_id for per_slot cache mount namespace: {project_id!r}"
+        )
+    return f"proj-{project_id}-{state_hash}"
+
+
 def resolve_cache_mount_host_dir(
     mount: VerifyCacheMount,
     *,
@@ -1210,12 +1334,16 @@ def resolve_cache_mount_host_dir(
     state_dir: Path | None,
     workdir: str,
     create: bool,
+    slot_id: int | None = None,
+    project_id: str | None = None,
 ) -> Path:
     """Resolve and validate host directory for a controller-managed `VerifyCacheMount`."""
     from forgecruise.workspace import WorkspaceError
 
     if not isinstance(mount.name, str) or not _VERIFY_CACHE_MOUNT_NAME_RE.fullmatch(mount.name):
         raise WorkspaceError(f"Invalid cache_mounts name: {mount.name!r}")
+    if not isinstance(mount.scope, VerifyCacheMountScope):
+        raise WorkspaceError(f"Invalid cache_mounts scope: {mount.scope!r}")
     canonical_target = _validate_canonical_posix_abs_path(
         mount.target,
         key_name="cache_mounts.target",
@@ -1255,32 +1383,188 @@ def resolve_cache_mount_host_dir(
     if cache_root.exists() and not cache_root.is_dir():
         raise WorkspaceError(f"Verify cache root is not a directory: {cache_root}")
 
-    if not create:
-        if cache_root.exists():
-            resolved_root = cache_root.resolve(strict=True)
-            if not from_verify_cache_dir and state_dir is not None and state_dir.exists():
-                resolved_state = state_dir.resolve(strict=True)
-                if not resolved_root.is_relative_to(resolved_state):
-                    raise WorkspaceError(
-                        f"Verify cache root {cache_root} escaped state_dir {resolved_state}."
-                    )
-            entry = resolved_root / mount.name
-            if entry.is_symlink():
-                raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
-            if entry.exists():
-                if not entry.is_dir():
-                    raise WorkspaceError(f"Verify cache mount path is not a directory: {entry}")
-                resolved_entry = entry.resolve(strict=True)
-                if resolved_entry.parent != resolved_root or not resolved_entry.is_relative_to(
-                    resolved_root
-                ):
-                    raise WorkspaceError(
-                        f"Verify cache mount {entry} escaped cache root {resolved_root}."
-                    )
-                return resolved_entry
-            return entry
-        return cache_root / mount.name
+    if mount.scope == VerifyCacheMountScope.SHARED:
+        if slot_id is not None:
+            _validate_verify_slot_id(slot_id, required=False)
+        if not create:
+            if cache_root.exists():
+                resolved_root = cache_root.resolve(strict=True)
+                if not from_verify_cache_dir and state_dir is not None and state_dir.exists():
+                    resolved_state = state_dir.resolve(strict=True)
+                    if not resolved_root.is_relative_to(resolved_state):
+                        raise WorkspaceError(
+                            f"Verify cache root {cache_root} escaped state_dir {resolved_state}."
+                        )
+                entry = resolved_root / mount.name
+                if entry.is_symlink():
+                    raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
+                if entry.exists():
+                    if not entry.is_dir():
+                        raise WorkspaceError(f"Verify cache mount path is not a directory: {entry}")
+                    resolved_entry = entry.resolve(strict=True)
+                    if resolved_entry.parent != resolved_root or not resolved_entry.is_relative_to(
+                        resolved_root
+                    ):
+                        raise WorkspaceError(
+                            f"Verify cache mount {entry} escaped cache root {resolved_root}."
+                        )
+                    return resolved_entry
+                return entry
+            return cache_root / mount.name
 
+        cache_root.mkdir(parents=True, exist_ok=True)
+        if cache_root.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked verify cache root: {cache_root}")
+        resolved_root = cache_root.resolve(strict=True)
+        if not resolved_root.is_dir():
+            raise WorkspaceError(f"Verify cache root is not a directory: {resolved_root}")
+        if not from_verify_cache_dir and state_dir is not None:
+            resolved_state = state_dir.resolve(strict=True)
+            if not resolved_root.is_relative_to(resolved_state):
+                raise WorkspaceError(
+                    f"Verify cache root {cache_root} escaped state_dir {resolved_state}."
+                )
+
+        entry = resolved_root / mount.name
+        if entry.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
+        if entry.exists() and not entry.is_dir():
+            raise WorkspaceError(f"Verify cache mount path is not a directory: {entry}")
+        entry.mkdir(parents=True, exist_ok=True)
+        if entry.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
+        resolved_entry = entry.resolve(strict=True)
+        if resolved_entry.parent != resolved_root or not resolved_entry.is_relative_to(
+            resolved_root
+        ):
+            raise WorkspaceError(f"Verify cache mount {entry} escaped cache root {resolved_root}.")
+        if ":" in str(resolved_entry):
+            raise WorkspaceError(
+                f"Invalid resolved cache_mount path ({str(resolved_entry)!r}): ':' is forbidden."
+            )
+        return resolved_entry
+
+    # scope == VerifyCacheMountScope.PER_SLOT: strictly disjoint under `<cache_root>/.per-slot/`
+    validated_slot_id = _validate_verify_slot_id(slot_id, required=create)
+    base_components: list[str] = [_PER_SLOT_CACHE_DIR_NAME, mount.name]
+    if from_verify_cache_dir:
+        namespace = _resolve_per_slot_namespace(state_dir=state_dir, project_id=project_id)
+        base_components.append(namespace)
+    slot_component = f"slot-{validated_slot_id}" if validated_slot_id is not None else None
+
+    if not create:
+        if not cache_root.exists():
+            candidate = cache_root.joinpath(
+                *base_components, *([slot_component] if slot_component is not None else [])
+            )
+            if ":" in str(candidate):
+                raise WorkspaceError(
+                    f"Invalid resolved cache_mount path ({str(candidate)!r}): ':' is forbidden."
+                )
+            return candidate
+
+        resolved_root = cache_root.resolve(strict=True)
+        if not from_verify_cache_dir and state_dir is not None and state_dir.exists():
+            resolved_state = state_dir.resolve(strict=True)
+            if not resolved_root.is_relative_to(resolved_state):
+                raise WorkspaceError(
+                    f"Verify cache root {cache_root} escaped state_dir {resolved_state}."
+                )
+        if ":" in str(resolved_root):
+            raise WorkspaceError(
+                f"Invalid resolved cache_mount path ({str(resolved_root)!r}): ':' is forbidden."
+            )
+
+        cur = resolved_root
+        base_exists = True
+        for idx, comp in enumerate(base_components):
+            nxt = cur / comp
+            if nxt.is_symlink():
+                raise WorkspaceError(f"Refusing symlinked per_slot cache_mount directory: {nxt}")
+            if nxt.exists():
+                if not nxt.is_dir():
+                    raise WorkspaceError(
+                        f"Verify per_slot cache mount path is not a directory: {nxt}"
+                    )
+                resolved_nxt = nxt.resolve(strict=True)
+                if resolved_nxt.parent != cur or not resolved_nxt.is_relative_to(resolved_root):
+                    raise WorkspaceError(
+                        f"Verify per_slot cache mount {nxt} escaped cache root {resolved_root}."
+                    )
+                if ":" in str(resolved_nxt):
+                    raise WorkspaceError(
+                        f"Invalid resolved cache_mount path ({str(resolved_nxt)!r}): "
+                        "':' is forbidden."
+                    )
+                cur = resolved_nxt
+            else:
+                base_exists = False
+                cur = nxt.joinpath(*base_components[idx + 1 :])
+                break
+
+        if slot_component is None:
+            if ":" in str(cur):
+                raise WorkspaceError(
+                    f"Invalid resolved cache_mount path ({str(cur)!r}): ':' is forbidden."
+                )
+            return cur
+
+        assert validated_slot_id is not None
+        if base_exists:
+            marker_path = _per_slot_quarantine_marker_path(cur, validated_slot_id)
+            marker_payload, marker_exists, marker_err = _read_slot_quarantine_marker(
+                marker_path, expected_slot_id=validated_slot_id
+            )
+            if marker_err is not None:
+                raise WorkspaceError(
+                    f"Verify cache mount {mount.name!r} slot-{validated_slot_id} has invalid "
+                    f"or unsafe quarantine marker {marker_path}: {marker_err}"
+                )
+            if marker_exists and marker_payload is not None:
+                stale_container = str(marker_payload["container_name"])
+                raise WorkspaceError(
+                    f"Verify cache mount {mount.name!r} slot-{validated_slot_id} is quarantined "
+                    f"by lingering marker {marker_path} for container {stale_container!r}; "
+                    f"confirm container absence or run `docker rm -f {stale_container}`."
+                )
+
+            slot_dir = cur / slot_component
+            if slot_dir.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing symlinked per_slot cache_mount directory: {slot_dir}"
+                )
+            if slot_dir.exists():
+                if not slot_dir.is_dir():
+                    raise WorkspaceError(
+                        f"Verify per_slot cache mount path is not a directory: {slot_dir}"
+                    )
+                resolved_slot = slot_dir.resolve(strict=True)
+                if resolved_slot.parent != cur or not resolved_slot.is_relative_to(resolved_root):
+                    raise WorkspaceError(
+                        f"Verify per_slot cache mount {slot_dir} escaped cache root "
+                        f"{resolved_root}."
+                    )
+                if ":" in str(resolved_slot):
+                    raise WorkspaceError(
+                        f"Invalid resolved cache_mount path ({str(resolved_slot)!r}): "
+                        "':' is forbidden."
+                    )
+                return resolved_slot
+            if ":" in str(slot_dir):
+                raise WorkspaceError(
+                    f"Invalid resolved cache_mount path ({str(slot_dir)!r}): ':' is forbidden."
+                )
+            return slot_dir
+
+        candidate = cur / slot_component
+        if ":" in str(candidate):
+            raise WorkspaceError(
+                f"Invalid resolved cache_mount path ({str(candidate)!r}): ':' is forbidden."
+            )
+        return candidate
+
+    # create=True for PER_SLOT
+    assert validated_slot_id is not None and slot_component is not None
     cache_root.mkdir(parents=True, exist_ok=True)
     if cache_root.is_symlink():
         raise WorkspaceError(f"Refusing symlinked verify cache root: {cache_root}")
@@ -1293,23 +1577,36 @@ def resolve_cache_mount_host_dir(
             raise WorkspaceError(
                 f"Verify cache root {cache_root} escaped state_dir {resolved_state}."
             )
-
-    entry = resolved_root / mount.name
-    if entry.is_symlink():
-        raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
-    if entry.exists() and not entry.is_dir():
-        raise WorkspaceError(f"Verify cache mount path is not a directory: {entry}")
-    entry.mkdir(parents=True, exist_ok=True)
-    if entry.is_symlink():
-        raise WorkspaceError(f"Refusing symlinked cache_mount directory: {entry}")
-    resolved_entry = entry.resolve(strict=True)
-    if resolved_entry.parent != resolved_root or not resolved_entry.is_relative_to(resolved_root):
-        raise WorkspaceError(f"Verify cache mount {entry} escaped cache root {resolved_root}.")
-    if ":" in str(resolved_entry):
+    if ":" in str(resolved_root):
         raise WorkspaceError(
-            f"Invalid resolved cache_mount path ({str(resolved_entry)!r}): ':' is forbidden."
+            f"Invalid resolved cache_mount path ({str(resolved_root)!r}): ':' is forbidden."
         )
-    return resolved_entry
+
+    cur = resolved_root
+    for comp in (*base_components, slot_component):
+        nxt = cur / comp
+        if nxt.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked per_slot cache_mount directory: {nxt}")
+        if nxt.exists() and not nxt.is_dir():
+            raise WorkspaceError(f"Verify per_slot cache mount path is not a directory: {nxt}")
+        nxt.mkdir(parents=False, exist_ok=True)
+        if nxt.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked per_slot cache_mount directory: {nxt}")
+        resolved_nxt = nxt.resolve(strict=True)
+        if not resolved_nxt.is_dir():
+            raise WorkspaceError(
+                f"Verify per_slot cache mount path is not a directory: {resolved_nxt}"
+            )
+        if resolved_nxt.parent != cur or not resolved_nxt.is_relative_to(resolved_root):
+            raise WorkspaceError(
+                f"Verify per_slot cache mount {nxt} escaped cache root {resolved_root}."
+            )
+        if ":" in str(resolved_nxt):
+            raise WorkspaceError(
+                f"Invalid resolved cache_mount path ({str(resolved_nxt)!r}): ':' is forbidden."
+            )
+        cur = resolved_nxt
+    return cur
 
 
 @dataclass(frozen=True)
@@ -1332,6 +1629,7 @@ class VerifyExecutionRequest:
     changed_files_manifest: Path | None = None
     verify_scratch_root: Path | None = None
     idle_timeout_sec: float | None = None
+    verify_slot_id: int | None = None
 
 
 @runtime_checkable
@@ -1405,6 +1703,12 @@ class HostVerifyExecutor:
             env["FORGECRUISE_CHANGED_FILES_FILE"] = str(resolved_manifest)
         else:
             env.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
+
+        slot_id = _validate_verify_slot_id(request.verify_slot_id, required=False)
+        if slot_id is not None:
+            env["FORGECRUISE_VERIFY_SLOT_ID"] = str(slot_id)
+        else:
+            env.pop("FORGECRUISE_VERIFY_SLOT_ID", None)
 
         return _workspace_mod.run_subprocess_bounded(
             ["/bin/sh", "-c", request.verify_cmd],
@@ -1551,6 +1855,12 @@ class DockerRunVerifyExecutor:
             translated["FORGECRUISE_CHANGED_FILES_FILE"] = DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH
         else:
             translated.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
+
+        slot_id = _validate_verify_slot_id(request.verify_slot_id, required=False)
+        if slot_id is not None:
+            translated["FORGECRUISE_VERIFY_SLOT_ID"] = str(slot_id)
+        else:
+            translated.pop("FORGECRUISE_VERIFY_SLOT_ID", None)
 
         translated["GIT_TERMINAL_PROMPT"] = "0"
         translated["GIT_NO_REPLACE_OBJECTS"] = "1"
@@ -1750,19 +2060,29 @@ class DockerRunVerifyExecutor:
         effective_state_dir = (
             request.state_dir if request.state_dir is not None else self._state_dir
         )
-        resolved_cache_mounts: list[tuple[Path, str]] = [
-            (
-                resolve_cache_mount_host_dir(
-                    cm,
-                    verify_cache_dir=effective_cache_dir,
-                    state_dir=effective_state_dir,
-                    workdir=self._config.workdir,
-                    create=True,
-                ),
-                cm.target,
+        resolved_cache_mounts: list[tuple[Path, str]] = []
+        per_slot_mounts: list[tuple[VerifyCacheMount, Path, Path]] = []
+        verified_slot_id = _validate_verify_slot_id(request.verify_slot_id, required=False)
+        for cm in self._config.cache_mounts:
+            host_cache_dir = resolve_cache_mount_host_dir(
+                cm,
+                verify_cache_dir=effective_cache_dir,
+                state_dir=effective_state_dir,
+                workdir=self._config.workdir,
+                create=True,
+                slot_id=verified_slot_id,
+                project_id=request.project_id,
             )
-            for cm in self._config.cache_mounts
-        ]
+            resolved_cache_mounts.append((host_cache_dir, cm.target))
+            if cm.scope == VerifyCacheMountScope.PER_SLOT:
+                assert verified_slot_id is not None
+                per_slot_mounts.append(
+                    (
+                        cm,
+                        host_cache_dir,
+                        _per_slot_quarantine_marker_path(host_cache_dir.parent, verified_slot_id),
+                    )
+                )
         resolved_ro_mounts: list[tuple[Path, str]] = [
             (
                 validate_extra_ro_mount_host_path(ro, workdir=self._config.workdir),
@@ -1773,8 +2093,71 @@ class DockerRunVerifyExecutor:
 
         container_env = self._build_container_env(request)
 
-        assert self._config.image is not None
+        # Pre-launch quarantine check for per_slot cache mounts (before image inspect / docker run)
         inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        if per_slot_mounts:
+            assert verified_slot_id is not None
+            confirmed_absent_containers: set[str] = set()
+            docker_cli_env = build_docker_cli_env()
+            for cm, _slot_host_dir, marker_path in per_slot_mounts:
+                marker_payload, marker_exists, marker_err = _read_slot_quarantine_marker(
+                    marker_path, expected_slot_id=verified_slot_id
+                )
+                if marker_err is not None:
+                    raise WorkspaceError(
+                        f"Verify cache mount {cm.name!r} slot-{verified_slot_id} has invalid "
+                        f"or unsafe quarantine marker {marker_path}: {marker_err}"
+                    )
+                if not marker_exists or marker_payload is None:
+                    continue
+                stale_container = str(marker_payload["container_name"])
+                if stale_container not in confirmed_absent_containers:
+                    try:
+                        stale_inspect = _workspace_mod.run_subprocess_bounded(
+                            [docker_bin, "inspect", stale_container],
+                            env=docker_cli_env,
+                            timeout_sec=inspect_timeout,
+                            stop_event=request.stop_event,
+                            supervise=False,
+                        )
+                    except OSError as exc:
+                        raise WorkspaceError(
+                            f"Verify cache mount {cm.name!r} slot-{verified_slot_id} is "
+                            f"quarantined for container {stale_container!r} and docker inspect "
+                            f"failed ({exc}). Recover with: docker rm -f {stale_container}"
+                        ) from exc
+                    if stale_inspect.cancelled:
+                        return _workspace_mod.BoundedSubprocessResult(
+                            returncode=143,
+                            stdout="",
+                            stderr="",
+                            duration_ms=0,
+                            timed_out=False,
+                            cancelled=True,
+                        )
+                    if not _is_confirmed_container_absent(stale_inspect):
+                        raise WorkspaceError(
+                            f"Verify cache mount {cm.name!r} slot-{verified_slot_id} is "
+                            f"quarantined because previous container {stale_container!r} is "
+                            f"not confirmed absent. Recover with: docker rm -f {stale_container}"
+                        )
+                    confirmed_absent_containers.add(stale_container)
+                try:
+                    if marker_path.is_symlink():
+                        raise WorkspaceError(
+                            f"Refusing to unlink symlinked quarantine marker {marker_path}"
+                        )
+                    os.unlink(marker_path)
+                    fsync_dir(marker_path.parent)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Failed to clear stale quarantine marker {marker_path} after "
+                        f"confirming container {stale_container!r} is absent: {exc}"
+                    ) from exc
+
+        assert self._config.image is not None
         image_id, inspect_err, inspect_cancelled = inspect_docker_image_id(
             docker_bin,
             self._config.image,
@@ -1905,6 +2288,57 @@ class DockerRunVerifyExecutor:
             cmd.extend(self._config.entrypoint_prefix)
             cmd.extend([self._config.shell, "-c", request.verify_cmd])
 
+            written_markers: list[Path] = []
+            if per_slot_mounts:
+                assert verified_slot_id is not None
+                marker_bytes = (
+                    json.dumps(
+                        {
+                            "container_name": container_name,
+                            "nonce": nonce,
+                            "slot_id": verified_slot_id,
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                try:
+                    for _cm, slot_host_dir, marker_path in per_slot_mounts:
+                        atomic_write_bytes_nofollow(
+                            marker_path,
+                            marker_bytes,
+                            state_dir=slot_host_dir.parent,
+                            file_mode=0o600,
+                            sync_dir=True,
+                        )
+                        written_markers.append(marker_path)
+                except (OSError, ValueError) as exc:
+                    for prior_marker in written_markers:
+                        with contextlib.suppress(OSError):
+                            if not prior_marker.is_symlink():
+                                os.unlink(prior_marker)
+                                fsync_dir(prior_marker.parent)
+                    raise WorkspaceError(
+                        f"Failed to persist write-ahead quarantine marker for "
+                        f"slot-{verified_slot_id}: {exc}"
+                    ) from exc
+
+            def _clear_provisional_markers() -> None:
+                for marker_path in written_markers:
+                    try:
+                        if not marker_path.is_symlink():
+                            os.unlink(marker_path)
+                            fsync_dir(marker_path.parent)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        logger.warning(
+                            "Failed to clear provisional quarantine marker %s: %s",
+                            marker_path,
+                            exc,
+                        )
+
             container_launched = False
             try:
                 container_launched = True
@@ -1926,13 +2360,16 @@ class DockerRunVerifyExecutor:
                         raise WorkspaceError(
                             f"Docker verification interrupted ({exc}) and {cleanup_err}"
                         ) from exc
+                    _clear_provisional_markers()
                 raise
 
             if res.timed_out or res.cancelled:
                 cleanup_err = self._confirm_container_cleanup(
                     docker_bin, container_name, nonce=nonce
                 )
-                if cleanup_err is not None:
+                if cleanup_err is None:
+                    _clear_provisional_markers()
+                else:
                     merged_stderr = (
                         f"{res.stderr.rstrip()}\n{cleanup_err}"
                         if res.stderr.strip()
@@ -1947,6 +2384,8 @@ class DockerRunVerifyExecutor:
                         cancelled=res.cancelled,
                         timeout_reason=res.timeout_reason,
                     )
+            else:
+                _clear_provisional_markers()
             return replace(res, runtime_identity=image_id)
         finally:
             if mask_path is not None and mask_path.exists():
@@ -2415,6 +2854,12 @@ class DockerExecVerifyExecutor:
             translated["FORGECRUISE_CHANGED_FILES_FILE"] = changed_files_manifest_path
         else:
             translated.pop("FORGECRUISE_CHANGED_FILES_FILE", None)
+
+        slot_id = _validate_verify_slot_id(request.verify_slot_id, required=False)
+        if slot_id is not None:
+            translated["FORGECRUISE_VERIFY_SLOT_ID"] = str(slot_id)
+        else:
+            translated.pop("FORGECRUISE_VERIFY_SLOT_ID", None)
 
         translated["GIT_TERMINAL_PROMPT"] = "0"
         translated["GIT_NO_REPLACE_OBJECTS"] = "1"

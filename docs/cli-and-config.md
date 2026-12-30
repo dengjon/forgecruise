@@ -487,13 +487,22 @@ To let diff-aware verification scripts run cleanly inside Git-free containers (`
   - `docker_run`: reserves `/run/fc-meta/changed-files.json` (rejecting overlap with `workdir`, `cache_mounts`, or `extra_ro_mounts`), stages the file `0444` inside a traversable temp dir for non-root UID readability under `--read-only` rootfs, mounts it read-only (`:ro`), and exports `FORGECRUISE_CHANGED_FILES_FILE=/run/fc-meta/changed-files.json` in the `0600` `--env-file` while keeping `<workdir>/.git:ro` masked.
   - `docker_exec`: stages the file in a sibling directory under `verify_scratch_root` validated via `resolve_verified_docker_exec_workdir`, exports the translated container path in the `0600` `--env-file`, removes it unconditionally in `finally:`, and keeps verification reuse disabled.
 
+#### Slot-Scoped Verification Cache Mounts & `FORGECRUISE_VERIFY_SLOT_ID`
+
+To enable safe high-concurrency incremental build caches (CMake, Cargo, Gradle, Bazel, etc.) without concurrent writers colliding in a shared build directory, `GitWorktreeSandbox` leases a deterministic lowest-free non-negative verification slot ID (`0, 1, 2, ...`, bounded by `max_concurrent_verify`) per verification attempt and exports `FORGECRUISE_VERIFY_SLOT_ID` across all executors (`host`, `docker_run`, `docker_exec`), excluding it from `verify_env_equivalence_snapshot` and stripping any spoofed host value:
+
+- **`verify_executor.cache_mounts[].scope` (`shared` | `per_slot`, default `shared`)**:
+  - `shared` (default): preserves the legacy host path `<cache_root>/<name>` and byte-identical executor fingerprints.
+  - `per_slot`: mounts `<cache_root>/.per-slot/<name>/slot-<id>` (or `<cache_root>/.per-slot/<name>/proj-<project_id>-<state_hash>/slot-<id>` / `ctx-<state_hash>/slot-<id>` when explicit `verify_cache_dir` is shared across projects or workspaces). The reserved `.per-slot/` prefix guarantees zero overlap with `shared` mounts, while every component is validated fail-closed against symlinks and root escapes.
+- **Write-Ahead Unconfirmed-Cleanup Slot Quarantine**: Before launching `docker run`, `DockerRunVerifyExecutor` persists a `0600` marker outside the container mount at `<per_slot_base>/.slot-<id>.quarantined.json` (`container_name`, `nonce`, `slot_id`), clearing it only on normal exit or confirmed container absence (`docker rm -f` + `docker inspect`). If cleanup is unconfirmed (or the process is killed), subsequent runs—including fresh `forgecruise run once` invocations—fail closed until `docker inspect` confirms container absence (automatically clearing stale markers once confirmed absent; otherwise recover with `docker rm -f <container_name>`). `forgecruise doctor` probes `per_slot` mounts (`slot-0` and quarantine markers) read-only without mutating disk.
+
 #### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
 
 ```yaml
 # projects/cpp-core/config.yaml (tracked in Git)
 project_name: cpp-core
 default_branch: main
-default_verify_cmd: "cmake -S . -B /tmp/build -G Ninja && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure"
+default_verify_cmd: "cmake -S . -B /cache/build -G Ninja && cmake --build /cache/build && ctest --test-dir /cache/build --output-on-failure"
 verify_executor:
   mode: docker_run
   image: ghcr.io/example/cpp-cmake-toolchain@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -504,6 +513,10 @@ verify_executor:
   cache_mounts:
     - name: ccache
       target: /cache/ccache
+      scope: shared                   # default: shared across concurrent slots
+    - name: cmake-build
+      target: /cache/build
+      scope: per_slot                 # isolated per concurrent verification slot
   shell: /bin/bash
 ```
 
