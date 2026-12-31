@@ -963,4 +963,181 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
     expect(ControllableEventSource.instances).toHaveLength(1);
     expect(stream.closed).toBe(false);
   });
+
+  it("coalesces high-frequency research.trial_recorded bursts, refreshes on research.audited and research.decided, handles reset, and retains FEAT-081 control subscriptions", async () => {
+    vi.useFakeTimers();
+
+    // Verify all research + FEAT-081 control SSE subscriptions remain registered
+    for (const evtName of [
+      "research.trial_recorded",
+      "research.audited",
+      "research.decided",
+      "run.held",
+      "run.unheld",
+      "run.verify_profile_escalated",
+      "run.boundary_approved",
+    ]) {
+      expect(SSE_EVENT_NAMES).toContain(evtName);
+    }
+
+    expect(scopeForEventType("research.trial_recorded")).toEqual({
+      projects: false,
+      overview: false,
+      specs: true,
+      runs: true,
+      harness: false,
+    });
+    expect(scopeForEventType("research.audited")).toEqual({
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: true,
+    });
+    expect(scopeForEventType("research.decided")).toEqual({
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: true,
+    });
+
+    const researchRun = {
+      id: "run-res-1",
+      project_id: "alpha",
+      spec_id: "SPIKE-088",
+      phase: "researching",
+      branch_name: "fc/research-SPIKE-088",
+      target_branch: "main",
+      autofix_round: 0,
+      max_autofix_rounds: 0,
+      pr_approved: false,
+      coding_ms: 0,
+      review_ms: 0,
+      autofix_ms: 0,
+      verify_ms: 0,
+      stage: "full",
+      status_reason: "",
+      updated_at: "2026-12-31T01:00:00Z",
+    };
+
+    const fetchedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        fetchedPaths.push(url.pathname);
+        if (url.pathname === "/api/overview") return jsonResponse(BASE_OVERVIEW);
+        if (url.pathname === "/api/runs") return jsonResponse([researchRun]);
+        if (url.pathname === "/api/runs/run-res-1") {
+          return jsonResponse({ ...researchRun, steps: [], findings: [] });
+        }
+        if (url.pathname === "/api/specs/SPIKE-088/research") {
+          return jsonResponse({
+            project_id: "alpha",
+            spec_id: "SPIKE-088",
+            title: "Research burst spec",
+            run_id: "run-res-1",
+            attempt_id: "att-run-res-1-e1",
+            epoch: 1,
+            backend: "sandbox-local",
+            substate: "executing",
+            active_revision: 0,
+            base_oid: "a".repeat(40),
+            policy_sha: "b".repeat(64),
+            created_at: "2026-12-31T01:00:00Z",
+            updated_at: "2026-12-31T01:00:00Z",
+            trials: [],
+            decision_history: [],
+            report_excerpt: "",
+          });
+        }
+        if (url.pathname === "/api/harness") return jsonResponse(BASE_HARNESS);
+        return jsonResponse([]);
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-res-1");
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    const stream = ControllableEventSource.instances[0];
+    expect(stream.listeners.get("research.trial_recorded")?.size).toBe(1);
+    expect(stream.listeners.get("research.audited")?.size).toBe(1);
+    expect(stream.listeners.get("research.decided")?.size).toBe(1);
+
+    // 1. Burst of 15 rapid research.trial_recorded events coalesces into ONE scoped refresh
+    fetchedPaths.length = 0;
+    act(() => {
+      for (let i = 1; i <= 15; i += 1) {
+        stream.emit("research.trial_recorded", {
+          id: 100 + i,
+          event_type: "research.trial_recorded",
+          project_id: "alpha",
+          spec_id: "SPIKE-088",
+          run_id: "run-res-1",
+        });
+      }
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths.filter((p) => p === "/api/specs")).toHaveLength(1);
+    expect(fetchedPaths.filter((p) => p === "/api/runs")).toHaveLength(1);
+    expect(fetchedPaths.filter((p) => p === "/api/runs/run-res-1")).toHaveLength(1);
+    expect(
+      fetchedPaths.filter((p) => p === "/api/specs/SPIKE-088/research"),
+    ).toHaveLength(1);
+    expect(fetchedPaths).not.toContain("/api/harness");
+    expect(ControllableEventSource.instances).toHaveLength(1);
+    expect(stream.closed).toBe(false);
+
+    // 2. research.audited triggers full refresh including /api/harness without reconnect
+    fetchedPaths.length = 0;
+    act(() => {
+      stream.emit("research.audited", {
+        id: 200,
+        event_type: "research.audited",
+        project_id: "alpha",
+        spec_id: "SPIKE-088",
+        run_id: "run-res-1",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths).toContain("/api/overview");
+    expect(fetchedPaths).toContain("/api/harness");
+    expect(fetchedPaths).toContain("/api/specs");
+    expect(fetchedPaths).toContain("/api/runs");
+    expect(ControllableEventSource.instances).toHaveLength(1);
+
+    // 3. Explicit SSE reset reseeds stream cleanly
+    act(() => {
+      stream.emit("reset", {
+        event_type: "reset",
+        reason: "slow_client_overflow",
+        event_epoch: "epoch-new",
+        latest_event_id: 250,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ControllableEventSource.instances).toHaveLength(2);
+    expect(stream.closed).toBe(true);
+  });
 });

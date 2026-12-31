@@ -3181,3 +3181,52 @@ def test_assembled_submodule_gitlink_mutation_remains_nonwaivable_unsupported_en
         assert BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY in blocked_res.nonwaivable_reasons
     finally:
         sb.cleanup_worktree(wt)
+
+
+def test_evaluate_path_boundaries_rejects_empty_allowed_paths_when_required(
+    temp_repo: Path,
+) -> None:
+    """FEAT-084: require_non_empty_allowed_paths closes the empty-allowlist bypass on finalists."""
+    from forgecruise.models import BoundaryNonWaivableReason, SpecStatus
+
+    # Default behavior preserves ordinary unrestricted Specs.
+    default_res = evaluate_path_boundaries(
+        changed_files=["src/app.py"],
+        protected_paths=[".github/"],
+        allowed_paths=[],
+        authorized_protected_paths=[],
+    )
+    assert default_res.passed
+
+    # With require_non_empty_allowed_paths=True, empty allowed_paths fails closed non-waivably.
+    strict_res = evaluate_path_boundaries(
+        changed_files=["src/app.py"],
+        protected_paths=[".github/"],
+        allowed_paths=[],
+        authorized_protected_paths=[],
+        require_non_empty_allowed_paths=True,
+    )
+    assert not strict_res.passed
+    assert strict_res.outside_allowed == ["src/app.py"]
+    assert BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE in strict_res.nonwaivable_reasons
+    assert "Empty allowed_paths" in strict_res.reason
+
+    # Sandbox check_path_boundaries propagates require_non_empty_allowed_paths=True cleanly.
+    sb = GitWorktreeSandbox(temp_repo, protected_paths=[".github/"])
+    spec = SpecContract(
+        id="SPIKE-099",
+        title="Empty allowlist finalist check",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=[],
+        body_markdown="test",
+    )
+    wt, base_sha = sb.prepare_worktree("SPIKE-099", "fc/SPIKE-099-empty-allow", "main")
+    try:
+        (wt / "README.md").write_text("changed\n", encoding="utf-8")
+        check = sb.check_path_boundaries(wt, base_sha, spec, require_non_empty_allowed_paths=True)
+        assert not check.passed
+        assert BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE in check.nonwaivable_reasons
+    finally:
+        sb.cleanup_worktree(wt)

@@ -37,7 +37,10 @@ from forgecruise.engine._helpers import (
     validate_verify_profile_escalation,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
-from forgecruise.engine._planner_rules import plan_matches_latest_run
+from forgecruise.engine._planner_rules import (
+    _is_research_or_inadmissible_seed,
+    plan_matches_latest_run,
+)
 from forgecruise.engine._pr_guard import record_external_merge, validate_pr_branch_identity
 from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
@@ -51,6 +54,7 @@ from forgecruise.engine.planner import (
     WorkPlan,
     WorkPlanner,
 )
+from forgecruise.engine.promotion import PromotionCoordinator
 from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.harness.lessons import select_lessons_within_budget
@@ -92,6 +96,8 @@ from forgecruise.projections import (
     parse_iso_utc,
     redact_text,
 )
+from forgecruise.research.models import ResearchContract, ResearchSeedBinding
+from forgecruise.research.seed import consume_verified_research_seed, is_seeded_spec_admissible
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
@@ -144,8 +150,75 @@ def reconcile_run_lessons_from_steps(runtime: EngineRuntime, run: RunRecord) -> 
     return runtime.store.update_run(run.model_copy(update={"lessons_used": merged}))
 
 
+def research_delivery_control_error(
+    spec: SpecContract,
+    latest: RunRecord | None,
+    *,
+    action: str,
+    store: RuntimeStore | None = None,
+    project_id: str | None = None,
+) -> str | None:
+    """Return an error reason when `spec`/`latest` is protected by the research lifecycle."""
+    abort_hint = (
+        f" Use `forgecruise research cancel {spec.id}` instead."
+        if action.strip().lower() == "abort"
+        else ""
+    )
+    if isinstance(spec.research, ResearchContract):
+        return (
+            f"Cannot {action} {spec.id}: research-enabled SPIKE cannot use ordinary "
+            f"delivery controls.{abort_hint}"
+        )
+    if store is not None and store.has_research_attempts(spec.id, project_id=project_id) is True:
+        return (
+            f"Cannot {action} {spec.id}: Spec has durable research attempts and cannot use "
+            f"ordinary delivery controls.{abort_hint}"
+        )
+    if latest is not None and latest.phase == RunPhase.RESEARCHING:
+        return (
+            f"Cannot {action} {spec.id}: active research run {latest.id} is in phase "
+            f"'researching'.{abort_hint}"
+        )
+    if latest is not None and latest.phase == RunPhase.RESEARCH_CLOSED:
+        return (
+            f"Cannot {action} {spec.id}: terminal research run {latest.id} is in phase "
+            f"'research_closed'.{abort_hint}"
+        )
+    if (
+        latest is not None
+        and latest.phase == RunPhase.NEEDS_HUMAN
+        and latest.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+    ):
+        return (
+            f"Cannot {action} {spec.id}: run {latest.id} is paused at Gate #5 "
+            f"(research_decision_required).{abort_hint}"
+        )
+    return None
+
+
+class DeliveryRuntime(EngineRuntime):
+    def list_active_runs(self) -> list[RunRecord]:
+        """Only delivery workers participate in reconciliation, overlap and slot accounting."""
+        return self.store.list_runs(
+            phases=[p for p in RunPhase if p.is_transient and p != RunPhase.RESEARCHING]
+        )
+
+
+class DeliveryPromotionCoordinator(PromotionCoordinator):
+    def execute_promotion(
+        self,
+        spec: SpecContract,
+        *,
+        claimed_run: RunRecord | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        if _is_research_or_inadmissible_seed(self.runtime, spec):
+            raise ValueError(f"Spec {spec.id} is not admissible for promotion.")
+        return super().execute_promotion(spec, claimed_run=claimed_run, stop_event=stop_event)
+
+
 class SpikeAwareRunReconciler(RunReconciler):
-    """Route externally merged SPIKEs through audit and reconcile step-level lesson exposure."""
+    """Audit merged SPIKEs and reconcile step-level lessons."""
 
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
@@ -234,6 +307,10 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
+    if runtime.is_research_managed(spec.id, spec):
+        raise ValueError(
+            f"Spec {spec.id} is research-managed and cannot use ordinary coding handoff."
+        )
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if base_sha:
@@ -241,6 +318,18 @@ def run_handoff_worktree(
         base = resolve_oid(worktree_path, base_sha) if callable(resolve_oid) else base_sha
     else:
         base = runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    if isinstance(spec.seed_binding, ResearchSeedBinding):
+        consume_verified_research_seed(
+            spec=spec,
+            store=runtime.store,
+            spec_store=runtime.spec_store,
+            sandbox=runtime.sandbox,
+            worktree_path=worktree_path,
+            base_sha=base,
+            project_id=runtime.project_id,
+            state_dir=runtime.store.db_path.parent,
+            require_existing=True,
+        )
     resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
     if grant is not None:
         latest_run = runtime.store.get_latest_run_for_spec(spec.id)
@@ -421,6 +510,13 @@ def run_poll_approved_prs(
             or not _matches_owner(spec, owner)
             or spec.archived
             or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            or runtime.is_research_managed(spec.id, spec)
+            or (
+                isinstance(spec.seed_binding, ResearchSeedBinding)
+                and not is_seeded_spec_admissible(
+                    spec, runtime.store, project_id=runtime.project_id
+                )
+            )
         ):
             continue
         latest = runtime.store.get_latest_run_for_spec(spec.id)
@@ -624,6 +720,10 @@ def _validate_boundary_resume_context(
         )
 
     spec = runtime.spec_store.get_spec(spec_id)
+    if runtime.is_research_managed(spec.id, spec):
+        raise ValueError(
+            f"Spec {spec.id} is research-managed and cannot use ordinary boundary approval."
+        )
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1053,6 +1153,10 @@ def run_hold_spec(
             return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec, latest, action="hold", store=runtime.store, project_id=runtime.project_id
+    ):
+        return _fail_or_raise(res_err)
     if (
         spec.archived
         or spec.status == SpecStatus.MERGED
@@ -1115,6 +1219,15 @@ def run_unhold_spec(
             return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec, latest, action="unhold", store=runtime.store, project_id=runtime.project_id
+    ):
+        if pending_intent is not None:
+            failed = runtime.store.complete_intent(
+                pending_intent.id, status=ControlIntentStatus.FAILED, error=res_err
+            )
+            return runtime.store.get_spec_controls(normalized_spec_id), failed or pending_intent
+        raise ValueError(res_err)
     controls, applied_intent, _event = runtime.store.apply_spec_hold(
         spec_id=spec.id,
         held=False,
@@ -1216,6 +1329,14 @@ def run_set_verify_profile(
             )
         raise
     latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec,
+        latest,
+        action="escalate verify profile for",
+        store=runtime.store,
+        project_id=runtime.project_id,
+    ):
+        return _fail_or_raise(ValueError(res_err))
     if (
         spec.archived
         or spec.status == SpecStatus.MERGED
@@ -1651,6 +1772,16 @@ def run_claim_spec(
     promotion: PromotionCoordinator | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
+    if isinstance(spec.research, ResearchContract):
+        if not spec.is_promotion and runtime.research_lane is not None:
+            return runtime.research_lane.claim_research_spec(spec, stop_event=stop_event)
+        return None
+    if runtime.is_research_managed(spec.id, spec):
+        return None
+    if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        return None
     host_id = runtime.config.resolved_host_id()
     candidate_plan = plan if plan is not None else planner.get_cached_plan(spec.id)
     latest = runtime.store.get_latest_run_for_spec(spec.id)
@@ -1756,6 +1887,21 @@ def run_approve_pr(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
+    latest_for_guard = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec,
+        latest_for_guard,
+        action="approve PR for",
+        store=runtime.store,
+        project_id=runtime.project_id,
+    ):
+        raise ValueError(res_err)
+    if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(
+            f"Cannot approve PR for {spec.id}: seeded delivery Spec is not admissible."
+        )
     if policy_err := runtime.pr_approval_policy_error(spec):
         raise ValueError(policy_err)
     run = runtime.store.get_latest_run_for_spec(spec.id)
@@ -1972,6 +2118,11 @@ def run_convert_spec(
         candidate, old_spec_sha = spec_store.prepare_conversion(
             spec_id, to_kind=to_kind, config=config
         )
+        if store.has_research_attempts(candidate.id):
+            raise ValueError(
+                f"Cannot convert {candidate.id}: Spec has durable research attempts; "
+                "use the research decision workflow instead."
+            )
         runs = store.list_runs(spec_id=candidate.id)
         for existing_run in runs:
             if existing_run.phase.is_transient:
@@ -2162,12 +2313,16 @@ def _format_retry_superseded_reason(existing: str | None) -> str:
 
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec, latest, action="retry", store=runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(res_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(
             f"Cannot retry Spec {spec.id} in terminal/draft state "
             f"(status={spec.status.value}, archived={spec.archived})."
         )
-    latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot retry Spec {spec.id}: latest run {latest.id} is already merged.")
     if latest is not None and latest.phase.is_transient:
@@ -2268,12 +2423,16 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
 
 def run_abort_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if res_err := research_delivery_control_error(
+        spec, latest, action="abort", store=runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(res_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
         raise ValueError(
             f"Cannot abort Spec {spec.id} in terminal/draft state "
             f"(status={spec.status.value}, archived={spec.archived})."
         )
-    latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot abort Spec {spec.id}: latest run {latest.id} is already merged.")
     if latest is not None and latest.phase not in {RunPhase.MERGED, RunPhase.ABORTED}:

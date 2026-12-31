@@ -316,9 +316,9 @@ def compute_promotion_envelope_and_digest(
 ) -> tuple[list[SpecContract], SpecContract, str]:
     """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
     all_specs = coordinator.runtime.spec_store.list_specs(include_archived=True)
-    from forgecruise.engine._planner_rules import promotion_members_ready
+    from forgecruise.engine._planner_rules import promotion_members_ready_for_runtime
 
-    if not promotion_members_ready(spec, all_specs):
+    if not promotion_members_ready_for_runtime(coordinator.runtime, spec, all_specs):
         raise WorkspaceError("Outstanding integration branch members prevent promotion")
     unpromoted = coordinator.select_unpromoted_members(
         spec, all_specs, source_sha=source_sha, target_sha=target_sha

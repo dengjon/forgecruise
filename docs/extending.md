@@ -1,6 +1,6 @@
 # Extending ForgeCruise
 
-ForgeCruise defines narrow structural `Protocol` interfaces in `forgecruise/ports.py` (`AgentRunner`, `GitHostAdapter`, `WorkspaceSandbox`, `WorktreeObserver`, and `SpecStore`). Because the decomposed `forgecruise/engine/` core depends strictly on these protocols rather than concrete adapter classes, teams can integrate custom coding CLIs, self-hosted Git platforms, or custom sandboxes without touching state-machine logic.
+ForgeCruise defines narrow structural `Protocol` interfaces in `forgecruise/ports.py` (`AgentRunner`, `GitHostAdapter`, `WorkspaceSandbox`, `WorktreeObserver`, `ResearchBackend`, and `SpecStore`). Because the decomposed `forgecruise/engine/` core depends strictly on these protocols rather than concrete adapter classes, teams can integrate custom coding CLIs, self-hosted Git platforms, research backends, or custom sandboxes without touching state-machine logic.
 
 ## Core Protocols (`forgecruise/ports.py`)
 
@@ -59,7 +59,38 @@ class GitHostAdapter(Protocol):
 
 `FilesystemSpecStore` (`forgecruise/specs.py`) reads and writes `specs/active/<ID>-<slug>/spec.md` and `specs/archive/<ID>-<slug>/spec.md` under lock protection. Alternative stores must maintain unique `<PREFIX>-<NNN>` identifiers, cycle-free `depends_on` validation, and Spec frontmatter immutability during active runs.
 
-### 5. ADE-Agnostic Atomic CLI Integration
+### 5. `ResearchBackend`
+
+```python
+@runtime_checkable
+class ResearchBackend(Protocol):
+    def ensure_started(self, request: ResearchRequest) -> ResearchJob: ...
+    def lookup(self, attempt_id: str, *, request_sha: str | None = None) -> ResearchJob | None: ...
+    def events(
+        self, job_handle: str, *, after_seq: int = 0
+    ) -> Sequence[ResearchProgress | ExperimentTrial]: ...
+    def status(self, job_handle: str) -> ResearchJob: ...
+    def collect(self, job_handle: str) -> ResearchArtifactBundle: ...
+    def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob: ...
+```
+
+- **Strict absence semantics**: `lookup(...)` must return `None` **only** when the backend confirms the attempt does not exist; any transport, timeout, or ambiguous state error must raise `ResearchLookupUncertainError` so callers never double-launch an uncertain attempt.
+- **Trust-split bindings**: Machine-local execution bindings (`research_policy.backend_bindings`) live strictly in gitignored `.forgecruise/local.yaml` and are hashed together with tracked `research_policy` settings via `compute_research_policy_sha(...)`.
+- **Built-in registered adapters (`forgecruise/research/adapters/`, wired via `forgecruise/factory.py`)**:
+  - `local_process` (`LocalProcessResearchAdapter`) & `container` (`ContainerResearchAdapter`): isolation-qualified base transports enforcing the read-only `in/` / disposable `scratch/` / quota-bounded `out/` exchange contract.
+  - `autoresearch` (`AutoresearchAdapter`, Type B): compiles `ResearchContract` into a bounded `program.md` + `autoresearch_config.json`, runs the external tool inside a physically disconnected scratch Git repository (`scratch/repo`, zero remotes/alternates), translates `results.tsv` (preserving kept, discarded, and crashed trials) into per-sequence-hashed `events.jsonl` and `ExperimentTrial` records, exports the winning diff to `out/blobs/<sha256>`, and rejects indefinite/overnight flags.
+  - `openevolve` (`OpenEvolveAdapter`, Type B) & `shinkaevolve` (`ShinkaEvolveAdapter`, Type B): require reviewed preset pinning (`resource_limits.preset` + 64-hex `preset_sha256`), reject arbitrary config overrides and unmanaged child schedulers (`--slurm`, `--ray`, `--dask`, `--ssh`, etc.), translate island/ancestry lineage into `ExperimentTrial.parent_trial_id`, hash opaque checkpoints without ever deserializing them, and charge aggregate concurrent workers together against the shared attempt `parallelism` reservation.
+  - `discovery` (`DiscoveryAdapter`, Type A): executes read-only repository/literature CLIs over pinned `source_set_sha` + `rubric_sha`, enforces `isolated_container` & default-denied egress (`--network none`), normalizes competing hypotheses + contradictions + cheapest discriminating test + verified file/line `passage_id` citations, verifies zero snapshot mutations, and guarantees `finalist_patch_sha is None`.
+- **Worker output limits**
+  - Autoresearch workers may commit changes in the scratch repository. Keep its Git configuration unchanged. The controller checks the original configuration digest before reading Git history and limits the exported diff to the attempt's output budget.
+  - Evolutionary runners must use scratch-relative paths for declared checkpoints and leave those files available until collection. The controller hashes them after exit.
+  - Discovery accepts up to 128 citations per report, 128 lines per citation and 8 KiB of UTF-8 per excerpt, including automatically extracted excerpts. Both input and normalized JSON must fit within 4 MiB and the attempt's output budget. Omit `passage_id` to let the controller compute it, or supply the exact `path:Lstart-Lend#digest` with the first 12 hex digits of the passage's SHA-256.
+- **Isolation qualification & limits**:
+  - `forgecruise/factory.py` (`build_research_backend_factory`) and `ResearchLaneCoordinator` qualify **both** the search backend and the paired confirmation replay `VerifyExecutor` fail-closed before dispatch whenever `research_policy.require_isolated_for_untrusted` is `true` (never silently downgrading `isolated_container` search or replay to `trusted_local` / `host` shell).
+  - Aliased bindings in `local.yaml` can select a registered adapter explicitly via `resource_limits.adapter: autoresearch | openevolve | shinkaevolve | discovery | local_process | container`.
+  - External search tools, evolutionary frameworks, and ML libraries are intentionally never bundled as Python dependencies of `forgecruise`; they run strictly out-of-process via pinned machine-local bindings.
+
+### 6. ADE-Agnostic Atomic CLI Integration
 
 External ADEs (Orca, Cursor, Claude Code, Codex, or CI orchestrators) can also integrate without implementing a Python adapter by composing ForgeCruise's deterministic `--json` atomic CLI primitives (`spec claim`, `check paths`, `verify`, `review`, `pr handoff`, and zero-token `run precheck`).
 

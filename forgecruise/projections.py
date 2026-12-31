@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import re
 import shlex
 import sqlite3
-from collections.abc import Sequence
+import stat
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from forgecruise._safe_files import _parent
 from forgecruise.models import (
     BoundaryNonWaivableReason,
     BoundaryPauseSummary,
@@ -25,9 +31,20 @@ from forgecruise.models import (
     LedgerResolutionVerdict,
     Lesson,
     LessonHealthSummary,
+    LessonStatus,
     NeedsHumanGate,
     PathBoundaryCheck,
     PendingBackport,
+    ResearchAuditSummary,
+    ResearchBudgetDimensionSummary,
+    ResearchBudgetLedgerSummary,
+    ResearchContractSummary,
+    ResearchDecisionRecord,
+    ResearchDecisionSummary,
+    ResearchDetailResponse,
+    ResearchPortfolioSummary,
+    ResearchReplaySummary,
+    ResearchTrialSummary,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -42,6 +59,14 @@ from forgecruise.models import (
     StepStatus,
     TimelineStep,
     compute_boundary_pause_digest,
+    compute_spec_sha,
+)
+from forgecruise.research.models import (
+    DIGEST_RE,
+    DiscoveryTask,
+    FeasibilityTask,
+    OptimizationTask,
+    ResearchContract,
 )
 
 if TYPE_CHECKING:
@@ -277,12 +302,14 @@ def project_spec_views(
     run_counts_by_spec: dict[str, int],
     spec_updated_by_id: dict[str, str],
     spec_controls_by_spec: dict[str, SpecControls] | None = None,
+    research_summaries_by_spec: dict[str, ResearchDecisionSummary] | None = None,
     cli_project_flag: str = "",
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
     handoff_mode: str = "none",
     local_host_id: str | None = None,
+    research_managed_ids: Collection[str] | None = None,
 ) -> list[SpecView]:
     """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
     if not specs:
@@ -299,7 +326,12 @@ def project_spec_views(
     if spec_controls_by_spec:
         for key, ctrl in spec_controls_by_spec.items():
             controls_map[key.strip().upper()] = ctrl
+    research_map: dict[str, ResearchDecisionSummary] = {}
+    if research_summaries_by_spec:
+        for key, summary in research_summaries_by_spec.items():
+            research_map[key.strip().upper()] = summary
 
+    managed_research_ids = {sid.strip().upper() for sid in (research_managed_ids or ())}
     by_id = {spec.id: spec for spec in specs}
     dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
     promos_by_source: dict[str, list[SpecContract]] = {}
@@ -308,7 +340,10 @@ def project_spec_views(
         for dep_id in spec.depends_on:
             if dep_id in dependents_map:
                 dependents_map[dep_id].append(spec.id)
-        if spec.status != SpecStatus.CLOSED:
+        is_research_item = (
+            spec.research is not None or spec.id.strip().upper() in managed_research_ids
+        )
+        if spec.status != SpecStatus.CLOSED and not is_research_item:
             members_by_branch.setdefault(spec.target_branch, []).append(spec)
             if spec.is_promotion and spec.promote_from is not None:
                 promos_by_source.setdefault(spec.promote_from, []).append(spec)
@@ -403,6 +438,7 @@ def project_spec_views(
     for spec in specs:
         spec_key = spec.id.strip().upper()
         latest_run = latest_runs_by_spec.get(spec_key)
+        research_summary = research_map.get(spec_key)
         runs_count = run_counts_by_spec.get(spec_key, 0)
         effective_status, use_handoff, envelope = effective_by_id[spec.id]
         quoted_spec = shlex.quote(spec.id)
@@ -490,6 +526,8 @@ def project_spec_views(
                         suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
                 elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                     suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                    suggested_cli = f"forgecruise research show {quoted_spec}{safe_project_flag}"
                 else:
                     suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
             elif latest_run is not None:
@@ -509,6 +547,12 @@ def project_spec_views(
                             )
                     elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
                         suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                    elif active_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                        suggested_cli = (
+                            research_summary.suggested_preview_cli
+                            if research_summary and research_summary.suggested_preview_cli
+                            else f"forgecruise research show {quoted_spec}{safe_project_flag}"
+                        )
                     else:
                         suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
         elif effective_status == SpecStatus.DRAFT:
@@ -642,6 +686,7 @@ def project_spec_views(
                 hold_reason=hold_reason,
                 held_by=held_by,
                 forced_verify_profile=forced_verify_profile,
+                research_summary=research_summary,
             )
         )
     return views
@@ -706,26 +751,56 @@ def build_spec_views(
     include_body: bool = True,
     handoff_mode: str = "none",
     local_host_id: str | None = None,
+    research_managed_ids: Collection[str] | None = None,
 ) -> list[SpecView]:
     """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
     if not specs:
         return []
-    latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
-        store.fetch_spec_projection_inputs()
-    )
+    bundle_fn = getattr(store, "fetch_spec_projection_bundle", None)
+    if callable(bundle_fn):
+        (
+            latest_runs_by_spec,
+            run_counts_by_spec,
+            spec_updated_by_id,
+            bundle_research_ids,
+        ) = bundle_fn()
+        effective_research_ids: Collection[str] = (
+            set(bundle_research_ids) | set(research_managed_ids)
+            if research_managed_ids is not None
+            else bundle_research_ids
+        )
+        skip_research_summary_query = len(effective_research_ids) == 0
+    else:
+        latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
+            store.fetch_spec_projection_inputs()
+        )
+        effective_research_ids = research_managed_ids or set()
+        skip_research_summary_query = False
     spec_controls_by_spec = _fetch_spec_controls_readonly(store, specs)
+    research_summaries_by_spec = (
+        {}
+        if skip_research_summary_query
+        else _fetch_research_summaries_readonly(
+            store,
+            specs,
+            latest_runs_by_spec=latest_runs_by_spec,
+            cli_project_flag=cli_project_flag,
+        )
+    )
     return project_spec_views(
         specs,
         latest_runs_by_spec=latest_runs_by_spec,
         run_counts_by_spec=run_counts_by_spec,
         spec_updated_by_id=spec_updated_by_id,
         spec_controls_by_spec=spec_controls_by_spec,
+        research_summaries_by_spec=research_summaries_by_spec,
         cli_project_flag=cli_project_flag,
         default_branch=default_branch,
         handoff_envelopes=handoff_envelopes,
         include_body=include_body,
         handoff_mode=handoff_mode,
         local_host_id=local_host_id,
+        research_managed_ids=effective_research_ids,
     )
 
 
@@ -800,6 +875,27 @@ _SECRET_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s]+)@", re.IGNORECASE)
+_FILE_URI_RE = re.compile(r"file:/+[^\s\"'<>)\]]+", re.IGNORECASE)
+_POSIX_HOST_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])/(?:home|Users|root|tmp|var|etc|opt|srv|mnt|private|Volumes|proc|sys|workspace|workspaces|data|app|runner|builds|usr)(?:/[^\s\"'<>)\],;:]*)?"
+)
+_WINDOWS_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>)\],;]+")
+
+MAX_RESEARCH_DETAIL_TRIALS = 200
+MAX_RESEARCH_REPORT_EXCERPT_CHARS = 4000
+MAX_RESEARCH_SSE_STRING_CHARS = 1200
+MAX_RESEARCH_SSE_LIST_ITEMS = 50
+_VALID_RESEARCH_FINDINGS: frozenset[str] = frozenset(
+    {"framed", "supported", "falsified", "inconclusive", "invalid"}
+)
+_ADDITIVE_BUDGET_DIMS: tuple[str, ...] = (
+    "wall_seconds",
+    "cpu_seconds",
+    "gpu_seconds",
+    "tokens",
+    "trials",
+    "output_bytes",
+)
 
 
 def redact_text(raw: str) -> str:
@@ -812,6 +908,113 @@ def redact_text(raw: str) -> str:
         cleaned,
     )
     return cleaned
+
+
+def redact_host_paths(
+    raw: str,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> str:
+    """Replace raw server filesystem paths and `file://` URIs with `[REDACTED_PATH]`."""
+    if not raw:
+        return raw
+    cleaned = raw
+    root_tokens: list[str] = []
+    for root in extra_roots:
+        raw_root = str(root).strip()
+        if raw_root and raw_root != "/":
+            root_tokens.append(raw_root.rstrip("/"))
+        try:
+            resolved = str(Path(root).expanduser().resolve()).strip()
+            if resolved and resolved != "/":
+                root_tokens.append(resolved.rstrip("/"))
+        except OSError:
+            pass
+    for token in sorted(set(root_tokens), key=len, reverse=True):
+        if token in cleaned:
+            cleaned = re.sub(
+                re.escape(token) + r"(?:[/\\][^\s\"'<>)\],;:]*)?",
+                "[REDACTED_PATH]",
+                cleaned,
+            )
+    cleaned = _FILE_URI_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = _POSIX_HOST_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = _WINDOWS_HOST_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    return cleaned
+
+
+def redact_research_text(
+    raw: str,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> str:
+    """Redact ALL secrets and raw server filesystem paths from research text (`LES-012`)."""
+    if not raw:
+        return raw
+    return redact_host_paths(redact_text(raw), extra_roots=extra_roots)
+
+
+def redact_optional_research_text(
+    raw: str | None,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> str | None:
+    """Redact secrets and raw host paths from optional text while preserving None."""
+    if raw is None:
+        return None
+    return redact_research_text(raw, extra_roots=extra_roots)
+
+
+def bound_redacted_research_text(
+    raw: str,
+    *,
+    max_chars: int = MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+    extra_roots: Sequence[Path | str] = (),
+) -> str:
+    """Redact the COMPLETE raw string BEFORE truncating so multiline secrets cannot split."""
+    if not raw or max_chars <= 0:
+        return ""
+    cleaned = redact_research_text(raw.replace("\x00", "\\x00"), extra_roots=extra_roots).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 24:
+        return cleaned[:max_chars]
+    return f"{cleaned[: max_chars - 18].rstrip()}\n...[truncated]..."
+
+
+def _redact_bounded_research_payload(
+    value: Any,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+    max_str_chars: int = MAX_RESEARCH_SSE_STRING_CHARS,
+    max_list_items: int = MAX_RESEARCH_SSE_LIST_ITEMS,
+) -> Any:
+    if isinstance(value, str):
+        cleaned = redact_research_text(value, extra_roots=extra_roots)
+        if len(cleaned) > max_str_chars:
+            return f"{cleaned[: max(0, max_str_chars - 3)].rstrip()}..."
+        return cleaned
+    if isinstance(value, dict):
+        return {
+            str(k): _redact_bounded_research_payload(
+                v,
+                extra_roots=extra_roots,
+                max_str_chars=max_str_chars,
+                max_list_items=max_list_items,
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_bounded_research_payload(
+                item,
+                extra_roots=extra_roots,
+                max_str_chars=max_str_chars,
+                max_list_items=max_list_items,
+            )
+            for item in value[:max_list_items]
+        ]
+    return value
 
 
 def redact_optional_text(raw: str | None) -> str | None:
@@ -885,23 +1088,238 @@ def redact_boundary_pause_summary(pause: BoundaryPauseSummary) -> BoundaryPauseS
     )
 
 
-def redact_spec_view(view: SpecView) -> SpecView:
-    """Return a copy of `view` with secrets redacted from gate/handoff diagnostic fields."""
+def redact_research_contract(
+    contract: ResearchContract,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> ResearchContract:
+    """Return a copy of `contract` with secrets & host paths redacted across free-form fields."""
+
+    def redact_key(value: str) -> str:
+        # Bracketed redaction markers are invalid wire keys.
+        return (
+            value if redact_research_text(value, extra_roots=extra_roots) == value else "REDACTED"
+        )
+
+    task = contract.task
+    if isinstance(task, DiscoveryTask):
+        redacted_task: DiscoveryTask | OptimizationTask | FeasibilityTask = task.model_copy(
+            update={
+                "decision_blocked": redact_research_text(
+                    task.decision_blocked, extra_roots=extra_roots
+                )
+            }
+        )
+    elif isinstance(task, FeasibilityTask):
+        redacted_task = task.model_copy(
+            update={
+                "baseline_h0": redact_research_text(task.baseline_h0, extra_roots=extra_roots),
+                "intervention_h1": redact_research_text(
+                    task.intervention_h1, extra_roots=extra_roots
+                ),
+                "falsifier": redact_research_text(task.falsifier, extra_roots=extra_roots),
+            }
+        )
+    else:
+        redacted_task = task.model_copy(
+            update={
+                "metric_name": redact_key(task.metric_name),
+                "unit": redact_research_text(task.unit, extra_roots=extra_roots),
+            }
+        )
+    return contract.model_copy(
+        update={
+            "question": redact_research_text(contract.question, extra_roots=extra_roots),
+            "backend": redact_key(contract.backend),
+            "task": redacted_task,
+        }
+    )
+
+
+def redact_research_decision_summary(
+    summary: ResearchDecisionSummary,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> ResearchDecisionSummary:
+    """Return a copy of `summary` with secrets and host paths redacted."""
+    return summary.model_copy(
+        update={
+            "backend": redact_research_text(summary.backend, extra_roots=extra_roots),
+            "substate": redact_research_text(summary.substate, extra_roots=extra_roots),
+            "suggested_preview_cli": redact_optional_research_text(
+                summary.suggested_preview_cli, extra_roots=extra_roots
+            ),
+        }
+    )
+
+
+def redact_research_detail(
+    detail: ResearchDetailResponse,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> ResearchDetailResponse:
+    """Return a copy of `detail` with secrets and raw host paths redacted throughout."""
+    contract_summary = (
+        detail.contract_summary.model_copy(
+            update={
+                "question": redact_research_text(
+                    detail.contract_summary.question, extra_roots=extra_roots
+                ),
+                "backend": redact_research_text(
+                    detail.contract_summary.backend, extra_roots=extra_roots
+                ),
+                "decision_blocked": redact_optional_research_text(
+                    detail.contract_summary.decision_blocked, extra_roots=extra_roots
+                ),
+                "metric_name": redact_optional_research_text(
+                    detail.contract_summary.metric_name, extra_roots=extra_roots
+                ),
+                "unit": redact_optional_research_text(
+                    detail.contract_summary.unit, extra_roots=extra_roots
+                ),
+                "baseline_h0": redact_optional_research_text(
+                    detail.contract_summary.baseline_h0, extra_roots=extra_roots
+                ),
+                "intervention_h1": redact_optional_research_text(
+                    detail.contract_summary.intervention_h1, extra_roots=extra_roots
+                ),
+                "falsifier": redact_optional_research_text(
+                    detail.contract_summary.falsifier, extra_roots=extra_roots
+                ),
+            }
+        )
+        if detail.contract_summary is not None
+        else None
+    )
+    trials = [
+        tr.model_copy(
+            update={
+                "trial_id": redact_research_text(tr.trial_id, extra_roots=extra_roots)[:128],
+                "parent_trial_id": (
+                    redact_research_text(tr.parent_trial_id, extra_roots=extra_roots)[:128]
+                    if tr.parent_trial_id is not None
+                    else None
+                ),
+            }
+        )
+        for tr in detail.trials
+    ]
+    replay = (
+        detail.observed_replay_summary.model_copy(
+            update={
+                "metric_name": redact_optional_research_text(
+                    detail.observed_replay_summary.metric_name, extra_roots=extra_roots
+                ),
+                "unit": redact_optional_research_text(
+                    detail.observed_replay_summary.unit, extra_roots=extra_roots
+                ),
+                "critical_slice_regressions": [
+                    redact_research_text(item, extra_roots=extra_roots)
+                    for item in detail.observed_replay_summary.critical_slice_regressions
+                ],
+                "falsifiers_triggered": [
+                    redact_research_text(item, extra_roots=extra_roots)
+                    for item in detail.observed_replay_summary.falsifiers_triggered
+                ],
+            }
+        )
+        if detail.observed_replay_summary is not None
+        else None
+    )
+    audit = (
+        detail.audit_summary.model_copy(
+            update={
+                "rationale": redact_research_text(
+                    detail.audit_summary.rationale, extra_roots=extra_roots
+                ),
+                "deterministic_vetoes": [
+                    redact_research_text(item, extra_roots=extra_roots)
+                    for item in detail.audit_summary.deterministic_vetoes
+                ],
+                "auditor_summary": redact_optional_research_text(
+                    detail.audit_summary.auditor_summary, extra_roots=extra_roots
+                ),
+                "skeptic_summary": redact_optional_research_text(
+                    detail.audit_summary.skeptic_summary, extra_roots=extra_roots
+                ),
+                "outcome_tag": redact_optional_research_text(
+                    detail.audit_summary.outcome_tag, extra_roots=extra_roots
+                ),
+            }
+        )
+        if detail.audit_summary is not None
+        else None
+    )
+    decisions = [
+        dec.model_copy(
+            update={
+                "actor": redact_optional_research_text(dec.actor, extra_roots=extra_roots),
+                "reason": redact_research_text(dec.reason, extra_roots=extra_roots),
+            }
+        )
+        for dec in detail.decision_history
+    ]
+    return detail.model_copy(
+        update={
+            "title": redact_research_text(detail.title, extra_roots=extra_roots),
+            "backend": redact_research_text(detail.backend, extra_roots=extra_roots),
+            "contract_summary": contract_summary,
+            "trials": trials,
+            "observed_replay_summary": replay,
+            "audit_summary": audit,
+            "decision_history": decisions,
+            "report_excerpt": bound_redacted_research_text(
+                detail.report_excerpt,
+                max_chars=MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+                extra_roots=extra_roots,
+            ),
+            "suggested_preview_cli": redact_optional_research_text(
+                detail.suggested_preview_cli, extra_roots=extra_roots
+            ),
+            "suggested_decide_cli": redact_optional_research_text(
+                detail.suggested_decide_cli, extra_roots=extra_roots
+            ),
+        }
+    )
+
+
+def redact_spec_view(
+    view: SpecView,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> SpecView:
+    """Return a copy of `view` with secrets redacted from gate/handoff/research fields."""
     return view.model_copy(
         update={
-            "gate_reason": redact_text(view.gate_reason),
+            "gate_reason": redact_research_text(view.gate_reason, extra_roots=extra_roots)
+            if (view.research is not None or view.research_summary is not None)
+            else redact_text(view.gate_reason),
             "suggested_cli": redact_optional_text(view.suggested_cli),
             "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
             "fast_verify_cmd": redact_optional_text(view.fast_verify_cmd),
-            "title": redact_text(view.title),
-            "body_markdown": redact_text(view.body_markdown),
+            "title": redact_research_text(view.title, extra_roots=extra_roots)
+            if (view.research is not None or view.research_summary is not None)
+            else redact_text(view.title),
+            "body_markdown": redact_research_text(view.body_markdown, extra_roots=extra_roots)
+            if (view.research is not None or view.research_summary is not None)
+            else redact_text(view.body_markdown),
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
             "pr_url": redact_optional_text(view.pr_url),
             "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
             "boundary_pause": (
                 redact_boundary_pause_summary(view.boundary_pause)
                 if view.boundary_pause is not None
+                else None
+            ),
+            "research": (
+                redact_research_contract(view.research, extra_roots=extra_roots)
+                if view.research is not None
+                else None
+            ),
+            "research_summary": (
+                redact_research_decision_summary(view.research_summary, extra_roots=extra_roots)
+                if view.research_summary is not None
                 else None
             ),
             "hold_reason": redact_optional_text(view.hold_reason),
@@ -911,11 +1329,22 @@ def redact_spec_view(view: SpecView) -> SpecView:
     )
 
 
-def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
+def _redacted_run_fields(
+    run: RunRecord, research_roots: Sequence[Path | str] | None
+) -> dict[str, Any]:
     grant = run.boundary_approval
+    clean = (
+        partial(redact_research_text, extra_roots=research_roots)
+        if research_roots is not None
+        else redact_text
+    )
     return {
-        "executor_host": redact_optional_text(run.executor_host),
-        "changed_files": [redact_text(path) for path in run.changed_files],
+        "status_reason": clean(run.status_reason),
+        "suggested_cli": clean(run.suggested_cli) if run.suggested_cli else run.suggested_cli,
+        "executor_host": clean(run.executor_host) if run.executor_host else run.executor_host,
+        "worktree_path": clean(run.worktree_path) if run.worktree_path else run.worktree_path,
+        "pr_url": clean(run.pr_url) if run.pr_url else run.pr_url,
+        "changed_files": [clean(path) for path in run.changed_files],
         "boundary_approval": grant.model_copy(
             update={
                 "approved_entries": [
@@ -932,15 +1361,11 @@ def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
     }
 
 
-def redact_run_record(run: RunRecord) -> RunRecord:
-    """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
-    return run.model_copy(
-        update={
-            "status_reason": redact_text(run.status_reason),
-            "pr_url": redact_optional_text(run.pr_url),
-            **_redacted_run_fields(run),
-        }
-    )
+def redact_run_record(
+    run: RunRecord, *, research_roots: Sequence[Path | str] | None = None
+) -> RunRecord:
+    """Redact secrets and, for research attempts, raw host paths."""
+    return run.model_copy(update=_redacted_run_fields(run, research_roots))
 
 
 def redact_code_anchor(anchor: CodeAnchor) -> CodeAnchor:
@@ -981,14 +1406,21 @@ def redact_ledger_resolution(resolution: LedgerResolutionVerdict) -> LedgerResol
     )
 
 
-def redact_run_detail(detail: RunDetail) -> RunDetail:
+def redact_run_detail(
+    detail: RunDetail, *, research_roots: Sequence[Path | str] | None = None
+) -> RunDetail:
     """Return a copy of `detail` with secrets redacted from steps, findings, and reasons."""
+    clean = (
+        partial(redact_research_text, extra_roots=research_roots)
+        if research_roots is not None
+        else redact_text
+    )
     steps = [
         step.model_copy(
             update={
-                "summary": redact_text(step.summary),
-                "output_excerpt": redact_text(step.output_excerpt),
-                "diff_excerpt": redact_text(step.diff_excerpt),
+                "summary": clean(step.summary),
+                "output_excerpt": clean(step.output_excerpt),
+                "diff_excerpt": clean(step.diff_excerpt),
             }
         )
         for step in detail.steps
@@ -996,17 +1428,36 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
     findings = [redact_review_finding(finding) for finding in detail.findings]
     return detail.model_copy(
         update={
-            "status_reason": redact_text(detail.status_reason),
-            "pr_url": redact_optional_text(detail.pr_url),
-            **_redacted_run_fields(detail),
+            **_redacted_run_fields(detail, research_roots),
             "steps": steps,
             "findings": findings,
         }
     )
 
 
-def redact_runtime_event(event: RuntimeEvent) -> RuntimeEvent:
-    """Return a copy of `event` with secrets redacted from message and payload."""
+def redact_runtime_event(
+    event: RuntimeEvent,
+    *,
+    extra_roots: Sequence[Path | str] = (),
+) -> RuntimeEvent:
+    """Return a copy of `event` with secrets (and research host paths) redacted & bounded."""
+    if (
+        event.event_type.startswith("research.")
+        or event.payload.get("gate") == NeedsHumanGate.RESEARCH_DECISION_REQUIRED.value
+        or event.payload.get("attempt_id")
+    ):
+        redacted_msg = redact_research_text(event.message, extra_roots=extra_roots)
+        if len(redacted_msg) > MAX_RESEARCH_SSE_STRING_CHARS:
+            redacted_msg = f"{redacted_msg[: MAX_RESEARCH_SSE_STRING_CHARS - 3].rstrip()}..."
+        return event.model_copy(
+            update={
+                "message": redacted_msg,
+                "payload": _redact_bounded_research_payload(
+                    event.payload,
+                    extra_roots=extra_roots,
+                ),
+            }
+        )
     return event.model_copy(
         update={
             "message": redact_text(event.message),
@@ -1023,6 +1474,7 @@ def redact_lesson(lesson: Lesson) -> Lesson:
             "guidance": redact_text(lesson.guidance),
             "counterexample": redact_text(lesson.counterexample),
             "promotion_target": redact_optional_text(lesson.promotion_target),
+            "applicability_condition": redact_optional_text(lesson.applicability_condition),
             "path_globs": [redact_text(g) for g in lesson.path_globs],
             "target_categories": [redact_text(c) for c in lesson.target_categories],
             "target_cluster_keys": [redact_text(k) for k in lesson.target_cluster_keys],
@@ -1267,8 +1719,1008 @@ def query_project_spec_views(
             if view.target_branch == clean_branch or view.promote_from == clean_branch
         ]
     if redact:
-        views = [redact_spec_view(view) for view in views]
+        extra_roots = (ctx.workspace_root, ctx.control_root, ctx.target_repo, ctx.state_dir)
+        views = [redact_spec_view(view, extra_roots=extra_roots) for view in views]
     return views
+
+
+# ----------------------------------------------------------------------
+# Read-Only Research Projections (`SpecView.research_summary`, Detail, Portfolio)
+# ----------------------------------------------------------------------
+
+
+def _parse_research_verdict_json(raw: str | None) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if val == val and abs(val) != float("inf") else None
+    return None
+
+
+def _safe_nonneg_int_value(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and value == value and abs(value) != float("inf"):
+        return max(0, int(value))
+    return 0
+
+
+def _summarize_budget_ledger_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[ResearchBudgetLedgerSummary, bool]:
+    """Compute reserved vs settled budget accounting and detect budget discrepancies."""
+    reserved = {dim: 0 for dim in (*_ADDITIVE_BUDGET_DIMS, "parallelism")}
+    settled = {dim: 0 for dim in (*_ADDITIVE_BUDGET_DIMS, "parallelism")}
+    peak_parallelism = 0
+    by_alloc_kinds: dict[str, set[str]] = {}
+    reserve_rows: dict[str, Mapping[str, Any]] = {}
+
+    for row in rows:
+        alloc_id = str(row["allocation_id"])
+        kind = str(row["entry_kind"])
+        by_alloc_kinds.setdefault(alloc_id, set()).add(kind)
+        if kind == "reserve":
+            reserve_rows[alloc_id] = row
+            for dim in _ADDITIVE_BUDGET_DIMS:
+                reserved[dim] += _safe_nonneg_int_value(row[dim])
+            reserved["parallelism"] = max(
+                reserved["parallelism"], _safe_nonneg_int_value(row["parallelism"])
+            )
+        elif kind == "settle":
+            for dim in _ADDITIVE_BUDGET_DIMS:
+                settled[dim] += _safe_nonneg_int_value(row[dim])
+            settled["parallelism"] = max(
+                settled["parallelism"], _safe_nonneg_int_value(row["parallelism"])
+            )
+            peak_parallelism = max(peak_parallelism, _safe_nonneg_int_value(row["parallelism"]))
+
+    retained_count = 0
+    unknown_count = 0
+    for alloc_id, kinds in by_alloc_kinds.items():
+        if "settle" not in kinds and "release" not in kinds:
+            retained_count += 1
+            if "unknown_hold" in kinds:
+                unknown_count += 1
+            if alloc_id in reserve_rows:
+                peak_parallelism = max(
+                    peak_parallelism, _safe_nonneg_int_value(reserve_rows[alloc_id]["parallelism"])
+                )
+
+    ratios: list[float] = []
+    has_overshoot = False
+    for dim in _ADDITIVE_BUDGET_DIMS:
+        res_v = reserved[dim]
+        set_v = settled[dim]
+        if res_v > 0:
+            ratios.append(set_v / res_v)
+            if set_v > res_v:
+                has_overshoot = True
+    if reserved["parallelism"] > 0 and settled["parallelism"] > reserved["parallelism"]:
+        has_overshoot = True
+
+    utilization_ratio = round(max(ratios), 4) if ratios else None
+    has_discrepancy = has_overshoot or unknown_count > 0
+
+    summary = ResearchBudgetLedgerSummary(
+        reserved=ResearchBudgetDimensionSummary(**reserved),
+        settled=ResearchBudgetDimensionSummary(**settled),
+        peak_parallelism=peak_parallelism,
+        retained_allocations_count=retained_count,
+        unknown_allocations_count=unknown_count,
+        utilization_ratio=utilization_ratio,
+        entries_count=len(rows),
+    )
+    return summary, has_discrepancy
+
+
+def _extract_research_audit_fields(
+    *,
+    substate: str,
+    bundle_sha: str | None,
+    audit_sha: str | None,
+    auditor_report_sha: str | None,
+    skeptic_report_sha: str | None,
+    verdict_meta: Mapping[str, Any],
+    run: RunRecord | None,
+) -> tuple[
+    Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None,
+    list[str],
+    str | None,
+    bool,
+    list[str],
+    bool,
+]:
+    raw_finding = verdict_meta.get("finding")
+    finding: Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None = None
+    if raw_finding == "framed":
+        finding = "framed"
+    elif raw_finding == "supported":
+        finding = "supported"
+    elif raw_finding == "falsified":
+        finding = "falsified"
+    elif raw_finding == "inconclusive":
+        finding = "inconclusive"
+    elif raw_finding == "invalid":
+        finding = "invalid"
+    reusable_patch = verdict_meta.get("reusable_patch") is True and finding == "supported"
+
+    deterministic_vetoes: list[str] = []
+    raw_errors = verdict_meta.get("integrity_errors")
+    if isinstance(raw_errors, list):
+        for err in raw_errors:
+            text = str(err).strip()
+            if text:
+                deterministic_vetoes.append(text)
+    raw_incomplete = verdict_meta.get("incomplete_reasons")
+    if isinstance(raw_incomplete, list):
+        for inc in raw_incomplete:
+            text = str(inc).strip()
+            if text and text not in deterministic_vetoes:
+                deterministic_vetoes.append(text)
+    promote_blocked = verdict_meta.get("promote_blocked_by_stage_two") is True
+    if promote_blocked:
+        stage_two_note = "stage_two external attestation required (PROMOTE blocked)"
+        if stage_two_note not in deterministic_vetoes:
+            deterministic_vetoes.append(stage_two_note)
+
+    admissible_actions: list[str] = []
+    outcome_tag: str | None = None
+    is_awaiting_gate = (
+        substate == "awaiting_decision"
+        and bundle_sha is not None
+        and audit_sha is not None
+        and (
+            run is None
+            or (
+                run.phase == RunPhase.NEEDS_HUMAN
+                and run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+            )
+        )
+    )
+    is_infra_aborted = verdict_meta.get("outcome") == "infra_aborted" and (
+        run is None
+        or (
+            run.phase == RunPhase.NEEDS_HUMAN
+            and run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        )
+    )
+
+    if is_awaiting_gate:
+        eff_finding = finding or "invalid"
+        outcome_tag = f"audited:{eff_finding}"
+        raw_adm = verdict_meta.get("admissible_actions")
+        if isinstance(raw_adm, list) and raw_adm:
+            admissible_actions = [str(a).strip().upper() for a in raw_adm if str(a).strip()]
+        elif eff_finding == "invalid":
+            admissible_actions = ["DROP", "DEFER"]
+        elif eff_finding in {"falsified", "inconclusive"}:
+            admissible_actions = ["REWRITE", "DROP", "DEFER"]
+        else:
+            admissible_actions = (
+                ["REWRITE", "DROP", "DEFER"]
+                if promote_blocked
+                else ["PROMOTE", "REWRITE", "DROP", "DEFER"]
+            )
+    elif is_infra_aborted:
+        outcome_tag = "infra_aborted"
+        admissible_actions = ["DROP"]
+    elif finding is not None:
+        outcome_tag = f"audited:{finding}"
+    elif isinstance(verdict_meta.get("outcome"), str):
+        outcome_tag = str(verdict_meta["outcome"])
+
+    skeptic_downgrade = verdict_meta.get("skeptic_downgrade")
+    has_vetoes = bool(
+        deterministic_vetoes
+        or finding == "invalid"
+        or verdict_meta.get("evidence_audit_complete") is False
+        or verdict_meta.get("skeptic_agrees") is False
+        or (isinstance(skeptic_downgrade, str) and skeptic_downgrade not in {"", "none"})
+    )
+    return (
+        finding,
+        admissible_actions,
+        outcome_tag,
+        reusable_patch,
+        deterministic_vetoes,
+        has_vetoes,
+    )
+
+
+def _build_research_cli_hints(
+    spec_id: str,
+    *,
+    admissible_actions: Sequence[str],
+    active_revision: int,
+    cli_project_flag: str = "",
+) -> tuple[str | None, str | None]:
+    """Build shell-quoted read-only preview & decide CLI hints from admissible actions."""
+    if not admissible_actions:
+        return None, None
+    quoted_spec = shlex.quote(spec_id)
+    safe_proj = _sanitize_cli_project_flag(cli_project_flag)
+    upper_actions = [a.strip().upper() for a in admissible_actions]
+
+    if "PROMOTE" in upper_actions:
+        action_flag = "--action promote --to feat"
+    elif "REWRITE" in upper_actions:
+        action_flag = "--action rewrite --to feat"
+    elif "DROP" in upper_actions:
+        action_flag = "--action drop"
+    elif "DEFER" in upper_actions:
+        action_flag = "--action defer"
+    else:
+        return None, None
+
+    preview_cli = f"forgecruise research preview {quoted_spec} {action_flag}{safe_proj}"
+    decide_cli = (
+        f"forgecruise research decide {quoted_spec} {action_flag} "
+        f"--revision {int(active_revision)} --decision-sha <DECISION_SHA>{safe_proj}"
+    )
+    return preview_cli, decide_cli
+
+
+def _fetch_research_summaries_readonly(
+    store: RuntimeStore,
+    specs: Sequence[SpecContract],
+    *,
+    latest_runs_by_spec: Mapping[str, RunRecord],
+    cli_project_flag: str = "",
+) -> dict[str, ResearchDecisionSummary]:
+    """Load research summaries in bounded batches (`mode=ro`)."""
+    from forgecruise.store import BULK_QUERY_CHUNK_SIZE
+
+    conn = getattr(store, "_conn", None)
+    lock = getattr(store, "_lock", None)
+    if conn is None or lock is None:
+        return {}
+
+    specs_by_key = {spec.id.strip().upper(): spec for spec in specs}
+    with lock:
+        try:
+            att_rows = conn.execute(
+                """
+                SELECT *
+                FROM research_attempts
+                ORDER BY epoch DESC, created_at DESC, rowid DESC
+                """
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+
+        latest_by_spec: dict[str, sqlite3.Row] = {}
+        for row in att_rows:
+            spec_key = str(row["spec_id"]).strip().upper()
+            if spec_key not in latest_by_spec:
+                latest_by_spec[spec_key] = row
+
+        if not latest_by_spec:
+            return {}
+
+        attempt_ids = [str(row["attempt_id"]) for row in latest_by_spec.values()]
+        trial_counts: dict[str, tuple[int, int]] = {}
+        budget_by_attempt: dict[str, list[dict[str, Any]]] = {}
+        for chunk in batched(attempt_ids, BULK_QUERY_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+
+            try:
+                trial_rows = conn.execute(
+                    f"""
+                    SELECT
+                        attempt_id,
+                        COUNT(*) AS total_count,
+                        SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS kept_count
+                    FROM research_trials
+                    WHERE attempt_id IN ({placeholders})
+                    GROUP BY attempt_id
+                    """,
+                    chunk,
+                ).fetchall()
+                for trow in trial_rows:
+                    trial_counts[str(trow["attempt_id"])] = (
+                        int(trow["total_count"] or 0),
+                        int(trow["kept_count"] or 0),
+                    )
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
+
+            try:
+                budget_rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM research_budget_ledger
+                    WHERE attempt_id IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for brow in budget_rows:
+                    budget_by_attempt.setdefault(str(brow["attempt_id"]), []).append(dict(brow))
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
+
+    summaries: dict[str, ResearchDecisionSummary] = {}
+    for spec_key, row in latest_by_spec.items():
+        att_id = str(row["attempt_id"])
+        run_id = str(row["run_id"])
+        spec = specs_by_key.get(spec_key)
+        run = latest_runs_by_spec.get(spec_key)
+        run_for_attempt = run if (run is not None and run.id == run_id) else None
+        verdict_meta = _parse_research_verdict_json(row["verdict_json"])
+
+        mode: Literal["A", "B", "C"] | None = None
+        if (
+            spec is not None
+            and spec.research is not None
+            and compute_spec_sha(spec) == row["spec_sha"]
+        ):
+            mode = spec.research.task.mode
+
+        trials_count, kept_count = trial_counts.get(att_id, (0, 0))
+        budget_summary, _disc = _summarize_budget_ledger_rows(budget_by_attempt.get(att_id, ()))
+        (
+            finding,
+            admissible_actions,
+            _outcome_tag,
+            reusable_patch,
+            _vetoes,
+            has_vetoes,
+        ) = _extract_research_audit_fields(
+            substate=str(row["substate"]),
+            bundle_sha=row["bundle_sha"],
+            audit_sha=row["audit_sha"],
+            auditor_report_sha=row["auditor_report_sha"],
+            skeptic_report_sha=row["skeptic_report_sha"],
+            verdict_meta=verdict_meta,
+            run=run_for_attempt,
+        )
+        preview_cli, _decide_cli = _build_research_cli_hints(
+            spec.id if spec is not None else str(row["spec_id"]),
+            admissible_actions=admissible_actions,
+            active_revision=int(row["active_revision"] or 0),
+            cli_project_flag=cli_project_flag,
+        )
+        summaries[spec_key] = ResearchDecisionSummary(
+            attempt_id=att_id,
+            run_id=run_id,
+            mode=mode,
+            backend=str(row["backend"]),
+            substate=str(row["substate"]),
+            trials_count=trials_count,
+            kept_count=kept_count,
+            finding=finding,
+            reusable_patch=reusable_patch,
+            active_revision=int(row["active_revision"] or 0),
+            budget_utilization_ratio=budget_summary.utilization_ratio,
+            has_vetoes=has_vetoes,
+            admissible_actions=admissible_actions,
+            suggested_preview_cli=preview_cli,
+        )
+    return summaries
+
+
+def _read_regular_file_safe_bounded(
+    target: Path,
+    *,
+    allowed_root: Path,
+    max_bytes: int = 256 * 1024,
+) -> str | None:
+    """Safely read a regular file within `allowed_root` without following symlinks."""
+    if not target.is_absolute():
+        return None
+    try:
+        # Keep the lexical path so _parent rejects '..' and opens each directory no-follow.
+        relative = target.relative_to(allowed_root)
+        with _parent(allowed_root, relative, create=False) as parent:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(relative.name, flags, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                    return None
+                data = os.read(fd, info.st_size + 1)
+                if len(data) != info.st_size:
+                    return None
+                return data.decode("utf-8", errors="replace")
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        return None
+
+
+def _extract_sealed_report_sha(sealed_meta: Any) -> str | None:
+    """Extract validated report SHA-256 from `sealed_bundle.json` or `seal_manifest.json`."""
+    if not isinstance(sealed_meta, dict):
+        return None
+    raw_report_sha = sealed_meta.get("report_sha")
+    if isinstance(raw_report_sha, str):
+        candidate = raw_report_sha.strip().lower()
+        if DIGEST_RE.fullmatch(candidate):
+            return candidate
+    files_val = sealed_meta.get("files")
+    if isinstance(files_val, list):
+        for entry in files_val:
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            rel_path = str(entry.get("path") or "").strip()
+            if role == "report" or rel_path == "report.md":
+                raw_sha = entry.get("sha256")
+                if isinstance(raw_sha, str):
+                    candidate = raw_sha.strip().lower()
+                    if DIGEST_RE.fullmatch(candidate):
+                        return candidate
+    elif isinstance(files_val, dict):
+        report_entry = files_val.get("report.md")
+        if isinstance(report_entry, dict) and isinstance(report_entry.get("sha256"), str):
+            candidate = str(report_entry["sha256"]).strip().lower()
+            if DIGEST_RE.fullmatch(candidate):
+                return candidate
+    return None
+
+
+def _resolve_research_report_excerpt(
+    *,
+    ctx: WorkspaceContext,
+    store: RuntimeStore,
+    attempt_id: str,
+    verdict_meta: Mapping[str, Any],
+    decisions: Sequence[Mapping[str, Any]],
+    extra_roots: Sequence[Path | str],
+) -> str:
+    """Resolve bounded, redacted Markdown report excerpt without leaking host paths or secrets."""
+    for key in ("report_excerpt", "bounded_report_excerpt"):
+        raw_val = verdict_meta.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            return bound_redacted_research_text(
+                raw_val,
+                max_chars=MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+                extra_roots=extra_roots,
+            )
+
+    # Check controller-sealed bundle blobs under state_dir (read-only, symlink-safe).
+    clean_attempt = attempt_id.strip()
+    if clean_attempt and "/" not in clean_attempt and ".." not in clean_attempt:
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", clean_attempt)
+        candidate_sealed_dirs = (
+            ctx.state_dir / "research" / "adapters" / "sealed" / safe_stem,
+            ctx.state_dir / "research" / "sealed" / safe_stem,
+            ctx.state_dir / "research" / "exchanges" / safe_stem / "sealed",
+        )
+        for sealed_dir in candidate_sealed_dirs:
+            report_sha: str | None = None
+            for meta_name in ("sealed_bundle.json", "seal_manifest.json"):
+                sealed_meta_text = _read_regular_file_safe_bounded(
+                    sealed_dir / meta_name,
+                    allowed_root=ctx.state_dir,
+                    max_bytes=128 * 1024,
+                )
+                if not sealed_meta_text:
+                    continue
+                try:
+                    sealed_meta = json.loads(sealed_meta_text)
+                except ValueError:
+                    sealed_meta = None
+                report_sha = _extract_sealed_report_sha(sealed_meta)
+                if report_sha:
+                    break
+            if report_sha:
+                blob_text = _read_regular_file_safe_bounded(
+                    sealed_dir / "blobs" / report_sha,
+                    allowed_root=ctx.state_dir,
+                    max_bytes=256 * 1024,
+                )
+                if blob_text and blob_text.strip():
+                    return bound_redacted_research_text(
+                        blob_text,
+                        max_chars=MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+                        extra_roots=extra_roots,
+                    )
+
+    # Check applied experiment report materialized by outbox (if readable inside control/repo root).
+    for dec in reversed(decisions):
+        dec_sha = str(dec.get("decision_sha") or "")
+        if not dec_sha:
+            continue
+        outbox_rows = store.list_research_outbox(decision_sha=dec_sha)
+        for ob in outbox_rows:
+            if ob.get("effect_kind") == "experiment_report" and ob.get("status") == "applied":
+                raw_target = ob.get("canonical_target")
+                if isinstance(raw_target, str) and raw_target.strip():
+                    candidate_path = Path(raw_target)
+                    for root in (ctx.control_root, ctx.target_repo, ctx.workspace_root):
+                        report_text = _read_regular_file_safe_bounded(
+                            candidate_path,
+                            allowed_root=root,
+                            max_bytes=256 * 1024,
+                        )
+                        if report_text and report_text.strip():
+                            return bound_redacted_research_text(
+                                report_text,
+                                max_chars=MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+                                extra_roots=extra_roots,
+                            )
+
+    # Synthesize concise Markdown summary from durable verdict/auditor/skeptic notes.
+    sections: list[str] = []
+    rationale = str(verdict_meta.get("rationale") or verdict_meta.get("reason") or "").strip()
+    if rationale:
+        sections.append(f"### Audit Rationale\n\n{rationale}")
+    auditor_summary = str(verdict_meta.get("auditor_summary") or "").strip()
+    if auditor_summary:
+        sections.append(f"### 0-Lessons Evidence Auditor\n\n{auditor_summary}")
+    skeptic_summary = str(verdict_meta.get("skeptic_summary") or "").strip()
+    if skeptic_summary:
+        sections.append(f"### 0-Lessons Evidence Skeptic\n\n{skeptic_summary}")
+    if not sections:
+        return ""
+    return bound_redacted_research_text(
+        "\n\n".join(sections),
+        max_chars=MAX_RESEARCH_REPORT_EXCERPT_CHARS,
+        extra_roots=extra_roots,
+    )
+
+
+def query_spec_research_detail(
+    ctx: WorkspaceContext,
+    spec_id: str,
+    *,
+    store: RuntimeStore | None = None,
+    run_id: str | None = None,
+    attempt_id: str | None = None,
+    redact: bool = True,
+) -> ResearchDetailResponse | None:
+    """Strictly read-only attempt-scoped research detail query (degrades cleanly on pre-v9 DBs)."""
+    from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
+
+    if store is None:
+        return None
+
+    norm_spec_id = spec_id.strip().upper()
+    clean_run_id = run_id.strip() if run_id and run_id.strip() else None
+    clean_attempt_id = attempt_id.strip() if attempt_id and attempt_id.strip() else None
+
+    attempts = store.list_research_attempts(spec_id=norm_spec_id)
+    if not attempts:
+        return None
+
+    available_attempts = [att.attempt_id for att in attempts]
+    selected = None
+    if clean_attempt_id is not None:
+        for att in attempts:
+            if att.attempt_id == clean_attempt_id:
+                if clean_run_id is not None and att.run_id != clean_run_id:
+                    return None
+                selected = att
+                break
+    elif clean_run_id is not None:
+        for att in attempts:
+            if att.run_id == clean_run_id:
+                selected = att
+                break
+    else:
+        selected = attempts[0]
+
+    if selected is None:
+        return None
+
+    spec: SpecContract | None = None
+    try:
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        spec = spec_store.get_spec(norm_spec_id)
+        if compute_spec_sha(spec) != selected.spec_sha:
+            # Never describe an earlier attempt with a newer contract or optimization goal.
+            spec = None
+    except (SpecNotFoundError, OSError, ValueError):
+        spec = None
+
+    run = store.get_run(selected.run_id)
+    raw_trials = store.list_research_trials(selected.attempt_id)
+    raw_budget = store.list_research_budget_entries(selected.attempt_id)
+    raw_decisions = store.list_research_decisions(attempt_id=selected.attempt_id)
+    verdict_meta = _parse_research_verdict_json(selected.verdict_json)
+
+    contract_summary: ResearchContractSummary | None = None
+    if spec is not None and spec.research is not None:
+        c = spec.research
+        task = c.task
+        if isinstance(task, DiscoveryTask):
+            contract_summary = ResearchContractSummary(
+                question=c.question,
+                backend=c.backend,
+                mode="A",
+                stage_two=c.stage_two,
+                decision_blocked=task.decision_blocked,
+            )
+        elif isinstance(task, OptimizationTask):
+            contract_summary = ResearchContractSummary(
+                question=c.question,
+                backend=c.backend,
+                mode="B",
+                stage_two=c.stage_two,
+                metric_name=task.metric_name,
+                unit=task.unit,
+                direction=task.direction,
+                min_effect=task.min_effect,
+            )
+        elif isinstance(task, FeasibilityTask):
+            contract_summary = ResearchContractSummary(
+                question=c.question,
+                backend=c.backend,
+                mode="C",
+                stage_two=c.stage_two,
+                baseline_h0=task.baseline_h0,
+                intervention_h1=task.intervention_h1,
+                falsifier=task.falsifier,
+            )
+
+    trials_total = len(raw_trials)
+    kept_count = sum(1 for tr in raw_trials if str(tr.get("state") or "") == "completed")
+    trials_truncated = trials_total > MAX_RESEARCH_DETAIL_TRIALS
+    bounded_trials = [
+        ResearchTrialSummary(
+            trial_id=str(tr["trial_id"]),
+            parent_trial_id=(
+                str(tr["parent_trial_id"]) if tr.get("parent_trial_id") is not None else None
+            ),
+            seq=_safe_nonneg_int_value(tr.get("seq")),
+            state=str(tr.get("state") or "unknown"),
+            claimed_score=_safe_float(tr.get("claimed_score")),
+            seed=int(tr["seed"]) if isinstance(tr.get("seed"), int) else None,
+            candidate_sha=(
+                str(tr["candidate_sha"]) if tr.get("candidate_sha") is not None else None
+            ),
+            recorded_at=(str(tr["recorded_at"]) if tr.get("recorded_at") is not None else None),
+        )
+        for tr in raw_trials[:MAX_RESEARCH_DETAIL_TRIALS]
+    ]
+
+    completed_scores = [
+        score
+        for tr in raw_trials
+        if str(tr.get("state") or "") == "completed"
+        and (score := _safe_float(tr.get("claimed_score"))) is not None
+    ]
+    best_claimed_score: float | None = None
+    if completed_scores:
+        direction_hint = None
+        if isinstance(verdict_meta.get("metric_summary"), Mapping):
+            direction_hint = str(verdict_meta["metric_summary"].get("direction") or "").lower()
+        if not direction_hint and contract_summary is not None:
+            direction_hint = contract_summary.direction
+        if direction_hint == "minimize":
+            best_claimed_score = min(completed_scores)
+        elif direction_hint == "maximize":
+            best_claimed_score = max(completed_scores)
+
+    observed_replay_summary: ResearchReplaySummary | None = None
+    raw_ms = verdict_meta.get("metric_summary")
+    if isinstance(raw_ms, Mapping):
+        observed_replay_summary = ResearchReplaySummary(
+            metric_name=(
+                str(raw_ms["metric_name"]) if raw_ms.get("metric_name") is not None else None
+            ),
+            unit=str(raw_ms["unit"]) if raw_ms.get("unit") is not None else None,
+            direction=str(raw_ms["direction"]) if raw_ms.get("direction") is not None else None,
+            baseline_mean=_safe_float(raw_ms.get("baseline_mean")),
+            candidate_mean=_safe_float(raw_ms.get("candidate_mean")),
+            effect=_safe_float(raw_ms.get("effect")),
+            ci_low=_safe_float(raw_ms.get("ci_low")),
+            ci_high=_safe_float(raw_ms.get("ci_high")),
+            baseline_invocations=_safe_nonneg_int_value(raw_ms.get("baseline_invocations")),
+            candidate_invocations=_safe_nonneg_int_value(raw_ms.get("candidate_invocations")),
+            best_claimed_score=best_claimed_score,
+            critical_slice_regressions=[
+                str(item)
+                for item in (raw_ms.get("critical_slice_regressions") or [])
+                if str(item).strip()
+            ],
+            falsifiers_triggered=[
+                str(item)
+                for item in (raw_ms.get("falsifiers_triggered") or [])
+                if str(item).strip()
+            ],
+        )
+    elif best_claimed_score is not None:
+        observed_replay_summary = ResearchReplaySummary(best_claimed_score=best_claimed_score)
+
+    (
+        finding,
+        admissible_actions,
+        outcome_tag,
+        reusable_patch,
+        deterministic_vetoes,
+        _has_vetoes,
+    ) = _extract_research_audit_fields(
+        substate=selected.substate,
+        bundle_sha=selected.bundle_sha,
+        audit_sha=selected.audit_sha,
+        auditor_report_sha=selected.auditor_report_sha,
+        skeptic_report_sha=selected.skeptic_report_sha,
+        verdict_meta=verdict_meta,
+        run=run,
+    )
+
+    audit_summary: ResearchAuditSummary | None = None
+    if (
+        finding is not None
+        or selected.audit_sha is not None
+        or selected.bundle_sha is not None
+        or verdict_meta
+    ):
+        audit_summary = ResearchAuditSummary(
+            finding=finding,
+            rationale=str(verdict_meta.get("rationale") or verdict_meta.get("reason") or ""),
+            reusable_patch=reusable_patch,
+            bundle_sha=selected.bundle_sha,
+            audit_sha=selected.audit_sha,
+            auditor_report_sha=selected.auditor_report_sha,
+            skeptic_report_sha=selected.skeptic_report_sha,
+            evidence_audit_complete=(
+                bool(verdict_meta["evidence_audit_complete"])
+                if isinstance(verdict_meta.get("evidence_audit_complete"), bool)
+                else None
+            ),
+            promote_blocked_by_stage_two=bool(verdict_meta.get("promote_blocked_by_stage_two")),
+            deterministic_vetoes=deterministic_vetoes,
+            auditor_summary=(
+                str(verdict_meta["auditor_summary"])
+                if verdict_meta.get("auditor_summary") is not None
+                else None
+            ),
+            auditor_verdict=(
+                str(verdict_meta["auditor_verdict"])
+                if verdict_meta.get("auditor_verdict") is not None
+                else None
+            ),
+            auditor_findings_count=_safe_nonneg_int_value(
+                verdict_meta.get("auditor_findings_count")
+            ),
+            skeptic_summary=(
+                str(verdict_meta["skeptic_summary"])
+                if verdict_meta.get("skeptic_summary") is not None
+                else None
+            ),
+            skeptic_agrees=(
+                bool(verdict_meta["skeptic_agrees"])
+                if isinstance(verdict_meta.get("skeptic_agrees"), bool)
+                else None
+            ),
+            skeptic_downgrade=(
+                str(verdict_meta["skeptic_downgrade"])
+                if verdict_meta.get("skeptic_downgrade") is not None
+                else None
+            ),
+            skeptic_challenges_count=_safe_nonneg_int_value(
+                verdict_meta.get("skeptic_challenges_count")
+            ),
+            outcome_tag=outcome_tag,
+            admissible_actions=admissible_actions,
+        )
+
+    budget_ledger_summary, _disc = _summarize_budget_ledger_rows(raw_budget)
+    decision_history = [
+        ResearchDecisionRecord(
+            revision=max(1, _safe_nonneg_int_value(dec.get("revision"))),
+            decision_sha=str(dec["decision_sha"]),
+            action=str(dec["action"]),
+            target_kind=(str(dec["target_kind"]) if dec.get("target_kind") is not None else None),
+            actor=str(dec["actor"]) if dec.get("actor") is not None else None,
+            reason=str(dec.get("reason") or ""),
+            status=str(dec["status"]),
+            created_at=str(dec["created_at"]),
+            applied_at=str(dec["applied_at"]) if dec.get("applied_at") is not None else None,
+        )
+        for dec in raw_decisions
+    ]
+
+    extra_roots = (ctx.workspace_root, ctx.control_root, ctx.target_repo, ctx.state_dir)
+    report_excerpt = _resolve_research_report_excerpt(
+        ctx=ctx,
+        store=store,
+        attempt_id=selected.attempt_id,
+        verdict_meta=verdict_meta,
+        decisions=raw_decisions,
+        extra_roots=extra_roots,
+    )
+    suggested_preview_cli, suggested_decide_cli = _build_research_cli_hints(
+        norm_spec_id,
+        admissible_actions=admissible_actions,
+        active_revision=selected.active_revision,
+        cli_project_flag=ctx.cli_project_flag,
+    )
+
+    detail = ResearchDetailResponse(
+        project_id=ctx.project_id,
+        spec_id=norm_spec_id,
+        title=spec.title if spec is not None else norm_spec_id,
+        run_id=selected.run_id,
+        attempt_id=selected.attempt_id,
+        epoch=selected.epoch,
+        backend=selected.backend,
+        substate=selected.substate,
+        run_phase=run.phase if run is not None else None,
+        needs_human_gate=run.needs_human_gate if run is not None else None,
+        active_revision=selected.active_revision,
+        base_oid=selected.base_oid,
+        policy_sha=selected.policy_sha,
+        request_sha=selected.request_sha,
+        deadline_at=selected.deadline_at,
+        created_at=selected.created_at,
+        updated_at=selected.updated_at,
+        contract_summary=contract_summary,
+        trials=bounded_trials,
+        trials_total=trials_total,
+        trials_truncated=trials_truncated,
+        kept_count=kept_count,
+        observed_replay_summary=observed_replay_summary,
+        audit_summary=audit_summary,
+        budget_ledger_summary=budget_ledger_summary,
+        decision_history=decision_history,
+        report_excerpt=report_excerpt,
+        suggested_preview_cli=suggested_preview_cli,
+        suggested_decide_cli=suggested_decide_cli,
+        available_attempts=available_attempts,
+    )
+    return redact_research_detail(detail, extra_roots=extra_roots) if redact else detail
+
+
+def _load_research_membership_and_portfolio(
+    store: RuntimeStore | None,
+    *,
+    lessons: Sequence[Lesson],
+    effective_project_id: str | None,
+    allowed_spec_ids: set[str] | None = None,
+) -> tuple[set[tuple[str, str]], ResearchPortfolioSummary]:
+    """Load durable `(project_id, run_id)` research keys & honest `ResearchPortfolioSummary`."""
+    research_lessons = [les for les in lessons if les.provenance_spec_id is not None]
+    if allowed_spec_ids is not None:
+        research_lessons = [
+            les
+            for les in research_lessons
+            if les.provenance_spec_id and les.provenance_spec_id.strip().upper() in allowed_spec_ids
+        ]
+    active_research_lessons_count = sum(
+        1 for les in research_lessons if les.status == LessonStatus.ACTIVE
+    )
+    research_lesson_reversal_count = sum(
+        1
+        for les in research_lessons
+        if les.status in {LessonStatus.DEPRECATED, LessonStatus.ARCHIVED}
+        or les.superseded_by is not None
+    )
+
+    if store is None:
+        return set(), ResearchPortfolioSummary(
+            active_research_lessons_count=active_research_lessons_count,
+            research_lesson_reversal_count=research_lesson_reversal_count,
+        )
+
+    attempts = store.list_research_attempts()
+    research_run_keys: set[tuple[str, str]] = set()
+    eff_proj = (effective_project_id or "").strip()
+    for att in attempts:
+        research_run_keys.add((eff_proj, att.run_id))
+        research_run_keys.add(((att.project_id or "").strip(), att.run_id))
+        if not eff_proj:
+            research_run_keys.add(("", att.run_id))
+
+    scoped_attempts = (
+        [att for att in attempts if att.spec_id.strip().upper() in allowed_spec_ids]
+        if allowed_spec_ids is not None
+        else attempts
+    )
+    if not scoped_attempts:
+        return research_run_keys, ResearchPortfolioSummary(
+            active_research_lessons_count=active_research_lessons_count,
+            research_lesson_reversal_count=research_lesson_reversal_count,
+        )
+
+    audited_decisions_count = 0
+    claimed_wins_count = 0
+    independently_confirmed_count = 0
+    invalid_veto_count = 0
+    falsified_count = 0
+    inconclusive_count = 0
+    budget_discrepancy_count = 0
+
+    for att in scoped_attempts:
+        verdict_meta = _parse_research_verdict_json(att.verdict_json)
+        raw_finding = verdict_meta.get("finding")
+        finding = (
+            raw_finding
+            if isinstance(raw_finding, str) and raw_finding in _VALID_RESEARCH_FINDINGS
+            else None
+        )
+        trials = store.list_research_trials(att.attempt_id)
+        decisions = store.list_research_decisions(attempt_id=att.attempt_id)
+        budget_rows = store.list_research_budget_entries(att.attempt_id)
+        _budget_summary, has_budget_disc = _summarize_budget_ledger_rows(budget_rows)
+
+        if att.audit_sha is not None and decisions:
+            audited_decisions_count += len(decisions)
+
+        has_claimed_win = bool(
+            verdict_meta.get("claimed_win") is True
+            or verdict_meta.get("finalist_patch_sha")
+            or any(
+                str(tr.get("state") or "") == "completed"
+                and _safe_float(tr.get("claimed_score")) is not None
+                for tr in trials
+            )
+            or (
+                isinstance(verdict_meta.get("metric_summary"), Mapping)
+                and _safe_nonneg_int_value(
+                    verdict_meta["metric_summary"].get("candidate_invocations")
+                )
+                > 0
+            )
+        )
+        if has_claimed_win:
+            claimed_wins_count += 1
+
+        if att.audit_sha is not None and finding in {"supported", "framed"}:
+            independently_confirmed_count += 1
+        elif finding == "invalid":
+            invalid_veto_count += 1
+        elif finding == "falsified":
+            falsified_count += 1
+        elif finding == "inconclusive":
+            inconclusive_count += 1
+
+        if has_budget_disc or verdict_meta.get("budget_discrepancy") is True:
+            budget_discrepancy_count += 1
+
+    portfolio = ResearchPortfolioSummary(
+        total_attempts=len(scoped_attempts),
+        audited_decisions_count=audited_decisions_count,
+        claimed_wins_count=claimed_wins_count,
+        independently_confirmed_count=independently_confirmed_count,
+        invalid_veto_count=invalid_veto_count,
+        falsified_count=falsified_count,
+        inconclusive_count=inconclusive_count,
+        budget_discrepancy_count=budget_discrepancy_count,
+        active_research_lessons_count=active_research_lessons_count,
+        research_lesson_reversal_count=research_lesson_reversal_count,
+    )
+    return research_run_keys, portfolio
+
+
+def merge_research_portfolios(
+    portfolios: Sequence[ResearchPortfolioSummary | None],
+) -> ResearchPortfolioSummary:
+    """Deterministically sum per-project `ResearchPortfolioSummary` records."""
+    valid = [p for p in portfolios if p is not None]
+    if not valid:
+        return ResearchPortfolioSummary()
+    return ResearchPortfolioSummary(
+        total_attempts=sum(p.total_attempts for p in valid),
+        audited_decisions_count=sum(p.audited_decisions_count for p in valid),
+        claimed_wins_count=sum(p.claimed_wins_count for p in valid),
+        independently_confirmed_count=sum(p.independently_confirmed_count for p in valid),
+        invalid_veto_count=sum(p.invalid_veto_count for p in valid),
+        falsified_count=sum(p.falsified_count for p in valid),
+        inconclusive_count=sum(p.inconclusive_count for p in valid),
+        budget_discrepancy_count=sum(p.budget_discrepancy_count for p in valid),
+        active_research_lessons_count=sum(p.active_research_lessons_count for p in valid),
+        research_lesson_reversal_count=sum(p.research_lesson_reversal_count for p in valid),
+    )
 
 
 LEGACY_RETRY_SUPERSEDED_REASON = "Superseded by human retry."
@@ -1296,6 +2748,8 @@ class ProjectHarnessData:
     steps: list[TimelineStep] = field(default_factory=list)
     specs_by_id: dict[str, SpecContract] = field(default_factory=dict)
     runtime_status: str = "ok"
+    research_run_keys: set[tuple[str, str]] = field(default_factory=set)
+    research_portfolio: ResearchPortfolioSummary | None = None
 
 
 def load_project_harness_data(
@@ -1309,8 +2763,10 @@ def load_project_harness_data(
     include_lessons: bool = True,
     runtime_status: str | None = None,
 ) -> ProjectHarnessData:
-    """Fetch scoped runs, chunked findings/steps/events in `mode=ro` with zero full-table scans."""
+    """Fetch scoped delivery runs, findings/steps/events, and research portfolio (`mode=ro`)."""
     from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.harness.telemetry import filter_delivery_runs
+    from forgecruise.store import BULK_QUERY_CHUNK_SIZE
 
     effective_project_id = (
         project_id_override if project_id_override is not None else ctx.project_id
@@ -1323,26 +2779,124 @@ def load_project_harness_data(
     merged_spec_ids = {spec.id for spec in all_specs if spec.status == SpecStatus.MERGED}
 
     clean_owner = owner.strip() if owner and owner.strip() else None
+    allowed_owner_spec_ids: set[str] | None = (
+        {
+            spec.id.strip().upper()
+            for spec in all_specs
+            if matches_owner_filter(spec.owner, clean_owner)
+        }
+        if clean_owner is not None
+        else None
+    )
+
+    lessons: list[Lesson] = []
+    if include_lessons:
+        lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
+        raw_lessons = lesson_store.list_lessons(strict=False)
+        lessons = [
+            (
+                lesson.model_copy(update={"project_id": effective_project_id})
+                if effective_project_id is not None
+                else lesson
+            )
+            for lesson in raw_lessons
+        ]
+
     runs: list[RunRecord] = []
     findings: list[ReviewFinding] = []
     steps: list[TimelineStep] = []
     failed_steps: list[TimelineStep] = []
     events: list[RuntimeEvent] = []
+    research_run_keys: set[tuple[str, str]] = set()
+    research_portfolio: ResearchPortfolioSummary | None = None
     eff_runtime_status = (
         runtime_status if runtime_status is not None else ("ok" if store is not None else "missing")
     )
 
     if store is not None:
         try:
-            if clean_owner is not None:
-                matching_ids = sorted(
-                    {spec.id for spec in all_specs if matches_owner_filter(spec.owner, clean_owner)}
-                )
-                raw_runs = store.list_runs(spec_ids=matching_ids) if matching_ids else []
-            else:
-                raw_runs = store.list_runs()
+            conn = getattr(store, "_conn", None)
+            lock = getattr(store, "_lock", None)
+            row_to_run = getattr(store, "_row_to_run", None)
+            has_any_research_rows: bool | None = None
+            raw_runs: list[RunRecord]
 
-            runs = [
+            if conn is not None and lock is not None and callable(row_to_run):
+                if clean_owner is not None:
+                    matching_ids = sorted(
+                        {
+                            spec.id
+                            for spec in all_specs
+                            if matches_owner_filter(spec.owner, clean_owner)
+                        }
+                    )
+                else:
+                    matching_ids = None
+
+                if matching_ids is not None and len(matching_ids) > BULK_QUERY_CHUNK_SIZE:
+                    # Store merges chunks in global rowid order.
+                    raw_runs = store.list_runs(spec_ids=matching_ids)
+                elif matching_ids is not None and not matching_ids:
+                    raw_runs = []
+                else:
+                    where_sql = ""
+                    params: list[Any] = []
+                    if matching_ids is not None:
+                        placeholders = ",".join("?" for _ in matching_ids)
+                        where_sql = f"WHERE spec_id IN ({placeholders})"
+                        params.extend(matching_ids)
+                    with lock:
+                        try:
+                            run_rows = conn.execute(
+                                (
+                                    "SELECT rowid AS _fc_rowid, *, "
+                                    "EXISTS(SELECT 1 FROM research_attempts LIMIT 1) "
+                                    "AS _fc_has_any_research "
+                                    f"FROM runs {where_sql} ORDER BY rowid DESC"
+                                ),
+                                params,
+                            ).fetchall()
+                            if run_rows:
+                                has_any_research_rows = bool(run_rows[0]["_fc_has_any_research"])
+                            raw_runs = [row_to_run(row) for row in run_rows]
+                        except sqlite3.OperationalError as exc:
+                            if "no such table" not in str(exc).lower():
+                                raise
+                            has_any_research_rows = False
+                            raw_runs = (
+                                store.list_runs(spec_ids=matching_ids)
+                                if matching_ids is not None
+                                else store.list_runs()
+                            )
+            else:
+                if clean_owner is not None:
+                    matching_ids = sorted(
+                        {
+                            spec.id
+                            for spec in all_specs
+                            if matches_owner_filter(spec.owner, clean_owner)
+                        }
+                    )
+                    raw_runs = store.list_runs(spec_ids=matching_ids) if matching_ids else []
+                else:
+                    raw_runs = store.list_runs()
+
+            if has_any_research_rows is False:
+                research_run_keys, research_portfolio = _load_research_membership_and_portfolio(
+                    None,
+                    lessons=lessons,
+                    effective_project_id=effective_project_id,
+                    allowed_spec_ids=allowed_owner_spec_ids,
+                )
+            else:
+                research_run_keys, research_portfolio = _load_research_membership_and_portfolio(
+                    store,
+                    lessons=lessons,
+                    effective_project_id=effective_project_id,
+                    allowed_spec_ids=allowed_owner_spec_ids,
+                )
+
+            tagged_runs = [
                 (
                     run.model_copy(update={"project_id": effective_project_id})
                     if effective_project_id is not None
@@ -1350,6 +2904,12 @@ def load_project_harness_data(
                 )
                 for run in raw_runs
             ]
+            # Exclude all research runs across every phase BEFORE joining findings/steps/events.
+            runs = filter_delivery_runs(
+                tagged_runs,
+                research_run_keys=research_run_keys,
+                default_project_id=effective_project_id,
+            )
             scoped_run_ids = [run.id for run in runs]
             if scoped_run_ids:
                 raw_findings = store.list_findings_for_runs(
@@ -1388,20 +2948,16 @@ def load_project_harness_data(
             steps = []
             failed_steps = []
             events = []
+            research_run_keys = set()
+            research_portfolio = None
             eff_runtime_status = "error"
-
-    lessons: list[Lesson] = []
-    if include_lessons:
-        lesson_store = FilesystemLessonStore(ctx.lessons_dir, tx_dir=ctx.state_dir)
-        raw_lessons = lesson_store.list_lessons(strict=False)
-        lessons = [
-            (
-                lesson.model_copy(update={"project_id": effective_project_id})
-                if effective_project_id is not None
-                else lesson
-            )
-            for lesson in raw_lessons
-        ]
+    else:
+        _, research_portfolio = _load_research_membership_and_portfolio(
+            None,
+            lessons=lessons,
+            effective_project_id=effective_project_id,
+            allowed_spec_ids=allowed_owner_spec_ids,
+        )
 
     return ProjectHarnessData(
         runs=runs,
@@ -1414,6 +2970,8 @@ def load_project_harness_data(
         steps=steps,
         specs_by_id=specs_by_id,
         runtime_status=eff_runtime_status,
+        research_run_keys=research_run_keys,
+        research_portfolio=research_portfolio,
     )
 
 
@@ -1522,6 +3080,8 @@ def query_project_harness_snapshot(
         merged_spec_ids=data.merged_spec_ids,
         project_id=ctx.project_id,
         evidence_scope=evidence_scope,
+        research_run_keys=data.research_run_keys,
+        research_portfolio=data.research_portfolio,
     )
     hydrated_clusters = hydrate_cluster_evidence_excerpts(store, snapshot.clusters)
     snapshot = snapshot.model_copy(update={"clusters": hydrated_clusters})

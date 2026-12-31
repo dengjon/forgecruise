@@ -2243,3 +2243,26 @@ def test_collect_lesson_git_audit_pinned_ref_both_churn_paths_fallback_and_clean
     assert head_lessons["LES-002"]["unmatched_globs"] == ["app/watch_only.py"]
     assert "glob_partial_miss" in head_lessons["LES-002"]["flags"]
     assert head_lessons["LES-002"]["churn_commits"] == 1
+
+
+def test_lesson_health_prompt_bytes_includes_research_applicability_condition() -> None:
+    """FEAT-087: compute_lesson_health.prompt_bytes reflects canonical applicability_condition."""
+    res_lesson = Lesson(
+        id="LES-087",
+        title="Avoid falsified heuristic",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FEAT, SpecKind.FIX],
+        path_globs=["app/service.py"],
+        cue="Touching app/service.py",
+        guidance="Do not disable batching.",
+        counterexample="P99 latency regressed 2x in SPIKE-087.",
+        created_at="2026-12-20T00:00:00Z",
+        review_after_days=90,
+        provenance_spec_id="SPIKE-087",
+        provenance_audit_sha="c" * 64,
+        applicability_condition="Applies when batch_size > 16 on synchronous IO paths.",
+    )
+    summary = compute_lesson_health(lessons=[res_lesson], runs=[], project_id="demo")[0]
+    expected_bytes = len(render_lesson_prompt_block(res_lesson).encode("utf-8"))
+    assert summary.prompt_bytes == expected_bytes
+    assert summary.attribution_mode == "unanchored"

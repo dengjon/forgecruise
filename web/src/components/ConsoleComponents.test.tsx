@@ -3,17 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   HarnessSnapshot,
   OverviewResponse,
+  ResearchDetailResponse,
   RunDetail,
   RunRecord,
   SpecView,
 } from "../api/client";
+import { isLiveRun } from "../utils/specPartitions";
 import { HarnessView } from "../views/HarnessView";
 import { RunsView } from "../views/RunsView";
 import { SpecsView } from "../views/SpecsView";
 import { classifyBoundaryApproval, isRemoteBoundaryPause } from "./BoundarySignals";
+import { ResearchSignalsPanel } from "./ResearchSignals";
 import { SpecDrawer } from "./SpecDrawer";
 import { SpecTable } from "./SpecTable";
 import { StacksDagView } from "./StacksDagView";
+import { StatusBadge } from "./StatusBadge";
 
 function makeSpec(overrides: Partial<SpecView>): SpecView {
   return {
@@ -1725,5 +1729,490 @@ describe("HarnessView lesson lifecycle health badges, (project_id, lesson_id) jo
     expect(screen.queryByText("Graduation Ready")).not.toBeInTheDocument();
     expect(screen.queryByText("Dormant")).not.toBeInTheDocument();
     expect(screen.queryByText(/forgecruise lesson deprecate/)).not.toBeInTheDocument();
+  });
+});
+
+describe("Research lifecycle, StatusBadge, specPartitions, attempt-bound RunsView, and Harness portfolio", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("classifies researching as live in specPartitions and renders Needs Decision on StatusBadge", () => {
+    const researchingRun: RunRecord = {
+      id: "run-res-live",
+      spec_id: "SPIKE-088",
+      phase: "researching",
+      branch_name: "fc/research-SPIKE-088",
+      target_branch: "main",
+      stage: "full",
+      autofix_round: 0,
+      max_autofix_rounds: 0,
+      pr_approved: false,
+      coding_ms: 0,
+      review_ms: 0,
+      autofix_ms: 0,
+      verify_ms: 0,
+      status_reason: "",
+    };
+    expect(isLiveRun(researchingRun)).toBe(true);
+    expect(isLiveRun({ ...researchingRun, phase: "research_closed" })).toBe(false);
+
+    render(
+      <div>
+        <StatusBadge value="research_decision_required" variant="gate" />
+        <StatusBadge value="researching" variant="status" />
+        <StatusBadge value="research_closed" variant="status" />
+      </div>,
+    );
+    expect(screen.getByText("Needs Decision")).toBeInTheDocument();
+    expect(screen.getByText("researching")).toBeInTheDocument();
+    expect(screen.getByText("research closed")).toBeInTheDocument();
+  });
+
+  it("renders H0/H1 framing, SVG trial curve, replay metrics, vetoes, decision history, copyable CLI, and safe Markdown disabling raw HTML and remote images", () => {
+    const detail: ResearchDetailResponse = {
+      project_id: "alpha",
+      spec_id: "SPIKE-088",
+      title: "Cache warming feasibility",
+      run_id: "run-010",
+      attempt_id: "att-run-010-e1",
+      epoch: 1,
+      backend: "sandbox-local",
+      substate: "awaiting_decision",
+      run_phase: "needs_human",
+      needs_human_gate: "research_decision_required",
+      active_revision: 1,
+      base_oid: "a".repeat(40),
+      policy_sha: "b".repeat(64),
+      created_at: "2026-12-31T01:00:00Z",
+      updated_at: "2026-12-31T01:05:00Z",
+      contract_summary: {
+        question: "Does pre-warming reduce p95 latency?",
+        backend: "sandbox-local",
+        mode: "C",
+        stage_two: "none",
+        baseline_h0: "Cold cache start (current)",
+        intervention_h1: "Pre-warm top 100 hot keys",
+        falsifier: "Memory increases > 50MB or p95 regresses",
+      },
+      trials: [
+        { trial_id: "t-1", seq: 1, state: "completed", claimed_score: 120.5, seed: 1 },
+        { trial_id: "t-2", seq: 2, state: "completed", claimed_score: 98.2, seed: 2 },
+      ],
+      trials_total: 2,
+      trials_truncated: false,
+      kept_count: 2,
+      observed_replay_summary: {
+        metric_name: "p95_latency_ms",
+        unit: "ms",
+        direction: "minimize",
+        baseline_mean: 122.0,
+        candidate_mean: 99.5,
+        effect: -22.5,
+        ci_low: -28.0,
+        ci_high: -17.0,
+        baseline_invocations: 5,
+        candidate_invocations: 5,
+        best_claimed_score: 98.2,
+        critical_slice_regressions: [],
+        falsifiers_triggered: [],
+      },
+      audit_summary: {
+        finding: "supported",
+        rationale: "Confirmed improvement across all 5 holdout seeds.",
+        reusable_patch: true,
+        audit_sha: "c".repeat(64),
+        auditor_report_sha: "d".repeat(64),
+        skeptic_report_sha: "e".repeat(64),
+        evidence_audit_complete: true,
+        promote_blocked_by_stage_two: false,
+        deterministic_vetoes: ["Holdout check advisory note"],
+        auditor_summary: "Zero leakage found.",
+        auditor_findings_count: 0,
+        skeptic_summary: "Skeptic confirmed replay independence.",
+        skeptic_agrees: true,
+        skeptic_challenges_count: 0,
+        admissible_actions: ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+      },
+      budget_ledger_summary: {
+        reserved: {
+          wall_seconds: 300,
+          cpu_seconds: 0,
+          gpu_seconds: 0,
+          tokens: 0,
+          trials: 10,
+          parallelism: 2,
+          output_bytes: 1048576,
+        },
+        settled: {
+          wall_seconds: 120,
+          cpu_seconds: 0,
+          gpu_seconds: 0,
+          tokens: 0,
+          trials: 2,
+          parallelism: 1,
+          output_bytes: 2048,
+        },
+        peak_parallelism: 1,
+        retained_allocations_count: 0,
+        unknown_allocations_count: 0,
+        utilization_ratio: 0.4,
+        entries_count: 2,
+      },
+      decision_history: [
+        {
+          revision: 1,
+          decision_sha: "f".repeat(64),
+          action: "DEFER",
+          actor: "alice",
+          reason: "Waiting for Q1 benchmark window",
+          status: "applied",
+          created_at: "2026-12-31T01:06:00Z",
+          applied_at: "2026-12-31T01:06:00Z",
+        },
+      ],
+      report_excerpt:
+        "### Finding\n\n<script>window.__xss=1</script>Safe text.\n\n![tracking](https://evil.example/pixel.png)",
+      suggested_preview_cli:
+        "forgecruise research preview SPIKE-088 --action promote --to feat --project alpha",
+      suggested_decide_cli:
+        "forgecruise research decide SPIKE-088 --action promote --to feat --revision 1 --decision-sha <DECISION_SHA> --project alpha",
+      available_attempts: ["att-run-010-e1"],
+    };
+
+    const { container } = render(
+      <ResearchSignalsPanel
+        specId="SPIKE-088"
+        projectId="alpha"
+        initialDetail={detail}
+      />,
+    );
+
+    expect(screen.getByText("Cold cache start (current)")).toBeInTheDocument();
+    expect(screen.getByText("Pre-warm top 100 hot keys")).toBeInTheDocument();
+    expect(screen.getByTestId("research-trial-curve")).toBeInTheDocument();
+    expect(screen.getByTestId("research-replay-comparison")).toBeInTheDocument();
+    expect(screen.getByTestId("research-deterministic-vetoes")).toBeInTheDocument();
+    expect(screen.getByText("0-Lessons Skeptic Confirmed")).toBeInTheDocument();
+    expect(screen.getByTestId("research-decision-history")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for Q1 benchmark window")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "forgecruise research preview SPIKE-088 --action promote --to feat --project alpha",
+      ),
+    ).toBeInTheDocument();
+
+    // Raw HTML stripped & remote <img> elements disabled
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.getByText("[image: tracking]")).toBeInTheDocument();
+  });
+
+  it("scopes RunsView research detail strictly by (project_id, spec_id, run_id) so historical runs never display newer attempts", async () => {
+    const oldRun: RunRecord = {
+      id: "run-old",
+      project_id: "alpha",
+      spec_id: "SPIKE-088",
+      phase: "aborted",
+      branch_name: "fc/research-SPIKE-088",
+      target_branch: "main",
+      stage: "full",
+      autofix_round: 0,
+      max_autofix_rounds: 0,
+      pr_approved: false,
+      coding_ms: 0,
+      review_ms: 0,
+      autofix_ms: 0,
+      verify_ms: 0,
+      status_reason: "Cancelled epoch 1",
+    };
+    const newRun: RunRecord = {
+      ...oldRun,
+      id: "run-new",
+      phase: "needs_human",
+      needs_human_gate: "research_decision_required",
+      status_reason: "Audited epoch 2",
+    };
+
+    const requestedResearchUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/runs/run-old") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ...oldRun, steps: [], findings: [] }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-088/research") {
+          requestedResearchUrls.push(url.pathname + url.search);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              project_id: "alpha",
+              spec_id: "SPIKE-088",
+              title: "Historical run check",
+              run_id: "run-old",
+              attempt_id: "att-run-old-e1",
+              epoch: 1,
+              backend: "sandbox-local",
+              substate: "cancelled",
+              active_revision: 0,
+              base_oid: "a".repeat(40),
+              policy_sha: "b".repeat(64),
+              created_at: "2026-12-30T01:00:00Z",
+              updated_at: "2026-12-30T01:05:00Z",
+              trials: [],
+              decision_history: [],
+              report_excerpt: "",
+            }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }),
+    );
+
+    render(
+      <RunsView
+        runs={[newRun, oldRun]}
+        selectedRunId="run-old"
+        selectedRunProjectId="alpha"
+        onSelectRun={vi.fn()}
+        onSelectSpec={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-signals-panel")).toHaveAttribute(
+        "data-research-attempt",
+        "att-run-old-e1",
+      );
+    });
+    expect(requestedResearchUrls).toEqual([
+      "/api/specs/SPIKE-088/research?project=alpha&run_id=run-old",
+    ]);
+  });
+
+  it("renders ResearchPortfolioPanel cleanly inside HarnessView without promotion-rate targets", () => {
+    const harness: HarnessSnapshot = {
+      telemetry: {
+        total_runs: 3,
+        merged_runs: 3,
+        active_runs: 0,
+        needs_human_runs: 0,
+        aborted_runs: 0,
+        reviewed_runs_count: 3,
+        human_intervened_runs_count: 0,
+        blocking_findings_evaluated_count: 0,
+        scope_downgraded_findings_count: 0,
+        first_pass_review_rate: 1.0,
+        avg_autofix_rounds: 0,
+        human_intervention_rate: 0,
+        findings_refuted_count: 0,
+        false_positive_filter_rate: 0,
+        coding_latency: { p50_ms: 100, p95_ms: 200 },
+        review_latency: { p50_ms: 100, p95_ms: 200 },
+        autofix_latency: { p50_ms: 0, p95_ms: 0 },
+        verify_latency: { p50_ms: 100, p95_ms: 200 },
+      },
+      clusters: [],
+      suggestions: [],
+      lessons: [],
+      lesson_health: [],
+      research_portfolio: {
+        total_attempts: 5,
+        audited_decisions_count: 3,
+        claimed_wins_count: 4,
+        independently_confirmed_count: 2,
+        invalid_veto_count: 1,
+        falsified_count: 1,
+        inconclusive_count: 1,
+        budget_discrepancy_count: 1,
+        active_research_lessons_count: 2,
+        research_lesson_reversal_count: 1,
+      },
+    };
+
+    render(
+      <HarnessView
+        harness={harness}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    const panel = screen.getByTestId("research-portfolio-panel");
+    expect(within(panel).getByText("5 attempts")).toBeInTheDocument();
+    expect(within(panel).getByText("5 / 3")).toBeInTheDocument();
+    expect(within(panel).getByText("4 / 2")).toBeInTheDocument();
+    expect(within(panel).getByText("2 / 1")).toBeInTheDocument();
+    expect(panel.textContent?.toLowerCase()).not.toContain("promotion rate");
+  });
+
+  it("clears stale SPIKE-A research detail and surfaces HTTP 500 error when navigating to SPIKE-B in SpecDrawer", async () => {
+    const spikeA = makeSpec({
+      id: "SPIKE-A",
+      title: "First research spike",
+      kind: "spike",
+      status: "needs_human",
+      active_gate: "research_decision_required",
+      needs_you: true,
+      dependents: ["SPIKE-B"],
+      research_summary: {
+        attempt_id: "att-a-e1",
+        run_id: "run-a",
+        mode: "C",
+        backend: "sandbox-local",
+        substate: "awaiting_decision",
+        trials_count: 1,
+        kept_count: 1,
+        finding: "supported",
+        reusable_patch: true,
+        active_revision: 1,
+        budget_utilization_ratio: 0.2,
+        has_vetoes: false,
+        admissible_actions: ["PROMOTE", "DROP"],
+        suggested_preview_cli:
+          "forgecruise research preview SPIKE-A --action promote --to feat",
+      },
+    });
+    const spikeB = makeSpec({
+      id: "SPIKE-B",
+      title: "Second research spike",
+      kind: "spike",
+      status: "needs_human",
+      active_gate: "research_decision_required",
+      needs_you: true,
+      depends_on: ["SPIKE-A"],
+      research_summary: {
+        attempt_id: "att-b-e1",
+        run_id: "run-b",
+        mode: "C",
+        backend: "sandbox-local",
+        substate: "awaiting_decision",
+        trials_count: 1,
+        kept_count: 1,
+        finding: "falsified",
+        reusable_patch: false,
+        active_revision: 0,
+        budget_utilization_ratio: 0.4,
+        has_vetoes: false,
+        admissible_actions: ["DROP"],
+        suggested_preview_cli:
+          "forgecruise research preview SPIKE-B --action drop",
+      },
+    });
+
+    let rejectSpikeB: ((resp: Response) => void) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/specs/SPIKE-A") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ...spikeA, body_markdown: "Spec A body" }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-B") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ...spikeB, body_markdown: "Spec B body" }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-A/research") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              spec_id: "SPIKE-A",
+              title: "First research spike",
+              run_id: "run-a",
+              attempt_id: "att-a-e1",
+              epoch: 1,
+              backend: "sandbox-local",
+              substate: "awaiting_decision",
+              active_revision: 1,
+              base_oid: "a".repeat(40),
+              policy_sha: "b".repeat(64),
+              created_at: "2026-12-31T01:00:00Z",
+              updated_at: "2026-12-31T01:05:00Z",
+              trials: [],
+              decision_history: [],
+              report_excerpt: "SPIKE-A report evidence",
+              suggested_decide_cli:
+                "forgecruise research decide SPIKE-A --action promote --to feat --revision 1 --decision-sha <DECISION_SHA>",
+            }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-B/research") {
+          return await new Promise<Response>((resolve) => {
+            rejectSpikeB = resolve;
+          });
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }),
+    );
+
+    const { rerender } = render(
+      <SpecDrawer
+        spec={spikeA}
+        runs={[]}
+        allSpecs={[spikeA, spikeB]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-signals-panel")).toHaveAttribute(
+        "data-research-attempt",
+        "att-a-e1",
+      );
+    });
+    expect(
+      screen.getByText(
+        "forgecruise research decide SPIKE-A --action promote --to feat --revision 1 --decision-sha <DECISION_SHA>",
+      ),
+    ).toBeInTheDocument();
+
+    // Navigate directly to SPIKE-B while open -> SPIKE-A evidence/CLI MUST vanish immediately
+    rerender(
+      <SpecDrawer
+        spec={spikeB}
+        runs={[]}
+        allSpecs={[spikeA, spikeB]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("research-signals-loading")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/forgecruise research decide SPIKE-A/),
+    ).not.toBeInTheDocument();
+
+    // When SPIKE-B fetch fails with HTTP 500 -> error alert MUST render (never stale SPIKE-A!)
+    rejectSpikeB!({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Internal error" }),
+    } as Response);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-signals-error")).toHaveTextContent(
+        "HTTP 500",
+      );
+    });
+    expect(
+      screen.queryByText(/forgecruise research decide SPIKE-A/),
+    ).not.toBeInTheDocument();
   });
 });

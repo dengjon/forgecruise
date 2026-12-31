@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from forgecruise.config import (
@@ -46,6 +46,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
+from forgecruise.research.seed import is_seeded_spec_admissible
 from forgecruise.workspace import MergeTreeProbeResult, WorkspaceError, paths_may_overlap
 
 ACTIVE_CLAIM_STATES = frozenset(
@@ -53,18 +54,60 @@ ACTIVE_CLAIM_STATES = frozenset(
 )
 
 
+def _is_research_or_inadmissible_seed(runtime: EngineRuntime, spec: SpecContract) -> bool:
+    """Fail closed for research-managed SPIKEs and unadmitted seeded delivery Specs."""
+    if runtime.is_research_managed(spec.id, spec):
+        return True
+    if spec.seed_binding is not None:
+        return not is_seeded_spec_admissible(spec, runtime.store, project_id=runtime.project_id)
+    return False
+
+
 PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
 
 
-def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bool:
-    return bool(spec.promote_from) and (
-        not spec.wait_for_branch_specs
-        or all(
-            member.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            for member in specs
-            if member.id != spec.id and member.target_branch == spec.promote_from
-        )
+def pending_promotion_members(
+    spec: SpecContract,
+    specs: list[SpecContract],
+    *,
+    research_managed_ids: Collection[str] | None = None,
+) -> list[str]:
+    """Return delivery members still blocking branch drain for the planner and CLI."""
+    if not spec.wait_for_branch_specs:
+        return []
+    managed_ids = {sid.strip().upper() for sid in (research_managed_ids or ())}
+    return [
+        member.id
+        for member in specs
+        if member.id != spec.id
+        and member.target_branch == spec.promote_from
+        and member.research is None
+        and member.id.strip().upper() not in managed_ids
+        and member.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+    ]
+
+
+def promotion_members_ready(
+    spec: SpecContract,
+    specs: list[SpecContract],
+    *,
+    research_managed_ids: Collection[str] | None = None,
+) -> bool:
+    return bool(spec.promote_from) and not pending_promotion_members(
+        spec, specs, research_managed_ids=research_managed_ids
     )
+
+
+def promotion_members_ready_for_runtime(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    specs: list[SpecContract],
+) -> bool:
+    """Check promotion branch drain excluding both YAML research specs and durable attempts."""
+    getter = getattr(runtime.store, "list_research_managed_spec_ids", None)
+    raw = getter(project_id=runtime.project_id) if callable(getter) else None
+    managed_ids = raw if isinstance(raw, set) else None
+    return promotion_members_ready(spec, specs, research_managed_ids=managed_ids)
 
 
 ConflictProbe = Callable[[str, str], MergeTreeProbeResult | None]
@@ -132,7 +175,11 @@ def has_branch_promotion_conflict(
     candidate: SpecContract, running_specs: Sequence[SpecContract]
 ) -> bool:
     for active in running_specs:
-        if active.id == candidate.id:
+        if (
+            active.id == candidate.id
+            or active.research is not None
+            or candidate.research is not None
+        ):
             continue
         if (
             candidate.is_promotion
@@ -168,7 +215,12 @@ def find_path_overlap_conflict(
     if runtime.config.path_overlap_policy != PathOverlapPolicy.DEFER or candidate.is_promotion:
         return None
     for active in running_specs:
-        if active.id == candidate.id or active.is_promotion:
+        if (
+            active.id == candidate.id
+            or active.is_promotion
+            or active.research is not None
+            or candidate.research is not None
+        ):
             continue
         if active.target_branch == candidate.target_branch and paths_may_overlap(
             candidate.allowed_paths,
@@ -372,7 +424,24 @@ def plan_ready_phase2(
     is_promotion_drained: PromotionCheck,
     make_plan: Callable[..., Any],
 ) -> Any | None:
-    """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
+    """Evaluate a `READY` Spec in Phase 2 (Research, Promotion, verified resume, Dispatch, Full)."""
+    if spec.kind == SpecKind.SPIKE and spec.research is not None and not spec.is_promotion:
+        if runtime.branch_policy_error(spec) is not None:
+            return None
+        if not runtime.are_dependencies_merged(spec, by_id):
+            return None
+        lane = runtime.research_lane
+        if lane is not None and lane.can_plan_research(spec, latest=latest, specs_by_id=by_id):
+            return make_plan(
+                spec,
+                "research",
+                RunStage.FULL,
+                f"Ready for isolated research execution ({spec.research.backend}).",
+                latest_run=latest,
+            )
+        return None
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return None
     if runtime.branch_policy_error(spec) is not None:
         return None
     if latest and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN):
@@ -565,6 +634,8 @@ def plan_awaiting_or_paused_phase1(
     conflict_probe: ConflictProbe | None = None,
 ) -> tuple[bool, Any | None]:
     """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return True, None
     if spec.is_promotion and (latest is None or latest.pr_number is None):
         return True, None
     if (
@@ -811,6 +882,8 @@ def plan_boundary_resume(
     promotion_drained: bool = True,
 ) -> Any | None:
     """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
+    if _is_research_or_inadmissible_seed(runtime, spec):
+        return None
     if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
         return None
     if runtime.branch_policy_error(spec) is not None:

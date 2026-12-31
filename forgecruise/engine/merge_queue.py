@@ -84,6 +84,7 @@ class MergeQueue:
     ) -> MergeOutcome:
         """Land PR: fetch -> deps -> live SHA -> freshness -> cleanup -> merge -> MERGED."""
 
+        self.runtime.require_delivery_spec(spec)
         stop_event = resolve_subprocess_stop_event(stop_event)
 
         def pause(message: str) -> MergeOutcome:
@@ -97,6 +98,7 @@ class MergeQueue:
         step_round = run.autofix_round if round_num is None else round_num
         by_id = {item.id: item for item in self.runtime.sync_specs()}
         spec = by_id.get(spec.id, spec)
+        self.runtime.require_delivery_spec(spec)
 
         if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
             return pause(reason)
@@ -394,6 +396,7 @@ class MergeQueue:
     def record_external_merge(
         self, spec: SpecContract, run: RunRecord, pr: PullRequestInfo
     ) -> RunRecord:
+        self.runtime.require_delivery_spec(spec)
         return record_external_merge(self.runtime, spec, run, pr)
 
     def _has_conflict_budget(self, spec: SpecContract, run: RunRecord) -> bool:

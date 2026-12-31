@@ -846,7 +846,14 @@ def test_pending_merge_after_computed_before_view_filtering(temp_repo: Path) -> 
 def test_spike_model_invariants_and_unconditional_merge_block(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
-    assert len(NeedsHumanGate) == 4
+    assert len(NeedsHumanGate) == 5
+    assert {g.value for g in NeedsHumanGate} == {
+        "spec_review_required",
+        "path_boundary_violation",
+        "circuit_breaker_tripped",
+        "awaiting_pr_approval",
+        "research_decision_required",
+    }
     assert (
         SpecKind.SPIKE
         not in Lesson(id="LES-001", title="T", cue="C", guidance="G").applies_to_kinds

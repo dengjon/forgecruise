@@ -323,7 +323,7 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 
 ---
 
-## 三、四个 `Needs You` 人工介入节点处置指南
+## 三、五个 `Needs You` 人工介入节点处置指南
 
 ### 节点 1：`spec_review_required`（前置方案审批）
 - **触发时机**：对 `spec_review: true` 且尚未批准的契约执行 `forgecruise spec ready <ID>`。
@@ -366,5 +366,25 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
     forgecruise run set-verify-profile <ID> --profile <NAME> [--actor <ACTOR>] [--request-id <ID>]
     ```
     控制面校验 `control_policy.profile_escalators` 及 `VerifyProfileRule.rank`（`0..100`，默认 `0`）：仅允许严格向上升级（`target.rank > baseline_rank`，基线取匹配目标分支的规则与当前 `forced_verify_profile` 中的较强者，未命中规则时基线秩为 `-1`；同名请求幂等无副作用，同秩异名、降级或目标/已激活档位缺失或无命令均 fail-closed 拒绝），并在同一 SQLite 事务内写入 `spec_controls.forced_verify_profile` 与 `run.verify_profile_escalated` 事件（只读控制台通过 `SpecView.forced_verify_profile` 与 `/api/events` SSE 实时展示 `Verify Profile Escalated` 徽章，无重连循环）。当 Spec 同时声明了与升级档位命令不同的 `spec.verify_cmd` 时，控制面在共享截止预算 `max(spec_timeout, profile_timeout)` 下**独立监督执行两条命令** `(spec.verify_cmd, escalated_profile_cmd)`（严禁拼装为 `(<cmd1>) && (<cmd2>)`，避免破坏 POSIX `set -e` 与尾部 `#` 注释），仅在两条命令均返回 `0` 时放行；同时激活的 `forced_verify_profile` 与有序命令元组直接进入 `resolve_verify_profile` / `verification_fingerprint`，自动作废低档位缓存、拦截在途验证的过时结果、在 `hold -> escalate -> unhold` 后自动触发重验，并在 `MergeQueue.land()` 进入 `RunPhase.MERGING` 与 `cleanup_worktrees()` 前拦截待消费的 `SET_VERIFY_PROFILE` 意图。独立的 `forgecruise verify` 仍保持零数据库依赖。
+
+### 节点 5：`research_decision_required`（探索性研究 `SPIKE` 综合决策与 Outbox 闭环）
+- **触发时机**：显式启用 `research:` 契约的 `SPIKE`（强制 `spec_review: true`）通过 `ResearchLaneCoordinator` 完成先预占后结算的预算切分（搜索预算与成对基线/候选确认回放预算显式隔离）、两步预启动栅栏（`staging -> launching -> executing`）、有界只读沙箱交换与确定性零复用审计，停在 `research_decision_required`（若发生基础设施中断且确认无在途任务，可按 `infra_aborted` 走显式 `DROP`）。
+- **严格隔离守卫**：研究 `SPIKE` 同时受 YAML 与 SQLite `research_attempts` 持久化记录双重保护，全面拒绝 `pr handoff`、`pr approve`、`spec convert`、`spec retarget`、活跃/暂停后的 `spec ready`/`approve`、`run retry`、`run approve-boundary`、`run abort`、`merge_queue`、Promotion 自动纳入与通用 `fc/state` 发布，且终态归档使用 `CLOSED`（绝不写 `MERGED`，不会误满足生产 `depends_on`）。
+- **处置方式**：
+  ```bash
+  # 1. 查询受信任的 policy_sha 与只读研究状态/预算台账
+  forgecruise research policy-sha <BACKEND> [-p <project>] [--json]
+  forgecruise research show <ID> [-p <project>] [--json]
+
+  # 2. 只读预览渲染结果、预留 Spec ID、active_revision 与绑定决策内容的 decision_sha（无需提供 SHA/revision）
+  forgecruise research preview <ID> --action promote|rewrite|drop|defer [--to feat|fix|perf|refactor|spike] [--reason "..."] [-p <project>] [--json]
+
+  # 3. 提交并落盘幂等决策（校验 control_policy.research_deciders；DEFER 原子落库且零 outbox；PROMOTE 需要 supported + reusable_patch + 完整 0-Lessons 审计与零豁免边界校验）
+  forgecruise research decide <ID> --action promote|rewrite|drop|defer [--to feat] --revision <N> --decision-sha <SHA> [--actor <ACTOR>] [--request-id <ID>] [-p <project>] [--json]
+
+  # 4. 取消在途或状态不确定的研究尝试（绑定 attempt_id + epoch，校验 control_policy.research_operators）
+  forgecruise research cancel <ID> [--attempt <ATTEMPT_ID> --epoch <N>] [--actor <ACTOR>] [--request-id <ID>] [-p <project>] [--json]
+  ```
+- **三视图只读 Web 控制台与实时 SSE**：`Specs` 视图实时追踪 `researching` 运行并渲染 `Needs Decision`（`research_decision_required`）卡片及可复制的 `preview` 命令；`SpecDrawer` 与 `Runs` 视图通过只读 `GET /api/specs/{spec_id}/research`（按 `?project=&run_id=&attempt_id=` 精确绑定历史尝试）展示自然语言 $H_0/H_1$ 对比、内联 SVG 试验轨迹曲线、预算消耗条、声称分数与独立回放对比、确定性一票否决与 0-Lessons Auditor/Skeptic 结论、不可变决策历史以及脱敏 Markdown 摘录（禁用原始 HTML 与远程图片）；`Harness` 视图通过 `ResearchPortfolioSummary` 独立展示研究资产台账，并按 `(project_id, run_id)` 持久化成员关系将所有阶段的研究运行完全排除在普通交付 KPI 与失败聚类之外。`/api/events` SSE 持续推送 `research.trial_recorded`、`research.audited` 与 `research.decided` 并在前端自动合并高频试验事件风暴。
 
 关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。

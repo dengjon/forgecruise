@@ -720,11 +720,77 @@ forgecruise run abort <ID> [--path .] [--json]
 > **Monotonic `run set-verify-profile`**: Enforces `control_policy.profile_escalators`, validates target profile existence and non-empty `converge_verify_cmd`/`default_verify_cmd`, checks strict upward `VerifyProfileRule.rank` progression (`target.rank > baseline_rank` against the stronger of the branch-matching rule and active `forced_verify_profile`, with same-name idempotent no-op and fail-closed rejection on equal-rank different names, downgrades, or deleted/commandless active profiles), persists `forced_verify_profile` and emits `run.verify_profile_escalated` in one SQLite transaction, and executes distinct `(spec.verify_cmd, escalated_profile_cmd)` as **two independently supervised commands** under a shared `max(spec_timeout, profile_timeout)` deadline (never shell-wrapping in `(...) && (...)`). Active `forced_verify_profile` and the ordered command tuple are hashed directly into `resolve_verify_profile` / `verification_fingerprint` to automatically invalidate stale evidence across reuse, in-flight verification, `hold -> escalate -> unhold`, and pre-cleanup `MergeQueue.land()` checks. Standalone `forgecruise verify` remains strictly DB-free.
 >
 > **Machine-Local `webhook_trigger` Wakeup Hints & Owner-Aware `notifications`**: Configured strictly in gitignored `.forgecruise/local.yaml` (never in tracked configs). `webhook_trigger` (optionally overridden via `--webhook-listen <host:port>`) verifies raw-byte signatures and wakeable events across GitHub, GitLab, Bitbucket Server (`pr:*`/`repo:*`; `pr:comment` excluded), and Bitbucket Cloud, then extracts `file://`-safe `WebhookWakeupHint` repository hints (stripping credentials and normalizing ports and `/scm/` prefixes) so `--all-projects` daemons fetch and tick matched project(s) immediately while keeping periodic full-workspace scans on an independent monotonic clock, retaining stall timers for unsampled quiet projects, draining global `control_intents` on every tick, and collapsing malformed JSON, ambiguity, partial mismatches, or cap-64 overflow cleanly to a full-workspace tick. Outbound `notifications` (`WebhookSink` HTTP JSON and `CommandSink` stdin JSON) include optional sanitized `"spec_owner"` (resolved per-event from SQLite `specs_index`, degrading cleanly to `null` when missing or on lookup error) so external routers can direct alerts to the owning engineer without embedding team directories in ForgeCruise (`OrcaBotSink` routing is unchanged).
+>
+For Type B and C, place the controller-owned `ReplayEvaluationPlan` JSON at
+`<state_dir>/research/plans/<evaluation_plan_sha>.json` before dispatch. Serialize the
+full plan with `json.dumps(dataclasses.asdict(plan))` and pin `plan.compute_seal_sha()`
+in the Spec. Keep the file and its holdout labels out of worker mounts. The controller
+checks the seal before use and sends only the public plan to search workers.
+
+> **Trust-Split `research_policy` & `control_policy` Research Actors**: Tracked `.forgecruise/config.yaml` / `.forgecruise/workspace.yaml` may configure `research_policy` (`enabled`, `allowed_backends`, `max_budget`, `require_isolated_for_untrusted`, `experiments_docs_subdir`, `adr_docs_subdir`) and `control_policy` (`research_deciders`, `research_operators`, enforcing `require_actor` fail-closed semantics and rejecting `approval_policy.bot_accounts`). Machine-local execution bindings (`research_policy.backend_bindings`) and external docs base override (`research_policy.experiments_docs_root`) are strictly `local.yaml`-only and rejected in tracked configs. Append-only experiment/ADR docs default to the external control-plane root and never overlap the ForgeCruise tool checkout, worktrees, or `.forgecruise/state/`.
+>
+> **Registered Research Adapters, Multi-Worker Accounting & `doctor` Readiness**: `forgecruise/factory.py` registers `local_process`, `container`, `autoresearch`, `openevolve`, `shinkaevolve`, and `discovery` adapters resolved strictly from `local.yaml` `research_policy.backend_bindings` (aliased names may set `resource_limits.adapter`). Evolutionary adapters (`openevolve`, `shinkaevolve`) require reviewed preset pins (`resource_limits.preset` + 64-hex `preset_sha256`), reject arbitrary overrides or unmanaged child schedulers, and charge aggregate concurrent workers together against the attempt's reserved `parallelism` ceiling. `discovery` enforces Type A read-only execution, verified citation normalization, `finalist_patch_sha is None`, and default-denied egress (`--network none` / `isolated_container`). For all Type B/C research, both the search backend and paired confirmation replay `VerifyExecutor` are isolation-qualified fail-closed before dispatch, and an attempt's absolute `deadline_at` strictly dominates `PROMOTE-018` idle-timeout extensions. When `research_policy.enabled: true`, `forgecruise doctor` (Rich table and `--json`, zero overhead when disabled) validates configured bindings (binary/`@sha256:` image digest pin, isolation & paired replay capability match, `policy_sha` consistency, non-world-writable permissions) and external `experiments_docs_root` accessibility via `resolve_research_docs_paths`.
+
+Container research adapters use the same machine-local `verify_executor.docker_bin` as `doctor`. For evolutionary runners, the largest worker count declared in `resource_limits.max_workers`, `resource_limits.parallelism` or fixed worker flags must fit the reservation. When a Spec omits the trial count, a positive `research_policy.max_budget.trials` still limits the run.
+
+Example machine-local `.forgecruise/local.yaml` research bindings:
+
+```yaml
+research_policy:
+  experiments_docs_root: /abs/path/to/external-research-docs
+  backend_bindings:
+    autoresearch:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/autoresearch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      fixed_argv: ["python3", "/opt/autoresearch/run.py"]
+      resource_limits:
+        cpus: "4"
+        memory: "8g"
+        pids_limit: 256
+    openevolve:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/openevolve@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      fixed_argv: ["openevolve-run.py"]
+      resource_limits:
+        preset: reviewed/openevolve-v1.yaml
+        preset_sha256: 1111111111111111111111111111111111111111111111111111111111111111
+        max_workers: 4
+    discovery:
+      isolation_mode: isolated_container
+      image_digest: ghcr.io/example/scholar-readonly@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      fixed_argv: ["scholar-cli", "--readonly"]
+```
 
 ### Pull Request Approval Gate
 
 ```bash
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
+```
+
+### Opt-In Research Lane (`research`)
+
+```bash
+# Compute trusted policy_sha for a backend from tracked research_policy + local.yaml binding
+forgecruise research policy-sha <BACKEND> [--path .] [--project <id>] [--json]
+
+# Read-only status of attempts, audit verdict, budget ledger, and decisions
+forgecruise research show <ID> [--path .] [--project <id>] [--json]
+
+# Strictly non-mutating preview computing rendered artifacts, reserved Spec ID, revision, and decision_sha
+forgecruise research preview <ID> --action rewrite|drop|defer \
+  [--to feat|fix|perf|refactor|spike] [--reason "<TEXT>"] [--adr] \
+  [--path .] [--project <id>] [--json]
+
+# Confirmed cancellation bound to (attempt_id, epoch) (honors control_policy.research_operators)
+forgecruise research cancel <ID> [--attempt <ATTEMPT_ID>] [--epoch <N>] [--reason "<TEXT>"] \
+  [--actor <ACTOR>] [--request-id <ID>] [--wait <SEC>] [--path .] [--project <id>] [--json]
+
+# Commit & materialize a pinned synthesis decision (honors control_policy.research_deciders)
+# DROP supports both audited Gate #5 attempts and infra-aborted circuit-breaker attempts once no live job exists.
+# DEFER settles atomically in SQLite with zero outbox rows; PROMOTE fails closed until FEAT-087.
+forgecruise research decide <ID> --action rewrite|drop|defer [--to feat|fix|perf|refactor|spike] \
+  --revision <N> --decision-sha <SHA> [--reason "<TEXT>"] [--adr] \
+  [--actor <ACTOR>] [--request-id <ID>] [--wait <SEC>] [--path .] [--project <id>] [--json]
 ```
 
 ### Harness Telemetry, Offline Review Eval & Lessons

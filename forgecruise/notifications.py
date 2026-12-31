@@ -172,7 +172,15 @@ def map_runtime_event_to_notification(
         elif run is not None and run.needs_human_gate is not None:
             gate = run.needs_human_gate.value
         severity = (
-            "warning" if gate in {"spec_review_required", "awaiting_pr_approval", None} else "error"
+            "warning"
+            if gate
+            in {
+                "spec_review_required",
+                "awaiting_pr_approval",
+                "research_decision_required",
+                None,
+            }
+            else "error"
         )
         pause_rev = payload.get("pause_revision")
         rev_suffix = f":{pause_rev}" if isinstance(pause_rev, int) else ""
