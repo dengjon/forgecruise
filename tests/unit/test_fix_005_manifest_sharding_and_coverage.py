@@ -538,6 +538,7 @@ def test_cli_cmd_review_dirty_worktree_inspects_uncommitted_and_untracked_files(
     from typer.testing import CliRunner
 
     cli_mod = importlib.import_module("forgecruise.cli.main")
+    cli_spec_mod = importlib.import_module("forgecruise.cli.spec")
 
     cfg = load_config(temp_repo)
     spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
@@ -563,7 +564,7 @@ def test_cli_cmd_review_dirty_worktree_inspects_uncommitted_and_untracked_files(
                 )
             }
         )
-        monkeypatch.setattr(cli_mod, "build_runner", lambda *_a, **_kw: mock_runner)
+        monkeypatch.setattr(cli_spec_mod, "build_runner", lambda *_a, **_kw: mock_runner)
 
         res = CliRunner().invoke(
             cli_mod.app,
@@ -689,6 +690,7 @@ def test_cli_cmd_review_rejects_unsafe_symlink_and_pins_base_ref(
     from typer.testing import CliRunner
 
     cli_mod = importlib.import_module("forgecruise.cli.main")
+    cli_spec_mod = importlib.import_module("forgecruise.cli.spec")
 
     cfg = load_config(temp_repo)
     spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
@@ -711,7 +713,7 @@ def test_cli_cmd_review_rejects_unsafe_symlink_and_pins_base_ref(
                 )
             }
         )
-        monkeypatch.setattr(cli_mod, "build_runner", lambda *_a, **_kw: mock_runner)
+        monkeypatch.setattr(cli_spec_mod, "build_runner", lambda *_a, **_kw: mock_runner)
 
         res_ok = CliRunner().invoke(
             cli_mod.app,
