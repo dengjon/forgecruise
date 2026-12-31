@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from forgecruise.ports import WorkspaceSandbox
     from forgecruise.specs import FilesystemSpecStore
     from forgecruise.store import RuntimeStore
+    from forgecruise.workspace import GitWorktreeSandbox
 
 MAX_SEED_PATCH_BYTES = 16 * 1024 * 1024  # 16 MiB defensive cap
 MAX_SPIKE_EVIDENCE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive cap
@@ -286,14 +288,126 @@ def _build_seed_commit_message(binding: ResearchSeedBinding) -> str:
     )
 
 
+def evaluate_seed_patch_readonly(
+    sandbox: GitWorktreeSandbox,
+    *,
+    base_oid: str,
+    spec: SpecContract,
+    patch_bytes: bytes,
+) -> tuple[PathBoundaryCheck | None, str | None, str | None]:
+    """Validate `git apply --check`, resulting tree OID, and zero-waiver hard boundaries.
+
+    Executes strictly inside an ephemeral temporary Git repository borrowing objects
+    read-only via `objects/info/alternates`, performing ZERO writes to `sandbox.repo_root`,
+    `.git/worktrees`, or `verify_scratch_root` (safe during non-mutating `preview` and
+    concurrent daemon operation).
+    """
+    from forgecruise.config import BoundaryPolicyConfig
+    from forgecruise.models import AllowedPathsMode, TestIntegrityMode
+    from forgecruise.research.audit import _apply_patch_hardened
+    from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, _run_git_hardened
+
+    git_bin = sandbox.git_bin
+    try:
+        common_proc = _run_git_hardened(
+            ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=sandbox.repo_root,
+            git_bin=git_bin,
+            check=True,
+        )
+        common_dir = Path(common_proc.stdout.strip())
+        objects_dir = common_dir / "objects"
+        if not objects_dir.is_dir():
+            return None, f"Repository object directory unavailable: {objects_dir}", None
+
+        type_proc = _run_git_hardened(
+            ["--no-optional-locks", "cat-file", "-t", base_oid],
+            cwd=sandbox.repo_root,
+            git_bin=git_bin,
+            check=False,
+        )
+        if type_proc.returncode != 0 or type_proc.stdout.strip() != "commit":
+            return None, f"Pinned base_oid {base_oid!r} is not a valid commit in repository", None
+
+        fmt_proc = _run_git_hardened(
+            ["--no-optional-locks", "rev-parse", "--show-object-format"],
+            cwd=sandbox.repo_root,
+            git_bin=git_bin,
+            check=False,
+        )
+        obj_format = fmt_proc.stdout.strip() if fmt_proc.returncode == 0 else ""
+
+        strict_policy = BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.HARD,
+            test_integrity_mode=TestIntegrityMode.HARD,
+            test_paths=list(sandbox.boundary_policy.test_paths),
+            verification_control_paths=list(sandbox.boundary_policy.verification_control_paths),
+            max_files_warning=sandbox.boundary_policy.max_files_warning,
+            max_lines_warning=sandbox.boundary_policy.max_lines_warning,
+        )
+        zero_waiver_spec = spec.model_copy(update={"authorized_protected_paths": []})
+
+        with tempfile.TemporaryDirectory(prefix="fc-seed-ro-") as tmp_root_str:
+            tmp_root = Path(tmp_root_str)
+            tmp_repo = tmp_root / "repo"
+            tmp_repo.mkdir(mode=0o700)
+            init_args = ["init", "-q"]
+            if obj_format in {"sha1", "sha256"}:
+                init_args.append(f"--object-format={obj_format}")
+            _run_git_hardened(init_args, cwd=tmp_repo, git_bin=git_bin, check=True)
+
+            alt_file = tmp_repo / ".git" / "objects" / "info" / "alternates"
+            alt_file.parent.mkdir(parents=True, exist_ok=True)
+            alt_file.write_text(f"{objects_dir}\n", encoding="utf-8")
+
+            _run_git_hardened(
+                ["checkout", "--detach", "--quiet", base_oid],
+                cwd=tmp_repo,
+                git_bin=git_bin,
+                check=True,
+            )
+            apply_err = _apply_patch_hardened(tmp_repo, patch_bytes, git_bin=git_bin)
+            if apply_err is not None:
+                return None, apply_err, None
+
+            tree_proc = _run_git_hardened(
+                ["write-tree"],
+                cwd=tmp_repo,
+                git_bin=git_bin,
+                check=True,
+            )
+            resulting_tree_oid = tree_proc.stdout.strip().lower()
+
+            strict_sandbox = GitWorktreeSandbox(
+                tmp_repo,
+                protected_paths=list(sandbox.protected_paths),
+                boundary_policy=strict_policy,
+                worktrees_root=tmp_root / "worktrees",
+                state_dir=tmp_root / "state",
+                verify_scratch_root=tmp_root / "scratch",
+                git_bin=git_bin,
+            )
+            boundary_check = strict_sandbox.check_path_boundaries(
+                tmp_repo,
+                base_oid,
+                zero_waiver_spec,
+                grant=None,
+                require_non_empty_allowed_paths=True,
+            )
+            return boundary_check, None, resulting_tree_oid
+    except (WorkspaceError, OSError) as exc:
+        return None, f"Read-only seed evaluation failed: {exc}", None
+
+
 def _commit_matches_verified_seed(
     worktree_path: Path,
     commit_sha: str,
     *,
     binding: ResearchSeedBinding,
+    expected_tree_oid: str,
     git_bin: str,
 ) -> bool:
-    """Verify `commit_sha` has parent == `binding.base_oid` and exact seed trailers."""
+    """Verify `commit_sha` has parent == `base_oid`, exact full-line trailers, and exact tree."""
     from forgecruise.workspace import _run_git_hardened
 
     parent_proc = _run_git_hardened(
@@ -308,6 +422,15 @@ def _commit_matches_verified_seed(
     if len(parts) != 2 or parts[1].lower() != binding.base_oid.lower():
         return False
 
+    tree_proc = _run_git_hardened(
+        ["rev-parse", f"{commit_sha}^{{tree}}"],
+        cwd=worktree_path,
+        git_bin=git_bin,
+        check=False,
+    )
+    if tree_proc.returncode != 0 or tree_proc.stdout.strip().lower() != expected_tree_oid.lower():
+        return False
+
     msg_proc = _run_git_hardened(
         ["show", "-s", "--format=%B", commit_sha],
         cwd=worktree_path,
@@ -316,7 +439,7 @@ def _commit_matches_verified_seed(
     )
     if msg_proc.returncode != 0:
         return False
-    body = msg_proc.stdout
+    body_lines = {line.strip() for line in msg_proc.stdout.splitlines()}
     required_lines = (
         f"ForgeCruise-Seed-Spec: {binding.source_spec_id}",
         f"ForgeCruise-Seed-Attempt: {binding.source_attempt_id}",
@@ -324,7 +447,7 @@ def _commit_matches_verified_seed(
         f"ForgeCruise-Seed-Patch-SHA: {binding.seed_patch_sha}",
         f"ForgeCruise-Seed-Evidence-SHA: {binding.evidence_sha}",
     )
-    return all(line in body for line in required_lines)
+    return all(line in body_lines for line in required_lines)
 
 
 def _reset_worktree_hard(worktree_path: Path, *, git_bin: str) -> None:
@@ -433,9 +556,16 @@ def consume_verified_research_seed(
     git_bin = getattr(sandbox, "git_bin", "git")
 
     from forgecruise.research.audit import _apply_patch_hardened
-    from forgecruise.workspace import WorkspaceError, _run_git_hardened
+    from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, _run_git_hardened
 
-    # 4. Inspect commits on the delivery branch since `base_sha` (hooks disabled).
+    # 4. Resolve & re-verify immutable seed patch bytes exclusively from controller storage.
+    patch_bytes = read_verified_seed_blob(
+        state_dir,
+        attempt_id=binding.source_attempt_id,
+        seed_patch_sha=binding.seed_patch_sha,
+    )
+
+    # 5. Inspect commits on the delivery branch since `base_sha` (hooks disabled).
     try:
         rev_proc = _run_git_hardened(
             ["rev-list", "--reverse", f"{base_sha}..HEAD"],
@@ -451,27 +581,47 @@ def consume_verified_research_seed(
     branch_commits = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
     if branch_commits:
         first_commit = branch_commits[0]
+        if not isinstance(sandbox, GitWorktreeSandbox):
+            raise ResearchSeedError(
+                f"Cannot verify existing seed commit tree on {spec.id} without GitWorktreeSandbox."
+            )
+        seed_bc, seed_apply_err, expected_tree_oid = evaluate_seed_patch_readonly(
+            sandbox,
+            base_oid=binding.base_oid,
+            spec=spec,
+            patch_bytes=patch_bytes,
+        )
+        if seed_apply_err is not None or expected_tree_oid is None:
+            raise ResearchSeedError(
+                f"Sealed seed verification failed for existing branch on {spec.id}: "
+                f"{seed_apply_err or 'missing expected tree OID'}"
+            )
+        if seed_bc is None or not seed_bc.passed:
+            detail = seed_bc.reason if seed_bc is not None else "missing boundary check"
+            raise ResearchSeedError(
+                f"Sealed seed failed hard boundary check on existing branch "
+                f"for {spec.id}: {detail}",
+                boundary_check=seed_bc,
+            )
         if not _commit_matches_verified_seed(
-            worktree_path, first_commit, binding=binding, git_bin=git_bin
+            worktree_path,
+            first_commit,
+            binding=binding,
+            expected_tree_oid=expected_tree_oid,
+            git_bin=git_bin,
         ):
             raise ResearchSeedError(
                 f"Existing branch commits on {spec.id} do not start with verified seed commit "
-                f"for {binding.source_spec_id} ({binding.seed_patch_sha[:12]})."
+                f"matching sealed tree for {binding.source_spec_id} "
+                f"({binding.seed_patch_sha[:12]})."
             )
-        # Verified seed already committed on a prior round/attempt — NEVER double-apply!
+        # Verified seed already committed with exact matching tree — NEVER double-apply!
         return SeedConsumeResult(
             applied=False,
             already_applied=True,
             seed_commit_sha=first_commit,
             base_oid=base_sha,
         )
-
-    # 5. Resolve & re-verify immutable seed patch bytes exclusively from controller storage.
-    patch_bytes = read_verified_seed_blob(
-        state_dir,
-        attempt_id=binding.source_attempt_id,
-        seed_patch_sha=binding.seed_patch_sha,
-    )
 
     # 6. Apply cleanly with hooks disabled, verify boundaries, and commit before coding.
     apply_err = _apply_patch_hardened(worktree_path, patch_bytes, git_bin=git_bin)
@@ -518,6 +668,7 @@ __all__ = [
     "SeedConsumeResult",
     "canonical_sealed_blob_path",
     "consume_verified_research_seed",
+    "evaluate_seed_patch_readonly",
     "is_seeded_spec_admissible",
     "persist_verified_seed_blob",
     "read_verified_seed_blob",

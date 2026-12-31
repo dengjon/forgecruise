@@ -27,7 +27,6 @@ from forgecruise.models import (
 )
 from forgecruise.ports import WorkspaceSandbox
 from forgecruise.projections import redact_text
-from forgecruise.research.audit import ResearchAuditInfraError, _evaluate_finalist_hard_boundary
 from forgecruise.research.budget import ResearchBudgetAllocator
 from forgecruise.research.exchange import cleanup_staged_exchange
 from forgecruise.research.models import (
@@ -38,7 +37,11 @@ from forgecruise.research.models import (
     ResearchSeedBinding,
     sha256_canonical_json,
 )
-from forgecruise.research.seed import ResearchSeedError, read_verified_seed_blob
+from forgecruise.research.seed import (
+    ResearchSeedError,
+    evaluate_seed_patch_readonly,
+    read_verified_seed_blob,
+)
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, slugify
 from forgecruise.store import ResearchAttemptRecord, RuntimeStore
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
@@ -694,17 +697,12 @@ def _validate_promote_preconditions(
             "authorized_protected_paths": [],
         }
     )
-    try:
-        boundary_check, apply_err = _evaluate_finalist_hard_boundary(
-            sandbox,
-            base_oid=attempt.base_oid,
-            spec=check_spec,
-            patch_bytes=patch_bytes,
-        )
-    except (ResearchAuditInfraError, WorkspaceError) as exc:
-        raise ResearchCloseoutError(
-            f"Clean-seed PROMOTE boundary/apply check failed for {spec.id}: {exc}"
-        ) from exc
+    boundary_check, apply_err, _tree_oid = evaluate_seed_patch_readonly(
+        sandbox,
+        base_oid=attempt.base_oid,
+        spec=check_spec,
+        patch_bytes=patch_bytes,
+    )
     if apply_err is not None:
         raise ResearchCloseoutError(
             f"Clean-seed PROMOTE failed clean `git apply --check` against {attempt.base_oid}: "

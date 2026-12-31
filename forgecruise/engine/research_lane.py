@@ -1864,33 +1864,39 @@ class ResearchLaneCoordinator:
                 continue
 
             # Already audited -> ensure run is at RESEARCH_DECISION_REQUIRED without re-auditing,
-            # routing pre-FEAT-087 pending attempts through the identical 0-Lessons audit pipeline.
+            # routing pre-FEAT-087 pending attempts (even when already paused at Gate #5) through
+            # the identical 0-Lessons audit pipeline or fail-closed PROMOTE stripping.
             if attempt.substate == "awaiting_decision" or (
                 attempt.audit_sha is not None and attempt.verdict_json is not None
             ):
+                try:
+                    verdict_meta = json.loads(attempt.verdict_json or "{}")
+                except ValueError:
+                    continue
                 if (
-                    run.phase != RunPhase.NEEDS_HUMAN
-                    or run.needs_human_gate != NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+                    not attempt.bundle_sha
+                    or not attempt.audit_sha
+                    or not isinstance(verdict_meta, dict)
+                    or not verdict_meta.get("finding")
                 ):
-                    try:
-                        verdict_meta = json.loads(attempt.verdict_json or "{}")
-                    except ValueError:
-                        continue
-                    if (
-                        not attempt.bundle_sha
-                        or not attempt.audit_sha
-                        or not isinstance(verdict_meta, dict)
-                        or not verdict_meta.get("finding")
-                    ):
-                        # An incomplete audit cannot be reconstructed by inventing a verdict.
-                        continue
+                    # An incomplete audit cannot be reconstructed by inventing a verdict.
+                    continue
 
-                    has_0_lessons = bool(
-                        attempt.auditor_report_sha
-                        and attempt.skeptic_report_sha
-                        and verdict_meta.get("evidence_audit_complete") is True
+                # FEAT-087 attempts always persist explicit bool `evidence_audit_complete`;
+                # legacy pre-FEAT-087 rows omit it (or set it to None).
+                is_legacy_pre_087 = verdict_meta.get("evidence_audit_complete") is None
+                already_paused = (
+                    run.phase == RunPhase.NEEDS_HUMAN
+                    and run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+                )
+                if already_paused and not is_legacy_pre_087:
+                    continue
+
+                if is_legacy_pre_087:
+                    deadline_live = (
+                        not attempt.deadline_at or allocator.remaining_wall_seconds(attempt) > 0
                     )
-                    if not has_0_lessons and spec is not None and spec.research is not None:
+                    if deadline_live and spec is not None and spec.research is not None:
                         req_rec = self._load_request_for_recovery(attempt, spec)
                         if req_rec is not None and attempt.job_handle:
                             with contextlib.suppress(
@@ -1916,20 +1922,19 @@ class ResearchLaneCoordinator:
                                     recovered.append(re_audited)
                                     continue
 
-                    # Pre-FEAT-087 pending attempt without reconstructable bundle: fail closed
-                    # on PROMOTE while preserving audited non-promote decisions.
-                    effective_admissible = list(
-                        verdict_meta.get("admissible_actions", ["DROP", "DEFER"])
-                    )
-                    if not has_0_lessons:
-                        verdict_meta = dict(verdict_meta)
-                        verdict_meta["evidence_audit_complete"] = False
-                        verdict_meta["reusable_patch"] = False
-                        effective_admissible = [
-                            a for a in effective_admissible if str(a).upper() != "PROMOTE"
-                        ] or ["DROP", "DEFER"]
-                        verdict_meta["admissible_actions"] = effective_admissible
-
+                    # Pre-FEAT-087 attempt without live reconstructable bundle/deadline:
+                    # strip PROMOTE & reusable_patch fail-closed without clobbering REWRITE/DEFER.
+                    verdict_meta = dict(verdict_meta)
+                    verdict_meta["evidence_audit_complete"] = False
+                    verdict_meta["reusable_patch"] = False
+                    verdict_meta["auditor_report_sha"] = None
+                    verdict_meta["skeptic_report_sha"] = None
+                    effective_admissible = [
+                        a
+                        for a in verdict_meta.get("admissible_actions", ["DROP", "DEFER"])
+                        if str(a).upper() != "PROMOTE"
+                    ] or ["DROP", "DEFER"]
+                    verdict_meta["admissible_actions"] = effective_admissible
                     paused = self.runtime.store.record_research_audit_and_pause(
                         lease_generation=attempt.lease_generation,
                         attempt_id=attempt.attempt_id,
@@ -1940,12 +1945,12 @@ class ResearchLaneCoordinator:
                         owner=spec.owner if spec else None,
                         bundle_sha=attempt.bundle_sha,
                         audit_sha=attempt.audit_sha,
-                        auditor_report_sha=attempt.auditor_report_sha,
-                        skeptic_report_sha=attempt.skeptic_report_sha,
+                        auditor_report_sha=None,
+                        skeptic_report_sha=None,
                         verdict_payload=verdict_meta,
                         reason=str(
                             verdict_meta.get("rationale")
-                            or "Recovered already-audited research attempt."
+                            or "Recovered pre-FEAT-087 research attempt (PROMOTE blocked)."
                         ),
                         suggested_cli=(
                             f"forgecruise research preview {attempt.spec_id} "
@@ -1956,6 +1961,38 @@ class ResearchLaneCoordinator:
                     )
                     if paused is not None:
                         recovered.append(paused[0])
+                    continue
+
+                # Already FEAT-087 audited, just crashed before pausing at Gate #5.
+                effective_admissible = list(
+                    verdict_meta.get("admissible_actions", ["DROP", "DEFER"])
+                )
+                paused = self.runtime.store.record_research_audit_and_pause(
+                    lease_generation=attempt.lease_generation,
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    run_id=attempt.run_id,
+                    project_id=attempt.project_id,
+                    spec_id=attempt.spec_id,
+                    owner=spec.owner if spec else None,
+                    bundle_sha=attempt.bundle_sha,
+                    audit_sha=attempt.audit_sha,
+                    auditor_report_sha=attempt.auditor_report_sha,
+                    skeptic_report_sha=attempt.skeptic_report_sha,
+                    verdict_payload=verdict_meta,
+                    reason=str(
+                        verdict_meta.get("rationale")
+                        or "Recovered already-audited research attempt."
+                    ),
+                    suggested_cli=(
+                        f"forgecruise research preview {attempt.spec_id} "
+                        f"--action drop{self.runtime.cli_flag}"
+                    ),
+                    finding=str(verdict_meta["finding"]),
+                    admissible_actions=effective_admissible,
+                )
+                if paused is not None:
+                    recovered.append(paused[0])
                 continue
 
             # Proven never-launched (`staging` with `request_sha is None`): CAS FIRST, then release!

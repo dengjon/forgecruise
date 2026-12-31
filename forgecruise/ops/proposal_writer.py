@@ -1271,10 +1271,13 @@ def apply_reserved_candidate_lesson(
             f"expected {expected_digest}, got {actual_digest}."
         )
 
-    with ProcessFileLock(state_dir / "lessons.lock", mode=lock_mode):
+    lesson_store = FilesystemLessonStore(lessons_dir, tx_dir=state_dir)
+    with (
+        ProcessFileLock(state_dir / "lessons.lock", mode=lock_mode),
+        lesson_store._locked_writer(),
+    ):
         _assert_no_symlink_ancestors(lessons_dir, label="lessons directory")
         _assert_no_symlink_ancestors(dest_file, label="lesson destination")
-        lessons_dir.mkdir(parents=True, exist_ok=True)
         validated_dest = _validate_state_file_target(dest_file, state_dir=lessons_dir)
         if validated_dest.name != f"{norm_id}.yaml":
             raise SpecProposalConflictError(

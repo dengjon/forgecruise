@@ -84,12 +84,33 @@ def test_clean_seed_promote_verified_import_and_tamper_rejection(
         original_base_oid = att.base_oid
 
         # 2. Strictly non-mutating `preview --action promote --to feat` (NO SHA/revision needed!)
+        # Verify ZERO mutation to `.git/worktrees` or `verify_scratch_root`.
+        git_worktrees_dir = temp_repo / ".git" / "worktrees"
+        wt_before = (
+            sorted(p.name for p in git_worktrees_dir.iterdir())
+            if git_worktrees_dir.exists()
+            else None
+        )
+        scratch_root = engine.sandbox.verify_scratch_root
+        scratch_before = (
+            sorted(p.name for p in scratch_root.iterdir()) if scratch_root.exists() else None
+        )
         preview = engine.research_lane.preview(
             spike.id,
             action="promote",
             target_kind=SpecKind.FEAT,
             reason="Verified gain; promote verified seed for hardening",
         )
+        wt_after = (
+            sorted(p.name for p in git_worktrees_dir.iterdir())
+            if git_worktrees_dir.exists()
+            else None
+        )
+        scratch_after = (
+            sorted(p.name for p in scratch_root.iterdir()) if scratch_root.exists() else None
+        )
+        assert wt_after == wt_before
+        assert scratch_after == scratch_before
         assert preview.action == "PROMOTE"
         assert preview.reserved_spec_id == "FEAT-001"
         assert preview.decision_sha
@@ -343,6 +364,46 @@ def test_clean_seed_promote_verified_import_and_tamper_rejection(
         assert second_consume.seed_commit_sha == first_consume.seed_commit_sha
         commits_after_second = _git(wt_once, "rev-list", f"{original_base_oid}..HEAD").splitlines()
         assert len(commits_after_second) == 1
+
+        # 8a. Amended/tampered branch_commits[0] carrying EXACT valid trailers MUST fail closed!
+        (wt_once / "app" / "algo.py").write_text("SCORE = 999.0  # tampered\n", encoding="utf-8")
+        _git(wt_once, "add", "app/algo.py")
+        _git(wt_once, "commit", "--amend", "--no-edit")
+        with pytest.raises(ResearchSeedError, match="sealed tree"):
+            consume_verified_research_seed(
+                spec=ready_seeded,
+                store=store,
+                spec_store=spec_store,
+                sandbox=engine.sandbox,
+                worktree_path=wt_once,
+                base_sha=base_once,
+                project_id="demo",
+                state_dir=paths.state_dir,
+            )
+
+        # 8b. Exact tree with substring-spoofed trailer (`SPIKE-0010` vs `SPIKE-001`) MUST fail!
+        (wt_once / "app" / "algo.py").write_text("SCORE = 2.0\n", encoding="utf-8")
+        _git(wt_once, "add", "app/algo.py")
+        spoofed_msg = (
+            f"chore(research): spoofed\n\n"
+            f"ForgeCruise-Seed-Spec: {ready_seeded.seed_binding.source_spec_id}0\n"
+            f"ForgeCruise-Seed-Attempt: {ready_seeded.seed_binding.source_attempt_id}\n"
+            f"ForgeCruise-Seed-Audit-SHA: {ready_seeded.seed_binding.audit_sha}\n"
+            f"ForgeCruise-Seed-Patch-SHA: {ready_seeded.seed_binding.seed_patch_sha}\n"
+            f"ForgeCruise-Seed-Evidence-SHA: {ready_seeded.seed_binding.evidence_sha}\n"
+        )
+        _git(wt_once, "commit", "--amend", "-m", spoofed_msg)
+        with pytest.raises(ResearchSeedError, match="sealed tree"):
+            consume_verified_research_seed(
+                spec=ready_seeded,
+                store=store,
+                spec_store=spec_store,
+                sandbox=engine.sandbox,
+                worktree_path=wt_once,
+                base_sha=base_once,
+                project_id="demo",
+                state_dir=paths.state_dir,
+            )
 
         # Clean that probe branch so `engine.tick` runs a fresh initial checkout end-to-end!
         engine.sandbox.cleanup_worktree(wt_once)
@@ -684,3 +745,78 @@ def test_falsified_drop_distills_candidate_lesson_idempotently_while_inconclusiv
         )
     finally:
         store_inc.close()
+
+
+def test_apply_reserved_candidate_lesson_acquires_lessons_dir_flock(tmp_path: Path) -> None:
+    """`apply_reserved_candidate_lesson` synchronizes on `flock(lessons_dir)` as well as lock."""
+    import fcntl
+    import os
+    import threading
+    import time
+
+    from forgecruise.ops.proposal_writer import (
+        apply_reserved_candidate_lesson,
+        prepare_reserved_candidate_lesson,
+    )
+
+    lessons_dir = tmp_path / "specs" / "lessons"
+    lessons_dir.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+
+    prepared = prepare_reserved_candidate_lesson(
+        lessons_dir,
+        reserved_lesson_id="LES-001",
+        title="Scoped negative lesson",
+        applies_to_kinds=[SpecKind.FEAT],
+        path_globs=["app/algo.py"],
+        cue="Editing app/algo.py",
+        guidance="Do not bypass lock.",
+        counterexample="Falsified in SPIKE-001.",
+        created_at="2026-12-30T00:00:00Z",
+        review_after_days=90,
+        provenance_spec_id="SPIKE-001",
+        provenance_audit_sha=DIGEST_A,
+        applicability_condition="When modifying app/algo.py locking",
+    )
+
+    # Hold exclusive flock(lessons_dir) on a separate FD (simulating FilesystemLessonStore)
+    dir_fd = os.open(lessons_dir, os.O_RDONLY)
+    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    finished = threading.Event()
+    written_results: list[tuple[Path, bool]] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            res = apply_reserved_candidate_lesson(
+                lessons_dir,
+                state_dir=state_dir,
+                reserved_lesson_id="LES-001",
+                dest_file=prepared.dest_file,
+                rendered_bytes=prepared.rendered_bytes,
+                expected_digest=prepared.digest,
+            )
+            written_results.append(res)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        # While lessons_dir flock is held, apply_reserved_candidate_lesson MUST wait (not write!)
+        time.sleep(0.15)
+        assert not errors
+        assert not finished.is_set()
+        assert not (lessons_dir / "LES-001.yaml").exists()
+    finally:
+        fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        os.close(dir_fd)
+
+    thread.join(timeout=5.0)
+    assert finished.is_set()
+    assert not errors
+    assert written_results == [(lessons_dir / "LES-001.yaml", True)]
+    assert (lessons_dir / "LES-001.yaml").is_file()

@@ -947,6 +947,7 @@ class HeadlessEvidenceSchemaAdapter:
                 self.binary,
                 "exec",
                 "--json",
+                "--skip-git-repo-check",
                 *review_flags,
                 *schema_flags,
                 *model_flags,
@@ -1006,13 +1007,13 @@ class HeadlessEvidenceSchemaAdapter:
 
         argv = [
             self.binary,
-            "--print",
             "--input-format",
             "stream-json",
             "--output-format",
             "stream-json",
+            "--disable-slash-commands",
             "--print-timeout",
-            f"{max(1, int(timeout_sec))}s",
+            "0s",
         ]
         if self.model:
             argv.extend(["--model", self.model])
@@ -1038,12 +1039,70 @@ class HeadlessEvidenceSchemaAdapter:
         envelope = _extract_agy_envelope(stdout)
         if envelope is None:
             raise RunnerExecutionError(f"agy {role_label} did not emit terminal result envelope")
+
+        status_val = str(envelope.get("status") or "").strip().upper()
+        if status_val and status_val != "SUCCESS":
+            raw_err = envelope.get("error")
+            err_code: str | None = None
+            err_msg = ""
+            if isinstance(raw_err, dict):
+                raw_code = raw_err.get("code") or raw_err.get("type") or raw_err.get("reason")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    err_code = raw_code.strip()
+                raw_msg = raw_err.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    err_msg = raw_msg.strip()
+            elif isinstance(raw_err, str) and raw_err.strip():
+                err_msg = raw_err.strip()
+            if err_code is None:
+                raw_code = envelope.get("error_code") or envelope.get("code")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    err_code = raw_code.strip()
+            if not err_msg:
+                raw_msg = envelope.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    err_msg = raw_msg.strip()
+            err_detail = redact_text(err_msg or f"Unknown Antigravity CLI {status_val} error")
+            if _is_agy_print_timeout(err_detail, envelope):
+                raise RunnerTimeoutError(
+                    format_runner_error_message(f"agy {role_label} timed out: ", err_detail),
+                    timeout_sec=int(max(1, timeout_sec)),
+                    elapsed_ms=0,
+                    partial_output="",
+                )
+            refusal_err = extract_provider_refusal_metadata(envelope, allow_error_fields=True)
+            if refusal_err is not None:
+                _ref_code, ref_msg = refusal_err
+                raise RunnerPolicyRefusalError(
+                    format_runner_error_message(
+                        f"agy {role_label} returned {status_val} status: ",
+                        redact_text(ref_msg),
+                    )
+                )
+            raise invocation_error(
+                format_runner_error_message(
+                    f"agy {role_label} returned {status_val} status: ", err_detail
+                ),
+                code=err_code,
+                raw_detail=err_detail,
+            )
+
         if _is_agy_print_timeout("", envelope):
             raise RunnerTimeoutError(
                 f"agy {role_label} timed out (print_timeout)",
                 timeout_sec=int(max(1, timeout_sec)),
                 elapsed_ms=0,
                 partial_output="",
+            )
+
+        refusal = extract_provider_refusal_metadata(envelope, allow_error_fields=False)
+        if refusal is not None:
+            _ref_code, ref_msg = refusal
+            raise RunnerPolicyRefusalError(
+                format_runner_error_message(
+                    f"agy {role_label} refused request: ",
+                    redact_text(ref_msg),
+                )
             )
         refusal = extract_provider_refusal_metadata(envelope, allow_error_fields=False)
         if refusal is not None:

@@ -14,7 +14,7 @@ from forgecruise.config import (
     OrcaConfig,
     RunnerKind,
 )
-from forgecruise.harness.lessons import FilesystemLessonStore
+from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.models import (
     Lesson,
     LessonStatus,
@@ -31,6 +31,7 @@ from forgecruise.research.audit import (
     ScenarioFixture,
 )
 from forgecruise.research.evidence_auditor import (
+    MAX_EVIDENCE_REPORT_EXCERPT_CHARS,
     EvidenceAuditConfigError,
     HeadlessEvidenceSchemaAdapter,
     MockEvidenceSchemaAdapter,
@@ -229,23 +230,18 @@ def _make_sample_context(
 def test_zero_lessons_epistemic_isolation_and_secret_redaction_before_truncation(
     tmp_path: Path,
 ) -> None:
-    """Zero `specs/lessons/` or `holdout_labels` enter auditor/skeptic prompts; secrets redact."""
-    lessons_dir = tmp_path / "specs" / "lessons"
-    lesson_store = FilesystemLessonStore(lessons_dir)
-    lesson_store.save_lesson(
-        Lesson(
-            id="LES-001",
-            title="CANARY_LESSON_TITLE_999",
-            status=LessonStatus.ACTIVE,
-            path_globs=["app/**"],
-            cue="CANARY_LESSON_CUE_999",
-            guidance="CANARY_LESSON_GUIDANCE_999",
-            counterexample="CANARY_LESSON_COUNTER_999",
-        )
-    )
-
+    """Zero `holdout_labels` leak and secrets straddling truncation cutoff redact BEFORE slicing."""
+    cutoff = MAX_EVIDENCE_REPORT_EXCERPT_CHARS - 24
     secret_token = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
-    secret_report = ("A" * 7990) + f"\nBearer {secret_token}\n"
+    pem_secret_body = "MIIEOWIBAAKCAQEA9876543210SECRETKEYMATERIALABCDEF"
+    pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_footer = "-----END " + "RSA PRIVATE KEY-----"
+    pem_block = f"{pem_header}\n{pem_secret_body}\n{pem_footer}\n"
+    # Place the Bearer token so it straddles `cutoff` (starts before cutoff, ends after cutoff),
+    # and also place a multiline PEM key right before the token so multiline redaction is proven
+    # prior to truncation!
+    prefix_len = cutoff - len(pem_block) - 20
+    secret_report = ("A" * prefix_len) + pem_block + f"Bearer {secret_token}\n" + ("Z" * 100)
     request, spec, sealed, det_audit, plan = _make_sample_context(
         tmp_path,
         report_text=secret_report,
@@ -260,8 +256,13 @@ def test_zero_lessons_epistemic_isolation_and_secret_redaction_before_truncation
     )
     packet_dump = json.dumps(packet.model_dump(mode="json"))
     assert "TOP_SECRET_HOLDOUT_42" not in packet_dump
-    assert "CANARY_LESSON" not in packet_dump
+    # Prove redaction actually fired on content inside the kept window (not just truncated away!)
+    assert "[REDACTED" in packet.bounded_report_excerpt
     assert secret_token not in packet_dump
+    assert secret_token[:12] not in packet_dump
+    assert secret_token[-12:] not in packet_dump
+    assert pem_header not in packet_dump
+    assert pem_secret_body[:16] not in packet_dump
 
     recorder = MockEvidenceSchemaAdapter()
     combined = run_evidence_audit_and_skeptic(
@@ -280,9 +281,57 @@ def test_zero_lessons_epistemic_isolation_and_secret_redaction_before_truncation
     assert recorder.calls[0]["role_label"] == "evidence_auditor"
     assert recorder.calls[1]["role_label"] == "evidence_skeptic"
     for call in recorder.calls:
-        assert "CANARY_LESSON" not in call["prompt"]
         assert "TOP_SECRET_HOLDOUT_42" not in call["prompt"]
         assert secret_token not in call["prompt"]
+        assert secret_token[:12] not in call["prompt"]
+        assert pem_secret_body[:16] not in call["prompt"]
+
+
+def test_workflow_engine_research_lane_never_injects_lessons_into_auditor_or_skeptic(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Real WorkflowEngine + LessonInjector active lesson never enters auditor/skeptic prompts."""
+    from tests.unit.test_research_lane_and_closeout import _setup_research_env
+
+    engine, _spec_store, store, paths, _plan, spike = _setup_research_env(tmp_path, temp_repo)
+    try:
+        lesson_store = FilesystemLessonStore(paths.resolved_lessons_dir())
+        canary = Lesson(
+            id="LES-001",
+            title="CANARY_LESSON_TITLE_999",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.SPIKE, SpecKind.FEAT],
+            path_globs=["app/algo.py"],
+            cue="CANARY_LESSON_CUE_999",
+            guidance="CANARY_LESSON_GUIDANCE_999",
+            counterexample="CANARY_LESSON_COUNTER_999",
+        )
+        lesson_store.save_lesson(canary)
+
+        # Wire a real LessonInjector onto the engine and prove it WOULD match this active lesson
+        injector = LessonInjector(lesson_store)
+        engine._lesson_provider = injector.select_for_coding
+        engine.runtime.lesson_provider = injector.select_for_coding
+        matched = engine._lesson_provider(spike)
+        assert [item.id for item in matched] == ["LES-001"]
+
+        recorder = MockEvidenceSchemaAdapter()
+        engine.research_lane._evidence_auditor_adapter = recorder
+        engine.research_lane._evidence_skeptic_adapter = recorder
+
+        runs = engine.tick(spec_id=spike.id)
+        assert len(runs) == 1
+        assert runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+        assert len(recorder.calls) == 2
+        assert [c["role_label"] for c in recorder.calls] == [
+            "evidence_auditor",
+            "evidence_skeptic",
+        ]
+        for call in recorder.calls:
+            assert "CANARY_LESSON" not in call["prompt"]
+            assert "LES-001" not in call["prompt"]
+    finally:
+        store.close()
 
 
 def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated_dirs(
@@ -306,6 +355,7 @@ def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated
         # Fresh empty temp dir (NOT repo, ZERO specs/lessons/)
         assert cwd.is_dir()
         assert list(cwd.iterdir()) == []
+        assert "--skip-git-repo-check" in argv
         assert "--sandbox" in argv and "read-only" in argv
         assert "--output-schema" in argv
         schema_path = Path(argv[argv.index("--output-schema") + 1])
@@ -368,6 +418,10 @@ def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated
     def fake_agy_subproc(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         cwd = Path(kwargs["cwd"])
         assert cwd.is_dir() and list(cwd.iterdir()) == []
+        assert "--print" not in argv
+        assert "--disable-slash-commands" in argv
+        assert "--print-timeout" in argv
+        assert argv[argv.index("--print-timeout") + 1] == "0s"
         assert "--sandbox" in argv
         assert "--json-schema" in argv
         agy_invocations.append({"argv": list(argv), "cwd": str(cwd)})
@@ -390,7 +444,18 @@ def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated
                 "challenges": [],
                 "incomplete_reason": None,
             }
-        out = json.dumps({"event": "result", "result": {"structured_output": structured}}) + "\n"
+        out = (
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "structured_output": structured,
+                    },
+                }
+            )
+            + "\n"
+        )
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
     agy_runner = AntigravityRunner(agy_bin="agy", runner_fn=fake_agy_subproc)
@@ -409,6 +474,48 @@ def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated
     # Different auditor/skeptic report digests produce distinct folded audit_sha!
     assert combined_agy.auditor_report_sha != combined_codex.auditor_report_sha
     assert combined_agy.verdict.audit_sha != combined_codex.verdict.audit_sha
+
+    # Non-SUCCESS agy envelope with partial structured_output MUST fail closed!
+    def fake_agy_error_subproc(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out = (
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "ERROR",
+                        "error": "upstream refusal",
+                        "structured_output": {
+                            "status": "complete",
+                            "verdict": "supported",
+                            "reusable_patch_recommended": True,
+                            "summary": "Partial JSON that must NOT be accepted.",
+                            "claim_scope_assessment": "Bad.",
+                            "findings": [],
+                            "incomplete_reason": None,
+                        },
+                    },
+                }
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    agy_err_adapter = HeadlessEvidenceSchemaAdapter.from_agent_runner(
+        AntigravityRunner(agy_bin="agy", runner_fn=fake_agy_error_subproc)
+    )
+    failed_agy = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=agy_err_adapter,
+        evaluation_plan=plan,
+    )
+    assert failed_agy.evidence_audit_complete is False
+    assert failed_agy.auditor_report_sha is None
+    assert failed_agy.skeptic_report_sha is None
+    assert failed_agy.verdict.reusable_patch is False
+    assert "PROMOTE" not in failed_agy.admissible_actions
 
 
 @pytest.mark.parametrize("det_veto", ["invalid", "falsified", "inconclusive"])
@@ -596,12 +703,14 @@ def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_less
         assert final_att.skeptic_report_sha is not None
         assert len(auditor_spy.calls) == 2
 
-        # 2. Simulate pre-FEAT-087 pending attempt (awaiting_decision, run still RESEARCHING,
-        # skeptic_report_sha=None) -> reconciler MUST route through 0-Lessons audit before Gate #5!
+        # 2. Simulate genuine pre-FEAT-087 pending attempt ALREADY paused at
+        # NEEDS_HUMAN / RESEARCH_DECISION_REQUIRED (no `evidence_audit_complete` key) ->
+        # reconciler MUST still route it through the 0-Lessons audit pipeline!
         store._conn.execute(
             """
             UPDATE research_attempts
-            SET skeptic_report_sha = NULL,
+            SET auditor_report_sha = NULL,
+                skeptic_report_sha = NULL,
                 verdict_json = ?
             WHERE attempt_id = ?
             """,
@@ -609,16 +718,13 @@ def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_less
                 json.dumps(
                     {
                         "finding": "supported",
+                        "reusable_patch": True,
                         "rationale": "Legacy pre-FEAT-087 deterministic audit only",
                         "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
                     }
                 ),
                 att.attempt_id,
             ),
-        )
-        store._conn.execute(
-            "UPDATE runs SET phase = ?, needs_human_gate = NULL WHERE id = ?",
-            (RunPhase.RESEARCHING.value, run.id),
         )
         store._conn.commit()
         auditor_spy.calls.clear()
@@ -633,5 +739,60 @@ def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_less
         assert post_legacy_att.auditor_report_sha is not None
         assert post_legacy_att.skeptic_report_sha is not None
         assert len(auditor_spy.calls) == 2
+        assert json.loads(post_legacy_att.verdict_json or "{}")["evidence_audit_complete"] is True
+
+        # 3. Pre-FEAT-087 already-paused attempt with EXPIRED deadline and stale non-null
+        # auditor_report_sha: MUST strip PROMOTE/reusable_patch fail-closed, overwrite stale
+        # SHAs to None (no COALESCE retention!), preserve REWRITE/DROP/DEFER without clobbering
+        # into infra_aborted, and NOT re-audit in a loop on subsequent reconciler passes!
+        store._conn.execute(
+            """
+            UPDATE research_attempts
+            SET deadline_at = '2020-01-01T00:00:00Z',
+                auditor_report_sha = ?,
+                skeptic_report_sha = ?,
+                verdict_json = ?
+            WHERE attempt_id = ?
+            """,
+            (
+                DIGEST_A,
+                DIGEST_B,
+                json.dumps(
+                    {
+                        "finding": "supported",
+                        "reusable_patch": True,
+                        "rationale": "Expired legacy pre-FEAT-087 attempt",
+                        "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                    }
+                ),
+                att.attempt_id,
+            ),
+        )
+        store._conn.commit()
+        auditor_spy.calls.clear()
+
+        recovered_expired = engine.reconcile_interrupted_runs()
+        assert any(
+            r.id == run.id
+            and r.phase == RunPhase.NEEDS_HUMAN
+            and r.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+            for r in recovered_expired
+        )
+        assert len(auditor_spy.calls) == 0
+        post_expired_att = store.get_research_attempt(att.attempt_id)
+        assert post_expired_att is not None
+        assert post_expired_att.substate == "awaiting_decision"
+        assert post_expired_att.auditor_report_sha is None
+        assert post_expired_att.skeptic_report_sha is None
+        expired_verdict = json.loads(post_expired_att.verdict_json or "{}")
+        assert expired_verdict["evidence_audit_complete"] is False
+        assert expired_verdict["reusable_patch"] is False
+        assert "PROMOTE" not in expired_verdict["admissible_actions"]
+        assert expired_verdict["admissible_actions"] == ["REWRITE", "DROP", "DEFER"]
+
+        # Second reconciler pass MUST be a no-op (no re-audit loop on already-marked row!)
+        second_pass = engine.reconcile_interrupted_runs()
+        assert all(r.id != run.id for r in second_pass)
+        assert len(auditor_spy.calls) == 0
     finally:
         store.close()

@@ -4712,8 +4712,8 @@ class RuntimeStore:
                 SET substate = 'awaiting_decision',
                     bundle_sha = ?,
                     audit_sha = ?,
-                    auditor_report_sha = COALESCE(?, auditor_report_sha),
-                    skeptic_report_sha = COALESCE(?, skeptic_report_sha),
+                    auditor_report_sha = ?,
+                    skeptic_report_sha = ?,
                     verdict_json = ?,
                     updated_at = ?
                 WHERE attempt_id = ?
