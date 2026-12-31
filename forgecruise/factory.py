@@ -65,7 +65,10 @@ from forgecruise.ports import (
     WorktreeObserver,
 )
 from forgecruise.repos import RepoManager
-from forgecruise.research.process import create_research_adapter
+from forgecruise.research.adapters import (
+    REGISTERED_ADAPTER_KINDS,
+    create_registered_research_adapter,
+)
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
@@ -446,21 +449,40 @@ def build_research_paths(ctx: WorkspaceContext) -> ResearchPathsContext | None:
     )
 
 
+REGISTERED_RESEARCH_BACKENDS: tuple[str, ...] = REGISTERED_ADAPTER_KINDS
+
+
 def build_research_backend_factory(
     ctx: WorkspaceContext,
     *,
     store: RuntimeStore | None = None,
+    verify_executor: VerifyExecutor | None = None,
+    expected_policy_shas: Mapping[str, str] | None = None,
 ) -> Callable[[str], ResearchBackend]:
-    """Wire `local_process` & `container` research adapters from `local.yaml` bindings."""
+    """Resolve registered research adapters from `local.yaml` bindings with paired isolation.
+
+    Supports `local_process`, `container`, `autoresearch`, `openevolve`, `shinkaevolve`,
+    and `discovery`, validating `allowed_backends`, `backend_bindings`, optional
+    `expected_policy_shas`, and paired search + replay isolation before dispatch.
+    """
     policy = ctx.config.research_policy
     state_root = ctx.state_dir / "research" / "adapters"
+    resolved_verify_executor = (
+        verify_executor if verify_executor is not None else build_verify_executor(ctx)
+    )
 
     def _create(backend_name: str) -> ResearchBackend:
-        return create_research_adapter(
+        expected_sha = (
+            expected_policy_shas.get(backend_name) if expected_policy_shas is not None else None
+        )
+        return create_registered_research_adapter(
             backend_name=backend_name,
             policy=policy,
             state_root=state_root,
             store=store,
+            verify_executor=resolved_verify_executor,
+            docker_bin=ctx.config.verify_executor.docker_bin,
+            expected_policy_sha=expected_sha,
         )
 
     return _create
@@ -617,7 +639,11 @@ def build_engine(
     host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
     injector = LessonInjector(resolved_lesson_store, policy=cfg.lesson_policy)
     research_paths = build_research_paths(ctx)
-    research_backend_factory = build_research_backend_factory(ctx, store=store)
+    research_backend_factory = build_research_backend_factory(
+        ctx,
+        store=store,
+        verify_executor=getattr(sandbox, "verify_executor", None),
+    )
     return WorkflowEngine(
         repo_root=ctx.target_repo,
         config=cfg,

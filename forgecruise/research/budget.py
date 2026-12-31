@@ -95,6 +95,16 @@ class BudgetUsage:
 
 
 @dataclass(frozen=True)
+class EffectiveSubprocessTimeouts:
+    """Subprocess timeout bounds strictly dominated by an attempt's absolute `deadline_at`."""
+
+    timeout_sec: float
+    idle_timeout_sec: float | None
+    remaining_deadline_sec: float
+    clamped_by_deadline: bool
+
+
+@dataclass(frozen=True)
 class BudgetReservation:
     """Atomic search + confirmation-replay reservation bound to a claimed research attempt."""
 
@@ -105,6 +115,217 @@ class BudgetReservation:
     replay_allocation_id: str
     split: BudgetSplit
     deadline_at: str
+
+
+def resolve_deadline_bounded_timeouts(
+    deadline_at: str | datetime,
+    *,
+    requested_timeout_sec: float | None = None,
+    idle_timeout_sec: float | None = None,
+    now: datetime | None = None,
+) -> EffectiveSubprocessTimeouts:
+    """Bound subprocess ceiling & PROMOTE-018 idle timeout by absolute `deadline_at`.
+
+    An active research attempt's absolute `deadline_at` strictly outranks any
+    activity-based `idle_timeout_sec` extension: even continuous stdout/stderr
+    output can never push execution past `deadline_at`.
+    """
+    if isinstance(deadline_at, datetime):
+        deadline_dt = (
+            deadline_at.astimezone(UTC)
+            if deadline_at.tzinfo is not None
+            else deadline_at.replace(tzinfo=UTC)
+        )
+    elif isinstance(deadline_at, str) and deadline_at.strip():
+        parsed = parse_iso_utc(deadline_at)
+        if parsed is None:
+            raise ResearchBudgetError(f"Invalid research deadline_at timestamp: {deadline_at!r}")
+        deadline_dt = parsed
+    else:
+        raise ResearchBudgetError("Absolute research deadline_at is required to bound timeouts.")
+
+    if requested_timeout_sec is not None and (
+        isinstance(requested_timeout_sec, bool)
+        or not isinstance(requested_timeout_sec, (int, float))
+        or not math.isfinite(requested_timeout_sec)
+        or float(requested_timeout_sec) <= 0.0
+    ):
+        raise ResearchBudgetError(
+            f"requested_timeout_sec must be a finite positive number, got {requested_timeout_sec!r}"
+        )
+    if idle_timeout_sec is not None and (
+        isinstance(idle_timeout_sec, bool)
+        or not isinstance(idle_timeout_sec, (int, float))
+        or not math.isfinite(idle_timeout_sec)
+        or float(idle_timeout_sec) < 0.0
+    ):
+        raise ResearchBudgetError(
+            f"idle_timeout_sec must be a finite non-negative number, got {idle_timeout_sec!r}"
+        )
+
+    now_dt = now or datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    remaining = (deadline_dt - now_dt).total_seconds()
+    if remaining <= 0.0:
+        raise BudgetExceededError(
+            "Absolute research deadline_at has expired; idle-timeout extensions cannot "
+            "override research deadlines."
+        )
+
+    if requested_timeout_sec is None:
+        effective_timeout = remaining
+        clamped_timeout = True
+    else:
+        req_f = float(requested_timeout_sec)
+        effective_timeout = min(req_f, remaining)
+        clamped_timeout = remaining < req_f
+
+    clamped_idle = False
+    if idle_timeout_sec is None or float(idle_timeout_sec) <= 0.0:
+        effective_idle: float | None = None
+    else:
+        idle_f = float(idle_timeout_sec)
+        effective_idle = min(idle_f, effective_timeout)
+        clamped_idle = effective_timeout < idle_f
+
+    return EffectiveSubprocessTimeouts(
+        timeout_sec=effective_timeout,
+        idle_timeout_sec=effective_idle,
+        remaining_deadline_sec=remaining,
+        clamped_by_deadline=clamped_timeout or clamped_idle,
+    )
+
+
+def enforce_worker_parallelism_cap(
+    requested_workers: int,
+    *,
+    attempt_budget: ResearchBudget,
+    policy: ResearchPolicyConfig | None = None,
+    other_outstanding_parallelism: int = 0,
+) -> int:
+    """Enforce per-attempt and aggregate multi-worker concurrency caps fail-closed."""
+    if isinstance(requested_workers, bool) or not isinstance(requested_workers, int):
+        raise ResearchBudgetError(
+            f"requested_workers must be a positive integer, got {requested_workers!r}"
+        )
+    if requested_workers < 1:
+        raise ResearchBudgetError(f"requested_workers must be >= 1, got {requested_workers!r}")
+    if (
+        isinstance(other_outstanding_parallelism, bool)
+        or not isinstance(other_outstanding_parallelism, int)
+        or other_outstanding_parallelism < 0
+    ):
+        raise ResearchBudgetError(
+            "other_outstanding_parallelism must be a non-negative integer, "
+            f"got {other_outstanding_parallelism!r}"
+        )
+
+    per_attempt_cap = int(attempt_budget.parallelism)
+    if policy is not None:
+        if policy.max_budget is None:
+            raise ResearchBudgetError(
+                "Research dispatch refused: research_policy.max_budget is not configured."
+            )
+        policy_cap = int(policy.max_budget.parallelism)
+        effective_cap = min(per_attempt_cap, policy_cap)
+        if requested_workers > effective_cap:
+            raise BudgetExceededError(
+                f"Multi-worker parallelism ({requested_workers}) exceeds effective cap "
+                f"({effective_cap}; attempt={per_attempt_cap}, policy={policy_cap})."
+            )
+        if other_outstanding_parallelism + requested_workers > policy_cap:
+            raise BudgetExceededError(
+                f"Aggregate concurrent workers ({other_outstanding_parallelism} + "
+                f"{requested_workers}) exceed policy parallelism ceiling ({policy_cap})."
+            )
+        return requested_workers
+
+    if requested_workers > per_attempt_cap:
+        raise BudgetExceededError(
+            f"Multi-worker parallelism ({requested_workers}) exceeds attempt parallelism "
+            f"cap ({per_attempt_cap})."
+        )
+    return requested_workers
+
+
+def aggregate_worker_usage(
+    worker_usages: Sequence[BudgetUsage],
+    *,
+    max_parallelism: int,
+    peak_workers: int | None = None,
+    wall_seconds_override: int | None = None,
+    source: Literal["supervisor", "provider"] = "supervisor",
+) -> BudgetUsage:
+    """Aggregate concurrent worker usage into a single attempt settlement against `max_parallelism`.
+
+    Sums additive compute/token/trial/output dimensions across all workers, uses
+    supervisor wall-clock elapsed time (`wall_seconds_override`, or max worker wall
+    time when omitted), and enforces `peak_workers <= max_parallelism` fail-closed.
+    """
+    if (
+        isinstance(max_parallelism, bool)
+        or not isinstance(max_parallelism, int)
+        or max_parallelism < 1
+    ):
+        raise ResearchBudgetError(
+            f"max_parallelism must be a positive integer, got {max_parallelism!r}"
+        )
+    if source not in {"supervisor", "provider"}:
+        raise ResearchBudgetError(
+            f"Refusing untrusted aggregate budget usage source {source!r}; "
+            "requires 'supervisor' or 'provider'."
+        )
+    if peak_workers is not None and (
+        isinstance(peak_workers, bool) or not isinstance(peak_workers, int) or peak_workers < 0
+    ):
+        raise ResearchBudgetError(
+            f"peak_workers must be a non-negative integer, got {peak_workers!r}"
+        )
+    if wall_seconds_override is not None and (
+        isinstance(wall_seconds_override, bool)
+        or not isinstance(wall_seconds_override, int)
+        or wall_seconds_override < 0
+    ):
+        raise ResearchBudgetError(
+            f"wall_seconds_override must be a non-negative integer, got {wall_seconds_override!r}"
+        )
+
+    total_cpu = 0
+    total_gpu = 0
+    total_tokens = 0
+    total_trials = 0
+    total_output = 0
+    max_worker_wall = 0
+    summed_workers = 0
+    for usage in worker_usages:
+        if not isinstance(usage, BudgetUsage):
+            raise ResearchBudgetError(f"Expected BudgetUsage entry, got {type(usage).__name__}")
+        total_cpu += usage.cpu_seconds
+        total_gpu += usage.gpu_seconds
+        total_tokens += usage.tokens
+        total_trials += usage.trials
+        total_output += usage.output_bytes
+        max_worker_wall = max(max_worker_wall, usage.wall_seconds)
+        summed_workers += max(1, usage.parallelism)
+
+    observed_peak = peak_workers if peak_workers is not None else summed_workers
+    if observed_peak > max_parallelism:
+        raise BudgetExceededError(
+            f"Aggregate concurrent worker peak ({observed_peak}) exceeds reserved "
+            f"parallelism cap ({max_parallelism})."
+        )
+    effective_wall = wall_seconds_override if wall_seconds_override is not None else max_worker_wall
+    return BudgetUsage(
+        wall_seconds=effective_wall,
+        cpu_seconds=total_cpu,
+        gpu_seconds=total_gpu,
+        tokens=total_tokens,
+        trials=total_trials,
+        parallelism=observed_peak,
+        output_bytes=total_output,
+        source=source,
+    )
 
 
 def clamp_research_budget(
@@ -560,6 +781,109 @@ class ResearchBudgetAllocator:
                 entry_kind="unknown_hold",
                 usage={dim: int(reserve_row[dim]) for dim in BUDGET_DIMENSIONS},
             )
+
+    def _worker_reservation(
+        self, attempt_id: str, allocation_id: str | None = None
+    ) -> tuple[str, int]:
+        reserves = {
+            str(row["allocation_id"]): int(row["parallelism"])
+            for row in self.store.list_research_budget_entries(attempt_id)
+            if row.get("entry_kind") == "reserve"
+        }
+        target = allocation_id or search_allocation_id_for(attempt_id)
+        if allocation_id is None and target not in reserves:
+            target = f"alloc:{attempt_id}"
+        return target, reserves.get(target, 0)
+
+    def reserved_parallelism_for(self, attempt_id: str) -> int:
+        """Return the reserved concurrency cap for the search or legacy allocation."""
+        return self._worker_reservation(attempt_id)[1]
+
+    def validate_worker_parallelism(
+        self,
+        attempt_id: str,
+        *,
+        requested_workers: int,
+    ) -> int:
+        """Verify `requested_workers` stays within `attempt_id`'s reserved concurrency cap."""
+        reserved_cap = self.reserved_parallelism_for(attempt_id)
+        if reserved_cap < 1:
+            raise ResearchBudgetError(
+                f"No active parallelism reservation found for research attempt {attempt_id!r}."
+            )
+        if isinstance(requested_workers, bool) or not isinstance(requested_workers, int):
+            raise ResearchBudgetError(
+                f"requested_workers must be a positive integer, got {requested_workers!r}"
+            )
+        if requested_workers < 1:
+            raise ResearchBudgetError(f"requested_workers must be >= 1, got {requested_workers!r}")
+        effective_cap = reserved_cap
+        if self.policy.max_budget is not None:
+            effective_cap = min(reserved_cap, int(self.policy.max_budget.parallelism))
+        if requested_workers > effective_cap:
+            raise BudgetExceededError(
+                f"Requested multi-worker parallelism ({requested_workers}) for {attempt_id!r} "
+                f"exceeds reserved/policy cap ({effective_cap})."
+            )
+        return requested_workers
+
+    def settle_multi_worker(
+        self,
+        attempt_id: str,
+        *,
+        worker_usages: Sequence[BudgetUsage],
+        peak_workers: int | None = None,
+        wall_seconds_override: int | None = None,
+        allocation_id: str | None = None,
+        settlement_id: str = "settle:workers",
+        phase: str = "search",
+        source: Literal["supervisor", "provider"] = "supervisor",
+    ) -> bool:
+        """Aggregate multi-worker usage, verify parallelism cap, and settle idempotently."""
+        target_alloc, reserved_cap = self._worker_reservation(attempt_id, allocation_id)
+        if reserved_cap < 1:
+            raise ResearchBudgetError(
+                f"No active parallelism reservation found for research attempt {attempt_id!r}."
+            )
+        effective_cap = (
+            min(reserved_cap, int(self.policy.max_budget.parallelism))
+            if self.policy.max_budget is not None
+            else reserved_cap
+        )
+        aggregated = aggregate_worker_usage(
+            worker_usages,
+            max_parallelism=effective_cap,
+            peak_workers=peak_workers,
+            wall_seconds_override=wall_seconds_override,
+            source=source,
+        )
+        return self.settle(
+            attempt_id,
+            allocation_id=target_alloc,
+            settlement_id=settlement_id,
+            phase=phase,
+            usage=aggregated,
+        )
+
+    @staticmethod
+    def compute_subprocess_timeouts(
+        attempt: ResearchAttemptRecord,
+        *,
+        requested_timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
+        now: datetime | None = None,
+    ) -> EffectiveSubprocessTimeouts:
+        """Compute subprocess timeouts strictly bounded by `attempt.deadline_at`."""
+        if not attempt.deadline_at:
+            raise ResearchBudgetError(
+                f"Research attempt {attempt.attempt_id!r} has no absolute deadline_at."
+            )
+        return resolve_deadline_bounded_timeouts(
+            attempt.deadline_at,
+            requested_timeout_sec=requested_timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
+            now=now,
+        )
 
     def outstanding_usage(self) -> dict[str, int]:
         """Return current aggregate outstanding reserved/unknown budget across the project."""

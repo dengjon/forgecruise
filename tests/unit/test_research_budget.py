@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,16 +12,21 @@ from forgecruise.research.budget import (
     BUDGET_DIMENSIONS,
     BudgetExceededError,
     BudgetUsage,
+    EffectiveSubprocessTimeouts,
     ResearchBudgetAllocator,
     ResearchBudgetError,
     UnmeterableBudgetError,
+    aggregate_worker_usage,
     clamp_research_budget,
+    enforce_worker_parallelism_cap,
     replay_allocation_id_for,
+    resolve_deadline_bounded_timeouts,
     search_allocation_id_for,
     split_search_and_replay_budget,
 )
 from forgecruise.research.models import ResearchBudget
 from forgecruise.store import RuntimeStore
+from forgecruise.workspace import run_subprocess_bounded
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
@@ -378,3 +384,235 @@ def test_local_supervisor_rejects_unmetered_budget_even_with_policy_capacity(
     )
     with pytest.raises(UnmeterableBudgetError, match=dimension):
         clamp_research_budget(requested, _policy(requested))
+
+
+def test_multi_worker_parallelism_caps_and_aggregate_settlement(tmp_path: Path) -> None:
+    """Multi-worker adapters enforce concurrency caps and record peak workers in ledger."""
+    ceiling = ResearchBudget(
+        wall_seconds=300,
+        cpu_seconds=400,
+        gpu_seconds=200,
+        tokens=20_000,
+        trials=40,
+        parallelism=4,
+        output_bytes=16 * 1024 * 1024,
+    )
+    attempt_budget = ResearchBudget(
+        wall_seconds=120,
+        cpu_seconds=160,
+        gpu_seconds=80,
+        tokens=8_000,
+        trials=16,
+        parallelism=3,
+        output_bytes=4 * 1024 * 1024,
+    )
+    pol = _policy(ceiling)
+
+    assert enforce_worker_parallelism_cap(3, attempt_budget=attempt_budget, policy=pol) == 3
+    with pytest.raises(BudgetExceededError, match="exceeds effective cap"):
+        enforce_worker_parallelism_cap(4, attempt_budget=attempt_budget, policy=pol)
+    with pytest.raises(BudgetExceededError, match="Aggregate concurrent workers"):
+        enforce_worker_parallelism_cap(
+            3, attempt_budget=attempt_budget, policy=pol, other_outstanding_parallelism=2
+        )
+
+    worker_usages = [
+        BudgetUsage(
+            wall_seconds=15,
+            cpu_seconds=20,
+            gpu_seconds=10,
+            tokens=1200,
+            trials=3,
+            parallelism=1,
+            output_bytes=2048,
+        ),
+        BudgetUsage(
+            wall_seconds=22,
+            cpu_seconds=25,
+            gpu_seconds=12,
+            tokens=1500,
+            trials=4,
+            parallelism=1,
+            output_bytes=4096,
+        ),
+        BudgetUsage(
+            wall_seconds=18,
+            cpu_seconds=19,
+            gpu_seconds=8,
+            tokens=900,
+            trials=2,
+            parallelism=1,
+            output_bytes=1024,
+        ),
+    ]
+    agg = aggregate_worker_usage(worker_usages, max_parallelism=3, wall_seconds_override=24)
+    assert agg.wall_seconds == 24
+    assert agg.cpu_seconds == 64
+    assert agg.gpu_seconds == 30
+    assert agg.tokens == 3600
+    assert agg.trials == 9
+    assert agg.output_bytes == 7168
+    assert agg.parallelism == 3
+
+    with pytest.raises(BudgetExceededError, match="exceeds reserved parallelism cap"):
+        aggregate_worker_usage(worker_usages, max_parallelism=2)
+
+    with RuntimeStore(tmp_path / "workers.db") as store:
+        allocator = ResearchBudgetAllocator(
+            store, pol, project_id="demo", meterable_dimensions=BUDGET_DIMENSIONS
+        )
+        t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+        claimed = allocator.reserve_attempt(
+            spec_id="SPIKE-050",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_B,
+            backend="openevolve",
+            contract_budget=attempt_budget,
+            branch_name="fc/research-SPIKE-050",
+            target_branch="main",
+            replay_pairs=1,
+            now=t0,
+        )
+        assert claimed is not None
+        _run, att, _bres = claimed
+
+        assert allocator.reserved_parallelism_for(att.attempt_id) == 3
+        assert allocator.validate_worker_parallelism(att.attempt_id, requested_workers=3) == 3
+        with pytest.raises(BudgetExceededError):
+            allocator.validate_worker_parallelism(att.attempt_id, requested_workers=4)
+
+        assert (
+            allocator.settle_multi_worker(
+                att.attempt_id,
+                worker_usages=worker_usages,
+                wall_seconds_override=24,
+                settlement_id="settle:evolve",
+            )
+            is True
+        )
+        # Idempotent retry does not double-charge
+        assert (
+            allocator.settle_multi_worker(
+                att.attempt_id,
+                worker_usages=worker_usages,
+                wall_seconds_override=24,
+                settlement_id="settle:evolve",
+            )
+            is False
+        )
+        summary = allocator.summarize_attempt_budget(att.attempt_id)
+        assert summary["peak_parallelism"] == 3
+        assert summary["settled"]["parallelism"] == 3
+        assert summary["settled"]["cpu_seconds"] == 64
+        assert summary["settled"]["trials"] == 9
+
+        before = store.get_outstanding_research_budget(project_id="demo")
+        legacy = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-051",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_B,
+            backend="openevolve",
+            budget=attempt_budget,
+            branch_name="fc/research-SPIKE-051",
+            target_branch="main",
+        )
+        assert legacy is not None
+        legacy_id = legacy[1].attempt_id
+        assert store.get_outstanding_research_budget(project_id="demo") != before
+        assert allocator.settle_multi_worker(legacy_id, worker_usages=worker_usages)
+        assert not allocator.settle_multi_worker(legacy_id, worker_usages=worker_usages)
+        assert store.get_outstanding_research_budget(project_id="demo") == before
+
+
+def test_absolute_research_deadline_strictly_dominates_promote_018_idle_timeouts(
+    tmp_path: Path,
+) -> None:
+    """Absolute `deadline_at` outranks `PROMOTE-018` idle-timeout extensions."""
+    t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    deadline_str = "2026-12-30T12:00:30Z"
+
+    # Requested timeout (600s) and idle timeout (1200s) are both clamped to remaining 10s
+    bounded = resolve_deadline_bounded_timeouts(
+        deadline_str,
+        requested_timeout_sec=600.0,
+        idle_timeout_sec=1200.0,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert isinstance(bounded, EffectiveSubprocessTimeouts)
+    assert bounded.timeout_sec == pytest.approx(10.0)
+    assert bounded.idle_timeout_sec == pytest.approx(10.0)
+    assert bounded.remaining_deadline_sec == pytest.approx(10.0)
+    assert bounded.clamped_by_deadline is True
+
+    # Shorter idle timeout stays below remaining deadline
+    bounded_short_idle = resolve_deadline_bounded_timeouts(
+        deadline_str,
+        requested_timeout_sec=600.0,
+        idle_timeout_sec=4.0,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert bounded_short_idle.timeout_sec == pytest.approx(10.0)
+    assert bounded_short_idle.idle_timeout_sec == pytest.approx(4.0)
+    assert bounded_short_idle.clamped_by_deadline is True
+
+    # Expired deadline fails closed immediately (idle timeout cannot extend past deadline)
+    with pytest.raises(BudgetExceededError, match="idle-timeout extensions cannot override"):
+        resolve_deadline_bounded_timeouts(
+            deadline_str,
+            requested_timeout_sec=60.0,
+            idle_timeout_sec=1800.0,
+            now=t0 + timedelta(seconds=31),
+        )
+
+    # Verify allocator helper delegates cleanly on a persisted attempt
+    pol = _policy(ResearchBudget(wall_seconds=120, trials=10, parallelism=2))
+    with RuntimeStore(tmp_path / "deadline.db") as store:
+        allocator = ResearchBudgetAllocator(store, pol, project_id="demo")
+        claimed = allocator.reserve_attempt(
+            spec_id="SPIKE-051",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_B,
+            backend="autoresearch",
+            contract_budget=ResearchBudget(wall_seconds=40, trials=8, parallelism=1),
+            branch_name="fc/research-SPIKE-051",
+            target_branch="main",
+            replay_pairs=1,
+            now=t0,
+        )
+        assert claimed is not None
+        _run, att, _bres = claimed
+        att_timeouts = allocator.compute_subprocess_timeouts(
+            att,
+            requested_timeout_sec=3600.0,
+            idle_timeout_sec=1800.0,
+            now=t0 + timedelta(seconds=35),
+        )
+        assert att_timeouts.timeout_sec == pytest.approx(5.0)
+        assert att_timeouts.idle_timeout_sec == pytest.approx(5.0)
+
+    # Live subprocess proof: continuous stdout resets PROMOTE-018 idle_timeout_sec,
+    # yet absolute deadline ceiling strictly terminates the process with timeout_reason="ceiling".
+    live_deadline = datetime.now(UTC) + timedelta(seconds=0.8)
+    live_bounds = resolve_deadline_bounded_timeouts(
+        live_deadline,
+        requested_timeout_sec=30.0,
+        idle_timeout_sec=0.35,
+    )
+    res = run_subprocess_bounded(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            "import time\nwhile True:\n    print('heartbeat', flush=True)\n    time.sleep(0.05)\n",
+        ],
+        timeout_sec=live_bounds.timeout_sec,
+        idle_timeout_sec=live_bounds.idle_timeout_sec,
+        grace_sec=0.2,
+    )
+    assert res.timed_out is True
+    assert res.timeout_reason == "ceiling"
+    assert "heartbeat" in res.stdout
