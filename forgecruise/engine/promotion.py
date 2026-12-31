@@ -7,7 +7,7 @@ import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
-from forgecruise.engine._planner_rules import promotion_members_ready
+from forgecruise.engine._planner_rules import promotion_members_ready_for_runtime
 from forgecruise.engine._promotion_ops import (
     _invalidate_promotion_approvals,
     build_promotion_merge_base_hook,
@@ -123,7 +123,7 @@ class PromotionEnvelope:
         if (
             not source_branch
             or self.runtime.branch_policy_error(spec) is not None
-            or not promotion_members_ready(spec, all_specs)
+            or not promotion_members_ready_for_runtime(self.runtime, spec, all_specs)
             or not self.runtime.sandbox.branch_exists(source_branch)
             or not self.runtime.sandbox.branch_exists(spec.target_branch)
         ):
@@ -173,6 +173,7 @@ class PromotionEnvelope:
                 if item.id != spec.id
                 and item.target_branch == source_branch
                 and item.status == SpecStatus.MERGED
+                and not self.runtime.is_research_managed(item.id, item)
             ),
             key=lambda item: item.id,
         )
@@ -254,6 +255,7 @@ class PromotionCoordinator(PromotionEnvelope):
         claimed_run: RunRecord | None = None,
         stop_event: threading.Event | None = None,
     ) -> RunRecord:
+        self.runtime.require_delivery_spec(spec)
         if not spec.promote_from:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
 
@@ -419,6 +421,7 @@ class PromotionCoordinator(PromotionEnvelope):
         stop_event: threading.Event | None = None,
     ) -> RunRecord:
         """Resume a Promotion Spec cleanly after a Promotion-level `BoundaryApprovalGrant`."""
+        self.runtime.require_delivery_spec(spec)
         try:
             return resume_promotion_after_boundary_approval(
                 self,

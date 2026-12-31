@@ -10,6 +10,7 @@ const GATE_LABELS: Record<string, string> = {
   path_boundary_violation: "Path Boundary Violation",
   circuit_breaker_tripped: "Circuit Breaker Tripped",
   awaiting_pr_approval: "Awaiting PR Approval",
+  research_decision_required: "Needs Decision",
 };
 
 const DOT_COLORS: Record<Tone, string> = {
@@ -52,7 +53,17 @@ function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone 
     return "neutral";
   }
 
-  if (["coding", "in_review", "verifying", "merging", "active", "running"].includes(key)) {
+  if (
+    [
+      "coding",
+      "in_review",
+      "verifying",
+      "merging",
+      "researching",
+      "active",
+      "running",
+    ].includes(key)
+  ) {
     return "blue";
   }
   if (["needs_human", "review_required", "auto_fixing"].includes(key)) {
@@ -63,6 +74,9 @@ function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone 
   }
   if (["failed", "aborted", "blocker"].includes(key)) {
     return "rose";
+  }
+  if (key === "research_closed") {
+    return "neutral";
   }
   return "neutral";
 }

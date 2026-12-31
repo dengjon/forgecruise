@@ -53,6 +53,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_text
+from forgecruise.research.seed import consume_verified_research_seed, is_seeded_spec_admissible
 from forgecruise.review import build_issue_ledger
 from forgecruise.workspace import WorkspaceError
 
@@ -955,7 +956,15 @@ def dispatch_claimed_spec(
     """Route a claimed run to boundary-resume, promotion, dispatch, converge, or full."""
     role = _normalize_worker_role(worker_role, engine.config.worker_role)
     p = plan if plan is not None else engine.planner.consume_claimed_plan(run.id)
-    if p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL:
+    resume_boundary = p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL
+    if run.phase == RunPhase.RESEARCHING or (spec.research is not None and not spec.is_promotion):
+        if resume_boundary:
+            raise ValueError(f"Refusing boundary resume for research-managed Spec {spec.id}.")
+        return engine.research_lane.execute_research_spec(
+            spec, claimed_run=run, stop_event=stop_event
+        )
+    engine.runtime.require_delivery_spec(spec)
+    if resume_boundary:
         return run_boundary_resumed_spec(
             engine.runtime,
             engine.coding_executor,
@@ -1091,6 +1100,19 @@ def _finalize_dispatch_handoff(
     )
     sync_t0 = time.monotonic()
     try:
+        if spec.seed_binding is not None:
+            consume_verified_research_seed(
+                spec=spec,
+                store=runtime.store,
+                spec_store=runtime.spec_store,
+                sandbox=runtime.sandbox,
+                worktree_path=wt,
+                base_sha=out.base_sha,
+                project_id=runtime.project_id,
+                state_dir=runtime.store.db_path.parent,
+                require_existing=True,
+                handoff_head=head_sha,
+            )
         envelope, pr_info = open_pr_and_build_handoff(
             runtime,
             spec=spec,
@@ -1243,6 +1265,14 @@ def _finalize_dispatch_handoff(
 def _check_coding_policy(
     runtime: EngineRuntime, spec: SpecContract, claimed_run: RunRecord | None, stage: HandoffStage
 ) -> RunRecord | None:
+    if runtime.is_research_managed(spec.id, spec):
+        raise ValueError(
+            f"Spec {spec.id} is research-managed and cannot enter ordinary coding execution."
+        )
+    if spec.seed_binding is not None and not is_seeded_spec_admissible(
+        spec, runtime.store, project_id=runtime.project_id
+    ):
+        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding execution.")
     if reason := runtime.branch_policy_error(spec):
         if claimed_run is None:
             raise ValueError(reason)
@@ -1261,6 +1291,15 @@ def run_dispatch_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    if (
+        spec.research is not None
+        and not spec.is_promotion
+        and runtime.config.research_policy.enabled
+        and runtime.research_lane is not None
+    ):
+        return runtime.research_lane.execute_research_spec(
+            spec, claimed_run=claimed_run, stop_event=stop_event
+        )
     if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.DISPATCH):
         return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
@@ -1332,6 +1371,15 @@ def run_full_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Single-host FULL execution: single claim, single ConvergenceLoop, single MergeQueue."""
+    if (
+        spec.research is not None
+        and not spec.is_promotion
+        and runtime.config.research_policy.enabled
+        and runtime.research_lane is not None
+    ):
+        return runtime.research_lane.execute_research_spec(
+            spec, claimed_run=claimed_run, stop_event=stop_event
+        )
     if paused := _check_coding_policy(runtime, spec, claimed_run, HandoffStage.CONVERGE):
         return paused
     expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
@@ -1532,6 +1580,7 @@ def run_boundary_resumed_spec(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Resume a Gate #2 boundary-approved run directly into `ConvergenceLoop` (no re-coding)."""
+    runtime.require_delivery_spec(spec)
     h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
     try:
         live_spec = runtime.spec_store.get_spec(spec.id)
@@ -1542,6 +1591,7 @@ def run_boundary_resumed_spec(
             f"Cannot resume boundary approval: failed to load Spec {spec.id}: {exc}",
             handoff_stage=h_stage,
         )
+    runtime.require_delivery_spec(live_spec)
     if (
         live_spec.archived
         or live_spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}

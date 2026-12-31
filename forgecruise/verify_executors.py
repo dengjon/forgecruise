@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,6 +29,7 @@ from forgecruise.config import (
     SENSITIVE_ENV_KEYS,
     ContainerMountMapping,
     HostReadOnlyMount,
+    ResearchIsolationMode,
     VerifyCacheMount,
     VerifyCacheMountScope,
     VerifyExecutorConfig,
@@ -1631,6 +1634,17 @@ class VerifyExecutionRequest:
     verify_scratch_root: Path | None = None
     idle_timeout_sec: float | None = None
     verify_slot_id: int | None = None
+    deadline_monotonic: float | None = None
+
+    def remaining_timeout(self) -> float:
+        if self.deadline_monotonic is None:
+            return self.timeout_sec
+        remaining = self.deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            from forgecruise.workspace import WorkspaceError
+
+            raise WorkspaceError("Absolute replay deadline expired during Docker setup")
+        return min(self.timeout_sec, remaining)
 
 
 @runtime_checkable
@@ -2101,7 +2115,7 @@ class DockerRunVerifyExecutor:
         container_env = self._build_container_env(request)
 
         # Pre-launch quarantine check for per_slot cache mounts (before image inspect / docker run)
-        inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        inspect_timeout = min(self._inspect_timeout_sec, request.remaining_timeout())
         if per_slot_mounts:
             assert verified_slot_id is not None
             # Lock the stable directory inode, not the marker replaced at each launch.
@@ -2179,7 +2193,7 @@ class DockerRunVerifyExecutor:
         image_id, inspect_err, inspect_cancelled = inspect_docker_image_id(
             docker_bin,
             self._config.image,
-            timeout_sec=inspect_timeout,
+            timeout_sec=min(inspect_timeout, request.remaining_timeout()),
             stop_event=request.stop_event,
         )
         if inspect_cancelled:
@@ -2359,12 +2373,17 @@ class DockerRunVerifyExecutor:
 
             container_launched = False
             try:
+                try:
+                    run_timeout = request.remaining_timeout()
+                except WorkspaceError:
+                    _clear_provisional_markers()
+                    raise
                 container_launched = True
                 res = _workspace_mod.run_subprocess_bounded(
                     cmd,
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
-                    timeout_sec=request.timeout_sec,
+                    timeout_sec=run_timeout,
                     idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,
@@ -3025,11 +3044,11 @@ class DockerExecVerifyExecutor:
             )
 
         assert self._config.container is not None
-        inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        inspect_timeout = min(self._inspect_timeout_sec, request.remaining_timeout())
         container_info, inspect_err, inspect_cancelled = inspect_docker_container(
             docker_bin,
             self._config.container,
-            timeout_sec=inspect_timeout,
+            timeout_sec=min(inspect_timeout, request.remaining_timeout()),
             stop_event=request.stop_event,
         )
         if inspect_cancelled:
@@ -3235,12 +3254,13 @@ class DockerExecVerifyExecutor:
             ]
 
             try:
+                run_timeout = request.remaining_timeout()
                 exec_launched = True
                 exec_res = _workspace_mod.run_subprocess_bounded(
                     cmd,
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
-                    timeout_sec=request.timeout_sec,
+                    timeout_sec=run_timeout,
                     idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,
@@ -3384,6 +3404,157 @@ class DockerExecVerifyExecutor:
         return exec_res
 
 
+class ReplayIsolationError(RuntimeError):
+    """Raised fail-closed before invocation when a replay executor lacks required isolation."""
+
+
+@dataclass(frozen=True)
+class ReplayIsolationQualification:
+    """Verified isolation capability snapshot for an independent research replay executor."""
+
+    isolation_mode: ResearchIsolationMode
+    executor_mode: VerifyExecutorMode
+    image: str | None = None
+    network: str | None = None
+    read_only_rootfs: bool = False
+
+
+_REPLAY_CREDENTIAL_PATTERNS: tuple[str, ...] = (
+    "*_TOKEN",
+    "*_TOKEN_*",
+    "*_KEY",
+    "*_SECRET",
+    "*_SECRET_*",
+    "*_PASSWORD",
+    "*_PASSWORD_*",
+    "*_PASSWD",
+    "*_PASSWD_*",
+    "*_CREDENTIAL*",
+    "CREDENTIAL*",
+    "*_AUTH*",
+    "AUTH_*",
+    "AWS_*",
+    "GH_*",
+    "GITHUB_*",
+    "GITLAB_*",
+    "BITBUCKET_*",
+    "OPENAI_*",
+    "ANTHROPIC_*",
+    "GEMINI_*",
+    "SSH_*",
+    "FORGECRUISE_GITHUB_APP_*",
+)
+
+
+def strip_host_credentials_for_replay_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of `env` stripped of host credentials, tokens, keys, and SSH sockets."""
+    cleaned: dict[str, str] = {}
+    for key, value in env.items():
+        upper = key.upper()
+        if key in SENSITIVE_ENV_KEYS or upper in SENSITIVE_ENV_KEYS:
+            continue
+        if any(fnmatch.fnmatchcase(upper, pat) for pat in _REPLAY_CREDENTIAL_PATTERNS):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def qualify_research_replay_executor(
+    executor: VerifyExecutor,
+    *,
+    require_isolated: bool = True,
+    search_isolation: ResearchIsolationMode | None = None,
+) -> ReplayIsolationQualification:
+    """Pre-invocation isolation gate for independent research replay executors.
+
+    Rules:
+    - Never silently downgrade replay to a host shell when search ran in `isolated_container`
+      or when `require_isolated=True`.
+    - Reject `HostVerifyExecutor` and `DockerExecVerifyExecutor` fail-closed before invocation
+      whenever isolated replay is required.
+    - For `DockerRunVerifyExecutor`, reject any inherited `extra_ro_mounts` or shared
+      `cache_mounts`, and require `@sha256:` digest-pinned image, `--network none`,
+      `--read-only` rootfs, and `requires_clean_detached_checkout=True`.
+    """
+    must_isolate = bool(require_isolated) or (
+        search_isolation == ResearchIsolationMode.ISOLATED_CONTAINER
+    )
+
+    if isinstance(executor, HostVerifyExecutor) or executor.mode == VerifyExecutorMode.HOST:
+        if must_isolate:
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: HostVerifyExecutor shares the host "
+                "OS UID and cannot satisfy isolated replay requirements "
+                f"(require_isolated={require_isolated}, search_isolation="
+                f"{search_isolation.value if search_isolation else None!r})."
+            )
+        return ReplayIsolationQualification(
+            isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+            executor_mode=VerifyExecutorMode.HOST,
+        )
+
+    if (
+        isinstance(executor, DockerExecVerifyExecutor)
+        or executor.mode == VerifyExecutorMode.DOCKER_EXEC
+    ):
+        raise ReplayIsolationError(
+            "Refusing research replay before invocation: DockerExecVerifyExecutor shares a "
+            "mutable local dev container and cannot provide isolated zero-reuse replay."
+        )
+
+    if (
+        isinstance(executor, DockerRunVerifyExecutor)
+        or executor.mode == VerifyExecutorMode.DOCKER_RUN
+    ):
+        cfg = getattr(executor, "config", None)
+        if not isinstance(cfg, VerifyExecutorConfig):
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: docker_run executor does not expose "
+                "a verifiable VerifyExecutorConfig."
+            )
+        if cfg.extra_ro_mounts:
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: DockerRunVerifyExecutor carries "
+                "inherited extra_ro_mounts, which are forbidden for isolated research replay."
+            )
+        if cfg.cache_mounts:
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: DockerRunVerifyExecutor carries "
+                "shared cache_mounts, which are forbidden for zero-reuse research replay."
+            )
+        if not is_digest_pinned_image(cfg.image):
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: DockerRunVerifyExecutor image "
+                f"{cfg.image!r} must be pinned by '@sha256:<64-hex>' digest."
+            )
+        if cfg.network != "none":
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: DockerRunVerifyExecutor requires "
+                f"network='none', got {cfg.network!r}."
+            )
+        if not cfg.read_only_rootfs:
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: DockerRunVerifyExecutor requires "
+                "read_only_rootfs=True."
+            )
+        if not executor.requires_clean_detached_checkout:
+            raise ReplayIsolationError(
+                "Refusing research replay before invocation: replay executor must require "
+                "clean detached checkouts."
+            )
+        return ReplayIsolationQualification(
+            isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+            executor_mode=VerifyExecutorMode.DOCKER_RUN,
+            image=cfg.image,
+            network=cfg.network,
+            read_only_rootfs=cfg.read_only_rootfs,
+        )
+
+    raise ReplayIsolationError(
+        f"Refusing research replay before invocation: unrecognized executor mode {executor.mode!r}."
+    )
+
+
 __all__ = [
     "DOCKER_RUN_CHANGED_FILES_MANIFEST_PATH",
     "DockerContainerInspectInfo",
@@ -3391,6 +3562,8 @@ __all__ = [
     "DockerExecVerifyExecutor",
     "DockerRunVerifyExecutor",
     "HostVerifyExecutor",
+    "ReplayIsolationError",
+    "ReplayIsolationQualification",
     "VerifyExecutionRequest",
     "VerifyExecutor",
     "build_docker_cli_env",
@@ -3400,10 +3573,12 @@ __all__ = [
     "inspect_docker_image_id",
     "is_digest_pinned_image",
     "probe_docker_daemon_version",
+    "qualify_research_replay_executor",
     "resolve_cache_mount_base",
     "resolve_cache_mount_host_dir",
     "resolve_docker_bin",
     "resolve_verified_docker_exec_workdir",
+    "strip_host_credentials_for_replay_env",
     "validate_extra_ro_mount_host_path",
     "validate_live_container_state",
     "verify_container_mount_mapping",

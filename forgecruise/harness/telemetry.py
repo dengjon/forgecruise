@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from forgecruise.models import (
     FindingDisposition,
+    NeedsHumanGate,
     ReviewFinding,
     RunPhase,
     RunRecord,
@@ -39,6 +40,63 @@ def compute_latency_sample_counts(runs: Sequence[RunRecord]) -> dict[str, int]:
 
 def _run_key(project_id: str | None, run_id: str) -> tuple[str, str]:
     return ((project_id or "").strip(), run_id)
+
+
+def normalize_research_run_keys(
+    research_run_keys: Collection[tuple[str | None, str]] | None,
+) -> set[tuple[str, str]]:
+    """Normalize `(project_id, run_id)` research-membership pairs for delivery filtering."""
+    if not research_run_keys:
+        return set()
+    return {_run_key(proj_id, run_id) for proj_id, run_id in research_run_keys if run_id}
+
+
+def is_research_run(
+    run: RunRecord,
+    *,
+    research_run_keys: Collection[tuple[str | None, str]] | None = None,
+    default_project_id: str | None = None,
+) -> bool:
+    """Return True iff `run` belongs to a research attempt across ANY phase.
+
+    Uses durable `(project_id, run_id)` membership when supplied (catching `RESEARCHING`,
+    `NEEDS_HUMAN`, `ABORTED`, and `RESEARCH_CLOSED`), and always excludes research-only
+    phases/gates as defense-in-depth.
+    """
+    if run.phase in {RunPhase.RESEARCHING, RunPhase.RESEARCH_CLOSED}:
+        return True
+    if run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+        return True
+    if not research_run_keys:
+        return False
+    normalized = (
+        research_run_keys
+        if isinstance(research_run_keys, (set, frozenset))
+        else normalize_research_run_keys(research_run_keys)
+    )
+    eff_proj = (run.project_id or default_project_id or "").strip()
+    if (eff_proj, run.id) in normalized:
+        return True
+    return not run.project_id and ("", run.id) in normalized
+
+
+def filter_delivery_runs(
+    runs: Sequence[RunRecord],
+    *,
+    research_run_keys: Collection[tuple[str | None, str]] | None = None,
+    default_project_id: str | None = None,
+) -> list[RunRecord]:
+    """Return only ordinary delivery runs, excluding all research runs across every phase."""
+    normalized = normalize_research_run_keys(research_run_keys)
+    return [
+        run
+        for run in runs
+        if not is_research_run(
+            run,
+            research_run_keys=normalized,
+            default_project_id=default_project_id,
+        )
+    ]
 
 
 def _safe_nonneg_int(value: object) -> int:
@@ -125,19 +183,21 @@ def compute_telemetry(
     findings: list[ReviewFinding],
     *,
     events: Sequence[RuntimeEvent] | None = None,
+    research_run_keys: Collection[tuple[str | None, str]] | None = None,
 ) -> TelemetryReport:
-    """Aggregate honest execution KPIs and stage duration distributions across `runs`."""
-    total_runs = len(runs)
+    """Aggregate honest execution KPIs and stage duration distributions across delivery `runs`."""
+    delivery_runs = filter_delivery_runs(runs, research_run_keys=research_run_keys)
+    total_runs = len(delivery_runs)
     if total_runs == 0:
         return TelemetryReport()
 
-    included_findings_with_keys = filter_findings_for_runs(runs, findings)
+    included_findings_with_keys = filter_findings_for_runs(delivery_runs, findings)
     included_findings = [finding for _key, finding in included_findings_with_keys]
 
-    merged_runs = sum(1 for run in runs if run.phase == RunPhase.MERGED)
-    active_runs = sum(1 for run in runs if run.phase.is_transient)
-    needs_human_runs = sum(1 for run in runs if run.phase == RunPhase.NEEDS_HUMAN)
-    aborted_runs = sum(1 for run in runs if run.phase == RunPhase.ABORTED)
+    merged_runs = sum(1 for run in delivery_runs if run.phase == RunPhase.MERGED)
+    active_runs = sum(1 for run in delivery_runs if run.phase.is_transient)
+    needs_human_runs = sum(1 for run in delivery_runs if run.phase == RunPhase.NEEDS_HUMAN)
+    aborted_runs = sum(1 for run in delivery_runs if run.phase == RunPhase.ABORTED)
 
     round0_blocking_run_keys = {
         key
@@ -147,7 +207,9 @@ def compute_telemetry(
         and finding.severity.blocks_merge
     }
     # Exclude zero-review runs (`review_ms == 0`) and in-flight transient runs from denominator.
-    reviewed_runs = [run for run in runs if run.review_ms > 0 and not run.phase.is_transient]
+    reviewed_runs = [
+        run for run in delivery_runs if run.review_ms > 0 and not run.phase.is_transient
+    ]
     reviewed_runs_count = len(reviewed_runs)
     if reviewed_runs_count > 0:
         first_pass_count = sum(
@@ -159,11 +221,11 @@ def compute_telemetry(
     else:
         first_pass_rate = 0.0
 
-    avg_autofix = round(sum(run.autofix_round for run in runs) / total_runs, 2)
+    avg_autofix = round(sum(run.autofix_round for run in delivery_runs) / total_runs, 2)
     # Count durable `had_human_intervention` (falling back to current `needs_human_gate` for
     # legacy/fixture runs so merged PRs that required human approval remain counted).
     human_intervened_runs_count = sum(
-        1 for run in runs if run.had_human_intervention or run.needs_human_gate is not None
+        1 for run in delivery_runs if run.had_human_intervention or run.needs_human_gate is not None
     )
     intervention_rate = round(human_intervened_runs_count / total_runs, 4)
 
@@ -194,7 +256,7 @@ def compute_telemetry(
     has_skeptic_events = False
 
     if events is not None:
-        for _rkey, ev in filter_events_for_runs(runs, events):
+        for _rkey, ev in filter_events_for_runs(delivery_runs, events):
             payload = ev.payload if isinstance(ev.payload, dict) else {}
             if ev.event_type == "review.skeptic_verified":
                 has_skeptic_events = True
@@ -238,10 +300,10 @@ def compute_telemetry(
     else:
         false_positive_filter_rate = 0.0
 
-    coding_samples = [run.coding_ms for run in runs if run.coding_ms > 0]
-    review_samples = [run.review_ms for run in runs if run.review_ms > 0]
-    autofix_samples = [run.autofix_ms for run in runs if run.autofix_ms > 0]
-    verify_samples = [run.verify_ms for run in runs if run.verify_ms > 0]
+    coding_samples = [run.coding_ms for run in delivery_runs if run.coding_ms > 0]
+    review_samples = [run.review_ms for run in delivery_runs if run.review_ms > 0]
+    autofix_samples = [run.autofix_ms for run in delivery_runs if run.autofix_ms > 0]
+    verify_samples = [run.verify_ms for run in delivery_runs if run.verify_ms > 0]
 
     return TelemetryReport(
         total_runs=total_runs,

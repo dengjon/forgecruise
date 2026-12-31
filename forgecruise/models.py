@@ -12,8 +12,34 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from forgecruise.research.models import DIGEST_RE, ResearchContract, ResearchSeedBinding
+
 SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
 LESSON_ID_PATTERN = re.compile(r"^LES-\d{3,}$")
+
+_BROAD_RESEARCH_LESSON_GLOBS: frozenset[str] = frozenset(
+    {"**", "*", ".", "./", "/*", "/", "**/*", "*/**"}
+)
+
+
+def is_anchored_non_global_glob(raw_glob: str) -> bool:
+    """Return True iff `raw_glob` is a repo-relative anchored non-global path glob.
+
+    Rejects global/unanchored patterns such as `**`, `*`, `.`, `./`, `/*`, `**/*`,
+    `*.py`, or paths containing `..` or starting with `/` or `~`.
+    """
+    raw = raw_glob.strip().replace("\\", "/")
+    if not raw or raw in _BROAD_RESEARCH_LESSON_GLOBS:
+        return False
+    if raw.startswith(("/", "~", "./")) or ".." in Path(raw).parts:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    parts = [part for part in raw.split("/") if part]
+    if not parts:
+        return False
+    first = parts[0]
+    return not (first in {".", ".."} or any(ch in first for ch in "*?["))
 
 
 def utc_now_iso() -> str:
@@ -121,12 +147,13 @@ class SpecStatus(StrEnum):
 
 
 class NeedsHumanGate(StrEnum):
-    """The four high-leverage human intervention gates."""
+    """The five high-leverage human intervention gates."""
 
     SPEC_REVIEW_REQUIRED = "spec_review_required"
     PATH_BOUNDARY_VIOLATION = "path_boundary_violation"
     CIRCUIT_BREAKER_TRIPPED = "circuit_breaker_tripped"
     AWAITING_PR_APPROVAL = "awaiting_pr_approval"
+    RESEARCH_DECISION_REQUIRED = "research_decision_required"
 
 
 class HandoffStage(StrEnum):
@@ -165,9 +192,11 @@ class RunPhase(StrEnum):
     AUTO_FIXING = "auto_fixing"
     VERIFYING = "verifying"
     MERGING = "merging"
+    RESEARCHING = "researching"
     HANDED_OFF = "handed_off"
     NEEDS_HUMAN = "needs_human"
     MERGED = "merged"
+    RESEARCH_CLOSED = "research_closed"
     ABORTED = "aborted"
 
     @property
@@ -179,6 +208,7 @@ class RunPhase(StrEnum):
             RunPhase.AUTO_FIXING,
             RunPhase.VERIFYING,
             RunPhase.MERGING,
+            RunPhase.RESEARCHING,
         }
 
 
@@ -193,6 +223,8 @@ class ControlIntentKind(StrEnum):
     HOLD = "hold"
     UNHOLD = "unhold"
     SET_VERIFY_PROFILE = "set_verify_profile"
+    RESEARCH_DECIDE = "research_decide"
+    RESEARCH_CANCEL = "research_cancel"
 
 
 class AllowedPathsMode(StrEnum):
@@ -534,6 +566,9 @@ class SpecFrontmatter(BaseModel):
     coding_effort: ReasoningEffort | None = Field(default=None)
     review_model: str | None = Field(default=None)
     review_effort: ReasoningEffort | None = Field(default=None)
+    research: ResearchContract | None = Field(default=None)
+    provenance_from: str | None = Field(default=None)
+    seed_binding: ResearchSeedBinding | None = Field(default=None)
 
     @property
     def is_promotion(self) -> bool:
@@ -653,16 +688,16 @@ class SpecFrontmatter(BaseModel):
                 normalized.append(cleaned)
         return normalized
 
-    @field_validator("backport_of")
+    @field_validator("backport_of", "provenance_from")
     @classmethod
-    def _validate_backport_of(cls, value: str | None) -> str | None:
+    def _validate_optional_spec_ref(cls, value: str | None, info: Any) -> str | None:
         if value is None:
             return None
         cleaned = value.strip().upper()
         if not cleaned:
             return None
         if not SPEC_ID_PATTERN.match(cleaned):
-            raise ValueError(f"Invalid backport_of Spec ID: {value!r}")
+            raise ValueError(f"Invalid {info.field_name} Spec ID: {value!r}")
         return cleaned
 
     @field_validator("allowed_paths", "authorized_protected_paths")
@@ -701,7 +736,40 @@ class SpecFrontmatter(BaseModel):
             raise ValueError(f"Spec {self.id} cannot include itself in merge_after")
         if self.backport_of is not None and self.backport_of == self.id:
             raise ValueError(f"Spec {self.id} cannot set backport_of to itself")
+        if self.provenance_from is not None and self.provenance_from == self.id:
+            raise ValueError(f"Spec {self.id} cannot set provenance_from to itself")
+        if self.research is not None:
+            if self.kind != SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: 'research' is only allowed when kind is 'spike' "
+                    f"(got {self.kind.value!r})"
+                )
+            if not self.spec_review:
+                raise ValueError(f"Spec {self.id}: 'research' requires explicit spec_review: true")
+        if self.seed_binding is not None:
+            if self.kind == SpecKind.SPIKE:
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' is only allowed on non-spike delivery Specs"
+                )
+            if (
+                self.provenance_from is None
+                or self.provenance_from != self.seed_binding.source_spec_id
+            ):
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' requires provenance_from matching "
+                    f"seed_binding.source_spec_id ({self.seed_binding.source_spec_id!r})"
+                )
+            if not self.allowed_paths:
+                raise ValueError(f"Spec {self.id}: 'seed_binding' requires non-empty allowed_paths")
+            if not self.spec_review:
+                raise ValueError(
+                    f"Spec {self.id}: 'seed_binding' requires explicit spec_review: true"
+                )
         if self.promote_from is not None:
+            if self.seed_binding is not None:
+                raise ValueError(
+                    f"Spec {self.id}: seed_binding cannot be combined with promote_from"
+                )
             if self.kind == SpecKind.SPIKE:
                 raise ValueError(
                     f"Spec {self.id}: kind 'spike' cannot be combined with "
@@ -737,6 +805,12 @@ class SpecFrontmatter(BaseModel):
                 dumped.pop("backport_targets", None)
             if self.backport_of is None:
                 dumped.pop("backport_of", None)
+            if self.research is None:
+                dumped.pop("research", None)
+            if self.provenance_from is None:
+                dumped.pop("provenance_from", None)
+            if self.seed_binding is None:
+                dumped.pop("seed_binding", None)
         return dumped
 
 
@@ -784,6 +858,9 @@ class SpecContract(SpecFrontmatter):
             coding_effort=self.coding_effort,
             review_model=self.review_model,
             review_effort=self.review_effort,
+            research=self.research,
+            provenance_from=self.provenance_from,
+            seed_binding=self.seed_binding,
         )
 
 
@@ -956,6 +1033,205 @@ class BoundaryPauseSummary(BaseModel):
     pause_digest: str | None = None
 
 
+class ResearchDecisionSummary(BaseModel):
+    """Bounded read-only research attempt & Gate #5 summary projected on `SpecView`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: str
+    run_id: str
+    mode: Literal["A", "B", "C"] | None = None
+    backend: str
+    substate: str
+    trials_count: int = Field(default=0, ge=0)
+    kept_count: int = Field(default=0, ge=0)
+    finding: Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None = None
+    reusable_patch: bool = False
+    active_revision: int = Field(default=0, ge=0)
+    budget_utilization_ratio: float | None = Field(default=None, ge=0.0)
+    has_vetoes: bool = False
+    admissible_actions: list[str] = Field(default_factory=list)
+    suggested_preview_cli: str | None = None
+
+
+class ResearchContractSummary(BaseModel):
+    """Redacted plain-language summary of a research SPIKE contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+    backend: str
+    mode: Literal["A", "B", "C"]
+    stage_two: Literal["none", "external_attestation_required"] = "none"
+    decision_blocked: str | None = None
+    metric_name: str | None = None
+    unit: str | None = None
+    direction: Literal["maximize", "minimize"] | None = None
+    min_effect: float | None = None
+    baseline_h0: str | None = None
+    intervention_h1: str | None = None
+    falsifier: str | None = None
+
+
+class ResearchTrialSummary(BaseModel):
+    """Bounded read-only trial trajectory entry for a research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trial_id: str
+    parent_trial_id: str | None = None
+    seq: int = Field(ge=0)
+    state: str
+    claimed_score: float | None = None
+    seed: int | None = None
+    candidate_sha: str | None = None
+    recorded_at: str | None = None
+
+
+class ResearchReplaySummary(BaseModel):
+    """Observed independent confirmation-replay metrics vs claimed candidate score."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metric_name: str | None = None
+    unit: str | None = None
+    direction: str | None = None
+    baseline_mean: float | None = None
+    candidate_mean: float | None = None
+    effect: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    baseline_invocations: int = Field(default=0, ge=0)
+    candidate_invocations: int = Field(default=0, ge=0)
+    best_claimed_score: float | None = None
+    critical_slice_regressions: list[str] = Field(default_factory=list)
+    falsifiers_triggered: list[str] = Field(default_factory=list)
+
+
+class ResearchAuditSummary(BaseModel):
+    """Deterministic anti-cheat vetoes plus 0-Lessons Evidence Auditor & Skeptic notes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding: Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None = None
+    rationale: str = ""
+    reusable_patch: bool = False
+    bundle_sha: str | None = None
+    audit_sha: str | None = None
+    auditor_report_sha: str | None = None
+    skeptic_report_sha: str | None = None
+    evidence_audit_complete: bool | None = None
+    promote_blocked_by_stage_two: bool = False
+    deterministic_vetoes: list[str] = Field(default_factory=list)
+    auditor_summary: str | None = None
+    auditor_verdict: str | None = None
+    auditor_findings_count: int = Field(default=0, ge=0)
+    skeptic_summary: str | None = None
+    skeptic_agrees: bool | None = None
+    skeptic_downgrade: str | None = None
+    skeptic_challenges_count: int = Field(default=0, ge=0)
+    outcome_tag: str | None = None
+    admissible_actions: list[str] = Field(default_factory=list)
+
+
+class ResearchBudgetDimensionSummary(BaseModel):
+    """Multi-dimensional resource budget totals for a research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    wall_seconds: int = Field(default=0, ge=0)
+    cpu_seconds: int = Field(default=0, ge=0)
+    gpu_seconds: int = Field(default=0, ge=0)
+    tokens: int = Field(default=0, ge=0)
+    trials: int = Field(default=0, ge=0)
+    parallelism: int = Field(default=0, ge=0)
+    output_bytes: int = Field(default=0, ge=0)
+
+
+class ResearchBudgetLedgerSummary(BaseModel):
+    """Reserved vs settled budget ledger accounting for one research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reserved: ResearchBudgetDimensionSummary = Field(default_factory=ResearchBudgetDimensionSummary)
+    settled: ResearchBudgetDimensionSummary = Field(default_factory=ResearchBudgetDimensionSummary)
+    peak_parallelism: int = Field(default=0, ge=0)
+    retained_allocations_count: int = Field(default=0, ge=0)
+    unknown_allocations_count: int = Field(default=0, ge=0)
+    utilization_ratio: float | None = Field(default=None, ge=0.0)
+    entries_count: int = Field(default=0, ge=0)
+
+
+class ResearchDecisionRecord(BaseModel):
+    """Immutable human synthesis decision entry from `research_decisions`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    decision_sha: str
+    action: str
+    target_kind: str | None = None
+    actor: str | None = None
+    reason: str = ""
+    status: str
+    created_at: str
+    applied_at: str | None = None
+
+
+class ResearchDetailResponse(BaseModel):
+    """Attempt-scoped read-only research detail served by `/api/specs/{spec_id}/research`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str | None = None
+    spec_id: str
+    title: str
+    run_id: str
+    attempt_id: str
+    epoch: int = Field(ge=1)
+    backend: str
+    substate: str
+    run_phase: RunPhase | None = None
+    needs_human_gate: NeedsHumanGate | None = None
+    active_revision: int = Field(default=0, ge=0)
+    base_oid: str
+    policy_sha: str
+    request_sha: str | None = None
+    deadline_at: str | None = None
+    created_at: str
+    updated_at: str
+    contract_summary: ResearchContractSummary | None = None
+    trials: list[ResearchTrialSummary] = Field(default_factory=list)
+    trials_total: int = Field(default=0, ge=0)
+    trials_truncated: bool = False
+    kept_count: int = Field(default=0, ge=0)
+    observed_replay_summary: ResearchReplaySummary | None = None
+    audit_summary: ResearchAuditSummary | None = None
+    budget_ledger_summary: ResearchBudgetLedgerSummary | None = None
+    decision_history: list[ResearchDecisionRecord] = Field(default_factory=list)
+    report_excerpt: str = ""
+    suggested_preview_cli: str | None = None
+    suggested_decide_cli: str | None = None
+    available_attempts: list[str] = Field(default_factory=list)
+
+
+class ResearchPortfolioSummary(BaseModel):
+    """Honest, non-gamed portfolio summary for research SPIKEs on `HarnessSnapshot`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_attempts: int = Field(default=0, ge=0)
+    audited_decisions_count: int = Field(default=0, ge=0)
+    claimed_wins_count: int = Field(default=0, ge=0)
+    independently_confirmed_count: int = Field(default=0, ge=0)
+    invalid_veto_count: int = Field(default=0, ge=0)
+    falsified_count: int = Field(default=0, ge=0)
+    inconclusive_count: int = Field(default=0, ge=0)
+    budget_discrepancy_count: int = Field(default=0, ge=0)
+    active_research_lessons_count: int = Field(default=0, ge=0)
+    research_lesson_reversal_count: int = Field(default=0, ge=0)
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
@@ -993,6 +1269,7 @@ class SpecView(SpecContract):
     hold_reason: str | None = None
     held_by: str | None = None
     forced_verify_profile: str | None = None
+    research_summary: ResearchDecisionSummary | None = None
 
 
 class PendingBackport(BaseModel):
@@ -1338,6 +1615,9 @@ class Lesson(BaseModel):
     deprecated_at: str | None = None
     last_validated_at: str | None = None
     review_after_days: int | None = Field(default=None, ge=1, le=3650)
+    provenance_spec_id: str | None = None
+    provenance_audit_sha: str | None = None
+    applicability_condition: str | None = Field(default=None, max_length=512)
 
     @model_validator(mode="before")
     @classmethod
@@ -1426,12 +1706,70 @@ class Lesson(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
+    @field_validator("provenance_spec_id")
+    @classmethod
+    def _validate_provenance_spec_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned or not SPEC_ID_PATTERN.match(cleaned):
+            raise ValueError(
+                f"Invalid provenance_spec_id: {value!r}; expected '<PREFIX>[-<SCOPE>]-<NNN>'."
+            )
+        return cleaned
+
+    @field_validator("provenance_audit_sha")
+    @classmethod
+    def _validate_provenance_audit_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not DIGEST_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid provenance_audit_sha: {value!r}; expected 64-char lowercase SHA-256 hex."
+            )
+        return cleaned
+
+    @field_validator("applicability_condition")
+    @classmethod
+    def _validate_applicability_condition(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("applicability_condition cannot contain NUL bytes")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("applicability_condition cannot be empty or whitespace-only")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_no_self_lineage(self) -> Lesson:
         if self.id in self.proposed_replaces:
             raise ValueError(f"Lesson {self.id} cannot include itself in proposed_replaces")
         if self.superseded_by is not None and self.superseded_by == self.id:
             raise ValueError(f"Lesson {self.id} cannot set superseded_by to itself")
+        prov_fields = (
+            self.provenance_spec_id,
+            self.provenance_audit_sha,
+            self.applicability_condition,
+        )
+        if any(field is not None for field in prov_fields):
+            if not all(field is not None for field in prov_fields):
+                raise ValueError(
+                    f"Lesson {self.id}: research provenance fields (provenance_spec_id, "
+                    "provenance_audit_sha, applicability_condition) must be set all-or-none"
+                )
+            if self.review_after_days is None or self.review_after_days < 1:
+                raise ValueError(
+                    f"Lesson {self.id}: research-derived lessons require positive review_after_days"
+                )
+            if not self.path_globs or not all(
+                is_anchored_non_global_glob(glob) for glob in self.path_globs
+            ):
+                raise ValueError(
+                    f"Lesson {self.id}: research-derived lessons require non-empty anchored "
+                    "non-global path_globs (rejecting **, *, ., ./, /*)"
+                )
         return self
 
 
@@ -1777,6 +2115,7 @@ class HarnessSnapshot(BaseModel):
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
     lesson_health: list[LessonHealthSummary] = Field(default_factory=list)
+    research_portfolio: ResearchPortfolioSummary | None = None
 
 
 class ProjectSummary(BaseModel):

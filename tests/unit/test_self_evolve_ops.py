@@ -5369,3 +5369,174 @@ def test_brief_lesson_audit_uses_pinned_watch_ref_over_stale_local_checkout_and_
     assert local_brief.stale_active_lesson_ids == []
     assert local_brief.partially_stale_active_lesson_ids == []
     assert local_brief.lesson_audits[0].matched_files_count == 1
+
+
+def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
+    tmp_path: Path,
+) -> None:
+    """proposal_writer reserved-ID materializer is create-only and halts on digest conflict."""
+    from forgecruise.ops.proposal_writer import (
+        SpecProposal,
+        SpecProposalConflictError,
+        apply_reserved_spec_proposal,
+        prepare_reserved_spec_proposal,
+        write_create_only_markdown_artifact,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+
+    # Untrusted LLM JSON schema must NOT expose provenance_from (prevents dedupe bypass/forgery)
+    assert "provenance_from" not in SpecProposal.model_json_schema().get("properties", {})
+
+    ctx = _make_workspace_context(tmp_path / "ws-prop", target_repo=tmp_path / "repo-prop")
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    source_spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="source-research",
+        title="Source research spike",
+        target_branch="main",
+        allowed_paths=["app/algo.py"],
+    )
+
+    proposal = SpecProposal(
+        kind=SpecKind.FEAT,
+        slug="clean-rewrite",
+        title="Clean rewrite from research",
+        target_branch="main",
+        allowed_paths=["app/algo.py"],
+        goal="Implement clean follow-up without patch import.",
+        in_scope=["Rewrite cleanly inside app/algo.py."],
+        acceptance_criteria=["Review and verify pass."],
+    )
+    prepared = prepare_reserved_spec_proposal(
+        spec_store,
+        proposal,
+        watch_branch="main",
+        reserved_spec_id="FEAT-050",
+        provenance_from=source_spike.id,
+    )
+    assert prepared.spec.id == "FEAT-050"
+    assert prepared.spec.status == SpecStatus.REVIEW_REQUIRED
+    assert prepared.spec.spec_approved is False
+    assert prepared.spec.provenance_from == source_spike.id
+    assert not prepared.dest_file.exists()
+
+    dest, created = apply_reserved_spec_proposal(
+        spec_store,
+        state_dir=ctx.state_dir,
+        reserved_spec_id=prepared.spec.id,
+        dest_file=prepared.dest_file,
+        rendered_bytes=prepared.rendered_bytes,
+        expected_digest=prepared.digest,
+        expected_provenance_from=source_spike.id,
+    )
+    assert created is True
+    assert dest.is_file()
+
+    # Exact digest replay adopts existing file without rewriting
+    dest2, created2 = apply_reserved_spec_proposal(
+        spec_store,
+        state_dir=ctx.state_dir,
+        reserved_spec_id=prepared.spec.id,
+        dest_file=prepared.dest_file,
+        rendered_bytes=prepared.rendered_bytes,
+        expected_digest=prepared.digest,
+        expected_provenance_from=source_spike.id,
+    )
+    assert created2 is False
+    assert dest2 == dest
+
+    # Content mismatch halts fail-closed
+    dest.write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(SpecProposalConflictError, match="conflicting digest"):
+        apply_reserved_spec_proposal(
+            spec_store,
+            state_dir=ctx.state_dir,
+            reserved_spec_id=prepared.spec.id,
+            dest_file=prepared.dest_file,
+            rendered_bytes=prepared.rendered_bytes,
+            expected_digest=prepared.digest,
+            expected_provenance_from=source_spike.id,
+        )
+
+    # Ancestor symlink escape is rejected BEFORE mkdir in create-only markdown writer
+    import hashlib
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    symlinked_docs = tmp_path / "docs-symlink"
+    symlinked_docs.symlink_to(outside)
+    content = b"# Report\n"
+    with pytest.raises(SpecProposalConflictError, match="symlink"):
+        write_create_only_markdown_artifact(
+            symlinked_docs / "experiments",
+            filename="2026-12-SPIKE-001.md",
+            content_bytes=content,
+            expected_digest=hashlib.sha256(content).hexdigest(),
+        )
+    assert not (outside / "experiments").exists()
+
+
+def test_brief_excludes_research_attempts_in_every_phase(tmp_path: Path) -> None:
+    from forgecruise.research.models import ResearchBudget
+
+    branch = "main"
+    engine_repo, _, _ = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    project = ctx.config.project_name
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="delivery", spec_id="FIX-001", phase=RunPhase.MERGED)
+        for sid in ("SPIKE-001", "SPIKE-002", "SPIKE-003"):
+            claimed = store.claim_research_attempt(
+                project_id=project,
+                spec_id=sid,
+                spec_sha="a" * 64,
+                base_oid="b" * 40,
+                policy_sha="c" * 64,
+                backend="sandbox",
+                budget=ResearchBudget(wall_seconds=60),
+                branch_name=f"fc/{sid}",
+                target_branch=branch,
+            )
+            assert claimed is not None
+            run, attempt = claimed
+            if sid == "SPIKE-001":
+                store.cancel_research_attempt_in_store(
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    project_id=project,
+                    spec_id=sid,
+                    owner=None,
+                    actor="alice",
+                    reason="Cancelled",
+                )
+            elif sid == "SPIKE-002":
+                store.record_research_infra_pause(
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    run_id=run.id,
+                    spec_id=sid,
+                    reason="Backend unavailable",
+                    suggested_cli="",
+                )
+                store.add_findings(
+                    [
+                        ReviewFinding(
+                            id="research-only",
+                            run_id=run.id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            category="research",
+                            title="Research only",
+                            file_path="report.md",
+                            detail="Not a delivery failure",
+                        )
+                    ]
+                )
+
+    brief = build_harness_evaluation_brief(ctx, engine_repo=engine_repo, watch_branch=branch)
+    assert brief.latest_run_id == "delivery"
+    assert brief.merged_runs_count == 1
+    assert not brief.active_runs
+    assert not brief.transient_interruptions
+    assert not brief.convergence_failures
+    assert not brief.finding_groups

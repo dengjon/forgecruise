@@ -157,6 +157,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/specs/{spec_id}/research": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Spec Research */
+        get: operations["getSpecResearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -349,6 +366,23 @@ export interface components {
             max_lines_warning: number;
         };
         /**
+         * DiscoveryTask
+         * @description Type A research regime: Discovery / Framing before implementation.
+         */
+        DiscoveryTask: {
+            /** Decision Blocked */
+            decision_blocked: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "A";
+            /** Rubric Sha */
+            rubric_sha: string;
+            /** Source Set Sha */
+            source_set_sha: string;
+        };
+        /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
          * @enum {string}
@@ -390,6 +424,25 @@ export interface components {
              * @default
              */
             sample_title: string;
+        };
+        /**
+         * FeasibilityTask
+         * @description Type C research regime: Falsifiable engineering feasibility spike.
+         */
+        FeasibilityTask: {
+            /** Baseline H0 */
+            baseline_h0: string;
+            /** Evaluation Plan Sha */
+            evaluation_plan_sha: string;
+            /** Falsifier */
+            falsifier: string;
+            /** Intervention H1 */
+            intervention_h1: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "C";
         };
         /**
          * FileChangeKind
@@ -518,6 +571,7 @@ export interface components {
             lesson_health?: components["schemas"]["LessonHealthSummary"][];
             /** Lessons */
             lessons?: components["schemas"]["Lesson"][];
+            research_portfolio?: components["schemas"]["ResearchPortfolioSummary"] | null;
             /** Suggestions */
             suggestions?: components["schemas"]["Suggestion"][];
             telemetry: components["schemas"]["TelemetryReport"];
@@ -541,6 +595,8 @@ export interface components {
          * @description Git-persisted engineering lesson stored in `specs/lessons/<LES-ID>.yaml`.
          */
         Lesson: {
+            /** Applicability Condition */
+            applicability_condition?: string | null;
             /** Applies To Kinds */
             applies_to_kinds?: components["schemas"]["SpecKind"][];
             /**
@@ -569,6 +625,10 @@ export interface components {
             promotion_target?: string | null;
             /** Proposed Replaces */
             proposed_replaces?: string[];
+            /** Provenance Audit Sha */
+            provenance_audit_sha?: string | null;
+            /** Provenance Spec Id */
+            provenance_spec_id?: string | null;
             /** Review After Days */
             review_after_days?: number | null;
             /** Source Run Id */
@@ -671,10 +731,34 @@ export interface components {
         MergeStrategy: "squash" | "squash_ff_only" | "merge" | "rebase";
         /**
          * NeedsHumanGate
-         * @description The four high-leverage human intervention gates.
+         * @description The five high-leverage human intervention gates.
          * @enum {string}
          */
-        NeedsHumanGate: "spec_review_required" | "path_boundary_violation" | "circuit_breaker_tripped" | "awaiting_pr_approval";
+        NeedsHumanGate: "spec_review_required" | "path_boundary_violation" | "circuit_breaker_tripped" | "awaiting_pr_approval" | "research_decision_required";
+        /**
+         * OptimizationTask
+         * @description Type B research regime: Scalar / Pareto metric optimization.
+         */
+        OptimizationTask: {
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "maximize" | "minimize";
+            /** Evaluation Plan Sha */
+            evaluation_plan_sha: string;
+            /** Metric Name */
+            metric_name: string;
+            /** Min Effect */
+            min_effect: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "B";
+            /** Unit */
+            unit: string;
+        };
         /**
          * OverviewResponse
          * @description Top-level project summary served by `/api/overview`.
@@ -848,6 +932,523 @@ export interface components {
          */
         ReasoningEffort: "none" | "low" | "medium" | "high" | "xhigh" | "max";
         /**
+         * ResearchAuditSummary
+         * @description Deterministic anti-cheat vetoes plus 0-Lessons Evidence Auditor & Skeptic notes.
+         */
+        ResearchAuditSummary: {
+            /** Admissible Actions */
+            admissible_actions?: string[];
+            /** Audit Sha */
+            audit_sha?: string | null;
+            /**
+             * Auditor Findings Count
+             * @default 0
+             */
+            auditor_findings_count: number;
+            /** Auditor Report Sha */
+            auditor_report_sha?: string | null;
+            /** Auditor Summary */
+            auditor_summary?: string | null;
+            /** Auditor Verdict */
+            auditor_verdict?: string | null;
+            /** Bundle Sha */
+            bundle_sha?: string | null;
+            /** Deterministic Vetoes */
+            deterministic_vetoes?: string[];
+            /** Evidence Audit Complete */
+            evidence_audit_complete?: boolean | null;
+            /** Finding */
+            finding?: ("framed" | "supported" | "falsified" | "inconclusive" | "invalid") | null;
+            /** Outcome Tag */
+            outcome_tag?: string | null;
+            /**
+             * Promote Blocked By Stage Two
+             * @default false
+             */
+            promote_blocked_by_stage_two: boolean;
+            /**
+             * Rationale
+             * @default
+             */
+            rationale: string;
+            /**
+             * Reusable Patch
+             * @default false
+             */
+            reusable_patch: boolean;
+            /** Skeptic Agrees */
+            skeptic_agrees?: boolean | null;
+            /**
+             * Skeptic Challenges Count
+             * @default 0
+             */
+            skeptic_challenges_count: number;
+            /** Skeptic Downgrade */
+            skeptic_downgrade?: string | null;
+            /** Skeptic Report Sha */
+            skeptic_report_sha?: string | null;
+            /** Skeptic Summary */
+            skeptic_summary?: string | null;
+        };
+        /**
+         * ResearchBudget
+         * @description Bounded multi-dimensional resource budget for a research attempt.
+         */
+        ResearchBudget: {
+            /**
+             * Cpu Seconds
+             * @default 0
+             */
+            cpu_seconds: number;
+            /**
+             * Gpu Seconds
+             * @default 0
+             */
+            gpu_seconds: number;
+            /**
+             * Output Bytes
+             * @default 67108864
+             */
+            output_bytes: number;
+            /**
+             * Parallelism
+             * @default 1
+             */
+            parallelism: number;
+            /**
+             * Tokens
+             * @default 0
+             */
+            tokens: number;
+            /**
+             * Trials
+             * @default 0
+             */
+            trials: number;
+            /** Wall Seconds */
+            wall_seconds: number;
+        };
+        /**
+         * ResearchBudgetDimensionSummary
+         * @description Multi-dimensional resource budget totals for a research attempt.
+         */
+        ResearchBudgetDimensionSummary: {
+            /**
+             * Cpu Seconds
+             * @default 0
+             */
+            cpu_seconds: number;
+            /**
+             * Gpu Seconds
+             * @default 0
+             */
+            gpu_seconds: number;
+            /**
+             * Output Bytes
+             * @default 0
+             */
+            output_bytes: number;
+            /**
+             * Parallelism
+             * @default 0
+             */
+            parallelism: number;
+            /**
+             * Tokens
+             * @default 0
+             */
+            tokens: number;
+            /**
+             * Trials
+             * @default 0
+             */
+            trials: number;
+            /**
+             * Wall Seconds
+             * @default 0
+             */
+            wall_seconds: number;
+        };
+        /**
+         * ResearchBudgetLedgerSummary
+         * @description Reserved vs settled budget ledger accounting for one research attempt.
+         */
+        ResearchBudgetLedgerSummary: {
+            /**
+             * Entries Count
+             * @default 0
+             */
+            entries_count: number;
+            /**
+             * Peak Parallelism
+             * @default 0
+             */
+            peak_parallelism: number;
+            reserved?: components["schemas"]["ResearchBudgetDimensionSummary"];
+            /**
+             * Retained Allocations Count
+             * @default 0
+             */
+            retained_allocations_count: number;
+            settled?: components["schemas"]["ResearchBudgetDimensionSummary"];
+            /**
+             * Unknown Allocations Count
+             * @default 0
+             */
+            unknown_allocations_count: number;
+            /** Utilization Ratio */
+            utilization_ratio?: number | null;
+        };
+        /**
+         * ResearchContract
+         * @description Versioned research contract embedded in opt-in `SPIKE` Spec frontmatter.
+         */
+        ResearchContract: {
+            /** Backend */
+            backend: string;
+            budget: components["schemas"]["ResearchBudget"];
+            /** Policy Sha */
+            policy_sha: string;
+            /** Question */
+            question: string;
+            /**
+             * Stage Two
+             * @default none
+             * @enum {string}
+             */
+            stage_two: "none" | "external_attestation_required";
+            /** Task */
+            task: components["schemas"]["DiscoveryTask"] | components["schemas"]["OptimizationTask"] | components["schemas"]["FeasibilityTask"];
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+        };
+        /**
+         * ResearchContractSummary
+         * @description Redacted plain-language summary of a research SPIKE contract.
+         */
+        ResearchContractSummary: {
+            /** Backend */
+            backend: string;
+            /** Baseline H0 */
+            baseline_h0?: string | null;
+            /** Decision Blocked */
+            decision_blocked?: string | null;
+            /** Direction */
+            direction?: ("maximize" | "minimize") | null;
+            /** Falsifier */
+            falsifier?: string | null;
+            /** Intervention H1 */
+            intervention_h1?: string | null;
+            /** Metric Name */
+            metric_name?: string | null;
+            /** Min Effect */
+            min_effect?: number | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "A" | "B" | "C";
+            /** Question */
+            question: string;
+            /**
+             * Stage Two
+             * @default none
+             * @enum {string}
+             */
+            stage_two: "none" | "external_attestation_required";
+            /** Unit */
+            unit?: string | null;
+        };
+        /**
+         * ResearchDecisionRecord
+         * @description Immutable human synthesis decision entry from `research_decisions`.
+         */
+        ResearchDecisionRecord: {
+            /** Action */
+            action: string;
+            /** Actor */
+            actor?: string | null;
+            /** Applied At */
+            applied_at?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Decision Sha */
+            decision_sha: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Revision */
+            revision: number;
+            /** Status */
+            status: string;
+            /** Target Kind */
+            target_kind?: string | null;
+        };
+        /**
+         * ResearchDecisionSummary
+         * @description Bounded read-only research attempt & Gate #5 summary projected on `SpecView`.
+         */
+        ResearchDecisionSummary: {
+            /**
+             * Active Revision
+             * @default 0
+             */
+            active_revision: number;
+            /** Admissible Actions */
+            admissible_actions?: string[];
+            /** Attempt Id */
+            attempt_id: string;
+            /** Backend */
+            backend: string;
+            /** Budget Utilization Ratio */
+            budget_utilization_ratio?: number | null;
+            /** Finding */
+            finding?: ("framed" | "supported" | "falsified" | "inconclusive" | "invalid") | null;
+            /**
+             * Has Vetoes
+             * @default false
+             */
+            has_vetoes: boolean;
+            /**
+             * Kept Count
+             * @default 0
+             */
+            kept_count: number;
+            /** Mode */
+            mode?: ("A" | "B" | "C") | null;
+            /**
+             * Reusable Patch
+             * @default false
+             */
+            reusable_patch: boolean;
+            /** Run Id */
+            run_id: string;
+            /** Substate */
+            substate: string;
+            /** Suggested Preview Cli */
+            suggested_preview_cli?: string | null;
+            /**
+             * Trials Count
+             * @default 0
+             */
+            trials_count: number;
+        };
+        /**
+         * ResearchDetailResponse
+         * @description Attempt-scoped read-only research detail served by `/api/specs/{spec_id}/research`.
+         */
+        ResearchDetailResponse: {
+            /**
+             * Active Revision
+             * @default 0
+             */
+            active_revision: number;
+            /** Attempt Id */
+            attempt_id: string;
+            audit_summary?: components["schemas"]["ResearchAuditSummary"] | null;
+            /** Available Attempts */
+            available_attempts?: string[];
+            /** Backend */
+            backend: string;
+            /** Base Oid */
+            base_oid: string;
+            budget_ledger_summary?: components["schemas"]["ResearchBudgetLedgerSummary"] | null;
+            contract_summary?: components["schemas"]["ResearchContractSummary"] | null;
+            /** Created At */
+            created_at: string;
+            /** Deadline At */
+            deadline_at?: string | null;
+            /** Decision History */
+            decision_history?: components["schemas"]["ResearchDecisionRecord"][];
+            /** Epoch */
+            epoch: number;
+            /**
+             * Kept Count
+             * @default 0
+             */
+            kept_count: number;
+            needs_human_gate?: components["schemas"]["NeedsHumanGate"] | null;
+            observed_replay_summary?: components["schemas"]["ResearchReplaySummary"] | null;
+            /** Policy Sha */
+            policy_sha: string;
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Report Excerpt
+             * @default
+             */
+            report_excerpt: string;
+            /** Request Sha */
+            request_sha?: string | null;
+            /** Run Id */
+            run_id: string;
+            run_phase?: components["schemas"]["RunPhase"] | null;
+            /** Spec Id */
+            spec_id: string;
+            /** Substate */
+            substate: string;
+            /** Suggested Decide Cli */
+            suggested_decide_cli?: string | null;
+            /** Suggested Preview Cli */
+            suggested_preview_cli?: string | null;
+            /** Title */
+            title: string;
+            /** Trials */
+            trials?: components["schemas"]["ResearchTrialSummary"][];
+            /**
+             * Trials Total
+             * @default 0
+             */
+            trials_total: number;
+            /**
+             * Trials Truncated
+             * @default false
+             */
+            trials_truncated: boolean;
+            /** Updated At */
+            updated_at: string;
+        };
+        /**
+         * ResearchPortfolioSummary
+         * @description Honest, non-gamed portfolio summary for research SPIKEs on `HarnessSnapshot`.
+         */
+        ResearchPortfolioSummary: {
+            /**
+             * Active Research Lessons Count
+             * @default 0
+             */
+            active_research_lessons_count: number;
+            /**
+             * Audited Decisions Count
+             * @default 0
+             */
+            audited_decisions_count: number;
+            /**
+             * Budget Discrepancy Count
+             * @default 0
+             */
+            budget_discrepancy_count: number;
+            /**
+             * Claimed Wins Count
+             * @default 0
+             */
+            claimed_wins_count: number;
+            /**
+             * Falsified Count
+             * @default 0
+             */
+            falsified_count: number;
+            /**
+             * Inconclusive Count
+             * @default 0
+             */
+            inconclusive_count: number;
+            /**
+             * Independently Confirmed Count
+             * @default 0
+             */
+            independently_confirmed_count: number;
+            /**
+             * Invalid Veto Count
+             * @default 0
+             */
+            invalid_veto_count: number;
+            /**
+             * Research Lesson Reversal Count
+             * @default 0
+             */
+            research_lesson_reversal_count: number;
+            /**
+             * Total Attempts
+             * @default 0
+             */
+            total_attempts: number;
+        };
+        /**
+         * ResearchReplaySummary
+         * @description Observed independent confirmation-replay metrics vs claimed candidate score.
+         */
+        ResearchReplaySummary: {
+            /**
+             * Baseline Invocations
+             * @default 0
+             */
+            baseline_invocations: number;
+            /** Baseline Mean */
+            baseline_mean?: number | null;
+            /** Best Claimed Score */
+            best_claimed_score?: number | null;
+            /**
+             * Candidate Invocations
+             * @default 0
+             */
+            candidate_invocations: number;
+            /** Candidate Mean */
+            candidate_mean?: number | null;
+            /** Ci High */
+            ci_high?: number | null;
+            /** Ci Low */
+            ci_low?: number | null;
+            /** Critical Slice Regressions */
+            critical_slice_regressions?: string[];
+            /** Direction */
+            direction?: string | null;
+            /** Effect */
+            effect?: number | null;
+            /** Falsifiers Triggered */
+            falsifiers_triggered?: string[];
+            /** Metric Name */
+            metric_name?: string | null;
+            /** Unit */
+            unit?: string | null;
+        };
+        /**
+         * ResearchSeedBinding
+         * @description Cryptographic binding tying a follow-up delivery Spec to an audited research seed.
+         */
+        ResearchSeedBinding: {
+            /** Audit Sha */
+            audit_sha: string;
+            /** Base Oid */
+            base_oid: string;
+            /** Evidence Sha */
+            evidence_sha: string;
+            /** Seed Patch Sha */
+            seed_patch_sha: string;
+            /** Source Attempt Id */
+            source_attempt_id: string;
+            /** Source Spec Id */
+            source_spec_id: string;
+        };
+        /**
+         * ResearchTrialSummary
+         * @description Bounded read-only trial trajectory entry for a research attempt.
+         */
+        ResearchTrialSummary: {
+            /** Candidate Sha */
+            candidate_sha?: string | null;
+            /** Claimed Score */
+            claimed_score?: number | null;
+            /** Parent Trial Id */
+            parent_trial_id?: string | null;
+            /** Recorded At */
+            recorded_at?: string | null;
+            /** Seed */
+            seed?: number | null;
+            /** Seq */
+            seq: number;
+            /** State */
+            state: string;
+            /** Trial Id */
+            trial_id: string;
+        };
+        /**
          * ReviewFinding
          * @description Structured finding emitted by the Independent Reviewer.
          */
@@ -1010,7 +1611,7 @@ export interface components {
          * @description Execution state machine phases for an autonomous run.
          * @enum {string}
          */
-        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "handed_off" | "needs_human" | "merged" | "aborted";
+        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "researching" | "handed_off" | "needs_human" | "merged" | "research_closed" | "aborted";
         /**
          * RunRecord
          * @description Durable runtime summary for a Spec execution attempt.
@@ -1263,6 +1864,10 @@ export interface components {
             promote_from?: string | null;
             /** Promotion Spec Id */
             promotion_spec_id?: string | null;
+            /** Provenance From */
+            provenance_from?: string | null;
+            research?: components["schemas"]["ResearchContract"] | null;
+            research_summary?: components["schemas"]["ResearchDecisionSummary"] | null;
             review_effort?: components["schemas"]["ReasoningEffort"] | null;
             /** Review Model */
             review_model?: string | null;
@@ -1275,6 +1880,7 @@ export interface components {
              * @default 0
              */
             runs_count: number;
+            seed_binding?: components["schemas"]["ResearchSeedBinding"] | null;
             /**
              * Slug
              * @default
@@ -1817,6 +2423,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SpecView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    getSpecResearch: {
+        parameters: {
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Run ID pinning an exact historical research attempt */
+                run_id?: string | null;
+                /** @description Optional Research Attempt ID */
+                attempt_id?: string | null;
+            };
+            header?: never;
+            path: {
+                spec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResearchDetailResponse"];
                 };
             };
             /** @description Validation Error */

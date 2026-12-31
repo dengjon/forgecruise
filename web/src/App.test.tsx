@@ -4062,4 +4062,206 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     expect(within(dialog).getByText("Forced verify profile:")).toBeInTheDocument();
     expect(within(dialog).getByText("historical-audit")).toBeInTheDocument();
   });
+
+  it("wires live researching runs, Gate #5 Needs Decision cards, SpecDrawer research detail, and Harness ResearchPortfolio across the 3-view console", async () => {
+    const researchSpecs = [
+      {
+        ...MOCK_SPECS_SUMMARY[0],
+        id: "SPIKE-088-LIVE",
+        title: "Active researching spike",
+        kind: "spike",
+        status: "active",
+        active_gate: null,
+        needs_you: false,
+        is_live: true,
+        latest_run_id: "run-res-live",
+        latest_run_phase: "researching",
+        research_summary: {
+          attempt_id: "att-run-res-live-e1",
+          run_id: "run-res-live",
+          mode: "B",
+          backend: "evolve-local",
+          substate: "executing",
+          trials_count: 6,
+          kept_count: 4,
+          finding: null,
+          reusable_patch: false,
+          active_revision: 0,
+          budget_utilization_ratio: 0.5,
+          has_vetoes: false,
+          admissible_actions: [],
+          suggested_preview_cli: null,
+        },
+      },
+      {
+        ...MOCK_SPECS_SUMMARY[0],
+        id: "SPIKE-088-GATE",
+        title: "Audited spike awaiting Gate #5 decision",
+        kind: "spike",
+        status: "needs_human",
+        active_gate: "research_decision_required",
+        needs_you: true,
+        is_live: false,
+        gate_reason: "Research audit completed (finding=supported).",
+        suggested_cli:
+          "forgecruise research preview SPIKE-088-GATE --action promote --to feat",
+        latest_run_id: "run-res-gate",
+        latest_run_phase: "needs_human",
+        research_summary: {
+          attempt_id: "att-run-res-gate-e1",
+          run_id: "run-res-gate",
+          mode: "C",
+          backend: "sandbox-local",
+          substate: "awaiting_decision",
+          trials_count: 3,
+          kept_count: 3,
+          finding: "supported",
+          reusable_patch: true,
+          active_revision: 0,
+          budget_utilization_ratio: 0.35,
+          has_vetoes: false,
+          admissible_actions: ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+          suggested_preview_cli:
+            "forgecruise research preview SPIKE-088-GATE --action promote --to feat",
+        },
+      },
+    ];
+    const researchRuns = [
+      {
+        id: "run-res-live",
+        spec_id: "SPIKE-088-LIVE",
+        phase: "researching",
+        branch_name: "fc/research-SPIKE-088-LIVE",
+        target_branch: "main",
+        autofix_round: 0,
+        max_autofix_rounds: 0,
+        pr_approved: false,
+        coding_ms: 0,
+        review_ms: 0,
+        autofix_ms: 0,
+        verify_ms: 0,
+        stage: "full",
+        status_reason: "",
+        started_at: "2026-12-31T01:00:00Z",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), window.location.origin);
+        let payload: unknown = [];
+        if (url.pathname === "/api/overview") {
+          payload = { ...MOCK_OVERVIEW, needs_you_count: 1, active_runs_count: 1 };
+        } else if (url.pathname === "/api/specs") {
+          payload = researchSpecs;
+        } else if (url.pathname === "/api/specs/SPIKE-088-GATE") {
+          payload = { ...researchSpecs[1], body_markdown: "## Hypothesis\nTest." };
+        } else if (url.pathname === "/api/specs/SPIKE-088-GATE/research") {
+          payload = {
+            spec_id: "SPIKE-088-GATE",
+            title: "Audited spike awaiting Gate #5 decision",
+            run_id: "run-res-gate",
+            attempt_id: "att-run-res-gate-e1",
+            epoch: 1,
+            backend: "sandbox-local",
+            substate: "awaiting_decision",
+            active_revision: 0,
+            base_oid: "a".repeat(40),
+            policy_sha: "b".repeat(64),
+            created_at: "2026-12-31T01:00:00Z",
+            updated_at: "2026-12-31T01:05:00Z",
+            contract_summary: {
+              question: "Does batching cut p95?",
+              backend: "sandbox-local",
+              mode: "C",
+              stage_two: "none",
+              baseline_h0: "Unbatched writes",
+              intervention_h1: "Batched writes",
+              falsifier: "Throughput drops",
+            },
+            trials: [],
+            decision_history: [],
+            report_excerpt: "Confirmed by replay.",
+            suggested_preview_cli:
+              "forgecruise research preview SPIKE-088-GATE --action promote --to feat",
+          };
+        } else if (url.pathname === "/api/runs") {
+          payload = researchRuns;
+        } else if (url.pathname === "/api/runs/run-res-live") {
+          payload = { ...researchRuns[0], steps: [], findings: [] };
+        } else if (url.pathname === "/api/specs/SPIKE-088-LIVE/research") {
+          payload = {
+            spec_id: "SPIKE-088-LIVE",
+            title: "Active researching spike",
+            run_id: "run-res-live",
+            attempt_id: "att-run-res-live-e1",
+            epoch: 1,
+            backend: "evolve-local",
+            substate: "executing",
+            active_revision: 0,
+            base_oid: "a".repeat(40),
+            policy_sha: "b".repeat(64),
+            created_at: "2026-12-31T01:00:00Z",
+            updated_at: "2026-12-31T01:05:00Z",
+            trials: [],
+            decision_history: [],
+            report_excerpt: "",
+          };
+        } else if (url.pathname === "/api/harness") {
+          payload = {
+            ...MOCK_HARNESS,
+            research_portfolio: {
+              total_attempts: 2,
+              audited_decisions_count: 1,
+              claimed_wins_count: 1,
+              independently_confirmed_count: 1,
+              invalid_veto_count: 0,
+              falsified_count: 0,
+              inconclusive_count: 0,
+              budget_discrepancy_count: 0,
+              active_research_lessons_count: 1,
+              research_lesson_reversal_count: 0,
+            },
+          };
+        }
+        return { ok: true, status: 200, json: async () => payload } as Response;
+      }),
+    );
+
+    render(<App />);
+
+    // 1. SpecsView: Live strip tracks researching run & Needs You card renders Needs Decision
+    await waitFor(() => {
+      expect(screen.getAllByText("Needs Decision").length).toBeGreaterThanOrEqual(1);
+    });
+    const liveRegion = screen.getByLabelText("Live active runs");
+    expect(within(liveRegion).getByText(/SPIKE-088-LIVE/)).toBeInTheDocument();
+
+    // Opening SpecDrawer loads /api/specs/SPIKE-088-GATE/research
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Needs You gates" })).getByText(
+        "SPIKE-088-GATE",
+      ),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Unbatched writes")).toBeInTheDocument();
+      expect(screen.getByText("Batched writes")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close spec drawer" }));
+
+    // 2. RunsView: Live filter includes researching run
+    fireEvent.click(screen.getByRole("button", { name: /Runs/i }));
+    const phaseGroup = await screen.findByRole("group", {
+      name: "Filter runs by phase",
+    });
+    fireEvent.click(within(phaseGroup).getByRole("button", { name: "Live" }));
+    expect(screen.getAllByText("run-res-live").length).toBeGreaterThanOrEqual(1);
+
+    // 3. HarnessView: ResearchPortfolioPanel renders alongside delivery telemetry
+    fireEvent.click(screen.getByRole("button", { name: /Harness/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("research-portfolio-panel")).toBeInTheDocument();
+    });
+  });
 });

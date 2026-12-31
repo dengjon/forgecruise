@@ -1,10 +1,16 @@
-import { Cpu, Laptop, Server } from "lucide-react";
+import { Cpu, FlaskConical, Laptop, Server } from "lucide-react";
 import type { RunRecord, SpecView } from "../api/client";
 
 interface SpecStageBadgeProps {
   spec: Pick<
     SpecView,
-    "handoff_stage" | "handoff_state" | "executor_host" | "active_gate" | "handoff"
+    | "handoff_stage"
+    | "handoff_state"
+    | "executor_host"
+    | "active_gate"
+    | "handoff"
+    | "latest_run_phase"
+    | "research_summary"
   >;
   compact?: boolean;
 }
@@ -36,6 +42,33 @@ export function SpecStageBadge({ spec, compact = false }: SpecStageBadgeProps) {
       <span className={`fc-pill fc-pill-accent fc-mono ${sizeClass}`}>
         <Server className={iconClass} />
         <span className="truncate">{label}</span>
+      </span>
+    );
+  }
+
+  if (spec.latest_run_phase === "researching") {
+    const modeSuffix = spec.research_summary?.mode
+      ? ` · Type ${spec.research_summary.mode}`
+      : "";
+    return (
+      <span
+        data-research-phase="researching"
+        className={`fc-pill fc-pill-blue fc-mono ${sizeClass}`}
+      >
+        <FlaskConical className={iconClass} />
+        <span className="truncate">Researching{modeSuffix}</span>
+      </span>
+    );
+  }
+
+  if (spec.latest_run_phase === "research_closed") {
+    return (
+      <span
+        data-research-phase="research_closed"
+        className={`fc-pill fc-pill-neutral fc-mono ${sizeClass}`}
+      >
+        <FlaskConical className={iconClass} />
+        <span className="truncate">Research Closed</span>
       </span>
     );
   }
@@ -88,13 +121,35 @@ export function AdeContextBadges({
 }
 
 interface RunStageBadgeProps {
-  run: Pick<RunRecord, "stage" | "executor_host">;
+  run: Pick<RunRecord, "stage" | "executor_host" | "phase">;
 }
 
 export function RunStageBadge({ run }: RunStageBadgeProps) {
   const stage = run.stage ?? "full";
   const host = run.executor_host ?? null;
 
+  if (run.phase === "researching") {
+    return (
+      <span
+        data-research-phase="researching"
+        className="fc-pill fc-pill-blue fc-mono !text-[10px]"
+      >
+        <FlaskConical className="h-2.5 w-2.5" />
+        {host ? `Researching · ${host}` : "Researching"}
+      </span>
+    );
+  }
+  if (run.phase === "research_closed") {
+    return (
+      <span
+        data-research-phase="research_closed"
+        className="fc-pill fc-pill-neutral fc-mono !text-[10px]"
+      >
+        <FlaskConical className="h-2.5 w-2.5" />
+        {host ? `Research Closed · ${host}` : "Research Closed"}
+      </span>
+    );
+  }
   if (stage === "dispatch") {
     return (
       <span className="fc-pill fc-pill-blue fc-mono !text-[10px]">

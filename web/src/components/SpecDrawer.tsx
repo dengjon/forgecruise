@@ -32,6 +32,7 @@ import {
   formatSuggestedBoundaryCli,
 } from "./BoundarySignals";
 import { CopyCommand } from "./CopyCommand";
+import { ResearchSignalsPanel, ResearchSummaryCard } from "./ResearchSignals";
 import { AdeContextBadges, SpecStageBadge } from "./StageBadges";
 import { StatusBadge } from "./StatusBadge";
 
@@ -40,6 +41,8 @@ interface SpecDrawerProps {
   runs: RunRecord[];
   allSpecs?: SpecView[];
   showProjectBadge?: boolean;
+  researchEventRevision?: number;
+  resetRevision?: number;
   onClose: () => void;
   onSelectSpec: (specId: string, projectId?: string | null) => void;
   onOpenRun: (runId: string, projectId?: string | null) => void;
@@ -52,6 +55,8 @@ export function SpecDrawer({
   runs,
   allSpecs = [],
   showProjectBadge = false,
+  researchEventRevision = 0,
+  resetRevision = 0,
   onClose,
   onSelectSpec,
   onOpenRun,
@@ -274,6 +279,9 @@ export function SpecDrawer({
             {activeSpec.boundary_pause ? (
               <BoundaryPausePanel pause={activeSpec.boundary_pause} />
             ) : null}
+            {activeSpec.research_summary ? (
+              <ResearchSummaryCard summary={activeSpec.research_summary} />
+            ) : null}
             {errorExcerpt ? (
               <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">
                 {errorExcerpt}
@@ -292,6 +300,22 @@ export function SpecDrawer({
               provider={adeProvider}
               workspaceRef={adeWorkspaceRef}
               sessionRef={adeSessionRef}
+            />
+          </div>
+        )}
+
+        {/* Scoped Read-Only Research Lifecycle, Trial Curve & Gate #5 Panel */}
+        {(activeSpec.research != null ||
+          activeSpec.research_summary != null ||
+          activeSpec.latest_run_phase === "researching" ||
+          activeSpec.latest_run_phase === "research_closed") && (
+          <div className="mt-4">
+            <ResearchSignalsPanel
+              key={`${activeSpec.project_id ?? "default"}:${activeSpec.id}`}
+              specId={activeSpec.id}
+              projectId={activeSpec.project_id ?? null}
+              researchEventRevision={researchEventRevision}
+              resetRevision={resetRevision}
             />
           </div>
         )}

@@ -67,6 +67,16 @@ target_cluster_keys:
    - `forgecruise lesson promote <LES-ID> --to "<guardrail-ref>"` archives a lesson after graduating its invariant into a deterministic linter, test, or CI check.
    - `forgecruise lesson supersede <OLD-ID...> --by <NEW-ID>` atomically replaces one or more lessons using a crash-safe durable transaction journal (recording `superseded_by` and activating the replacement candidate by default).
 
+### Scoped Research Negative-Lesson Distillation & Hygiene
+
+Confirmed `falsified` research `DROP` closeouts (`forgecruise research decide <SPIKE-ID> --action drop ...`) with concrete counterexamples distill a create-only `candidate` `Lesson` via `research_outbox` + `forgecruise/ops/proposal_writer.py` (default `review_after_days: 90`, never auto-activating, and never emitted for `inconclusive` or `invalid` outcomes). Research-derived lessons carry three optional backward-compatible fields (omitted from legacy YAML when unset):
+
+- `provenance_spec_id`: Originating research Spec ID (`SPEC_ID_PATTERN`).
+- `provenance_audit_sha`: 64-hex SHA-256 of the combined research audit.
+- `applicability_condition`: Bounded non-blank condition rendered inside the canonical `render_lesson_prompt_block()` UTF-8 byte budget (so both `select_lessons_within_budget` and `compute_lesson_health.prompt_bytes` measure exact bytes including the condition).
+
+Validation enforces **all-or-none provenance**, positive `review_after_days`, and non-empty anchored non-global `path_globs` (rejecting `**`, `*`, `.`, `./`, `/*`). Before ranking, `LessonInjector.select_for_coding` additionally requires `status == active`, `superseded_by is None`, concrete non-empty `spec.allowed_paths` or `changed_files` (no match-all fallback), a valid UTC timestamp (`last_validated_at or created_at`), and explicit non-expiry (`now_utc <= anchor + timedelta(days=review_after_days)`). Like Independent Review, the 0-Lessons Research Evidence Auditor & Skeptic (`forgecruise/research/evidence_auditor.py`) never receive `specs/lessons/`.
+
 ### Lesson Health Diagnostics & Web Console Badges (`forgecruise/harness/lesson_health.py`)
 
 `compute_lesson_health()` evaluates zero-subprocess read-only attribution metrics (`inject_runs_count`, `reviewed_inject_runs_count`, `recurrence_runs_count`, `recurrence_rate`, `prompt_bytes`, and post-deprecation rebound counts) paired with opt-in Git glob/churn audits (`collect_lesson_git_audit()`):

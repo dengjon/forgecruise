@@ -25,7 +25,7 @@ from forgecruise.engine._planner_rules import (
     plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
-    promotion_members_ready,
+    promotion_members_ready_for_runtime,
     rotate_promotion_candidates,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -314,13 +314,14 @@ class WorkPlanner:
         )
         specs_by_id = {item.id: item for item in specs}
         envelopes = self.runtime.read_handoff_envelopes(pull_first=False)
+        promo_check = lambda s, all_s: promotion_members_ready_for_runtime(self.runtime, s, all_s)  # noqa: E731
         plans = self.collect_plans(
             specs=specs,
             envelopes_by_id=envelopes,
             effective_role=role,
             effective_owner=owner,
             normalized_spec_id=norm_id,
-            promotion_check=promotion_members_ready,
+            promotion_check=promo_check,
             conflict_probe=None
             if self.runtime.store.read_only
             else dispatch_conflict_probe(self.runtime, stop_event),

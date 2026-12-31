@@ -1157,6 +1157,89 @@ def test_docker_run_forwards_idle_timeout_and_preserves_timeout_reason(
     assert "cleanup unconfirmed" in res_bad_cleanup.stderr.lower()
 
 
+def test_docker_run_research_replay_qualification_gate() -> None:
+    """FEAT-084: Isolated replay rejects extra_ro_mounts, cache_mounts, floating tags, & network."""
+    from forgecruise.config import ResearchIsolationMode
+    from forgecruise.verify_executors import (
+        ReplayIsolationError,
+        qualify_research_replay_executor,
+    )
+
+    clean = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(
+            mode=VerifyExecutorMode.DOCKER_RUN,
+            image=PINNED_IMAGE,
+            network="none",
+            read_only_rootfs=True,
+        )
+    )
+    qual = qualify_research_replay_executor(
+        clean,
+        require_isolated=True,
+        search_isolation=ResearchIsolationMode.ISOLATED_CONTAINER,
+    )
+    assert qual.isolation_mode == ResearchIsolationMode.ISOLATED_CONTAINER
+    assert qual.image == PINNED_IMAGE
+
+    bad_configs = [
+        (
+            "extra_ro_mounts",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+                extra_ro_mounts=[
+                    HostReadOnlyMount(host_path="/opt/data", container_path="/mnt/data")
+                ],
+            ),
+        ),
+        (
+            "cache_mounts",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+                cache_mounts=[VerifyCacheMount(name="pip", target="/cache/pip")],
+            ),
+        ),
+        (
+            "@sha256:",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=FLOATING_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+            ),
+        ),
+        (
+            "network='none'",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="bridge",
+                read_only_rootfs=True,
+            ),
+        ),
+        (
+            "read_only_rootfs=True",
+            VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=False,
+            ),
+        ),
+    ]
+    for expected_msg, cfg in bad_configs:
+        with pytest.raises(ReplayIsolationError, match=expected_msg):
+            qualify_research_replay_executor(
+                DockerRunVerifyExecutor(cfg),
+                require_isolated=True,
+            )
+
+
 def test_docker_run_per_slot_cache_resolution_disjointness_and_fail_closed_guards(
     tmp_path: Path,
 ) -> None:
@@ -1707,3 +1790,36 @@ def test_per_slot_lock_covers_inspection_through_abnormal_client_cleanup(
     retry = executor.execute(request)
     assert retry.returncode == exit_code and retry.stderr == "client failed"
     assert not list(state.rglob("*.quarantined.json"))
+
+
+def test_docker_replay_deadline_spent_during_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    (tmp_path / ".git").mkdir()
+
+    def inspect(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        assert cmd[1:3] == ["image", "inspect"]
+        assert kwargs["timeout_sec"] == pytest.approx(0.2)
+        now[0] += 0.4
+        return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 400)
+
+    monkeypatch.setattr("forgecruise.verify_executors.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", inspect)
+    executor = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE),
+        prepend_worktree_pythonpath=False,
+    )
+    with pytest.raises(WorkspaceError, match="deadline expired"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=tmp_path,
+                verify_cmd="true",
+                env={},
+                timeout_sec=0.2,
+                deadline_monotonic=0.2,
+            )
+        )

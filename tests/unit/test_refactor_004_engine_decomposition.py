@@ -6679,6 +6679,40 @@ def test_unavailable_profile_during_converge_reuse_pauses(
     assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
 
 
+def test_feat_085_research_lane_module_wiring_and_closed_archival_isolation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """ResearchLaneCoordinator is wired line-neutrally and archive_closed_spec stays CLOSED."""
+    assert (REPO_ROOT / "forgecruise" / "engine" / "research_lane.py").is_file()
+    cfg = _init_fc_repo(temp_repo, default_verify_cmd="true")
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    assert engine.research_lane is engine.runtime.research_lane
+
+    spike = spec_store.create_spec(
+        kind=SpecKind.SPIKE,
+        slug="closed-archive-check",
+        title="Verify CLOSED archival distinct from MERGED",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    archived = spec_store.archive_closed_spec(spike.id)
+    assert archived.archived is True
+    assert archived.status == SpecStatus.CLOSED
+    # Idempotent replay
+    assert spec_store.archive_closed_spec(spike.id).status == SpecStatus.CLOSED
+    # Downstream dependency is NOT satisfied by CLOSED
+    downstream = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="blocked-by-closed",
+        title="Blocked by closed spike",
+        target_branch="main",
+        depends_on=[spike.id],
+        allowed_paths=["app/"],
+    )
+    by_id = {s.id: s for s in spec_store.list_specs(include_archived=True)}
+    assert engine.runtime.are_dependencies_merged(downstream, by_id) is False
+
+
 def test_optimistic_trial_merge_bounded_launches_and_verify_ms_accumulation(
     temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

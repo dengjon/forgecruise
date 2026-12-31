@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from forgecruise.ade.orca import (
     OrcaAgentRunner,
@@ -32,6 +32,7 @@ from forgecruise.config import (
     WebhookTriggerConfig,
     WorkspaceContext,
     WorkspaceMode,
+    resolve_research_docs_paths,
     validate_orca_surface_compatibility,
 )
 from forgecruise.detect import RunnerCapabilities
@@ -40,13 +41,14 @@ from forgecruise.engine._helpers import (
     default_headless_review_kind,
     resolve_stage_runner_config,
 )
+from forgecruise.engine.research_lane import ResearchPathsContext
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.bitbucket import BitbucketAdapter
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubCLIAdapter
 from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import ReasoningEffort
+from forgecruise.models import ReasoningEffort, SpecContract
 from forgecruise.notifications import (
     CommandSink,
     CompositeEventNotifier,
@@ -55,8 +57,26 @@ from forgecruise.notifications import (
     SinkRegistration,
     WebhookSink,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
+from forgecruise.ports import (
+    AgentRunner,
+    GitHostAdapter,
+    ResearchBackend,
+    WorkspaceSandbox,
+    WorktreeObserver,
+)
 from forgecruise.repos import RepoManager
+from forgecruise.research.adapters import (
+    REGISTERED_ADAPTER_KINDS,
+    create_registered_research_adapter,
+)
+from forgecruise.research.audit import ReplayEvaluationPlan
+from forgecruise.research.exchange import (
+    DEFAULT_MAX_JSON_BYTES,
+    ExchangeError,
+    _open_regular_file_nofollow_bounded,
+    parse_untrusted_json_bytes,
+)
+from forgecruise.research.models import DiscoveryTask
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
@@ -421,6 +441,86 @@ def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None
     return runners
 
 
+def build_research_paths(ctx: WorkspaceContext) -> ResearchPathsContext | None:
+    """Resolve `ResearchPathsContext` from `WorkspaceContext` (zero `cwd` fallback)."""
+    try:
+        docs = resolve_research_docs_paths(ctx)
+    except ConfigError:
+        if ctx.config.research_policy.enabled:
+            raise
+        return None
+    return ResearchPathsContext(
+        specs_root=ctx.specs_root,
+        state_dir=ctx.state_dir,
+        experiments_docs_dir=docs.experiments_dir,
+        adr_docs_dir=docs.adr_dir,
+        lessons_dir=ctx.lessons_dir,
+    )
+
+
+REGISTERED_RESEARCH_BACKENDS: tuple[str, ...] = REGISTERED_ADAPTER_KINDS
+
+
+def load_research_plan(state_dir: Path, spec: SpecContract) -> ReplayEvaluationPlan | None:
+    """Resolve only controller-owned, content-addressed plans, never a worker path."""
+    if spec.research is None or isinstance(spec.research.task, DiscoveryTask):
+        return None
+    digest = spec.research.task.evaluation_plan_sha
+    path = state_dir / "research" / "plans" / f"{digest}.json"
+    try:
+        raw = _open_regular_file_nofollow_bounded(path, max_bytes=DEFAULT_MAX_JSON_BYTES)
+        parse_untrusted_json_bytes(raw)
+        plan = TypeAdapter(ReplayEvaluationPlan).validate_json(raw, strict=True)
+        if plan.scenarios and plan.compute_seal_sha() == digest:
+            return plan
+    except (OSError, ExchangeError, ValueError):
+        pass
+    return None
+
+
+def build_research_backend_factory(
+    ctx: WorkspaceContext,
+    *,
+    store: RuntimeStore | None = None,
+    verify_executor: VerifyExecutor | None = None,
+    expected_policy_shas: Mapping[str, str] | None = None,
+) -> Callable[[str], ResearchBackend]:
+    """Resolve registered research adapters from `local.yaml` bindings with paired isolation.
+
+    Supports `local_process`, `container`, `autoresearch`, `openevolve`, `shinkaevolve`,
+    and `discovery`, validating `allowed_backends`, `backend_bindings`, optional
+    `expected_policy_shas`, and paired search + replay isolation before dispatch.
+    """
+    policy = ctx.config.research_policy
+    state_root = ctx.state_dir / "research" / "adapters"
+    resolved_verify_executor = (
+        verify_executor if verify_executor is not None else build_verify_executor(ctx)
+    )
+
+    def _create(backend_name: str) -> ResearchBackend:
+        expected_sha = (
+            expected_policy_shas.get(backend_name) if expected_policy_shas is not None else None
+        )
+        return create_registered_research_adapter(
+            backend_name=backend_name,
+            policy=policy,
+            state_root=state_root,
+            forbidden_host_roots=(
+                ctx.control_root,
+                ctx.workspace_root,
+                ctx.target_repo,
+                ctx.state_dir,
+                ctx.worktrees_dir,
+            ),
+            store=store,
+            verify_executor=resolved_verify_executor,
+            docker_bin=ctx.config.verify_executor.docker_bin,
+            expected_policy_sha=expected_sha,
+        )
+
+    return _create
+
+
 def build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore | None = None,
@@ -571,6 +671,12 @@ def build_engine(
 
     host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
     injector = LessonInjector(resolved_lesson_store, policy=cfg.lesson_policy)
+    research_paths = build_research_paths(ctx)
+    research_backend_factory = build_research_backend_factory(
+        ctx,
+        store=store,
+        verify_executor=getattr(sandbox, "verify_executor", None),
+    )
     return WorkflowEngine(
         repo_root=ctx.target_repo,
         config=cfg,
@@ -591,6 +697,9 @@ def build_engine(
         repo_locks=resolved_locks,
         agent_call_semaphore=resolved_agent_sem,
         worktree_observer=worktree_observer,
+        research_paths=research_paths,
+        backend_factory=research_backend_factory,
+        evaluation_plan_resolver=lambda spec: load_research_plan(ctx.state_dir, spec),
     )
 
 
@@ -719,6 +828,8 @@ class EngineFactory:
     build_runner = staticmethod(build_runner)
     build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
+    build_research_paths = staticmethod(build_research_paths)
+    build_research_backend_factory = staticmethod(build_research_backend_factory)
     build_engine = staticmethod(build_engine)
     build_event_notifier = staticmethod(build_event_notifier)
     build_webhook_wakeup_server = staticmethod(build_webhook_wakeup_server)

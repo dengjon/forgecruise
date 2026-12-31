@@ -14,7 +14,10 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from forgecruise.engine.research_lane import ResearchLaneCoordinator
 
 from forgecruise.config import (
     SQUASH_FF_ONLY_ERROR,
@@ -192,15 +195,30 @@ class EngineRuntime:
         self.lesson_provider = lesson_provider
         self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
         self.project_id, self.cli_flag = project_id, cli_flag
+        spec_store.research_managed_ids = lambda: store.list_research_managed_spec_ids(
+            project_id=project_id
+        )
         self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
         self._commit_status_lock = threading.Lock()
         self._last_verified_profile_lock = threading.Lock()
         self._last_verified_profile_by_run: dict[str, tuple[str, str]] = {}
         self._claim_stops: dict[str, threading.Event] = {}
         self._claim_lock = threading.Lock()
+        self.research_lane: ResearchLaneCoordinator | None = None
         self.git_ops = TargetGitOps(
             repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
         )
+
+    def is_research_managed(self, spec_id: str, spec: SpecContract | None = None) -> bool:
+        """Return True iff `spec` has a research contract OR durable `research_attempts`."""
+        if spec is not None and spec.research is not None:
+            return True
+        return self.store.has_research_attempts(spec_id, project_id=self.project_id) is True
+
+    def require_delivery_spec(self, spec: SpecContract) -> None:
+        """Reject research at delivery entry points before any side effects."""
+        if self.is_research_managed(spec.id, spec):
+            raise ValueError(f"Refusing delivery operation for research-managed Spec {spec.id}.")
 
     def sync_specs(self) -> list[SpecContract]:
         with self.spec_store.locked():
@@ -1917,6 +1935,11 @@ class EngineRuntime:
         error_excerpt: str = "",
         expected_blob_oid: str | None = _UNSET,
     ) -> None:
+        if self.is_research_managed(spec.id, spec):
+            raise ValueError(
+                f"Spec {spec.id} is research-managed and cannot publish generic fc/state "
+                "handoff envelopes."
+            )
         if not self.handoff_enabled():
             return
         assert self.handoff_channel is not None

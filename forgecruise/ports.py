@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -21,6 +22,13 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
     SpecContract,
+)
+from forgecruise.research.models import (
+    ExperimentTrial,
+    ResearchArtifactBundle,
+    ResearchJob,
+    ResearchProgress,
+    ResearchRequest,
 )
 from forgecruise.verify_executors import (
     VerifyExecutionRequest as VerifyExecutionRequest,
@@ -445,3 +453,43 @@ class EventNotifier(Protocol):
 
     def close(self, timeout_sec: float = 5.0) -> None:
         """Flush queued notifications up to `timeout_sec` and stop worker threads."""
+
+
+class ResearchLookupUncertainError(RuntimeError):
+    """Raised by `ResearchBackend.lookup` when absence cannot be confirmed."""
+
+
+@runtime_checkable
+class ResearchBackend(Protocol):
+    """Narrow 6-verb execution protocol for isolated exploratory/autoresearch backends."""
+
+    def ensure_started(self, request: ResearchRequest) -> ResearchJob:
+        """Idempotently start or attach to the backend job for `request`."""
+
+    def lookup(
+        self,
+        attempt_id: str,
+        *,
+        request_sha: str | None = None,
+    ) -> ResearchJob | None:
+        """Return the known job for `attempt_id`, or `None` ONLY on confirmed absence.
+
+        Must raise `ResearchLookupUncertainError` on transport, timeout, or state uncertainty.
+        """
+
+    def events(
+        self,
+        job_handle: str,
+        *,
+        after_seq: int = 0,
+    ) -> Sequence[ResearchProgress | ExperimentTrial]:
+        """Return ordered progress/trial events strictly after `after_seq`."""
+
+    def status(self, job_handle: str) -> ResearchJob:
+        """Return the current backend job status snapshot for `job_handle`."""
+
+    def collect(self, job_handle: str) -> ResearchArtifactBundle:
+        """Collect and return the immutable `ResearchArtifactBundle` for `job_handle`."""
+
+    def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:
+        """Request idempotent cancellation of `job_handle` and return updated job state."""

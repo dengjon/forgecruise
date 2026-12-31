@@ -28,6 +28,7 @@ import {
   FindingCategoryBadge,
 } from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
+import { ResearchSignalsPanel } from "../components/ResearchSignals";
 import { AdeContextBadges, RunStageBadge } from "../components/StageBadges";
 import { StatusBadge } from "../components/StatusBadge";
 import {
@@ -588,6 +589,13 @@ export function RunsView({
         detail.suggested_cli.includes("approve-boundary")
       ),
   );
+  const isResearchRunDetail = Boolean(
+    detail &&
+      (detail.phase === "researching" ||
+        detail.phase === "research_closed" ||
+        detail.needs_human_gate === "research_decision_required" ||
+        detail.branch_name.startsWith("fc/research-")),
+  );
 
   const renderInlineFindings = (
     roundFindings: ReviewFinding[],
@@ -1023,6 +1031,18 @@ export function RunsView({
                 <CopyCommand command={detail.suggested_cli} />
               )}
             </div>
+
+            {/* Attempt-Bound Read-Only Research Lifecycle Panel (scoped to exact run_id) */}
+            {isResearchRunDetail ? (
+              <ResearchSignalsPanel
+                key={`${detail.project_id ?? activeProject ?? "default"}:${detail.spec_id}:${detail.id}`}
+                specId={detail.spec_id}
+                projectId={detail.project_id ?? activeProject}
+                runId={detail.id}
+                researchEventRevision={activeRunEventRev}
+                resetRevision={resetRevision}
+              />
+            ) : null}
 
             {/* Inspector Sub-Tabs: Round Timeline | Changed Files (N) */}
             <div className="fc-panel overflow-hidden">

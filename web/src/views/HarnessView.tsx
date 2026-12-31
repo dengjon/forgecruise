@@ -24,6 +24,7 @@ import {
   FindingCategoryBadge,
 } from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
+import { ResearchPortfolioPanel } from "../components/ResearchSignals";
 import { StatusBadge } from "../components/StatusBadge";
 import {
   formatDurationMs,
@@ -547,6 +548,11 @@ export function HarnessView({
           </div>
         </div>
       </section>
+
+      {/* Isolated Research SPIKE Portfolio Telemetry */}
+      {harness.research_portfolio ? (
+        <ResearchPortfolioPanel portfolio={harness.research_portfolio} />
+      ) : null}
 
       {/* Diagnostics & Advisory Suggestions */}
       <div className="grid gap-4 lg:grid-cols-2">

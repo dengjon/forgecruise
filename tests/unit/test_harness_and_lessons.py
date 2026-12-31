@@ -2306,3 +2306,195 @@ def test_verify_timeout_classified_in_diagnostics_and_harness_brief() -> None:
     vto_suggestions = [s for s in snap.suggestions if s.category == "verify_timeout"]
     assert len(vto_suggestions) == 1
     assert "verify_idle_timeout_sec" in vto_suggestions[0].action_hint
+
+
+def test_research_decision_required_is_not_a_failure_cluster_or_convergence_failure() -> None:
+    from forgecruise.harness.diagnostics import EXPECTED_NON_FAILURE_GATES, cluster_failures
+
+    run = RunRecord(
+        id="run-res-1",
+        spec_id="SPIKE-083",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/SPIKE-083-bench",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+        status_reason="Evidence bundle ready for human synthesis decision.",
+    )
+    clusters = cluster_failures([run], [])
+    assert clusters == []
+    assert NeedsHumanGate.RESEARCH_DECISION_REQUIRED in EXPECTED_NON_FAILURE_GATES
+
+
+def test_research_lesson_prompt_rendering_redaction_and_legacy_yaml_stability(
+    tmp_path: Path,
+) -> None:
+    """FEAT-087: applicability_condition renders in prompt block, redacts, and omits on legacy."""
+    from forgecruise.harness.lessons import render_lesson_prompt_block
+    from forgecruise.projections import redact_lesson
+
+    lessons_dir = tmp_path / "lessons"
+    store = FilesystemLessonStore(lessons_dir)
+
+    legacy = Lesson(
+        id="LES-001",
+        title="Legacy rule",
+        status=LessonStatus.ACTIVE,
+        path_globs=["app/**"],
+        cue="Editing app",
+        guidance="Keep behavior deterministic.",
+        created_at="2026-12-01T00:00:00Z",
+    )
+    store.save_lesson(legacy)
+    legacy_yaml = (lessons_dir / "LES-001.yaml").read_text(encoding="utf-8")
+    assert "provenance_spec_id" not in legacy_yaml
+    assert "applicability_condition" not in legacy_yaml
+    assert "- Applicability:" not in render_lesson_prompt_block(legacy)
+
+    fake_pat = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
+    research_les = Lesson(
+        id="LES-002",
+        title="Avoid falsified retry heuristic",
+        status=LessonStatus.ACTIVE,
+        path_globs=["app/service.py"],
+        cue="Editing app/service.py",
+        guidance="Do not bypass backoff.",
+        counterexample="Throughput dropped 40% in SPIKE-009.",
+        created_at="2026-12-01T00:00:00Z",
+        review_after_days=90,
+        provenance_spec_id="SPIKE-009",
+        provenance_audit_sha="a" * 64,
+        applicability_condition=f"Applies under high contention ({fake_pat})",
+    )
+    redacted = redact_lesson(research_les)
+    assert fake_pat not in (redacted.applicability_condition or "")
+    assert "- Applicability:" in render_lesson_prompt_block(redacted)
+
+
+def test_delivery_telemetry_and_clusters_exclude_research_runs_across_all_phases() -> None:
+    """Durable (project_id, run_id) research membership isolates delivery KPIs across all phases."""
+    from forgecruise.harness.diagnostics import build_harness_snapshot, cluster_failures
+    from forgecruise.harness.telemetry import compute_telemetry, filter_delivery_runs
+    from forgecruise.models import (
+        FindingSeverity,
+        ResearchPortfolioSummary,
+        ReviewFinding,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+
+    delivery_alpha = RunRecord(
+        id="run-001",
+        project_id="alpha",
+        spec_id="FEAT-001",
+        phase=RunPhase.MERGED,
+        branch_name="fc/FEAT-001",
+        target_branch="main",
+        coding_ms=1000,
+        review_ms=500,
+        verify_ms=300,
+    )
+    # Same run_id in beta, but owned by a research attempt that ended in NEEDS_HUMAN/ABORTED
+    research_beta_needs_human = RunRecord(
+        id="run-001",
+        project_id="beta",
+        spec_id="SPIKE-001",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/research-SPIKE-001",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        status_reason="Research infra abort",
+        coding_ms=9000,
+        review_ms=9000,
+    )
+    research_alpha_aborted = RunRecord(
+        id="run-002",
+        project_id="alpha",
+        spec_id="SPIKE-002",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/research-SPIKE-002",
+        target_branch="main",
+    )
+    research_alpha_live = RunRecord(
+        id="run-003",
+        project_id="alpha",
+        spec_id="SPIKE-003",
+        phase=RunPhase.RESEARCHING,
+        branch_name="fc/research-SPIKE-003",
+        target_branch="main",
+    )
+    research_alpha_closed = RunRecord(
+        id="run-004",
+        project_id="alpha",
+        spec_id="SPIKE-004",
+        phase=RunPhase.RESEARCH_CLOSED,
+        branch_name="fc/research-SPIKE-004",
+        target_branch="main",
+    )
+
+    all_runs = [
+        delivery_alpha,
+        research_beta_needs_human,
+        research_alpha_aborted,
+        research_alpha_live,
+        research_alpha_closed,
+    ]
+    research_keys = {
+        ("beta", "run-001"),
+        ("alpha", "run-002"),
+        ("alpha", "run-003"),
+        ("alpha", "run-004"),
+    }
+    findings = [
+        ReviewFinding(
+            id="f-beta-res",
+            project_id="beta",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="correctness",
+            title="Should be excluded",
+        )
+    ]
+    steps_by_run = {
+        ("beta", "run-001"): [
+            TimelineStep(
+                id="s-beta-res",
+                run_id="run-001",
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="Research verify error",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            )
+        ]
+    }
+
+    filtered = filter_delivery_runs(all_runs, research_run_keys=research_keys)
+    assert [(r.project_id, r.id) for r in filtered] == [("alpha", "run-001")]
+
+    telemetry = compute_telemetry(all_runs, findings, research_run_keys=research_keys)
+    assert telemetry.total_runs == 1
+    assert telemetry.merged_runs == 1
+    assert telemetry.needs_human_runs == 0
+    assert telemetry.aborted_runs == 0
+    assert telemetry.active_runs == 0
+    assert telemetry.first_pass_review_rate == 1.0
+
+    clusters = cluster_failures(
+        all_runs, findings, steps_by_run=steps_by_run, research_run_keys=research_keys
+    )
+    assert clusters == []
+
+    portfolio = ResearchPortfolioSummary(total_attempts=4, invalid_veto_count=1)
+    snap = build_harness_snapshot(
+        runs=all_runs,
+        findings=findings,
+        lessons=[],
+        steps_by_run=steps_by_run,
+        research_run_keys=research_keys,
+        research_portfolio=portfolio,
+    )
+    assert snap.telemetry.total_runs == 1
+    assert snap.clusters == []
+    assert snap.research_portfolio == portfolio

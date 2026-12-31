@@ -17,6 +17,7 @@ from forgecruise.models import (
     HandoffStage,
     HandoffState,
     Lesson,
+    NeedsHumanGate,
     PullRequestInfo,
     RunPhase,
     RunRecord,
@@ -27,6 +28,7 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.pr_report import PrReportContext
+from forgecruise.research.seed import ResearchSeedError, consume_verified_research_seed
 from forgecruise.workspace import WorkspaceError
 
 
@@ -253,6 +255,57 @@ def prepare_coding_execution(
             }
         )
     )
+    if spec.seed_binding is not None:
+        try:
+            seed_result = consume_verified_research_seed(
+                spec=spec,
+                store=runtime.store,
+                spec_store=runtime.spec_store,
+                sandbox=runtime.sandbox,
+                worktree_path=wt_path,
+                base_sha=base_sha,
+                project_id=runtime.project_id,
+                state_dir=runtime.store.db_path.parent,
+            )
+        except ResearchSeedError as exc:
+            if exc.boundary_check is not None:
+                run = runtime.store.update_run(
+                    run.model_copy(update={"boundary_check": exc.boundary_check})
+                )
+                paused = runtime.pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                    reason=str(exc),
+                    suggested_cli=runtime.build_retry_cli(spec.id),
+                    handoff_stage=handoff_stage,
+                    error_excerpt=str(exc),
+                )
+            else:
+                paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=handoff_stage)
+            return paused, lessons, None, None, None
+        if seed_result.applied:
+            run = runtime.store.update_run(
+                run.model_copy(update={"head_sha": seed_result.seed_commit_sha})
+            )
+            runtime.store.append_event(
+                "research.seed_applied",
+                (
+                    f"Applied verified research seed from {spec.seed_binding.source_spec_id} "
+                    f"onto initial checkout for {spec.id} ({seed_result.seed_commit_sha[:8]})."
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "project_id": runtime.project_id,
+                    "spec_id": spec.id,
+                    "source_spec_id": spec.seed_binding.source_spec_id,
+                    "source_attempt_id": spec.seed_binding.source_attempt_id,
+                    "seed_patch_sha": spec.seed_binding.seed_patch_sha,
+                    "seed_commit_sha": seed_result.seed_commit_sha,
+                    "base_oid": seed_result.base_oid,
+                },
+            )
     runtime.safe_report_worktree_status(
         wt_path, status="in_progress", comment=f"Coding started for {spec.id}."
     )
