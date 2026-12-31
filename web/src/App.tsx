@@ -119,6 +119,24 @@ function resolveInitialOwnerMode(rawOwner: string): string {
 
 export function scopeForEventType(eventType: string): RefreshScope {
   const normalized = eventType.trim().toLowerCase();
+  if (normalized === "research.trial_recorded") {
+    return {
+      projects: false,
+      overview: false,
+      specs: true,
+      runs: true,
+      harness: false,
+    };
+  }
+  if (normalized === "research.audited" || normalized === "research.decided") {
+    return {
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: true,
+    };
+  }
   if (TERMINAL_RUN_EVENTS.has(normalized)) {
     return {
       projects: true,
@@ -249,6 +267,9 @@ export function App() {
   const [runEventRevisions, setRunEventRevisions] = useState<
     Record<string, number>
   >({});
+  const [researchEventRevisions, setResearchEventRevisions] = useState<
+    Record<string, number>
+  >({});
   const [resetRevision, setResetRevision] = useState(0);
   const [drawerSpec, setDrawerSpec] = useState<SpecSelection | null>(() =>
     initialUrl.spec
@@ -346,6 +367,8 @@ export function App() {
   });
 
   const pendingScopeRef = useRef<RefreshScope>({ ...EMPTY_REFRESH_SCOPE });
+  const pendingRunKeysRef = useRef<Set<string>>(new Set());
+  const pendingResearchKeysRef = useRef<Set<string>>(new Set());
   const debounceTimerRef = useRef<number | null>(null);
   const prevProjectRef = useRef<string>(selectedProject);
   const ownersByProjectRef = useRef<Map<string, string[]>>(new Map());
@@ -356,6 +379,8 @@ export function App() {
       debounceTimerRef.current = null;
     }
     pendingScopeRef.current = { ...EMPTY_REFRESH_SCOPE };
+    pendingRunKeysRef.current.clear();
+    pendingResearchKeysRef.current.clear();
   }, []);
 
   const updateDiscoveredOwners = useCallback(
@@ -571,12 +596,12 @@ export function App() {
         return;
       }
 
+      const eventProjectKey = event.projectId ?? (selectedProject || null) ?? "default";
       if (event.runId) {
-        const key = `${event.projectId ?? (selectedProject || null) ?? "default"}:${event.runId}`;
-        setRunEventRevisions((prev) => ({
-          ...prev,
-          [key]: (prev[key] ?? 0) + 1,
-        }));
+        pendingRunKeysRef.current.add(`${eventProjectKey}:${event.runId}`);
+      }
+      if (normalized.startsWith("research.") && event.specId) {
+        pendingResearchKeysRef.current.add(`${eventProjectKey}:${event.specId}`);
       }
 
       const next = scopeForEventType(event.eventType);
@@ -590,8 +615,31 @@ export function App() {
       if (debounceTimerRef.current !== null) return;
       debounceTimerRef.current = window.setTimeout(() => {
         const toRun = { ...pendingScopeRef.current };
+        const flushedRunKeys = Array.from(pendingRunKeysRef.current);
+        const flushedResearchKeys = Array.from(pendingResearchKeysRef.current);
         pendingScopeRef.current = { ...EMPTY_REFRESH_SCOPE };
+        pendingRunKeysRef.current.clear();
+        pendingResearchKeysRef.current.clear();
         debounceTimerRef.current = null;
+
+        if (flushedRunKeys.length > 0) {
+          setRunEventRevisions((prev) => {
+            const updated = { ...prev };
+            for (const key of flushedRunKeys) {
+              updated[key] = (updated[key] ?? 0) + 1;
+            }
+            return updated;
+          });
+        }
+        if (flushedResearchKeys.length > 0) {
+          setResearchEventRevisions((prev) => {
+            const updated = { ...prev };
+            for (const key of flushedResearchKeys) {
+              updated[key] = (updated[key] ?? 0) + 1;
+            }
+            return updated;
+          });
+        }
         void refreshScoped(toRun);
       }, SSE_DEBOUNCE_MS);
     },
@@ -1000,6 +1048,14 @@ export function App() {
         runs={runs}
         allSpecs={specs}
         showProjectBadge={showProjectBadges}
+        researchEventRevision={
+          activeSpec
+            ? (researchEventRevisions[
+                `${activeSpec.project_id ?? (selectedProject || null) ?? "default"}:${activeSpec.id}`
+              ] ?? 0)
+            : 0
+        }
+        resetRevision={resetRevision}
         onClose={() => setDrawerSpec(null)}
         onSelectSpec={(id, projectId) =>
           handleSelectSpec(

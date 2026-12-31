@@ -550,3 +550,115 @@ def test_spec_controls_redaction_v7_ro_fallback_and_control_sse_parity(
 
     with sqlite3.connect(str(ctx.runtime_db)) as verify:
         assert int(verify.execute("PRAGMA user_version;").fetchone()[0]) == 7
+
+
+def test_research_api_ro_authorizer_and_owner_filtered_sse(ctx: WorkspaceContext) -> None:
+    """Verify strict mode=ro zero DDL/DML on /api/specs/{id}/research & owner-scoped SSE."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.models import SpecContract, SpecKind, SpecStatus
+    from forgecruise.research.models import (
+        DiscoveryTask,
+        ExperimentTrial,
+        ResearchBudget,
+        ResearchContract,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec_store.save_spec(
+        SpecContract(
+            id="SPIKE-053",
+            slug="ro-research-parity",
+            title="Read-only research parity check",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="main",
+            owner="alice",
+            spec_review=True,
+            spec_approved=True,
+            research=ResearchContract(
+                version=1,
+                question="Which parser architecture minimizes latency?",
+                backend="discovery-local",
+                policy_sha="a" * 64,
+                budget=ResearchBudget(wall_seconds=90, trials=3),
+                task=DiscoveryTask(
+                    mode="A",
+                    decision_blocked="Choose parser implementation",
+                    source_set_sha="b" * 64,
+                    rubric_sha="c" * 64,
+                ),
+            ),
+        )
+    )
+
+    with RuntimeStore(ctx.runtime_db) as writer:
+        writer.sync_specs(spec_store.list_specs(include_archived=True))
+        claimed = writer.claim_research_attempt(
+            project_id=ctx.config.project_name,
+            spec_id="SPIKE-053",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="discovery-local",
+            budget=ResearchBudget(wall_seconds=90, trials=3),
+            branch_name="fc/research-SPIKE-053",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+        writer.record_research_trial(
+            attempt_id=att.attempt_id,
+            project_id=ctx.config.project_name,
+            spec_id="SPIKE-053",
+            run_id=run.id,
+            trial=ExperimentTrial(trial_id="disc-1", seq=1, state="completed"),
+            seq_hash="3" * 64,
+            owner="alice",
+        )
+
+    ro_store = RuntimeStore(ctx.runtime_db, read_only=True)
+    writes: list[int] = []
+    disallowed = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_DROP_TABLE,
+    }
+
+    def _auth(action: int, *_args: object) -> int:
+        if action in disallowed:
+            writes.append(action)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    ro_store._conn.set_authorizer(_auth)  # noqa: SLF001
+    try:
+        with TestClient(create_app(ctx, store=ro_store, poll_interval_sec=60.0)) as client:
+            detail_resp = client.get("/api/specs/SPIKE-053/research")
+            assert detail_resp.status_code == 200
+            detail = detail_resp.json()
+            assert detail["attempt_id"] == att.attempt_id
+            assert detail["contract_summary"]["mode"] == "A"
+            assert detail["contract_summary"]["decision_blocked"] == "Choose parser implementation"
+            assert detail["trials_total"] == 1
+
+            # Owner filter on SSE delivers alice's research.trial_recorded event
+            chunks: list[str] = []
+            with client.stream(
+                "GET",
+                "/api/events",
+                params={"since_id": 0, "owner": "alice", "max_events": 1},
+            ) as stream:
+                assert stream.status_code == 200
+                for text in stream.iter_text():
+                    chunks.append(text)
+            assert "event: research.trial_recorded" in "".join(chunks)
+
+        assert writes == []
+    finally:
+        ro_store.close()

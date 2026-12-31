@@ -2368,3 +2368,133 @@ def test_research_lesson_prompt_rendering_redaction_and_legacy_yaml_stability(
     redacted = redact_lesson(research_les)
     assert fake_pat not in (redacted.applicability_condition or "")
     assert "- Applicability:" in render_lesson_prompt_block(redacted)
+
+
+def test_delivery_telemetry_and_clusters_exclude_research_runs_across_all_phases() -> None:
+    """Durable (project_id, run_id) research membership isolates delivery KPIs across all phases."""
+    from forgecruise.harness.diagnostics import build_harness_snapshot, cluster_failures
+    from forgecruise.harness.telemetry import compute_telemetry, filter_delivery_runs
+    from forgecruise.models import (
+        FindingSeverity,
+        ResearchPortfolioSummary,
+        ReviewFinding,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+
+    delivery_alpha = RunRecord(
+        id="run-001",
+        project_id="alpha",
+        spec_id="FEAT-001",
+        phase=RunPhase.MERGED,
+        branch_name="fc/FEAT-001",
+        target_branch="main",
+        coding_ms=1000,
+        review_ms=500,
+        verify_ms=300,
+    )
+    # Same run_id in beta, but owned by a research attempt that ended in NEEDS_HUMAN/ABORTED
+    research_beta_needs_human = RunRecord(
+        id="run-001",
+        project_id="beta",
+        spec_id="SPIKE-001",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/research-SPIKE-001",
+        target_branch="main",
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        status_reason="Research infra abort",
+        coding_ms=9000,
+        review_ms=9000,
+    )
+    research_alpha_aborted = RunRecord(
+        id="run-002",
+        project_id="alpha",
+        spec_id="SPIKE-002",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/research-SPIKE-002",
+        target_branch="main",
+    )
+    research_alpha_live = RunRecord(
+        id="run-003",
+        project_id="alpha",
+        spec_id="SPIKE-003",
+        phase=RunPhase.RESEARCHING,
+        branch_name="fc/research-SPIKE-003",
+        target_branch="main",
+    )
+    research_alpha_closed = RunRecord(
+        id="run-004",
+        project_id="alpha",
+        spec_id="SPIKE-004",
+        phase=RunPhase.RESEARCH_CLOSED,
+        branch_name="fc/research-SPIKE-004",
+        target_branch="main",
+    )
+
+    all_runs = [
+        delivery_alpha,
+        research_beta_needs_human,
+        research_alpha_aborted,
+        research_alpha_live,
+        research_alpha_closed,
+    ]
+    research_keys = {
+        ("beta", "run-001"),
+        ("alpha", "run-002"),
+        ("alpha", "run-003"),
+        ("alpha", "run-004"),
+    }
+    findings = [
+        ReviewFinding(
+            id="f-beta-res",
+            project_id="beta",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="correctness",
+            title="Should be excluded",
+        )
+    ]
+    steps_by_run = {
+        ("beta", "run-001"): [
+            TimelineStep(
+                id="s-beta-res",
+                run_id="run-001",
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="Research verify error",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            )
+        ]
+    }
+
+    filtered = filter_delivery_runs(all_runs, research_run_keys=research_keys)
+    assert [(r.project_id, r.id) for r in filtered] == [("alpha", "run-001")]
+
+    telemetry = compute_telemetry(all_runs, findings, research_run_keys=research_keys)
+    assert telemetry.total_runs == 1
+    assert telemetry.merged_runs == 1
+    assert telemetry.needs_human_runs == 0
+    assert telemetry.aborted_runs == 0
+    assert telemetry.active_runs == 0
+    assert telemetry.first_pass_review_rate == 1.0
+
+    clusters = cluster_failures(
+        all_runs, findings, steps_by_run=steps_by_run, research_run_keys=research_keys
+    )
+    assert clusters == []
+
+    portfolio = ResearchPortfolioSummary(total_attempts=4, invalid_veto_count=1)
+    snap = build_harness_snapshot(
+        runs=all_runs,
+        findings=findings,
+        lessons=[],
+        steps_by_run=steps_by_run,
+        research_run_keys=research_keys,
+        research_portfolio=portfolio,
+    )
+    assert snap.telemetry.total_runs == 1
+    assert snap.clusters == []
+    assert snap.research_portfolio == portfolio

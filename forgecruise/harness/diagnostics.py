@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -15,6 +15,7 @@ from forgecruise.engine._helpers import classify_runner_identity_relation
 from forgecruise.harness.lesson_health import compute_lesson_health
 from forgecruise.harness.telemetry import (
     compute_telemetry,
+    filter_delivery_runs,
     filter_events_for_runs,
     filter_findings_for_runs,
 )
@@ -31,6 +32,7 @@ from forgecruise.models import (
     LessonHealthSummary,
     LessonStatus,
     NeedsHumanGate,
+    ResearchPortfolioSummary,
     ReviewFinding,
     RunPhase,
     RunRecord,
@@ -385,22 +387,28 @@ def cluster_failures(
     project_id: str | None = None,
     merged_spec_ids: set[str] | None = None,
     max_evidence: int = MAX_CLUSTER_EVIDENCE,
+    research_run_keys: Collection[tuple[str | None, str]] | None = None,
 ) -> list[FailureCluster]:
     """Group non-mixing human-gate pauses, blocking findings, and failed timeline steps."""
-    run_by_key = {_run_key(run.project_id, run.id): run for run in runs}
-    failed_steps_by_run = _index_failed_steps_by_run(
+    delivery_runs = filter_delivery_runs(
         runs,
+        research_run_keys=research_run_keys,
+        default_project_id=project_id,
+    )
+    run_by_key = {_run_key(run.project_id, run.id): run for run in delivery_runs}
+    failed_steps_by_run = _index_failed_steps_by_run(
+        delivery_runs,
         steps=steps,
         steps_by_run=steps_by_run,
     )
     needs_human_events_by_run = _index_needs_human_events_by_run(
-        runs,
+        delivery_runs,
         events,
         project_id=project_id,
     )
 
     merged_deliveries_from_runs: set[tuple[str, str]] = set()
-    for run in runs:
+    for run in delivery_runs:
         if run.phase == RunPhase.MERGED:
             eff_proj = (run.project_id or project_id or "").strip()
             merged_deliveries_from_runs.add((eff_proj, run.spec_id.strip().upper()))
@@ -419,10 +427,10 @@ def cluster_failures(
             buckets[key] = existing
         return existing
 
-    # 1. Human-gate pauses (`gate:*`) — counted strictly per gated run.
+    # 1. Human-gate pauses (`gate:*`) — counted strictly per gated delivery run.
     # Expected human decision pauses (`SPEC_REVIEW_REQUIRED`, `AWAITING_PR_APPROVAL`,
     # `RESEARCH_DECISION_REQUIRED`) never produce failure clusters.
-    for run in runs:
+    for run in delivery_runs:
         if run.needs_human_gate in EXPECTED_NON_FAILURE_GATES:
             continue
         rkey = _run_key(run.project_id, run.id)
@@ -557,7 +565,7 @@ def cluster_failures(
 
     # 2. Deduplicated blocking findings (`review:<category>`) — strictly separate from gates/steps.
     seen_finding_origins: set[tuple[str, str, str]] = set()
-    for rkey, finding in filter_findings_for_runs(runs, findings):
+    for rkey, finding in filter_findings_for_runs(delivery_runs, findings):
         if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
             continue
         origin_id = (finding.origin_finding_id or finding.id).strip()
@@ -1603,21 +1611,34 @@ def build_harness_snapshot(
     project_id: str | None = None,
     evidence_scope: Literal["project", "owner_filtered", "unavailable"] = "project",
     now: datetime | None = None,
+    research_run_keys: Collection[tuple[str | None, str]] | None = None,
+    research_portfolio: ResearchPortfolioSummary | None = None,
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` with KPIs, clusters, health, and advisories."""
-    telemetry = compute_telemetry(runs, findings, events=events)
-    clusters = cluster_failures(
+    delivery_runs = filter_delivery_runs(
         runs,
+        research_run_keys=research_run_keys,
+        default_project_id=project_id,
+    )
+    telemetry = compute_telemetry(
+        delivery_runs,
+        findings,
+        events=events,
+        research_run_keys=research_run_keys,
+    )
+    clusters = cluster_failures(
+        delivery_runs,
         findings,
         steps=steps,
         steps_by_run=steps_by_run,
         events=events,
         project_id=project_id,
         merged_spec_ids=merged_spec_ids,
+        research_run_keys=research_run_keys,
     )
     lesson_health = _compute_snapshot_lesson_health(
         lessons=lessons,
-        runs=runs,
+        runs=delivery_runs,
         findings=findings,
         all_steps=all_steps,
         steps=steps,
@@ -1631,7 +1652,7 @@ def build_harness_snapshot(
     suggestions = generate_suggestions(
         telemetry=telemetry,
         clusters=clusters,
-        runs=runs,
+        runs=delivery_runs,
         lessons=lessons,
         lesson_health=lesson_health,
         cli_project_flag=cli_project_flag,
@@ -1647,4 +1668,5 @@ def build_harness_snapshot(
         suggestions=suggestions,
         lessons=lessons,
         lesson_health=lesson_health,
+        research_portfolio=research_portfolio,
     )

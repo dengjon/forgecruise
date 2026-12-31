@@ -1033,6 +1033,205 @@ class BoundaryPauseSummary(BaseModel):
     pause_digest: str | None = None
 
 
+class ResearchDecisionSummary(BaseModel):
+    """Bounded read-only research attempt & Gate #5 summary projected on `SpecView`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: str
+    run_id: str
+    mode: Literal["A", "B", "C"] | None = None
+    backend: str
+    substate: str
+    trials_count: int = Field(default=0, ge=0)
+    kept_count: int = Field(default=0, ge=0)
+    finding: Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None = None
+    reusable_patch: bool = False
+    active_revision: int = Field(default=0, ge=0)
+    budget_utilization_ratio: float | None = Field(default=None, ge=0.0)
+    has_vetoes: bool = False
+    admissible_actions: list[str] = Field(default_factory=list)
+    suggested_preview_cli: str | None = None
+
+
+class ResearchContractSummary(BaseModel):
+    """Redacted plain-language summary of a research SPIKE contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+    backend: str
+    mode: Literal["A", "B", "C"]
+    stage_two: Literal["none", "external_attestation_required"] = "none"
+    decision_blocked: str | None = None
+    metric_name: str | None = None
+    unit: str | None = None
+    direction: Literal["maximize", "minimize"] | None = None
+    min_effect: float | None = None
+    baseline_h0: str | None = None
+    intervention_h1: str | None = None
+    falsifier: str | None = None
+
+
+class ResearchTrialSummary(BaseModel):
+    """Bounded read-only trial trajectory entry for a research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trial_id: str
+    parent_trial_id: str | None = None
+    seq: int = Field(ge=0)
+    state: str
+    claimed_score: float | None = None
+    seed: int | None = None
+    candidate_sha: str | None = None
+    recorded_at: str | None = None
+
+
+class ResearchReplaySummary(BaseModel):
+    """Observed independent confirmation-replay metrics vs claimed candidate score."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metric_name: str | None = None
+    unit: str | None = None
+    direction: str | None = None
+    baseline_mean: float | None = None
+    candidate_mean: float | None = None
+    effect: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    baseline_invocations: int = Field(default=0, ge=0)
+    candidate_invocations: int = Field(default=0, ge=0)
+    best_claimed_score: float | None = None
+    critical_slice_regressions: list[str] = Field(default_factory=list)
+    falsifiers_triggered: list[str] = Field(default_factory=list)
+
+
+class ResearchAuditSummary(BaseModel):
+    """Deterministic anti-cheat vetoes plus 0-Lessons Evidence Auditor & Skeptic notes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding: Literal["framed", "supported", "falsified", "inconclusive", "invalid"] | None = None
+    rationale: str = ""
+    reusable_patch: bool = False
+    bundle_sha: str | None = None
+    audit_sha: str | None = None
+    auditor_report_sha: str | None = None
+    skeptic_report_sha: str | None = None
+    evidence_audit_complete: bool | None = None
+    promote_blocked_by_stage_two: bool = False
+    deterministic_vetoes: list[str] = Field(default_factory=list)
+    auditor_summary: str | None = None
+    auditor_verdict: str | None = None
+    auditor_findings_count: int = Field(default=0, ge=0)
+    skeptic_summary: str | None = None
+    skeptic_agrees: bool | None = None
+    skeptic_downgrade: str | None = None
+    skeptic_challenges_count: int = Field(default=0, ge=0)
+    outcome_tag: str | None = None
+    admissible_actions: list[str] = Field(default_factory=list)
+
+
+class ResearchBudgetDimensionSummary(BaseModel):
+    """Multi-dimensional resource budget totals for a research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    wall_seconds: int = Field(default=0, ge=0)
+    cpu_seconds: int = Field(default=0, ge=0)
+    gpu_seconds: int = Field(default=0, ge=0)
+    tokens: int = Field(default=0, ge=0)
+    trials: int = Field(default=0, ge=0)
+    parallelism: int = Field(default=0, ge=0)
+    output_bytes: int = Field(default=0, ge=0)
+
+
+class ResearchBudgetLedgerSummary(BaseModel):
+    """Reserved vs settled budget ledger accounting for one research attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reserved: ResearchBudgetDimensionSummary = Field(default_factory=ResearchBudgetDimensionSummary)
+    settled: ResearchBudgetDimensionSummary = Field(default_factory=ResearchBudgetDimensionSummary)
+    peak_parallelism: int = Field(default=0, ge=0)
+    retained_allocations_count: int = Field(default=0, ge=0)
+    unknown_allocations_count: int = Field(default=0, ge=0)
+    utilization_ratio: float | None = Field(default=None, ge=0.0)
+    entries_count: int = Field(default=0, ge=0)
+
+
+class ResearchDecisionRecord(BaseModel):
+    """Immutable human synthesis decision entry from `research_decisions`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    decision_sha: str
+    action: str
+    target_kind: str | None = None
+    actor: str | None = None
+    reason: str = ""
+    status: str
+    created_at: str
+    applied_at: str | None = None
+
+
+class ResearchDetailResponse(BaseModel):
+    """Attempt-scoped read-only research detail served by `/api/specs/{spec_id}/research`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str | None = None
+    spec_id: str
+    title: str
+    run_id: str
+    attempt_id: str
+    epoch: int = Field(ge=1)
+    backend: str
+    substate: str
+    run_phase: RunPhase | None = None
+    needs_human_gate: NeedsHumanGate | None = None
+    active_revision: int = Field(default=0, ge=0)
+    base_oid: str
+    policy_sha: str
+    request_sha: str | None = None
+    deadline_at: str | None = None
+    created_at: str
+    updated_at: str
+    contract_summary: ResearchContractSummary | None = None
+    trials: list[ResearchTrialSummary] = Field(default_factory=list)
+    trials_total: int = Field(default=0, ge=0)
+    trials_truncated: bool = False
+    kept_count: int = Field(default=0, ge=0)
+    observed_replay_summary: ResearchReplaySummary | None = None
+    audit_summary: ResearchAuditSummary | None = None
+    budget_ledger_summary: ResearchBudgetLedgerSummary | None = None
+    decision_history: list[ResearchDecisionRecord] = Field(default_factory=list)
+    report_excerpt: str = ""
+    suggested_preview_cli: str | None = None
+    suggested_decide_cli: str | None = None
+    available_attempts: list[str] = Field(default_factory=list)
+
+
+class ResearchPortfolioSummary(BaseModel):
+    """Honest, non-gamed portfolio summary for research SPIKEs on `HarnessSnapshot`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_attempts: int = Field(default=0, ge=0)
+    audited_decisions_count: int = Field(default=0, ge=0)
+    claimed_wins_count: int = Field(default=0, ge=0)
+    independently_confirmed_count: int = Field(default=0, ge=0)
+    invalid_veto_count: int = Field(default=0, ge=0)
+    falsified_count: int = Field(default=0, ge=0)
+    inconclusive_count: int = Field(default=0, ge=0)
+    budget_discrepancy_count: int = Field(default=0, ge=0)
+    active_research_lessons_count: int = Field(default=0, ge=0)
+    research_lesson_reversal_count: int = Field(default=0, ge=0)
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
@@ -1070,6 +1269,7 @@ class SpecView(SpecContract):
     hold_reason: str | None = None
     held_by: str | None = None
     forced_verify_profile: str | None = None
+    research_summary: ResearchDecisionSummary | None = None
 
 
 class PendingBackport(BaseModel):
@@ -1915,6 +2115,7 @@ class HarnessSnapshot(BaseModel):
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
     lesson_health: list[LessonHealthSummary] = Field(default_factory=list)
+    research_portfolio: ResearchPortfolioSummary | None = None
 
 
 class ProjectSummary(BaseModel):

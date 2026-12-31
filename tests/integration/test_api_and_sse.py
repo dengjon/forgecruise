@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
 from forgecruise.config import (
@@ -3892,3 +3893,1145 @@ def test_api_redacts_research_contract_fields_and_degrades_on_v8_ro_db(
 
     with sqlite3.connect(str(db_path)) as verify_v8:
         assert int(verify_v8.execute("PRAGMA user_version;").fetchone()[0]) == 8
+
+
+def test_research_redaction_across_list_detail_sse_and_markdown(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """FEAT-088 mandatory test: sentinel secrets and host paths redacted across all surfaces."""
+    from fastapi.testclient import TestClient
+    from forgecruise.config import ProjectConfig
+    from forgecruise.models import SpecContract, SpecStatus
+    from forgecruise.research.models import (
+        ExperimentTrial,
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+    )
+
+    repo = temp_repo
+    save_config(repo, ProjectConfig(project_name="research-redact"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+
+    sentinel_tok = "ghp_" + "ResearchSentinelSecretToken123456"
+    sentinel_bearer = "Bearer " + "super_secret_research_bearer_999"
+    sentinel_pem = (
+        "-----BEGIN " + "PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0\n-----END " + "PRIVATE KEY-----"
+    )
+    sentinel_host_path = "/" + "home" + "/alice/private-secrets/dataset.csv"
+    sentinel_file_uri = "file:///var/run/secrets/token.txt"
+
+    research_spec = SpecContract(
+        id="SPIKE-088",
+        slug="redact-research-surfaces",
+        title=f"Check {sentinel_tok} at {sentinel_host_path}",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        owner="alice",
+        spec_review=True,
+        spec_approved=True,
+        research=ResearchContract(
+            version=1,
+            question=f"Does {sentinel_tok} leak {sentinel_host_path}?",
+            backend="sandbox-local",
+            policy_sha="a" * 64,
+            budget=ResearchBudget(wall_seconds=300, trials=10),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0=f"Baseline from {sentinel_host_path} ({sentinel_bearer})",
+                intervention_h1=f"Intervention reading {sentinel_file_uri}",
+                falsifier=f"Falsifier with {sentinel_tok}",
+                evaluation_plan_sha="b" * 64,
+            ),
+        ),
+        body_markdown=f"## Goal\nInspect {sentinel_host_path} with {sentinel_tok}.\n",
+    )
+    spec_store.save_spec(research_spec)
+
+    db_path = repo / ".forgecruise" / "state" / "runtime.db"
+    with RuntimeStore(db_path) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        claimed = store.claim_research_attempt(
+            project_id="research-redact",
+            spec_id="SPIKE-088",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=300, trials=10),
+            branch_name="fc/research-SPIKE-088",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+        store.record_research_trial(
+            attempt_id=att.attempt_id,
+            project_id="research-redact",
+            spec_id="SPIKE-088",
+            run_id=run.id,
+            trial=ExperimentTrial(
+                trial_id="trial-01",
+                seq=1,
+                state="completed",
+                claimed_score=0.91,
+                seed=7,
+            ),
+            seq_hash="3" * 64,
+            owner="alice",
+        )
+        # Inject raw report_excerpt containing multiline PEM + host path + repo path + markdown img
+        raw_md = (
+            f"# Report\n\nLoaded {sentinel_host_path} and {repo}/secret.txt and "
+            f"{sentinel_file_uri}.\n\nToken: {sentinel_tok}\n\n{sentinel_pem}\n\n"
+            "![leak](https://evil.example/pixel.png)\n"
+        )
+        paused = store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id="research-redact",
+            spec_id="SPIKE-088",
+            owner="alice",
+            bundle_sha="4" * 64,
+            audit_sha="5" * 64,
+            auditor_report_sha="6" * 64,
+            skeptic_report_sha="7" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": f"Verified {sentinel_host_path} with {sentinel_bearer}",
+                "reusable_patch": True,
+                "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                "integrity_errors": [f"Ignored path {sentinel_file_uri}"],
+                "auditor_summary": f"Auditor checked {sentinel_host_path} ({sentinel_tok})",
+                "skeptic_summary": f"Skeptic checked {repo}/internal.log",
+                "skeptic_agrees": True,
+                "evidence_audit_complete": True,
+                "report_excerpt": raw_md,
+            },
+            reason=f"Audit finished at {sentinel_host_path} with {sentinel_tok}",
+            suggested_cli="forgecruise research preview SPIKE-088 --action promote --to feat",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+        assert paused is not None
+        store.commit_research_decision(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            expected_revision=0,
+            decision_sha="8" * 64,
+            action="DEFER",
+            target_kind=None,
+            actor="alice",
+            reason=f"Deferring check of {sentinel_host_path} ({sentinel_tok})",
+            verdict_json='{"finding":"supported"}',
+            rendered_digests={},
+            outbox_rows=[],
+            project_id="research-redact",
+            spec_id="SPIKE-088",
+            run_id=run.id,
+            owner="alice",
+        )
+        # Also test a raw SSE research event with a host path in payload
+        store.append_event(
+            "research.trial_recorded",
+            f"Trial logged at {sentinel_host_path} using {sentinel_tok}",
+            spec_id="SPIKE-088",
+            run_id=run.id,
+            payload={
+                "owner": "alice",
+                "attempt_id": att.attempt_id,
+                "trial_id": f"t-{sentinel_tok}",
+                "note": f"file={sentinel_file_uri} repo={repo}/x.py",
+            },
+        )
+
+    sentinels = [
+        sentinel_tok,
+        "super_secret_research_bearer_999",
+        "MIIBVQIBADANBgkqhkiG9w0",
+        sentinel_host_path,
+        sentinel_file_uri,
+        str(repo),
+    ]
+
+    with TestClient(
+        create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        # 1. List surface (/api/specs)
+        list_resp = client.get("/api/specs")
+        assert list_resp.status_code == 200
+        list_text = list_resp.text
+        for s in sentinels:
+            assert s not in list_text, f"Sentinel {s!r} leaked in /api/specs"
+        listed = list_resp.json()
+        assert listed[0]["research_summary"]["attempt_id"] == att.attempt_id
+        assert listed[0]["active_gate"] == "research_decision_required"
+        assert listed[0]["needs_you"] is True
+
+        # 2. Spec detail surface (/api/specs/{id})
+        spec_resp = client.get("/api/specs/SPIKE-088")
+        assert spec_resp.status_code == 200
+        for s in sentinels:
+            assert s not in spec_resp.text, f"Sentinel {s!r} leaked in /api/specs/SPIKE-088"
+
+        # 3. Research detail & Markdown report_excerpt surface (/api/specs/{id}/research)
+        res_resp = client.get("/api/specs/SPIKE-088/research")
+        assert res_resp.status_code == 200
+        for s in sentinels:
+            assert s not in res_resp.text, f"Sentinel {s!r} leaked in /api/specs/SPIKE-088/research"
+        res_json = res_resp.json()
+        assert "[REDACTED]" in res_json["report_excerpt"]
+        assert "[REDACTED_PATH]" in res_json["report_excerpt"]
+        assert "[REDACTED_PATH]" in res_json["contract_summary"]["baseline_h0"]
+        assert "[REDACTED_PATH]" in res_json["audit_summary"]["auditor_summary"]
+        assert "[REDACTED_PATH]" in res_json["decision_history"][0]["reason"]
+
+        # 4. SSE surface (/api/events)
+        sse_lines: list[str] = []
+        with client.stream("GET", "/api/events", params={"since_id": 0, "max_events": 5}) as stream:
+            assert stream.status_code == 200
+            for chunk in stream.iter_text():
+                sse_lines.append(chunk)
+        sse_text = "".join(sse_lines)
+        assert "event: research.trial_recorded" in sse_text
+        assert "event: research.audited" in sse_text
+        assert "event: research.decided" in sse_text
+        for s in sentinels:
+            assert s not in sse_text, f"Sentinel {s!r} leaked in /api/events SSE"
+
+
+def test_research_detail_attempt_scoping_multiproject_and_v8_ro_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-project same-ID scoping, historical run_id/attempt_id pinning, and v8 RO."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import WorkspaceConfig, save_workspace_config
+    from forgecruise.models import SpecContract, SpecStatus
+    from forgecruise.research.models import (
+        ExperimentTrial,
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    def _seed_project(proj_id: str, question: str) -> tuple[Path, str, str, str, str]:
+        repo_dir = tmp_path / f"repo-{proj_id}"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        pdir = ws / "projects" / proj_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(repo_dir),
+                    "repo_url": f"https://example.com/{proj_id}.git",
+                    "host": "local",
+                    "runner": "mock",
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        spec_store.save_spec(
+            SpecContract(
+                id="SPIKE-001",
+                slug="shared-id-spike",
+                title=f"Research in {proj_id}",
+                kind=SpecKind.SPIKE,
+                status=SpecStatus.READY,
+                target_branch="main",
+                owner="alice" if proj_id == "alpha" else "bob",
+                spec_review=True,
+                spec_approved=True,
+                research=ResearchContract(
+                    version=1,
+                    question=question,
+                    backend=f"backend-{proj_id}",
+                    policy_sha="a" * 64,
+                    budget=ResearchBudget(wall_seconds=120, trials=5),
+                    task=FeasibilityTask(
+                        mode="C",
+                        baseline_h0=f"H0 {proj_id}",
+                        intervention_h1=f"H1 {proj_id}",
+                        falsifier=f"Falsifier {proj_id}",
+                        evaluation_plan_sha="b" * 64,
+                    ),
+                ),
+            )
+        )
+        db_path = ctx.runtime_db
+        with RuntimeStore(db_path) as store:
+            store.sync_specs(spec_store.list_specs(include_archived=True))
+            # Epoch 1 attempt: cancelled/aborted historical run
+            c1 = store.claim_research_attempt(
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                spec_sha="1" * 64,
+                base_oid="2" * 40,
+                policy_sha="a" * 64,
+                backend=f"backend-{proj_id}",
+                budget=ResearchBudget(wall_seconds=120, trials=5),
+                branch_name="fc/research-SPIKE-001",
+                target_branch="main",
+            )
+            assert c1 is not None
+            run1, att1 = c1
+            store.record_research_trial(
+                attempt_id=att1.attempt_id,
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                run_id=run1.id,
+                trial=ExperimentTrial(
+                    trial_id="t1-old", seq=1, state="completed", claimed_score=0.25
+                ),
+                seq_hash="c" * 64,
+            )
+            store.cancel_research_attempt_in_store(
+                attempt_id=att1.attempt_id,
+                epoch=att1.epoch,
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                owner=None,
+                actor="alice",
+                reason="Historical attempt cancelled",
+            )
+
+            # Epoch 2 attempt: audited & awaiting Gate #5 decision with a DEFER decision
+            c2 = store.claim_research_attempt(
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                spec_sha="1" * 64,
+                base_oid="2" * 40,
+                policy_sha="a" * 64,
+                backend=f"backend-{proj_id}",
+                budget=ResearchBudget(wall_seconds=120, trials=5),
+                branch_name="fc/research-SPIKE-001",
+                target_branch="main",
+            )
+            assert c2 is not None
+            run2, att2 = c2
+            store.record_research_trial(
+                attempt_id=att2.attempt_id,
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                run_id=run2.id,
+                trial=ExperimentTrial(
+                    trial_id="t2-new", seq=1, state="completed", claimed_score=0.88
+                ),
+                seq_hash="d" * 64,
+            )
+            store.record_research_audit_and_pause(
+                attempt_id=att2.attempt_id,
+                epoch=att2.epoch,
+                run_id=run2.id,
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                owner=None,
+                bundle_sha="4" * 64,
+                audit_sha="5" * 64,
+                auditor_report_sha="6" * 64,
+                skeptic_report_sha="7" * 64,
+                verdict_payload={
+                    "finding": "supported",
+                    "rationale": f"Epoch 2 rationale for {proj_id}",
+                    "reusable_patch": True,
+                    "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                    "evidence_audit_complete": True,
+                },
+                reason=f"Awaiting decision in {proj_id}",
+                suggested_cli=(
+                    f"forgecruise research preview SPIKE-001 --action promote "
+                    f"--to feat --project {proj_id}"
+                ),
+                finding="supported",
+                admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+            )
+            store.commit_research_decision(
+                attempt_id=att2.attempt_id,
+                epoch=att2.epoch,
+                expected_revision=0,
+                decision_sha=("e" if proj_id == "alpha" else "f") * 64,
+                action="DEFER",
+                target_kind=None,
+                actor="alice",
+                reason=f"Epoch 2 defer in {proj_id}",
+                verdict_json='{"finding":"supported"}',
+                rendered_digests={},
+                outbox_rows=[],
+                project_id=proj_id,
+                spec_id="SPIKE-001",
+                run_id=run2.id,
+            )
+        return db_path, run1.id, att1.attempt_id, run2.id, att2.attempt_id
+
+    alpha_db, a_r1, a_att1, a_r2, a_att2 = _seed_project("alpha", "Alpha question?")
+    beta_db, _b_r1, _b_att1, b_r2, b_att2 = _seed_project("beta", "Beta question?")
+
+    with TestClient(
+        create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        # Overview counts both Gate #5 specs in needs_you_count
+        ov = client.get("/api/overview").json()
+        assert ov["needs_you_count"] == 2
+
+        # Multi-project same Spec ID isolation via ?project=
+        alpha_latest = client.get(
+            "/api/specs/SPIKE-001/research", params={"project": "alpha"}
+        ).json()
+        beta_latest = client.get("/api/specs/SPIKE-001/research", params={"project": "beta"}).json()
+        assert alpha_latest["project_id"] == "alpha"
+        assert alpha_latest["attempt_id"] == a_att2
+        assert alpha_latest["contract_summary"]["question"] == "Alpha question?"
+        assert len(alpha_latest["decision_history"]) == 1
+
+        assert beta_latest["project_id"] == "beta"
+        assert beta_latest["attempt_id"] == b_att2
+        assert beta_latest["contract_summary"]["question"] == "Beta question?"
+
+        # Historical run_id scoping MUST return epoch 1 (zero decisions), NEVER epoch 2's decision!
+        hist = client.get(
+            "/api/specs/SPIKE-001/research",
+            params={"project": "alpha", "run_id": a_r1},
+        ).json()
+        assert hist["attempt_id"] == a_att1
+        assert hist["run_id"] == a_r1
+        assert hist["substate"] == "cancelled"
+        assert hist["trials"][0]["trial_id"] == "t1-old"
+        assert hist["decision_history"] == []
+
+        # Explicit attempt_id scoping works and conflicting run_id+attempt_id fails cleanly (404)
+        by_att = client.get(
+            "/api/specs/SPIKE-001/research",
+            params={"project": "alpha", "attempt_id": a_att1},
+        ).json()
+        assert by_att["run_id"] == a_r1
+        conflict = client.get(
+            "/api/specs/SPIKE-001/research",
+            params={"project": "alpha", "run_id": a_r2, "attempt_id": a_att1},
+        )
+        assert conflict.status_code == 404
+
+    # Downgrade beta DB to v8 -> GET /api/specs/SPIKE-001/research?project=beta degrades to 404
+    # without migrating beta DB (strict mode=ro).
+    with sqlite3.connect(str(beta_db)) as raw_v8:
+        raw_v8.execute("PRAGMA foreign_keys=OFF;")
+        for tbl in (
+            "research_outbox",
+            "research_decisions",
+            "research_budget_ledger",
+            "research_trials",
+            "research_attempts",
+        ):
+            raw_v8.execute(f"DROP TABLE IF EXISTS {tbl}")
+        raw_v8.execute("PRAGMA user_version = 8;")
+        raw_v8.commit()
+
+    with TestClient(
+        create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        v8_res = client.get("/api/specs/SPIKE-001/research", params={"project": "beta"})
+        assert v8_res.status_code == 404
+        v8_specs = client.get("/api/specs", params={"project": "beta"}).json()
+        assert v8_specs[0]["research_summary"] is None
+
+    with sqlite3.connect(str(beta_db)) as check_v8:
+        assert int(check_v8.execute("PRAGMA user_version;").fetchone()[0]) == 8
+    assert alpha_db.is_file()
+
+
+def test_harness_excludes_all_research_phases_and_aggregates_research_portfolio(
+    tmp_path: Path,
+) -> None:
+    """Delivery KPIs exclude RESEARCHING/NEEDS_HUMAN/ABORTED/RESEARCH_CLOSED research runs."""
+    from fastapi.testclient import TestClient
+    from forgecruise.config import WorkspaceConfig, WorkspaceContext, save_workspace_config
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import (
+        Lesson,
+        LessonStatus,
+        SpecContract,
+        SpecStatus,
+        StepKind,
+        StepOutcomeCode,
+        StepStatus,
+        TimelineStep,
+    )
+    from forgecruise.research.models import (
+        ExperimentTrial,
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+    )
+
+    ws = tmp_path / "ws-kpi"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    def _make_contract(q: str) -> ResearchContract:
+        return ResearchContract(
+            version=1,
+            question=q,
+            backend="sandbox-local",
+            policy_sha="a" * 64,
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="H0",
+                intervention_h1="H1",
+                falsifier="Falsifier",
+                evaluation_plan_sha="b" * 64,
+            ),
+        )
+
+    def _init_proj(proj_id: str) -> WorkspaceContext:
+        repo_dir = tmp_path / f"repo-{proj_id}"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        pdir = ws / "projects" / proj_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(repo_dir),
+                    "repo_url": f"https://example.com/{proj_id}.git",
+                    "host": "local",
+                    "runner": "mock",
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        return load_workspace_project_context(ws, proj_id)
+
+    # Project p1: 1 clean merged delivery run + 4 research runs across ALL phases
+    p1_ctx = _init_proj("p1")
+    p1_specs = FilesystemSpecStore(p1_ctx.specs_root, repo_root=p1_ctx.control_root)
+    p1_specs.save_spec(
+        SpecContract(
+            id="FEAT-001",
+            slug="delivery-p1",
+            title="Delivery feature p1",
+            kind=SpecKind.FEAT,
+            status=SpecStatus.MERGED,
+            target_branch="main",
+            owner="alice",
+        )
+    )
+    for sid in ("SPIKE-001", "SPIKE-002", "SPIKE-003", "SPIKE-004"):
+        p1_specs.save_spec(
+            SpecContract(
+                id=sid,
+                slug=sid.lower(),
+                title=f"Research {sid}",
+                kind=SpecKind.SPIKE,
+                status=SpecStatus.READY,
+                target_branch="main",
+                owner="alice",
+                spec_review=True,
+                spec_approved=True,
+                research=_make_contract(f"Q for {sid}"),
+            )
+        )
+    p1_lessons = FilesystemLessonStore(p1_ctx.lessons_dir)
+    p1_lessons.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Active research negative lesson",
+            status=LessonStatus.ACTIVE,
+            path_globs=["app/core.py"],
+            cue="cue",
+            guidance="guidance",
+            review_after_days=90,
+            provenance_spec_id="SPIKE-003",
+            provenance_audit_sha="a" * 64,
+            applicability_condition="Under load",
+        )
+    )
+    p1_lessons.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Reversed research lesson",
+            status=LessonStatus.DEPRECATED,
+            path_globs=["app/core.py"],
+            cue="cue2",
+            guidance="guidance2",
+            review_after_days=90,
+            provenance_spec_id="SPIKE-003",
+            provenance_audit_sha="a" * 64,
+            applicability_condition="Under load",
+        )
+    )
+
+    p1_db = p1_ctx.runtime_db
+    with RuntimeStore(p1_db) as store:
+        # 1 ordinary delivery run (MERGED, clean first-pass)
+        store.create_run(
+            RunRecord(
+                id="run-deliv-1",
+                spec_id="FEAT-001",
+                phase=RunPhase.MERGED,
+                branch_name="fc/FEAT-001",
+                target_branch="main",
+                coding_ms=1000,
+                review_ms=500,
+                verify_ms=300,
+            )
+        )
+        # Research 1: RESEARCHING (live)
+        c1 = store.claim_research_attempt(
+            project_id="p1",
+            spec_id="SPIKE-001",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-001",
+            target_branch="main",
+        )
+        assert c1 is not None
+        # Research 2: NEEDS_HUMAN (infra_aborted CIRCUIT_BREAKER_TRIPPED + failed step!)
+        c2 = store.claim_research_attempt(
+            project_id="p1",
+            spec_id="SPIKE-002",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-002",
+            target_branch="main",
+        )
+        assert c2 is not None
+        r2, a2 = c2
+        store.add_step(
+            TimelineStep(
+                id="step-res-fail",
+                run_id=r2.id,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="Research infra fail should NOT enter delivery failure clusters",
+                outcome_code=StepOutcomeCode.VERIFY_FAILED.value,
+            )
+        )
+        store.record_research_infra_pause(
+            attempt_id=a2.attempt_id,
+            epoch=a2.epoch,
+            run_id=r2.id,
+            spec_id="SPIKE-002",
+            reason="Container crash",
+            suggested_cli="forgecruise research preview SPIKE-002 --action drop",
+        )
+        # Research 3: RESEARCH_CLOSED after audited falsified DROP + budget overshoot
+        c3 = store.claim_research_attempt(
+            project_id="p1",
+            spec_id="SPIKE-003",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-003",
+            target_branch="main",
+        )
+        assert c3 is not None
+        r3, a3 = c3
+        store.record_research_trial(
+            attempt_id=a3.attempt_id,
+            project_id="p1",
+            spec_id="SPIKE-003",
+            run_id=r3.id,
+            trial=ExperimentTrial(trial_id="t3", seq=1, state="completed", claimed_score=0.9),
+            seq_hash="3" * 64,
+        )
+        store.record_research_budget_settlement(
+            attempt_id=a3.attempt_id,
+            allocation_id=f"alloc:{a3.attempt_id}",
+            settlement_id="settle:overshoot",
+            phase="search",
+            entry_kind="settle",
+            usage={"wall_seconds": 150, "trials": 1, "parallelism": 1},
+        )
+        store.record_research_audit_and_pause(
+            attempt_id=a3.attempt_id,
+            epoch=a3.epoch,
+            run_id=r3.id,
+            project_id="p1",
+            spec_id="SPIKE-003",
+            owner="alice",
+            bundle_sha="4" * 64,
+            audit_sha="5" * 64,
+            auditor_report_sha="6" * 64,
+            skeptic_report_sha="7" * 64,
+            verdict_payload={
+                "finding": "falsified",
+                "rationale": "Replay falsified claimed win.",
+                "reusable_patch": False,
+                "admissible_actions": ["REWRITE", "DROP", "DEFER"],
+            },
+            reason="Falsified",
+            suggested_cli="forgecruise research preview SPIKE-003 --action drop",
+            finding="falsified",
+            admissible_actions=["REWRITE", "DROP", "DEFER"],
+        )
+        store.commit_research_decision(
+            attempt_id=a3.attempt_id,
+            epoch=a3.epoch,
+            expected_revision=0,
+            decision_sha="9" * 64,
+            action="DROP",
+            target_kind=None,
+            actor="alice",
+            reason="Drop falsified approach",
+            verdict_json='{"finding":"falsified"}',
+            rendered_digests={},
+            outbox_rows=[],
+            project_id="p1",
+            spec_id="SPIKE-003",
+            run_id=r3.id,
+        )
+        store.finalize_terminal_research_close_in_store(
+            attempt_id=a3.attempt_id,
+            epoch=a3.epoch,
+            run_id=r3.id,
+            decision_sha="9" * 64,
+            action="DROP",
+            project_id="p1",
+            spec_id="SPIKE-003",
+            owner="alice",
+            revision=1,
+            actor="alice",
+            reason="Closed via DROP",
+        )
+        # Research 4: ABORTED (cancelled)
+        c4 = store.claim_research_attempt(
+            project_id="p1",
+            spec_id="SPIKE-004",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-004",
+            target_branch="main",
+        )
+        assert c4 is not None
+        _r4, a4 = c4
+        store.cancel_research_attempt_in_store(
+            attempt_id=a4.attempt_id,
+            epoch=a4.epoch,
+            project_id="p1",
+            spec_id="SPIKE-004",
+            owner="alice",
+            actor="alice",
+            reason="Cancelled",
+        )
+
+    # Project p2: 1 merged delivery run + 1 audited invalid research attempt + 1 confirmed attempt
+    p2_ctx = _init_proj("p2")
+    p2_specs = FilesystemSpecStore(p2_ctx.specs_root, repo_root=p2_ctx.control_root)
+    p2_specs.save_spec(
+        SpecContract(
+            id="FEAT-002",
+            slug="delivery-p2",
+            title="Delivery feature p2",
+            kind=SpecKind.FEAT,
+            status=SpecStatus.MERGED,
+            target_branch="main",
+            owner="bob",
+        )
+    )
+    for sid in ("SPIKE-010", "SPIKE-011"):
+        p2_specs.save_spec(
+            SpecContract(
+                id=sid,
+                slug=sid.lower(),
+                title=f"Research {sid}",
+                kind=SpecKind.SPIKE,
+                status=SpecStatus.READY,
+                target_branch="main",
+                owner="bob",
+                spec_review=True,
+                spec_approved=True,
+                research=_make_contract(f"Q for {sid}"),
+            )
+        )
+    p2_db = p2_ctx.runtime_db
+    with RuntimeStore(p2_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-deliv-2",
+                spec_id="FEAT-002",
+                phase=RunPhase.MERGED,
+                branch_name="fc/FEAT-002",
+                target_branch="main",
+                coding_ms=800,
+                review_ms=400,
+                verify_ms=200,
+            )
+        )
+        c10 = store.claim_research_attempt(
+            project_id="p2",
+            spec_id="SPIKE-010",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-010",
+            target_branch="main",
+        )
+        assert c10 is not None
+        r10, a10 = c10
+        store.record_research_audit_and_pause(
+            attempt_id=a10.attempt_id,
+            epoch=a10.epoch,
+            run_id=r10.id,
+            project_id="p2",
+            spec_id="SPIKE-010",
+            owner="bob",
+            bundle_sha="4" * 64,
+            audit_sha="5" * 64,
+            auditor_report_sha="6" * 64,
+            skeptic_report_sha="7" * 64,
+            verdict_payload={
+                "finding": "invalid",
+                "rationale": "Leakage veto",
+                "integrity_errors": ["Holdout leakage detected"],
+            },
+            reason="Invalid veto",
+            suggested_cli="forgecruise research preview SPIKE-010 --action drop",
+            finding="invalid",
+            admissible_actions=["DROP", "DEFER"],
+        )
+        c11 = store.claim_research_attempt(
+            project_id="p2",
+            spec_id="SPIKE-011",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=100, trials=4),
+            branch_name="fc/research-SPIKE-011",
+            target_branch="main",
+        )
+        assert c11 is not None
+        r11, a11 = c11
+        store.record_research_trial(
+            attempt_id=a11.attempt_id,
+            project_id="p2",
+            spec_id="SPIKE-011",
+            run_id=r11.id,
+            trial=ExperimentTrial(trial_id="t11", seq=1, state="completed", claimed_score=0.95),
+            seq_hash="e" * 64,
+        )
+        store.record_research_audit_and_pause(
+            attempt_id=a11.attempt_id,
+            epoch=a11.epoch,
+            run_id=r11.id,
+            project_id="p2",
+            spec_id="SPIKE-011",
+            owner="bob",
+            bundle_sha="4" * 64,
+            audit_sha="5" * 64,
+            auditor_report_sha="6" * 64,
+            skeptic_report_sha="7" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "Confirmed by replay",
+                "reusable_patch": True,
+                "finalist_patch_sha": "f" * 64,
+            },
+            reason="Confirmed",
+            suggested_cli="forgecruise research preview SPIKE-011 --action promote --to feat",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+
+    with TestClient(
+        create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        # Single-project p1: ONLY 1 delivery run counted; 0 failure clusters from infra_aborted
+        p1_h = client.get("/api/harness", params={"project": "p1"}).json()
+        assert p1_h["telemetry"]["total_runs"] == 1
+        assert p1_h["telemetry"]["merged_runs"] == 1
+        assert p1_h["telemetry"]["active_runs"] == 0
+        assert p1_h["telemetry"]["needs_human_runs"] == 0
+        assert p1_h["telemetry"]["aborted_runs"] == 0
+        assert p1_h["telemetry"]["first_pass_review_rate"] == 1.0
+        assert p1_h["clusters"] == []
+
+        p1_rp = p1_h["research_portfolio"]
+        assert p1_rp["total_attempts"] == 4
+        assert p1_rp["audited_decisions_count"] == 1
+        assert p1_rp["claimed_wins_count"] == 1
+        assert p1_rp["falsified_count"] == 1
+        assert p1_rp["budget_discrepancy_count"] == 1
+        assert p1_rp["active_research_lessons_count"] == 1
+        assert p1_rp["research_lesson_reversal_count"] == 1
+        assert "promotion_rate" not in p1_rp
+
+        # Multi-project aggregated Harness: ONLY 2 delivery runs across p1 + p2, 0 clusters
+        all_h = client.get("/api/harness").json()
+        assert all_h["telemetry"]["total_runs"] == 2
+        assert all_h["telemetry"]["merged_runs"] == 2
+        assert all_h["telemetry"]["first_pass_review_rate"] == 1.0
+        assert all_h["clusters"] == []
+
+        all_rp = all_h["research_portfolio"]
+        assert all_rp["total_attempts"] == 6
+        assert all_rp["audited_decisions_count"] == 1
+        assert all_rp["claimed_wins_count"] == 2
+        assert all_rp["independently_confirmed_count"] == 1
+        assert all_rp["invalid_veto_count"] == 1
+        assert all_rp["falsified_count"] == 1
+        assert all_rp["budget_discrepancy_count"] == 1
+        assert all_rp["active_research_lessons_count"] == 1
+        assert all_rp["research_lesson_reversal_count"] == 1
+
+
+def test_research_sealed_report_loading_and_colon_prefixed_host_path_redaction(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """Regression for r0-f1 & r0-f2: real sealed report blobs & colon-prefixed host paths."""
+    import hashlib
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import ProjectConfig
+    from forgecruise.models import SpecContract, SpecStatus
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchArtifact,
+        ResearchArtifactBundle,
+        ResearchBudget,
+        ResearchContract,
+        canonical_json_bytes,
+    )
+
+    repo = temp_repo
+    save_config(repo, ProjectConfig(project_name="sealed-report-check"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+
+    home_dir = "/" + "home" + "/alice/private_repo"
+    colon_env = f"PYTHONPATH=/usr/local/lib:{home_dir}"
+    colon_cwd = "cwd:/tmp/fc-worker-99/out/report.md"
+    single_slash_file = "file:/etc/passwd"
+    colon_err = "Error:/Users/bob/secret/train.py:42"
+    safe_https = "https://example.com/" + "home" + "/foo"
+
+    spec_store.save_spec(
+        SpecContract(
+            id="SPIKE-089",
+            slug="sealed-blob-report",
+            title="Real sealed bundle report check",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="main",
+            owner="alice",
+            spec_review=True,
+            spec_approved=True,
+            research=ResearchContract(
+                version=1,
+                question=f"Check {colon_env} and {safe_https}",
+                backend="sandbox-local",
+                policy_sha="a" * 64,
+                budget=ResearchBudget(wall_seconds=180, trials=4),
+                task=FeasibilityTask(
+                    mode="C",
+                    baseline_h0=f"Baseline {colon_cwd}",
+                    intervention_h1=f"Intervention {single_slash_file}",
+                    falsifier=f"Falsifier {colon_err}",
+                    evaluation_plan_sha="b" * 64,
+                ),
+            ),
+        )
+    )
+
+    db_path = repo / ".forgecruise" / "state" / "runtime.db"
+    state_dir = repo / ".forgecruise" / "state"
+    with RuntimeStore(db_path) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        claimed = store.claim_research_attempt(
+            project_id="sealed-report-check",
+            spec_id="SPIKE-089",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=180, trials=4),
+            branch_name="fc/research-SPIKE-089",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+
+        # Write a real production-layout sealed bundle under research/adapters/sealed/<attempt_id>
+        # with ResearchArtifactBundle (`files` is a JSON list, top-level `report_sha`) and ZERO
+        # inline `verdict_meta["report_excerpt"]`.
+        report_md = (
+            f"# Sealed Production Report\n\n"
+            f"Observed {colon_env}, {colon_cwd}, {single_slash_file}, {colon_err}.\n"
+            f"Reference URL: {safe_https}\n"
+        )
+        report_bytes = report_md.encode("utf-8")
+        report_sha = hashlib.sha256(report_bytes).hexdigest()
+        sealed_dir = state_dir / "research" / "adapters" / "sealed" / att.attempt_id
+        blobs_dir = sealed_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        (blobs_dir / report_sha).write_bytes(report_bytes)
+
+        bundle = ResearchArtifactBundle(
+            request_sha="3" * 64,
+            journal_sha="4" * 64,
+            final_seq=1,
+            files=(
+                ResearchArtifact(
+                    path="report.md",
+                    sha256=report_sha,
+                    size_bytes=len(report_bytes),
+                    media_type="text/markdown",
+                    role="report",
+                ),
+            ),
+            trials=(),
+            report_sha=report_sha,
+        )
+        (sealed_dir / "sealed_bundle.json").write_bytes(canonical_json_bytes(bundle))
+
+        # Pause at Gate #5 WITHOUT inline report_excerpt and WITHOUT any outbox experiment_report
+        store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id="sealed-report-check",
+            spec_id="SPIKE-089",
+            owner="alice",
+            bundle_sha="5" * 64,
+            audit_sha="6" * 64,
+            auditor_report_sha="7" * 64,
+            skeptic_report_sha="8" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": f"Audit note {colon_err}",
+                "reusable_patch": True,
+                "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                "evidence_audit_complete": True,
+            },
+            reason=f"Ready ({colon_cwd})",
+            suggested_cli="forgecruise research preview SPIKE-089 --action promote --to feat",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+        store.append_event(
+            "research.trial_recorded",
+            f"Worker trace {colon_env} {single_slash_file} {colon_err}",
+            spec_id="SPIKE-089",
+            run_id=run.id,
+            payload={"owner": "alice", "cwd": colon_cwd, "url": safe_https},
+        )
+
+    leaked_tokens = [
+        "/usr/local/lib",
+        home_dir,
+        "/tmp/fc-worker-99",
+        "/etc/passwd",
+        "/Users/bob/secret/train.py",
+    ]
+
+    with TestClient(
+        create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        # 1. Detail endpoint loads the real sealed report blob and redacts all colon-prefixed paths
+        detail_resp = client.get("/api/specs/SPIKE-089/research")
+        assert detail_resp.status_code == 200
+        for tok in leaked_tokens:
+            assert tok not in detail_resp.text, f"Unredacted host path {tok!r} in research detail"
+        detail = detail_resp.json()
+        assert "# Sealed Production Report" in detail["report_excerpt"]
+        assert safe_https in detail["report_excerpt"]
+        assert safe_https in detail["contract_summary"]["question"]
+
+        # An in-state symlink must not redirect the sealed report read.
+        moved_blobs = blobs_dir.rename(state_dir / "other-blobs")
+        blobs_dir.symlink_to(moved_blobs, target_is_directory=True)
+        fallback = client.get("/api/specs/SPIKE-089/research").json()["report_excerpt"]
+        assert "Audit note" in fallback
+        assert "Sealed Production Report" not in fallback
+
+        # 2. List endpoint also redacts colon-prefixed host paths while keeping safe HTTPS URL
+        list_resp = client.get("/api/specs")
+        assert list_resp.status_code == 200
+        for tok in leaked_tokens:
+            assert tok not in list_resp.text, f"Unredacted host path {tok!r} in /api/specs"
+        assert safe_https in list_resp.text
+
+        # 3. SSE stream redacts colon-prefixed paths while keeping safe HTTPS URL
+        sse_chunks: list[str] = []
+        with client.stream("GET", "/api/events", params={"since_id": 0, "max_events": 3}) as stream:
+            assert stream.status_code == 200
+            for chunk in stream.iter_text():
+                sse_chunks.append(chunk)
+        sse_text = "".join(sse_chunks)
+        for tok in leaked_tokens:
+            assert tok not in sse_text, f"Unredacted host path {tok!r} in SSE stream"
+        assert safe_https in sse_text
+
+
+def test_research_report_rejects_relative_and_parent_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.projections import _read_regular_file_safe_bounded
+
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.md"
+    report.write_text("report", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    assert _read_regular_file_safe_bounded(report, allowed_root=tmp_path) == "report"
+    assert _read_regular_file_safe_bounded(Path("report.md"), allowed_root=tmp_path) is None
+    traversal = tmp_path / "docs" / ".." / "report.md"
+    assert _read_regular_file_safe_bounded(traversal, allowed_root=tmp_path) is None
+
+
+def test_research_infra_pause_sse_redacts_paths_and_bounds_payload(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.projections import MAX_RESEARCH_SSE_STRING_CHARS
+
+    exchange = temp_repo / ".forgecruise/state/research/exchanges/private-exchange"
+    runtime_store.append_event(
+        "run.needs_human",
+        f"Exchange failed: {exchange}",
+        spec_id="SPIKE-090",
+        payload={
+            "gate": "circuit_breaker_tripped",
+            "attempt_id": "attempt-090",
+            "outcome": "infra_aborted",
+            "suggested_cli": f"inspect {exchange} " + "x" * 2000,
+        },
+    )
+    with TestClient(create_app(temp_repo, store=runtime_store)) as client:
+        response = client.get("/api/events", params={"since_id": 0, "max_events": 1})
+    assert "event: run.needs_human" in response.text
+    assert "private-exchange" not in response.text
+    event = json.loads(response.text.split("data: ", 1)[1])
+    assert event["message"] == "Exchange failed: [REDACTED_PATH]"
+    assert event["payload"]["attempt_id"] == "attempt-090"
+    cli = event["payload"]["suggested_cli"]
+    assert cli.startswith("inspect [REDACTED_PATH]")
+    assert len(cli) <= MAX_RESEARCH_SSE_STRING_CHARS
