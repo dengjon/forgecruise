@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess
@@ -9,13 +10,26 @@ import sys
 from pathlib import Path
 
 import yaml
+from forgecruise.config import DEPRECATED_REVIEW_POLICY_KEYS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 HTML_ASSET_RE = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`~]*)[^`]*$")
+BACKTICK_CODE_RE = re.compile(r"`([^`]+)`")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+RETIRED_GHOST_SYMBOLS: tuple[str, ...] = (
+    "partition_diff_shards",
+    "detect_dot_typo_roots",
+    "dot_typo_roots",
+)
+DEPRECATION_NOTE_RE = re.compile(
+    r"\b(?:deprecated|retired|ignored|removed|legacy|compatibility)\b|已废弃|弃用|已移除|退役",
+    re.IGNORECASE,
+)
 
 LEGACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("PlanFerry", re.compile(r"PlanFerry", re.IGNORECASE)),
@@ -238,3 +252,235 @@ def test_github_pr_template_and_description_workflow_are_valid() -> None:
     raw_yaml = workflow_file.read_text(encoding="utf-8")
     assert "forgecruise/pr_report.py --check" in raw_yaml
     assert "pip install" not in raw_yaml
+
+
+def _resolve_ast_symbol(py_file: Path, symbol_path: str) -> bool:
+    parts = symbol_path.split(".")
+    if not parts or any(not part for part in parts):
+        return False
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    body: list[ast.stmt] = tree.body
+    for idx, part in enumerate(parts):
+        found: ast.stmt | None = None
+        for node in body:
+            if (
+                isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == part
+            ):
+                found = node
+                break
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == part for t in node.targets):
+                    found = node
+                    break
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == part
+            ):
+                found = node
+                break
+        if found is None:
+            return False
+        if idx < len(parts) - 1:
+            if not isinstance(found, ast.ClassDef):
+                return False
+            body = found.body
+    return True
+
+
+def _extract_h2_section(markdown: str, heading: str) -> str:
+    lines = markdown.splitlines()
+    in_fence = False
+    capturing = False
+    captured: list[str] = []
+    target = f"## {heading}"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if capturing:
+                captured.append(line)
+            continue
+        if not in_fence and stripped == target:
+            capturing = True
+            continue
+        if not in_fence and capturing and stripped.startswith("## "):
+            break
+        if capturing:
+            captured.append(line)
+    return "\n".join(captured)
+
+
+def _parse_routing_table_rows(section_markdown: str) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    in_fence = False
+    seen_header = False
+    seen_separator = False
+    for line in section_markdown.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) != 3:
+            continue
+        if not seen_header:
+            seen_header = True
+            continue
+        if not seen_separator and all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            seen_separator = True
+            continue
+        rows.append((cells[0], cells[1], cells[2]))
+    return rows
+
+
+def _find_active_deprecated_review_policy_hits(content: str) -> list[str]:
+    hits: list[str] = []
+    deprecated_keys = sorted(DEPRECATED_REVIEW_POLICY_KEYS)
+
+    fence_delim: str | None = None
+    fence_lang = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if fence_delim is None:
+            open_match = FENCE_OPEN_RE.match(line)
+            if open_match:
+                fence_delim = open_match.group(1)
+                fence_lang = open_match.group(2).lower()
+                continue
+        else:
+            if stripped and set(stripped) == {fence_delim[0]} and len(stripped) >= len(fence_delim):
+                fence_delim = None
+                fence_lang = ""
+                continue
+            if fence_lang in {"", "yaml", "yml"}:
+                lstripped = line.lstrip()
+                if not lstripped or lstripped.startswith("#"):
+                    continue
+                if DEPRECATION_NOTE_RE.search(line):
+                    continue
+                for key in deprecated_keys:
+                    if re.match(rf"^(?:-\s+)?{re.escape(key)}\s*:", lstripped):
+                        hits.append(f"yaml:{key}")
+            continue
+
+        if DEPRECATION_NOTE_RE.search(line):
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            for key in deprecated_keys:
+                if re.search(rf"\b{re.escape(key)}\b", stripped):
+                    hits.append(f"table:{key}")
+            continue
+        for key in deprecated_keys:
+            if re.search(rf"\b{re.escape(key)}\b", line):
+                hits.append(f"prose:{key}")
+    return hits
+
+
+def test_architecture_task_to_symbol_routing_table_resolves() -> None:
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "docs/architecture.md#task-to-symbol-routing" in agents_text, (
+        "AGENTS.md must link on-demand to docs/architecture.md#task-to-symbol-routing"
+    )
+    zh_map_text = (REPO_ROOT / "docs" / "zh" / "codebase-map.md").read_text(encoding="utf-8")
+    assert "../architecture.md#task-to-symbol-routing" in zh_map_text, (
+        "docs/zh/codebase-map.md must cross-link to ../architecture.md#task-to-symbol-routing"
+    )
+
+    arch_text = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    section = _extract_h2_section(arch_text, "Task-to-Symbol Routing")
+    assert section.strip(), "Missing ## Task-to-Symbol Routing section in docs/architecture.md"
+
+    rows = _parse_routing_table_rows(section)
+    assert rows, "## Task-to-Symbol Routing table in docs/architecture.md must not be empty"
+
+    for subsystem, entry_cell, tests_cell in rows:
+        entry_refs = BACKTICK_CODE_RE.findall(entry_cell)
+        test_refs = BACKTICK_CODE_RE.findall(tests_cell)
+        assert entry_refs, f"Routing row {subsystem!r} has no backticked entry symbols"
+        assert test_refs, f"Routing row {subsystem!r} has no backticked test paths"
+
+        for ref in [*entry_refs, *test_refs]:
+            if "::" in ref:
+                rel_path, symbol_path = ref.split("::", 1)
+                target_file = REPO_ROOT / rel_path
+                assert rel_path.endswith(".py") and target_file.is_file(), (
+                    f"Routing entry {ref!r} in row {subsystem!r} points to missing Python file"
+                )
+                assert _resolve_ast_symbol(target_file, symbol_path), (
+                    f"Routing symbol {ref!r} in row {subsystem!r} does not resolve via ast.parse"
+                )
+            else:
+                target_path = REPO_ROOT / ref
+                assert target_path.exists(), (
+                    f"Routing path {ref!r} in row {subsystem!r} does not exist"
+                )
+
+
+def test_docs_have_no_retired_ghost_symbols_or_active_deprecated_review_policy_keys() -> None:
+    tracked_docs = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        *sorted((REPO_ROOT / "docs").glob("*.md")),
+        *sorted((REPO_ROOT / "docs" / "zh").glob("*.md")),
+    ]
+
+    extending_text = (REPO_ROOT / "docs" / "extending.md").read_text(encoding="utf-8")
+    assert "forgecruise.workspace" in extending_text
+    assert "forgecruise/workspace.py" not in extending_text
+
+    for wf_doc in (
+        REPO_ROOT / "docs" / "workflow.md",
+        REPO_ROOT / "docs" / "zh" / "workflow-guide.md",
+    ):
+        wf_text = wf_doc.read_text(encoding="utf-8")
+        assert "git -c core.hooksPath=/dev/null ls-tree" in wf_text, (
+            f"Missing pinned-SHA git ls-tree lookup recipe in {wf_doc.relative_to(REPO_ROOT)}"
+        )
+        assert "git -c core.hooksPath=/dev/null grep" in wf_text, (
+            f"Missing pinned-SHA git grep lookup recipe in {wf_doc.relative_to(REPO_ROOT)}"
+        )
+
+    for doc_path in tracked_docs:
+        content = doc_path.read_text(encoding="utf-8")
+        rel = doc_path.relative_to(REPO_ROOT)
+
+        for ghost in RETIRED_GHOST_SYMBOLS:
+            assert re.search(rf"\b{re.escape(ghost)}\b", content) is None, (
+                f"Retired ghost symbol {ghost!r} still appears in {rel}"
+            )
+
+        deprecated_hits = _find_active_deprecated_review_policy_hits(content)
+        assert not deprecated_hits, (
+            f"Active deprecated review_policy key(s) {deprecated_hits} found in {rel}"
+        )
+
+    # Sanity-check detectors so deprecation notes do not false-positive while active usage fails,
+    # including multi-fence documents where non-YAML blocks precede YAML/untagged blocks.
+    assert not _find_active_deprecated_review_policy_hits(
+        "Deprecated key `shard_large_diffs` is ignored for backward compatibility.\n"
+        "| `shard_large_diffs` | retired | Deprecated and ignored. |\n"
+    )
+    assert _find_active_deprecated_review_policy_hits(
+        "```bash\necho hello\n```\n\n"
+        "```yaml\nreview_policy:\n  shard_large_diffs: true\n```\n\n"
+        "```text\nplain block\n```\n\n"
+        "```\nreview_policy:\n  max_review_shards: 6\n```\n"
+    ) == ["yaml:shard_large_diffs", "yaml:max_review_shards"]
+    cli_doc = (REPO_ROOT / "docs" / "cli-and-config.md").read_text(encoding="utf-8")
+    mutated_cli_doc = cli_doc.replace(
+        "review_policy:\n  scope_policy: frozen_delta",
+        "review_policy:\n  shard_large_diffs: true\n  scope_policy: frozen_delta",
+        1,
+    )
+    assert mutated_cli_doc != cli_doc
+    assert _find_active_deprecated_review_policy_hits(mutated_cli_doc) == ["yaml:shard_large_diffs"]
+    assert _find_active_deprecated_review_policy_hits(
+        "| `shard_large_diffs` | `true` | Splits large diffs. |\n"
+    ) == ["table:shard_large_diffs"]
+    assert not _resolve_ast_symbol(
+        REPO_ROOT / "forgecruise" / "review.py", "ReviewOrchestrator.nonexistent_method"
+    )

@@ -239,7 +239,7 @@ host: local           # local | github
 | `publish_pending_commit_status` | `false` | When `publish_commit_status: true`, optionally emit `pending` commit status before local or `trial_merge_verify` execution strictly after `head_sha` is pushed (suppressed pre-push). |
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
-| `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `review_policy` | `ReviewPolicyConfig()` | Unified discovery review settings: frozen-delta Auto-Fix scoping, optional independent Skeptic Verifier, and blind multi-seat Council policy (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `pr_report` | `PrReportConfig()` | Structured autonomous PR report rendering, diff summary limits, post-convergence body refresh, and optional coding-notes enrichment (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `boundary_policy` | `BoundaryPolicyConfig()` | Decoupled 4-layer semantic boundary governance (`allowed_paths_mode`, `test_integrity_mode`, `test_paths`, `verification_control_paths`, `max_files_warning`, `max_lines_warning`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `lesson_policy` | `LessonPolicyConfig()` | Declarative Lesson injection budget (`max_injected_lessons`, `max_injected_bytes`) and read-only health thresholds (`dormant_min_runs`, `candidate_stale_days`, `high_churn_commits`, `churn_window_days`, `ineffective_min_injections`, `ineffective_recurrence_rate`, `graduation_min_injections`, `deprecation_observation_runs`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
@@ -334,40 +334,40 @@ verify_profiles:
 | `default_verify_cmd` / `dispatch_verify_cmd` / `converge_verify_cmd` / `fast_verify_cmd` | `null` | Optional profile-scoped verification commands; escalation targets must define a non-empty `converge_verify_cmd` or `default_verify_cmd`. |
 | `timeout_sec` | `null` | Optional profile timeout (`30..3600`s); escalated two-command runs share a combined deadline of `max(spec_timeout, profile_timeout)`. |
 
-### Convergent Review Policy (`review_policy`)
+### Unified Review & Council Policy (`review_policy`)
 
 Configure `review_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
 
 ```yaml
 review_policy:
-  # Layer 1: Frozen-delta scope & monotonic convergence guard
   scope_policy: frozen_delta              # frozen_delta | full
-  require_evidence_trace: false           # require evidence_trace or file:line on blocking findings
-  enforce_monotonic_convergence: true     # halt stagnant or oscillating review loops early
-  max_stagnant_rounds: 1                  # 1..5 consecutive non-decreasing autofix rounds
-
-  # Layer 2: Round-0 diff sharding & independent Skeptic Verifier
-  shard_large_diffs: true
-  shard_diff_threshold_bytes: 49152       # 8192..524288 bytes
-  max_review_shards: 6                    # 1..16
-  max_parallel_shards: 3                  # 1..8
   skeptic_verifier_mode: auto             # auto | off | blocking_only | all
   skeptic_verifier_runner: null           # optional headless runner override (mock | codex | antigravity)
   skeptic_verifier_model: null            # unified Skeptic Verifier model override
   skeptic_verifier_effort: null           # none | low | medium | high | xhigh | max
+  council:
+    mode: auto                            # auto | blocking | advisory | off
+    seats: 3                              # 1..5 blind review seats
+    max_parallel_seats: 3                 # 1..5 concurrent seat workers
+    on_protected_branches: true           # trigger Council on protected target branches
+    on_promotion: true                    # trigger Council on Promotion PRs
+    auto_detect_peer_runner: true         # automatically pair heterogeneous peer runner when available
+    unavailable_seat_policy: peer_runner  # peer_runner | fail_closed
+    members: []                           # optional explicit list of {runner, model, effort} seat overrides
 ```
 
 | Field | Default | Description |
 | --- | --- | --- |
 | `scope_policy` | `"frozen_delta"` | Limits Round >= 1 blocking findings to the frozen Issue Ledger and `delta_changed_files` (`frozen_delta` or `full`). |
-| `require_evidence_trace` | `false` | Downgrades blocking findings lacking both `evidence_trace` and explicit `file_path:line` citation. |
-| `enforce_monotonic_convergence` | `true` | Trips Gate 3 early when blocking counts fail to decrease or findings oscillate across rounds. |
-| `max_stagnant_rounds` | `1` | Maximum consecutive Auto-Fix rounds allowed without reducing blocking finding count (`1`–`5`). |
-| `shard_large_diffs` | `true` | Splits large Round-0 diffs by module affinity for parallel shard inspection and deterministic deduplication. |
-| `shard_diff_threshold_bytes` | `49152` | Byte threshold above which Round-0 diffs shard (`8192`–`524288`). |
-| `max_review_shards` / `max_parallel_shards` | `6` / `3` | Upper bounds on Round-0 shard count (`1`–`16`) and concurrent shard workers (`1`–`8`). |
-| `skeptic_verifier_mode` | `"auto"` | Controls adversarial false-positive filtering (`auto` skips `MockRunner`, or `off`, `blocking_only`, `all`). |
+| `skeptic_verifier_mode` | `"auto"` | Controls optional independent `SKEPTIC_VERIFY` adversarial false-positive filtering (`auto` skips `MockRunner`, or `off`, `blocking_only`, `all`). |
 | `skeptic_verifier_runner` / `skeptic_verifier_model` / `skeptic_verifier_effort` | `null` | Optional dedicated headless runner and unified `(model, effort)` overrides for independent Skeptic Verification. |
+| `council.mode` | `"auto"` | Blind multi-seat Council policy for protected branches and Promotion PRs (`auto`, `blocking`, `advisory`, or `off`). |
+| `council.seats` / `council.max_parallel_seats` | `3` / `3` | Total Council review seats (`1`–`5`) and parallel seat execution concurrency (`1`–`5`). |
+| `council.on_protected_branches` / `council.on_promotion` | `true` / `true` | Enables Council review automatically on protected target branches and Promotion PRs. |
+| `council.auto_detect_peer_runner` / `council.unavailable_seat_policy` | `true` / `"peer_runner"` | Controls heterogeneous peer-runner auto-detection and unavailable-seat handling (`peer_runner` reassignment vs. `fail_closed`). |
+| `council.members` | `[]` | Optional explicit per-seat `{runner, model, effort}` overrides (length must not exceed `council.seats`). |
+
+> **Deprecated review keys**: Legacy diff-byte sharding, `FINAL_BLOCKER_AUDIT`, and older convergence/evidence knobs (listed in `forgecruise.config.DEPRECATED_REVIEW_POLICY_KEYS`) have been retired by unified discovery review; existing configs carrying them emit a deprecation warning and ignore them safely.
 
 ### Structured PR Report Configuration (`pr_report`)
 

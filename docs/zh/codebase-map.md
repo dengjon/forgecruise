@@ -6,6 +6,8 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 
 ## 一、全仓目录与模块职责速查
 
+> 如需按具体变更域直接定位入口符号（`path::Symbol`）与首选回归测试，请按需查阅英文架构文档中的 CI 校验路由表：[Task-to-Symbol Routing](../architecture.md#task-to-symbol-routing)。
+
 ### 1. Python 控制面内核（`forgecruise/`）
 
 | 模块路径 | 核心类 / 函数 | 职责边界与关键不变量 |
@@ -25,8 +27,8 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `BoundaryPauseSummary`, `PathBoundaryCheck`, `BoundaryApprovalGrant`, `BoundaryNonWaivableReason`, `DiffBudgetStats`, `HandoffEnvelope`, `ProjectSummary`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源（含解耦边界检查与内容寻址豁免模型、`ReviewFinding.delta` / `previous_severity`、Promotion Spec、统一 `(model, effort)` 覆盖及只读 ADE 元数据字段），前后端通过 OpenAPI 自动共享。 |
 | [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `WorktreeObserver`, `AgentRunner`, `GitHostAdapter` | 五大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束，并将非阻塞 ADE 状态投影解耦至 `WorktreeObserver`。 |
 | [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 带锁保护的 Markdown + YAML 契约存储，支持 `retarget_specs` 与 `create_promotion_spec`、三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
-| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `detect_dot_typo_roots`, `build_sanitized_env` | 加固的隔离工作区沙箱：强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、执行解耦四层语义边界与操作感知测试完整性判定、封堵符号链接/gitlink/未受信任忽略输入（`BoundaryNonWaivableReason`）、校验内容寻址字面 blob 级 `BoundaryApprovalGrant`，并确定性执行 `verify_cmd`（已干净移除宿主机非沙箱 PoC 门控）。 |
-| [`forgecruise/review.py`](../../forgecruise/review.py) | `ReviewOrchestrator`, `enforce_frozen_delta_scope`, `evaluate_convergence_progress`, `partition_diff_shards`, `apply_skeptic_verdicts` | 两层零经验收敛审查编排器：第一层冻结增量范围与单调收敛守卫，第二层 Round 0 大 Diff 模块亲和分片与独立 Skeptic Verifier 误报过滤，全程强制只读工作区快照断言。 |
+| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env` | 加固的隔离工作区沙箱：强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、执行解耦四层语义边界与操作感知测试完整性判定、封堵符号链接/gitlink/未受信任忽略输入（`BoundaryNonWaivableReason`）、校验内容寻址字面 blob 级 `BoundaryApprovalGrant`，并确定性执行 `verify_cmd`（已干净移除宿主机非沙箱 PoC 门控）。 |
+| [`forgecruise/review.py`](../../forgecruise/review.py) | `ReviewOrchestrator`, `enforce_frozen_delta_scope`, `apply_skeptic_verdicts` | 零经验只读统一发现审查编排器：支持冻结增量 Auto-Fix 复审范围、可选独立 `SKEPTIC_VERIFY` 误报证伪，并与 [`forgecruise/council.py`](../../forgecruise/council.py) 协作在受保护分支与 Promotion PR 上运行多席盲审 Council，全程强制只读工作区快照断言。 |
 | [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 事务加固的 SQLite（WAL 模式）运行时存储（支持只读 `mode=ro` 连接），维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`control_intents`、`local_prs` 与 `local_commit_statuses` 表。 |
 | [`forgecruise/engine/`](../../forgecruise/engine/) | `workflow.py` (`WorkflowEngine`), `planner.py`, `convergence.py`, `merge_queue.py`, `promotion.py`, `reconciler.py`, [`_pr_guard.py`](../../forgecruise/engine/_pr_guard.py) | 拆解为高内聚核心模块的编排内核：工作流协调、拓扑与路径重叠调度规划（`advisory` 模式下尽力而为的粗粒度并发控制，覆盖 `allowed_paths` 与 `authorized_protected_paths`）、有界收敛与后端 `ReviewFinding.delta` 计算、按目标分支串行化且通过 `MergeQueue.land()` 试合并复验兜底的统一 Merge Queue、Promotion Spec 独立边界重校验流转、启动期中断任务对账恢复，以及共享 PR 分支身份与已确认合入校验守卫（`_pr_guard.py`）。 |
 | [`forgecruise/scheduler.py`](../../forgecruise/scheduler.py) | `ConcurrentScheduler`, `ProcessFileLock`, `OrchestratorLockError`, `SchedulerSummary` | 统一单项目与多项目的事件驱动线程池调度器：基于 `wakeup_event` 即时补位、`fcntl.flock(LOCK_EX \| LOCK_NB)` 跨进程单写者锁（不删 inode 且 fork 安全）、按 FIFO 排空 SQLite `control_intents` 队列、信号量限流及两阶段优雅停机。 |
@@ -35,7 +37,7 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | [`forgecruise/hosts/`](../../forgecruise/hosts/) | `_common.py`, `LocalGitAdapter`, `GitHubCLIAdapter`, `GitLabAdapter`, `BitbucketAdapter` | 共享 HTTP 重试/鉴权/PR 元数据工具（`_common.py`），支撑离线双树合并器（`local.py`）、GitHub `gh pr` + GitHub App（`github.py`）、GitLab REST（`gitlab.py`）与 Bitbucket Cloud/Server（`bitbucket.py` / `bitbucket_cloud.py` / `bitbucket_server.py`）。 |
 | [`forgecruise/harness/`](../../forgecruise/harness/) | `filter_delivery_runs`, `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合（通过持久化 `(project_id, run_id)` 成员关系将各阶段研究运行排除在普通交付 KPI 与失败聚类之外，并独立输出 `ResearchPortfolioSummary`）、诚实口径失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
 | [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_workspace_app` | 真正只读的 `/api/*` REST 接口（SQLite `mode=ro` 连接池、`GET /api/projects`、`GET /api/specs/{spec_id}/research`、`OverviewResponse` 聚合策略与 `?project=`/`?owner=` 筛选）与单轮询器异步 `/api/events` SSE 广播器（支持 `run.boundary_approved`、控制面事件与 `research.trial_recorded`/`research.audited`/`research.decided`、`since_id`/`epoch`/`Last-Event-ID` 游标与 `event: reset` 重置恢复）及 `web/dist` 静态托管。 |
-| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main`（委托 `bot_setup.py` / `doctor.py` / `scaffold.py` / `demo.py`） | 精简的 `Typer` + `Rich` 命令行入口（含 `run once --drain`、`run daemon`、`run approve-boundary`、`run precheck`、原子原语 `spec claim`/`check paths`/`verify`/`review`/`pr handoff`、`spec retarget/promote`、`bot setup/verify`、`doctor` 与 `serve`），全命令支持 `--json` 与确定性退出码。 |
+| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main`（辅助流程委托 `bot_setup.py` / `doctor.py` / `scaffold.py` / `demo.py`） | 统一的 `Typer` + `Rich` 命令行入口（含 `run once --drain`、`run daemon`、`run approve-boundary`、`run precheck`、原子原语 `spec claim`/`check paths`/`verify`/`review`/`pr handoff`、`spec retarget/promote`、`research`、`bot setup/verify`、`doctor` 与 `serve`），全命令支持 `--json` 与确定性退出码。 |
 
 ### 2. 三视图只读 Web 工程控制台（`web/`）
 
@@ -70,7 +72,7 @@ flowchart TD
     Code --> Guard["check_path_boundaries() (符号链接封堵) + Spec 防篡改校验"]
     Guard -->|"越界"| Pause2["暂停: path_boundary_violation"]
     Guard -->|"通过"| SyncPR["commit_all(禁用 hooks) + host.ensure_pull_request()"]
-    SyncPR --> Review["ReviewOrchestrator 两层收敛审查 (零经验注入 + 只读断言 + Skeptic Verifier)"]
+    SyncPR --> Review["ReviewOrchestrator 统一发现审查 (零经验注入 + 只读断言 + Skeptic/Council)"]
     Review -->|"确认 Blocker/Major 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
     AutoFix --> Guard
     Review -->|"超出 max_autofix_rounds"| Pause3["暂停: circuit_breaker_tripped"]

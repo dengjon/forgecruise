@@ -141,16 +141,15 @@ forgecruise serve --host 0.0.0.0 --port 8787
 - **统一阶段模型与推理强度**：支持在 `workspace.yaml`、`config.yaml`、`local.yaml` 或环境变量中配置 `coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort` 以及 `review_policy.skeptic_verifier_model`/`review_policy.skeptic_verifier_effort`（推理强度取值 `none | low | medium | high | xhigh | max`），也支持在单份 `spec.md` frontmatter 中用 `coding_model`、`coding_effort`、`review_model`、`review_effort` 按需覆盖，控制面会将其统一映射至 `agy`、`codex` 与 `orca`。
 - **双层活性看门狗、宽松安全上限与类型化 `verify_timeout`**：子进程执行采用“活性无输出看门狗 + 有限安全上限”双层模型——仅在读取到非空 `stdout`/`stderr` 字节时刷新无输出计时器（`agent_idle_timeout_sec: 1200`、`verify_idle_timeout_sec: 1800`，设为 `0` 关闭并无损持久化），安全上限放宽至 `coding_timeout_sec: 14400`（4 小时单阶段截止时间）、`review_timeout_sec: 7200`（2 小时，按单次审查调用计）、`verify_timeout_sec: 7200`（2 小时，均可配置 `30..86400s`），并支持通过配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_VERIFY_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）覆盖。编码与自动修复阶段全程共享单一单调截止时间（信号量放行后剩余不足 `30s` 拒绝启动），仅在空闲超时、剩余预算 `>= 30s`、进程清理确认、路径边界完好且工作区 `git diff` 产生新进展时在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑，绝不续期硬上限；全量验证、快速预检与试合并验证超时均记录类型化 `verify_timeout`（区分 `idle` 与 `ceiling`）并直接进入 `Needs You` 暂停，不浪费自动修复轮次。
 
-### 两层收敛审查体系（Convergent Review）
+### 统一发现审查、独立质疑与多席盲审 Council（`review_policy`）
 
-ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供两层递进式收敛审查防线，杜绝审查发散与幻觉误报（已彻底移除宿主机非沙箱 PoC 执行门控，避免审查期在宿主机运行不可信代码）：
+ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供统一发现审查与误报过滤能力（已彻底移除宿主机非沙箱 PoC 执行门控，并退役旧版按字节分片与 `FINAL_BLOCKER_AUDIT` 开关）：
 
-1. **第一层：冻结增量范围与单调收敛守卫**
-   - `scope_policy: frozen_delta`：从第 1 轮自动修复复审起，仅允许阻塞性结论针对 Round 0 冻结的 Issue Ledger 未解决项（`origin_finding_id` 或规范指纹匹配）或本轮新增改动文件 `delta_changed_files`，对未触碰文件的越界阻塞项确定性降级为 `minor`（`disposition: downgraded_out_of_scope`）；
-   - `enforce_monotonic_convergence: true`：若阻塞发现数连续 `max_stagnant_rounds` 轮未下降或出现“修好又复现”的乒乓震荡，控制面提前熔断至 `circuit_breaker_tripped`，避免无效消耗；后端同步计算权威 `ReviewFinding.delta`（`new`/`open`/`recurred`/`fixed`/`escalated`）与 `previous_severity` 供前端直接渲染。
-2. **第二层：Round 0 大 Diff 分片审查与独立质疑验证器（Skeptic Verifier）**
-   - `shard_large_diffs: true`：当 Round 0 变更超过 `shard_diff_threshold_bytes`（默认 48 KiB）时，按模块亲和性确定性切分为至多 `max_review_shards` 个分片并行审查（并发上限 `max_parallel_shards`），并自动去重合并；
-   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立无头 `skeptic_verifier_runner` 及统一 `skeptic_verifier_model` / `skeptic_verifier_effort`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现。
+1. **统一发现审查与冻结增量范围（`scope_policy: frozen_delta`）**
+   - Round 0 基于锚定 diff 与变更清单执行统一发现审查；从第 1 轮自动修复复审起，`scope_policy: frozen_delta` 仅允许阻塞性结论针对 Round 0 冻结的 Issue Ledger 未解决项（`origin_finding_id` 或规范指纹匹配）或本轮新增改动文件 `delta_changed_files`，对未触碰文件的越界阻塞项确定性降级为 `minor`（`disposition: downgraded_out_of_scope`），并由后端计算权威 `ReviewFinding.delta`（`new`/`open`/`recurred`/`fixed`/`escalated`）与 `previous_severity` 供前端直接渲染。
+2. **可选独立 `SKEPTIC_VERIFY` 误报裁决与多席盲审 Council（`review_policy.council`）**
+   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立无头 `skeptic_verifier_runner` 及统一 `skeptic_verifier_model` / `skeptic_verifier_effort`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现；
+   - 在受保护目标分支与 Promotion PR 上，可通过 `review_policy.council`（`mode`、`seats`、`max_parallel_seats`、`on_protected_branches`、`on_promotion`、`auto_detect_peer_runner`、`unavailable_seat_policy`、`members`）运行跨执行器/模型的多席盲审 Council 与独立 Judge 裁决。
 
 ### 结构化 PR 报告、模板与零安装 CI 校验（`pr_report`）
 
@@ -310,7 +309,7 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
    - **第 1 层（硬安全边界）**：`protected_paths` 始终在提交前硬拦截（除非在 `authorized_protected_paths` 中显式授权）；`verification_control_paths`（如 `conftest.py`、`pytest.ini`、`pyproject.toml`、`vitest.config.*`、`setupTests.*` 等测试框架与验证控制文件）始终被确定性标记并送入零经验独立审查；
    - **第 2 层（操作感知测试完整性 `test_integrity_mode`: `audit` | `hard` | `off`）**：基于 `test_paths`（默认 `tests/`、`web/src/**/*.test.*`、`**/*.spec.*`）区分**新增测试文件（允许）**与**修改/删除既有测试文件**——在 `audit` 模式下交由零经验独立审查重点审计是否弱化断言（产出 `test_integrity` 发现），在 `hard` 模式下未经授权则 fail-closed 拦截至 Gate #2；
    - **第 3 层（语义范围 `allowed_paths_mode`: `hard` | `advisory`）**：`hard` 模式下触碰 `allowed_paths` 之外的文件会暂停至 Gate #2；`advisory` 模式下 `allowed_paths` 作为范围提示，越界路径（`advisory_outside_allowed`）进入零经验独立审查执行 `scope_drift` 审计。在 `advisory` 模式下，`path_overlap_policy: defer` 仍提供尽力而为的粗粒度并发防冲突，真正的合入正确性由 `MergeQueue.land()` 的乐观锁外 `trial_merge_verify` 配合短持锁复核与失败裁决兜底——慢速试合并验证在 `merge_branch` 分支锁外针对锚定提交执行（至多 3 次启动，不阻塞同分支兄弟 Spec 合入），通过后短持锁校验规范 `TrialMergeKey`（含 `target_sha`、`head_sha`、`forced_verify_profile`、`spec_sha`、`trial_tree_oid` 与 `envelope_digest`）再原子执行 `reserve_merge`、工作区清理与合入；锁外失败也会短持锁裁决，优先处理外部已合入、`HOLD`/`SET_VERIFY_PROFILE`、授权与取消信号，并在目标分支已推进时丢弃过时失败日志重试，避免基于陈旧目标误触发 Auto-Fix；
-   - **第 4 层（卫生与体量预算）**：自动检测疑似拼写错误的顶层点目录/点文件（`dot_typo_roots`），并记录 `diff_stats`（文件数、增删行、二进制文件数及 `exceeds_budget` 警告，默认阈值 `max_files_warning: 25`、`max_lines_warning: 1200`）；
+   - **第 4 层（体量预算遥测）**：记录 `diff_stats`（文件数、增删行、二进制文件数及 `exceeds_budget` 警告，默认阈值 `max_files_warning: 25`、`max_lines_warning: 1200`）；
    - **Fail-Closed 迁移 vs 新脚手架默认值**：存量项目未配置 `boundary_policy` 时保持既有硬策略（`protected_paths: ["tests/", ".github/", ".forgecruise/"]`、`allowed_paths_mode: hard`、`test_integrity_mode: audit`），绝不静默降级；新建脚手架项目（`forgecruise init` / `workspace init`）默认采用 `protected_paths: [".github/", ".forgecruise/"]` + `allowed_paths_mode: advisory` + `test_integrity_mode: audit`。存量仓库可按需将 `tests/` 移出 `protected_paths` 并显式配置 `boundary_policy` 平滑迁移。
 3. **防止 Agent 弱化既有测试同时允许自由补充新测试**：
    - 既有配置保留 `tests/` 在 `protected_paths` 中时，需要显式写入 `authorized_protected_paths` 放行；
@@ -320,6 +319,17 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 5. **善用 `owner`、`dispatch_mode`、`spec_id_strategy` / `spec_id_scope` 与团队只读控制台筛选**：
    - 创建契约时可自动或显式标注 `owner` 与 `dispatch_mode: local | shared | any`，在共享主机启动 `forgecruise serve` 后，Web 控制台顶部支持按 **项目（`All Projects` 或单项目）**、**负责人（`All` / `Mine` / 指定成员）** 与 **集成分支** 实时筛选 `Board`、`Runs`、`Harness` 三视图，且保持严格零写接口。
    - **单人零配置 vs 团队可选成员编号域（`spec_id_strategy` / `spec_id_scope` / `--scope`）**：默认 `spec_id_strategy: sequential`（`<KIND>-<NNN>`，零新增必填配置）。多人并行协作可在受跟踪 `workspace.yaml` / `config.yaml` 中开启 `spec_id_strategy: scoped`（`<KIND>-<SCOPE>-<NNN>`），并在本机 gitignored `.forgecruise/local.yaml` 中配置 `spec_id_scope: <TOKEN>`（或环境变量 `FORGECRUISE_SPEC_SCOPE`，严格校验原始 ASCII `^[A-Za-z0-9]{2,8}$` 后转大写，禁止提交到受跟踪配置），也可在 `forgecruise spec new` / `spec promote` 临时传入 `--scope <TOKEN>`（与 `--id` 互斥；显式为他人 `--owner <teammate>` 创建契约时不会误套本机 `spec_id_scope`）。`scoped` 模式下若既未配置 `spec_id_scope`/`--scope` 又无法从纯 ASCII `owner` 清晰推导（例如缺失 `owner`、中文名或过长单段用户名），将直接 **fail-closed** 报错并给出配置指引（不再静默回退 `YYMM`）；自动提案写入器在 `scoped` 模式下统一分配 `<KIND>-AUTO-<NNN>`。
+
+### 基于锚定 Target Ref 划定 `allowed_paths`（只读 Git 查询）
+
+起草 Spec 时无需切换分支或改动当前工作树，可直接基于目标分支（或锚定提交 SHA）运行以下 4 行禁用 Hook 的只读 Git 查询，精准定位候选源码与测试路径以填写 `allowed_paths`：
+
+```bash
+PINNED_SHA=$(git -c core.hooksPath=/dev/null rev-parse --verify origin/<target_branch>)
+git -c core.hooksPath=/dev/null ls-tree -r --name-only "$PINNED_SHA" -- forgecruise/ tests/
+git -c core.hooksPath=/dev/null grep -n "<SymbolOrTerm>" "$PINNED_SHA" -- forgecruise/
+git -c core.hooksPath=/dev/null grep -n "<SymbolOrTerm>" "$PINNED_SHA" -- tests/
+```
 
 ---
 
