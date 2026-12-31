@@ -896,6 +896,198 @@ def _hash_linked_common_git_config_nofollow(
     return _digest_linked_common_git_config_bytes(data)
 
 
+_INFO_REFS_OID_RE = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
+_INFO_REFS_FORBIDDEN_REF_BYTES_RE = re.compile(rb"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def _is_valid_git_info_refname(refname: bytes) -> bool:
+    """Return True iff `refname` is a valid byte-oriented non-peeled Git `refs/...` name."""
+    if not refname.startswith(b"refs/") or refname.endswith(b"/"):
+        return False
+    if b"//" in refname or b".." in refname or b"@{" in refname:
+        return False
+    if _INFO_REFS_FORBIDDEN_REF_BYTES_RE.search(refname) is not None:
+        return False
+    parts = refname.split(b"/")
+    if len(parts) < 2:
+        return False
+    for part in parts:
+        if not part or part.startswith(b".") or part.endswith(b".") or part.endswith(b".lock"):
+            return False
+    return True
+
+
+def _validate_git_info_refs_bytes(data: bytes) -> str | None:
+    """Strictly validate Git `update-server-info` (`info/refs`) payload bytes.
+
+    Returns `None` when valid, or an explicit error description when malformed.
+    """
+    if data == b"":
+        return None
+    if not data.endswith(b"\n"):
+        return "invalid info/refs format: missing trailing newline"
+
+    expected_oid_len: int | None = None
+    last_unpeeled_ref: bytes | None = None
+
+    for line_no, line in enumerate(data[:-1].split(b"\n"), start=1):
+        tab_idx = line.find(b"\t")
+        if tab_idx <= 0:
+            return f"invalid info/refs format at line {line_no}: expected '<oid>\\t<refname>'"
+        oid = line[:tab_idx]
+        refname = line[tab_idx + 1 :]
+        if b"\t" in refname:
+            return f"invalid info/refs format at line {line_no}: unexpected extra tab"
+        if _INFO_REFS_OID_RE.fullmatch(oid) is None:
+            return f"invalid info/refs format at line {line_no}: invalid OID"
+        oid_len = len(oid)
+        if expected_oid_len is None:
+            expected_oid_len = oid_len
+        elif oid_len != expected_oid_len:
+            return f"invalid info/refs format at line {line_no}: mixed OID lengths"
+
+        if refname.endswith(b"^{}"):
+            if last_unpeeled_ref is None or refname[:-3] != last_unpeeled_ref:
+                return f"invalid info/refs format at line {line_no}: invalid peeled-tag record"
+            last_unpeeled_ref = None
+            continue
+
+        if not _is_valid_git_info_refname(refname):
+            return f"invalid info/refs format at line {line_no}: invalid refname"
+        last_unpeeled_ref = refname
+
+    return None
+
+
+def _validate_linked_common_info_refs_nofollow(
+    path: Path,
+    *,
+    rel_label: str,
+    symlink_violations: list[str],
+    entry_errors: list[str],
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> bytes | None:
+    """Validate linked-worktree `git-common-dir/info/refs` fail-closed without following symlinks.
+
+    Returns `None` iff `info/refs` is absent or a valid regular `update-server-info` file
+    (and may therefore be omitted from the `common_dir/info` hash). Otherwise records the
+    violation in `symlink_violations` or `entry_errors` and returns an error sentinel digest.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        entry_errors.append(f"{rel_label}: {exc}")
+        return b"ERR"
+
+    if stat.S_ISLNK(st.st_mode):
+        symlink_violations.append(rel_label)
+        return b"SYMLINK"
+    if not stat.S_ISREG(st.st_mode):
+        entry_errors.append(f"{rel_label}: Path is not a regular file: {path}")
+        return b"ERR"
+
+    data, exists, err = read_bytes_nofollow(path, max_bytes=max_file_bytes)
+    if err is not None:
+        if "Refusing to follow symlink" in err:
+            symlink_violations.append(rel_label)
+            return b"SYMLINK"
+        entry_errors.append(f"{rel_label}: {err}")
+        return b"ERR"
+    if not exists:
+        return None
+    if data is None:
+        entry_errors.append(f"{rel_label}: unreadable")
+        return b"ERR"
+
+    payload_err = _validate_git_info_refs_bytes(data)
+    if payload_err is not None:
+        entry_errors.append(f"{rel_label}: {payload_err}")
+        return b"INVALID_INFO_REFS"
+    return None
+
+
+def _hash_linked_common_git_info_nofollow(
+    path: Path,
+    *,
+    rel_label: str,
+    symlink_violations: list[str],
+    entry_errors: list[str],
+    max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
+) -> bytes:
+    """Hash linked-worktree `git-common-dir/info` fail-closed, omitting valid `info/refs`.
+
+    Trust boundary: ForgeCruise assumes a private, unserved linked-worktree repository.
+    A strictly validated `common_dir/info/refs` written by `git update-server-info` (e.g.,
+    triggered concurrently by `git gc --auto`) does not affect local hooks, excludes,
+    attributes, grafts, or alternates; dumb-HTTP ref advertisement is out of scope. Only
+    the direct child `common_dir/info/refs` is validated and omitted when valid. Sibling
+    entries (`exclude`, `attributes`, `grafts`, `sparse-checkout`, unknown temporary files
+    such as `info/refs_XXXXXX`, subdirectories, and nested `info/*/refs`) remain strictly
+    raw-hashed.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return b"ABSENT"
+    except OSError as exc:
+        entry_errors.append(f"{rel_label}: {exc}")
+        return b"UNREADABLE"
+
+    if stat.S_ISLNK(st.st_mode):
+        symlink_violations.append(rel_label)
+        return b"SYMLINK"
+    if not stat.S_ISDIR(st.st_mode):
+        return _hash_git_metadata_entry_nofollow(
+            path,
+            rel_label=rel_label,
+            symlink_violations=symlink_violations,
+            max_file_bytes=max_file_bytes,
+        )
+
+    hasher = hashlib.sha256()
+    hasher.update(b"DIR\0")
+    try:
+        with os.scandir(path) as entries:
+            children = sorted(entries, key=lambda e: e.name)
+    except OSError as exc:
+        entry_errors.append(f"{rel_label}: {exc}")
+        return b"UNREADABLE_DIR"
+
+    for entry in children:
+        child_rel = f"{rel_label}/{entry.name}"
+        child_path = Path(entry.path)
+        if entry.name == "refs":
+            err_digest = _validate_linked_common_info_refs_nofollow(
+                child_path,
+                rel_label=child_rel,
+                symlink_violations=symlink_violations,
+                entry_errors=entry_errors,
+                max_file_bytes=max_file_bytes,
+            )
+            if err_digest is None:
+                continue
+            hasher.update(entry.name.encode("utf-8", errors="surrogateescape"))
+            hasher.update(b"\0")
+            hasher.update(err_digest)
+            hasher.update(b"\0")
+            continue
+
+        hasher.update(entry.name.encode("utf-8", errors="surrogateescape"))
+        hasher.update(b"\0")
+        hasher.update(
+            _hash_git_metadata_entry_nofollow(
+                child_path,
+                rel_label=child_rel,
+                symlink_violations=symlink_violations,
+                max_file_bytes=max_file_bytes,
+            )
+        )
+        hasher.update(b"\0")
+    return b"DIR:" + hasher.digest()
+
+
 @dataclass(frozen=True)
 class _CheckoutGitSnapshot:
     """Trusted pre-verify `.git` identity and gitdir metadata snapshot."""
@@ -964,6 +1156,7 @@ def _compute_gitdir_metadata_digest(
     *,
     keys: tuple[str, ...],
     canonicalize_common_config: bool = False,
+    allow_valid_common_info_refs: bool = False,
     max_file_bytes: int = _GIT_METADATA_MAX_FILE_BYTES,
 ) -> tuple[str, list[str], list[str]]:
     """Compute a deterministic nofollow digest over sensitive gitdir metadata entries."""
@@ -996,6 +1189,14 @@ def _compute_gitdir_metadata_digest(
             continue
         if canonicalize_common_config and rel == "config":
             digest = _hash_linked_common_git_config_nofollow(
+                gitdir / rel,
+                rel_label=rel,
+                symlink_violations=symlink_violations,
+                entry_errors=entry_errors,
+                max_file_bytes=max_file_bytes,
+            )
+        elif allow_valid_common_info_refs and rel == "info":
+            digest = _hash_linked_common_git_info_nofollow(
                 gitdir / rel,
                 rel_label=rel,
                 symlink_violations=symlink_violations,
@@ -6465,6 +6666,7 @@ class GitWorktreeSandbox:
                     common_dir,
                     keys=_COMMON_GITDIR_METADATA_KEYS,
                     canonicalize_common_config=True,
+                    allow_valid_common_info_refs=True,
                 )
             )
             if common_symlinks:
@@ -6629,6 +6831,7 @@ class GitWorktreeSandbox:
                     snapshot.common_dir,
                     keys=_COMMON_GITDIR_METADATA_KEYS,
                     canonicalize_common_config=(snapshot.git_type == "file"),
+                    allow_valid_common_info_refs=(snapshot.git_type == "file"),
                 )
             )
             if cur_common_symlinks:

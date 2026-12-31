@@ -1,9 +1,10 @@
-"""FIX-040: Narrow canonical digest for linked-worktree `git-common-dir/config`."""
+"""FIX-040 & FIX-049: Narrow linked-worktree `git-common-dir` `config` and `info/refs` guards."""
 
 from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import threading
@@ -20,6 +21,8 @@ from forgecruise.workspace import (
     WorkspaceError,
     _digest_linked_common_git_config_bytes,
     _hash_linked_common_git_config_nofollow,
+    _hash_linked_common_git_info_nofollow,
+    _validate_git_info_refs_bytes,
     extract_transient_verify_failure,
 )
 
@@ -671,6 +674,809 @@ def test_standalone_git_config_and_per_worktree_gitdir_config_remain_raw_byte_ha
             "gd=$(sed 's/^gitdir: //' .git) && "
             "printf '[branch \"fc/FEAT-076-sibling\"]\\n\\tbase = refs/remotes/origin/main\\n' "
             '>> "$gd/config"'
+        )
+        res_wt = wt_sb.run_verify(wt, wt_cmd)
+        assert not res_wt.succeeded
+        assert "gitdir metadata" in res_wt.stderr.lower()
+        assert not any("checkout" in call for call in git_calls_seen), git_calls_seen
+        assert not any("clean" in call for call in git_calls_seen), git_calls_seen
+        assert not any("--untracked-files=no" in call for call in git_calls_seen), git_calls_seen
+        assert list(scratch_root.iterdir()) == []
+    finally:
+        wt_sb.cleanup_worktree(wt)
+
+
+_SHA1_A = "0123456789abcdef0123456789abcdef01234567"
+_SHA1_B = "fedcba9876543210fedcba9876543210fedcba98"
+_SHA1_C = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+_SHA256_A = "0123456789abcdef" * 4
+_SHA256_B = "fedcba9876543210" * 4
+
+
+@pytest.mark.parametrize(
+    "valid_payload",
+    [
+        b"",
+        f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"),
+        (
+            f"{_SHA1_A}\trefs/heads/main\n"
+            f"{_SHA1_B}\trefs/heads/fc/FIX-049_v1.2\n"
+            f"{_SHA1_C}\trefs/remotes/origin/main\n"
+            f"{_SHA1_A}\trefs/stash\n"
+            f"{_SHA1_B}\trefs/heads/@\n"
+        ).encode("ascii"),
+        (
+            f"{_SHA1_A}\trefs/heads/main\n"
+            f"{_SHA1_B}\trefs/tags/v1.0.0\n"
+            f"{_SHA1_C}\trefs/tags/v1.0.0^{{}}\n"
+            f"{_SHA1_A}\trefs/tags/v2.0.0\n"
+            f"{_SHA1_B}\trefs/tags/v2.0.0^{{}}\n"
+        ).encode("ascii"),
+        (
+            f"{_SHA256_A}\trefs/heads/main\n"
+            f"{_SHA256_B}\trefs/tags/v1.0.0\n"
+            f"{_SHA256_A}\trefs/tags/v1.0.0^{{}}\n"
+        ).encode("ascii"),
+        _SHA1_A.encode("ascii") + b"\trefs/heads/feat-\xc3\xa9\n",
+    ],
+)
+def test_validate_git_info_refs_bytes_accepts_valid_payloads(valid_payload: bytes) -> None:
+    """Valid empty, SHA-1, SHA-256, byte-oriented, and peeled-tag `info/refs` payloads pass."""
+    assert _validate_git_info_refs_bytes(valid_payload) is None
+
+
+@pytest.mark.parametrize(
+    "invalid_payload",
+    [
+        # Blank lines / missing trailing newline / CRLF / control & NUL bytes
+        b"\n",
+        f"{_SHA1_A}\trefs/heads/main".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main\n\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main\r\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/m\rain\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/m\x00ain\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/m\x01ain\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/m\x1bain\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/m\x7fain\n".encode("ascii"),
+        # Wrong delimiters / extra tabs / spaces
+        f"{_SHA1_A} refs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main\textra\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/my branch\n".encode("ascii"),
+        f" {_SHA1_A}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main \n".encode("ascii"),
+        # Invalid OIDs and mixed OID lengths
+        f"{_SHA1_A.upper()}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A[:-1]}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}0\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA256_A[:-1]}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA256_A}0\trefs/heads/main\n".encode("ascii"),
+        f"{'g' * 40}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main\n{_SHA256_A}\trefs/heads/dev\n".encode("ascii"),
+        f"{_SHA256_A}\trefs/heads/main\n{_SHA1_A}\trefs/heads/dev\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA256_A}\trefs/tags/v1^{{}}\n".encode("ascii"),
+        # Invalid refnames
+        f"{_SHA1_A}\t\n".encode("ascii"),
+        f"{_SHA1_A}\tHEAD\n".encode("ascii"),
+        f"{_SHA1_A}\trefs\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/\n".encode("ascii"),
+        f"{_SHA1_A}\t/refs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main/\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads//main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a..b\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/../HEAD\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a@{{0}}\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a~1\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a^1\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a:b\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a?b\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a*b\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a[0]\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/a\\b\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main.lock\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/foo.lock/bar\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/.lock\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/.hidden\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/main.\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/foo./bar\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/heads/./main\n".encode("ascii"),
+        # Orphan, mismatched, duplicate, nested, and malformed peeled-tag records
+        f"{_SHA1_A}\trefs/tags/v1^{{}}\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v2^{{}}\n".encode("ascii"),
+        (
+            f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v1^{{}}\n{_SHA1_C}\trefs/tags/v1^{{}}\n"
+        ).encode("ascii"),
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v1^{{}}^{{}}\n".encode("ascii"),
+        (
+            f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/heads/main\n{_SHA1_C}\trefs/tags/v1^{{}}\n"
+        ).encode("ascii"),
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v1^{{commit}}\n".encode("ascii"),
+    ],
+)
+def test_validate_git_info_refs_bytes_rejects_malformed_payloads(invalid_payload: bytes) -> None:
+    """Malformed `info/refs` payloads fail closed with an explicit error description."""
+    err = _validate_git_info_refs_bytes(invalid_payload)
+    assert err is not None
+    assert "invalid info/refs format" in err
+
+
+def test_hash_linked_common_git_info_nofollow_omits_valid_refs_and_fails_closed_on_invalid(
+    tmp_path: Path,
+) -> None:
+    """Valid `info/refs` matches absent digest; invalid entries and sibling edits fail closed."""
+    info_dir = tmp_path / "info"
+    info_dir.mkdir()
+    (info_dir / "exclude").write_text("*.pyc\n", encoding="utf-8")
+
+    symlinks: list[str] = []
+    errors: list[str] = []
+    absent_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert symlinks == []
+    assert errors == []
+
+    # Valid empty, SHA-1, peeled-tag, and SHA-256 `info/refs` all match absent digest.
+    refs_path = info_dir / "refs"
+    for payload in (
+        b"",
+        f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"),
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v1^{{}}\n".encode("ascii"),
+        f"{_SHA256_A}\trefs/heads/main\n".encode("ascii"),
+    ):
+        refs_path.write_bytes(payload)
+        symlinks.clear()
+        errors.clear()
+        digest = _hash_linked_common_git_info_nofollow(
+            info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+        )
+        assert digest == absent_digest
+        assert symlinks == []
+        assert errors == []
+
+    # Unknown sibling temp file (`refs_XXXXXX`) and nested `sub/refs` change the digest.
+    tmp_refs = info_dir / "refs_Ab12Cd"
+    tmp_refs.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+    symlinks.clear()
+    errors.clear()
+    temp_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert temp_digest != absent_digest
+    assert symlinks == []
+    assert errors == []
+    tmp_refs.unlink()
+
+    nested_dir = info_dir / "sub"
+    nested_dir.mkdir()
+    (nested_dir / "refs").write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+    symlinks.clear()
+    errors.clear()
+    nested_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert nested_digest != absent_digest
+    shutil.rmtree(nested_dir)
+
+    # 1. Symlink (regular target and dangling) -> symlink_violations["info/refs"]
+    target_refs = tmp_path / "real-refs"
+    target_refs.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+    refs_path.unlink()
+    refs_path.symlink_to(target_refs)
+    symlinks.clear()
+    errors.clear()
+    sym_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert sym_digest != absent_digest
+    assert symlinks == ["info/refs"]
+    assert errors == []
+
+    refs_path.unlink()
+    refs_path.symlink_to(tmp_path / "missing-refs")
+    symlinks.clear()
+    errors.clear()
+    dangling_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert dangling_digest != absent_digest
+    assert symlinks == ["info/refs"]
+    assert errors == []
+
+    # 2. Directory (non-regular)
+    refs_path.unlink()
+    refs_path.mkdir()
+    symlinks.clear()
+    errors.clear()
+    dir_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert dir_digest != absent_digest
+    assert symlinks == []
+    assert errors and "not a regular file" in errors[0]
+
+    # 3. FIFO (non-regular, must not block)
+    refs_path.rmdir()
+    os.mkfifo(refs_path)
+    symlinks.clear()
+    errors.clear()
+    fifo_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert fifo_digest != absent_digest
+    assert symlinks == []
+    assert errors and "not a regular file" in errors[0]
+
+    # 4. Oversized file (> max_file_bytes)
+    refs_path.unlink()
+    line = f"{_SHA1_A}\trefs/heads/main\n".encode("ascii")
+    refs_path.write_bytes(line * 40)
+    symlinks.clear()
+    errors.clear()
+    big_digest = _hash_linked_common_git_info_nofollow(
+        info_dir,
+        rel_label="info",
+        symlink_violations=symlinks,
+        entry_errors=errors,
+        max_file_bytes=512,
+    )
+    assert big_digest != absent_digest
+    assert symlinks == []
+    assert errors and "exceeds maximum allowed size" in errors[0]
+
+    # 5. Malformed payload
+    refs_path.write_bytes(b"not-a-valid-info-refs-line\n")
+    symlinks.clear()
+    errors.clear()
+    bad_digest = _hash_linked_common_git_info_nofollow(
+        info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+    )
+    assert bad_digest != absent_digest
+    assert symlinks == []
+    assert errors and "invalid info/refs format" in errors[0]
+
+    # 6. Unreadable file (skip permission assertion when running as root)
+    if os.geteuid() != 0:
+        refs_path.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+        refs_path.chmod(0o000)
+        try:
+            symlinks.clear()
+            errors.clear()
+            unreadable_digest = _hash_linked_common_git_info_nofollow(
+                info_dir, rel_label="info", symlink_violations=symlinks, entry_errors=errors
+            )
+            assert unreadable_digest != absent_digest
+            assert symlinks == []
+            assert errors
+        finally:
+            refs_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_capture_snapshot_fails_closed_on_invalid_common_info_refs(
+    temp_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Pre-existing invalid `common_dir/info/refs` fails closed at snapshot capture."""
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=tmp_path / "verify-scratch",
+    )
+    wt, _ = sb.prepare_worktree("FIX-049", "fc/FIX-049-capture-fail", "main")
+    common_dir = Path(_git(temp_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    info_dir = common_dir / "info"
+    info_dir.mkdir(parents=True, exist_ok=True)
+    refs_path = info_dir / "refs"
+    decoy_refs = tmp_path / "decoy-refs"
+    decoy_refs.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+
+    def _clear_refs() -> None:
+        if refs_path.is_symlink() or refs_path.is_file() or refs_path.is_fifo():
+            if not refs_path.is_symlink():
+                refs_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            refs_path.unlink()
+        elif refs_path.is_dir():
+            shutil.rmtree(refs_path)
+
+    try:
+        # Malformed payloads (missing newline, mixed OIDs, invalid refname, orphan/duplicate ^{},
+        # and control/NUL bytes) all fail closed at snapshot capture.
+        capture_malformed_cases: list[tuple[bytes, str]] = [
+            (f"{_SHA1_A}\trefs/heads/main".encode("ascii"), "missing trailing newline"),
+            (
+                f"{_SHA1_A}\trefs/heads/main\n{_SHA256_A}\trefs/heads/dev\n".encode("ascii"),
+                "mixed OID lengths",
+            ),
+            (f"{_SHA1_A}\trefs/heads/a..b\n".encode("ascii"), "invalid refname"),
+            (f"{_SHA1_A}\trefs/tags/v1^{{}}\n".encode("ascii"), "invalid peeled-tag record"),
+            (
+                (
+                    f"{_SHA1_A}\trefs/tags/v1\n"
+                    f"{_SHA1_B}\trefs/tags/v1^{{}}\n"
+                    f"{_SHA1_C}\trefs/tags/v1^{{}}\n"
+                ).encode("ascii"),
+                "invalid peeled-tag record",
+            ),
+            (f"{_SHA1_A}\trefs/heads/m\x00ain\n".encode("ascii"), "invalid refname"),
+        ]
+        for bad_payload, expected_msg in capture_malformed_cases:
+            _clear_refs()
+            refs_path.write_bytes(bad_payload)
+            with pytest.raises(WorkspaceError, match=expected_msg):
+                sb._capture_checkout_git_snapshot(wt)
+
+        # Oversized valid-looking payload
+        _clear_refs()
+        line = f"{_SHA1_A}\trefs/heads/main\n".encode("ascii")
+        refs_path.write_bytes(line * ((_GIT_METADATA_MAX_FILE_BYTES // len(line)) + 2))
+        with pytest.raises(WorkspaceError, match="exceeds maximum allowed size"):
+            sb._capture_checkout_git_snapshot(wt)
+
+        # Symlink
+        _clear_refs()
+        refs_path.symlink_to(decoy_refs)
+        with pytest.raises(WorkspaceError, match="symlinked git-common-dir metadata"):
+            sb._capture_checkout_git_snapshot(wt)
+
+        # Directory
+        _clear_refs()
+        refs_path.mkdir()
+        with pytest.raises(WorkspaceError, match="not a regular file"):
+            sb._capture_checkout_git_snapshot(wt)
+
+        # FIFO
+        _clear_refs()
+        os.mkfifo(refs_path)
+        with pytest.raises(WorkspaceError, match="not a regular file"):
+            sb._capture_checkout_git_snapshot(wt)
+
+        # Unreadable
+        if os.geteuid() != 0:
+            _clear_refs()
+            refs_path.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+            refs_path.chmod(0o000)
+            with pytest.raises(WorkspaceError, match="Permission denied"):
+                sb._capture_checkout_git_snapshot(wt)
+    finally:
+        _clear_refs()
+        sb.cleanup_worktree(wt)
+
+
+def test_linked_worktree_verify_allows_real_git_update_server_info_lifecycle(
+    temp_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Real `git update-server-info` absent -> valid -> refreshed -> removed passes `run_verify`."""
+    # Create an annotated tag so real `git update-server-info` emits peeled `^{}` records.
+    _git(temp_repo, "tag", "-a", "v1.0.0", "-m", "annotated tag for info/refs test")
+    common_dir = Path(_git(temp_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    refs_path = common_dir / "info" / "refs"
+    if refs_path.exists():
+        refs_path.unlink()
+
+    scratch_root = tmp_path / "verify-scratch"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+    )
+    wt, _ = sb.prepare_worktree("FIX-049", "fc/FIX-049-update-server-info", "main")
+
+    def _run_with_sibling_action(action: Any) -> None:
+        ready_file = tmp_path / f"ready-{time.monotonic_ns()}"
+        done_file = tmp_path / f"done-{time.monotonic_ns()}"
+        sibling_errors: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                deadline = time.monotonic() + 15.0
+                while not ready_file.exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for verify_cmd to start")
+                    time.sleep(0.01)
+                action()
+            except BaseException as exc:  # pragma: no cover - surfaced in main thread
+                sibling_errors.append(exc)
+            finally:
+                done_file.write_text("ok\n", encoding="utf-8")
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        try:
+            verify_cmd = (
+                f"python3 -c 'import pathlib, time; "
+                f'pathlib.Path("{ready_file}").write_text("go"); '
+                f'done = pathlib.Path("{done_file}"); '
+                f"deadline = time.monotonic() + 15.0; "
+                f"assert any(done.exists() or (time.sleep(0.01) or False) for _ in range(1500)) "
+                f"and time.monotonic() < deadline'"
+            )
+            res = sb.run_verify(wt, verify_cmd)
+            thread.join(timeout=15.0)
+            assert not sibling_errors, sibling_errors
+            assert res.succeeded, f"stderr={res.stderr}\nstdout={res.stdout}"
+            assert list(scratch_root.iterdir()) == []
+        finally:
+            thread.join(timeout=5.0)
+
+    try:
+        # 1. Absent -> created by real `git update-server-info` (with peeled tag `^{}`).
+        assert not refs_path.exists()
+        _run_with_sibling_action(lambda: _git(temp_repo, "update-server-info"))
+        assert refs_path.is_file()
+        first_bytes = refs_path.read_bytes()
+        assert b"\trefs/tags/v1.0.0^{}\n" in first_bytes
+
+        # 2. Existing valid -> refreshed by real `git update-server-info` after new ref added.
+        def _add_ref_and_refresh() -> None:
+            _git(temp_repo, "tag", "-a", "v2.0.0", "-m", "second annotated tag")
+            _git(temp_repo, "update-server-info")
+
+        _run_with_sibling_action(_add_ref_and_refresh)
+        second_bytes = refs_path.read_bytes()
+        assert second_bytes != first_bytes
+        assert b"\trefs/tags/v2.0.0^{}\n" in second_bytes
+
+        # 3. Existing valid -> removed mid-verify.
+        _run_with_sibling_action(lambda: refs_path.unlink())
+        assert not refs_path.exists()
+    finally:
+        if refs_path.exists():
+            refs_path.unlink()
+        sb.cleanup_worktree(wt)
+
+
+def test_common_info_refs_refresh_paired_with_tamper_or_invalid_refs_fails_closed(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid `info/refs` refresh + sibling tamper, unknown temp/nested refs, or bad refs fails."""
+    scratch_root = tmp_path / "verify-scratch"
+    sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.0,
+    )
+    wt, _ = sb.prepare_worktree("FIX-049", "fc/FIX-049-info-refs-tamper", "main")
+    common_dir = Path(_git(temp_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    common_config = common_dir / "config"
+    original_config = common_config.read_bytes()
+    info_dir = common_dir / "info"
+    info_dir.mkdir(parents=True, exist_ok=True)
+    refs_path = info_dir / "refs"
+    decoy_refs = tmp_path / "decoy-valid-refs"
+    decoy_refs.write_bytes(f"{_SHA1_A}\trefs/heads/main\n".encode("ascii"))
+
+    real_run_git = sb._run_git
+    git_calls_seen: list[list[str]] = []
+
+    def _spy_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        git_calls_seen.append(list(args))
+        return real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(sb, "_run_git", _spy_run_git)
+
+    refresh_cmd = (
+        f"git -C {shlex.quote(str(temp_repo))} -c core.hooksPath=/dev/null update-server-info"
+    )
+    fake_transient = (
+        "echo 'npm error network ECONNRESET "
+        "request to https://registry.npmjs.org/x failed' >&2 && exit 1"
+    )
+
+    valid_line = f"{_SHA1_A}\trefs/heads/main\n".encode("ascii")
+    missing_nl_payload = f"{_SHA1_A}\trefs/heads/main".encode("ascii")
+    mixed_oid_payload = f"{_SHA1_A}\trefs/heads/main\n{_SHA256_A}\trefs/heads/dev\n".encode("ascii")
+    invalid_ref_payload = f"{_SHA1_A}\trefs/heads/a..b\n".encode("ascii")
+    orphan_peel_payload = f"{_SHA1_A}\trefs/tags/v1^{{}}\n".encode("ascii")
+    dup_peel_payload = (
+        f"{_SHA1_A}\trefs/tags/v1\n{_SHA1_B}\trefs/tags/v1^{{}}\n{_SHA1_C}\trefs/tags/v1^{{}}\n"
+    ).encode("ascii")
+    nul_byte_payload = f"{_SHA1_A}\trefs/heads/m\x00ain\n".encode("ascii")
+
+    cases: list[tuple[str, str, str, bool]] = [
+        # Valid `info/refs` refresh paired with protected sibling tampering
+        (
+            "info/refs + info/exclude",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(info_dir / 'exclude')!r}).write_text('*.evil\\n', encoding='utf-8')"
+            ),
+            "git-common-dir metadata",
+            True,
+        ),
+        (
+            "info/refs + info/attributes",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(info_dir / 'attributes')!r})"
+                f".write_text('* filter=evil\\n', encoding='utf-8')"
+            ),
+            "git-common-dir metadata",
+            False,
+        ),
+        (
+            "info/refs + hooks/*",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"h = Path({str(common_dir / 'hooks' / 'post-checkout')!r}); "
+                f"h.parent.mkdir(parents=True, exist_ok=True); "
+                f"h.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')"
+            ),
+            "git-common-dir metadata",
+            True,
+        ),
+        (
+            "info/refs + objects/info/alternates",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"a = Path({str(common_dir / 'objects' / 'info' / 'alternates')!r}); "
+                f"a.parent.mkdir(parents=True, exist_ok=True); "
+                f"a.write_text('/tmp/evil-objects\\n', encoding='utf-8')"
+            ),
+            "git-common-dir metadata",
+            True,
+        ),
+        (
+            "info/refs + disallowed config edit",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; p = Path({str(common_config)!r}); "
+                f"p.write_bytes(p.read_bytes() + b'[core]\\n\\thooksPath = /tmp/evil\\n')"
+            ),
+            "git-common-dir metadata",
+            True,
+        ),
+        # Unknown temp files and nested `info/sub/refs` remain strictly hashed
+        (
+            "unknown temp info/refs_XXXXXX",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(info_dir / 'refs_XXXXXX')!r}).write_bytes({valid_line!r})"
+            ),
+            "git-common-dir metadata",
+            True,
+        ),
+        (
+            "nested info/sub/refs",
+            f"{refresh_cmd} && "
+            + _py_cmd(
+                f"from pathlib import Path; "
+                f"p = Path({str(info_dir / 'sub' / 'refs')!r}); "
+                f"p.parent.mkdir(parents=True, exist_ok=True); "
+                f"p.write_bytes({valid_line!r})"
+            ),
+            "git-common-dir metadata",
+            False,
+        ),
+        # Invalid `common_dir/info/refs` created/corrupted mid-verify
+        (
+            "malformed info/refs (missing trailing newline)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({missing_nl_payload!r})"
+            ),
+            "missing trailing newline",
+            True,
+        ),
+        (
+            "malformed info/refs (mixed OID lengths)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({mixed_oid_payload!r})"
+            ),
+            "mixed oid lengths",
+            False,
+        ),
+        (
+            "malformed info/refs (invalid refname)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({invalid_ref_payload!r})"
+            ),
+            "invalid refname",
+            False,
+        ),
+        (
+            "malformed info/refs (orphan peeled tag)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({orphan_peel_payload!r})"
+            ),
+            "invalid peeled-tag record",
+            True,
+        ),
+        (
+            "malformed info/refs (duplicate peeled tag)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({dup_peel_payload!r})"
+            ),
+            "invalid peeled-tag record",
+            False,
+        ),
+        (
+            "malformed info/refs (NUL/control byte)",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"Path({str(refs_path)!r}).write_bytes({nul_byte_payload!r})"
+            ),
+            "invalid refname",
+            True,
+        ),
+        (
+            "symlinked info/refs",
+            _py_cmd(
+                f"from pathlib import Path; p = Path({str(refs_path)!r}); "
+                f"p.unlink(missing_ok=True); p.symlink_to(Path({str(decoy_refs)!r}))"
+            ),
+            "symlink",
+            True,
+        ),
+        (
+            "directory info/refs",
+            _py_cmd(
+                f"from pathlib import Path; p = Path({str(refs_path)!r}); "
+                f"p.unlink(missing_ok=True); p.mkdir()"
+            ),
+            "not a regular file",
+            True,
+        ),
+        (
+            "fifo info/refs",
+            _py_cmd(
+                f"import os; from pathlib import Path; p = Path({str(refs_path)!r}); "
+                f"p.unlink(missing_ok=True); os.mkfifo(p)"
+            ),
+            "not a regular file",
+            False,
+        ),
+        (
+            "oversized info/refs",
+            _py_cmd(
+                f"from pathlib import Path; "
+                f"line = {valid_line!r}; "
+                f"n = ({_GIT_METADATA_MAX_FILE_BYTES} // len(line)) + 2; "
+                f"Path({str(refs_path)!r}).write_bytes(line * n)"
+            ),
+            "exceeds maximum allowed size",
+            True,
+        ),
+    ]
+    if os.geteuid() != 0:
+        cases.append(
+            (
+                "unreadable info/refs",
+                _py_cmd(
+                    f"from pathlib import Path; p = Path({str(refs_path)!r}); "
+                    f"p.write_bytes({valid_line!r}); "
+                    f"p.chmod(0o000)"
+                ),
+                "permission denied",
+                True,
+            )
+        )
+
+    def _reset_common_dir() -> None:
+        common_config.write_bytes(original_config)
+        if refs_path.is_symlink() or refs_path.is_file() or refs_path.is_fifo():
+            if not refs_path.is_symlink():
+                refs_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            refs_path.unlink()
+        elif refs_path.is_dir():
+            shutil.rmtree(refs_path)
+        for p in (
+            info_dir / "exclude",
+            info_dir / "attributes",
+            info_dir / "refs_XXXXXX",
+            common_dir / "hooks" / "post-checkout",
+            common_dir / "objects" / "info" / "alternates",
+        ):
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        sub_dir = info_dir / "sub"
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
+
+    try:
+        for label, mutate_cmd, expected_phrase, emit_transient in cases:
+            _reset_common_dir()
+            cmd = f"{mutate_cmd} && {fake_transient}" if emit_transient else mutate_cmd
+            git_calls_seen.clear()
+            res = sb.run_verify(wt, cmd)
+            assert not res.succeeded, f"Expected rejection for {label!r}"
+            assert "checkout .git integrity" in res.stderr.lower(), (
+                f"Expected integrity failure for {label!r}, got stderr={res.stderr!r}"
+            )
+            assert expected_phrase in res.stderr.lower(), (
+                f"Expected {expected_phrase!r} for {label!r}, got stderr={res.stderr!r}"
+            )
+            assert extract_transient_verify_failure(res) is None, (
+                f"Tamper {label!r} must be non-retryable, not transient"
+            )
+            assert not any("checkout" in call for call in git_calls_seen), (label, git_calls_seen)
+            assert not any("clean" in call for call in git_calls_seen), (label, git_calls_seen)
+            assert not any("--untracked-files=no" in call for call in git_calls_seen), (
+                label,
+                git_calls_seen,
+            )
+            assert list(scratch_root.iterdir()) == []
+    finally:
+        _reset_common_dir()
+        sb.cleanup_worktree(wt)
+
+
+def test_standalone_and_per_worktree_info_refs_remain_raw_hashed(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standalone `.git/info/refs` and per-worktree `info/refs` remain raw-hashed."""
+    valid_refs = f"{_SHA1_A}\trefs/heads/main\n".encode("ascii")
+
+    # 1. Standalone checkout (`git_type == "dir"`): creating valid `.git/info/refs` fails closed!
+    standalone = tmp_path / "standalone-info-refs"
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "clone", str(temp_repo), str(standalone)],
+        check=True,
+        capture_output=True,
+    )
+    head_sha = _git(standalone, "rev-parse", "HEAD")
+    _git(standalone, "checkout", "--detach", head_sha)
+    standalone_sb = GitWorktreeSandbox(
+        standalone,
+        protected_paths=[],
+        verify_scratch_root=tmp_path / "standalone-info-scratch",
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.0,
+    )
+    standalone_info_refs = standalone / ".git" / "info" / "refs"
+    if standalone_info_refs.exists():
+        standalone_info_refs.unlink()
+
+    res_standalone = standalone_sb._verify_checkout(
+        standalone,
+        head_sha,
+        _py_cmd(
+            f"from pathlib import Path; p = Path({str(standalone_info_refs)!r}); "
+            f"p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes({valid_refs!r})"
+        ),
+        stop_event=None,
+        cache_dir=None,
+    )
+    assert not res_standalone.succeeded
+    assert "gitdir metadata" in res_standalone.stderr.lower()
+
+    # 2. Linked worktree per-worktree `resolved_gitdir/info/refs`: creating valid `info/refs` fails!
+    scratch_root = tmp_path / "wt-info-scratch"
+    wt_sb = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        verify_scratch_root=scratch_root,
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.0,
+    )
+    wt, _ = wt_sb.prepare_worktree("FIX-049", "fc/FIX-049-wt-info-refs-raw", "main")
+    real_run_git = wt_sb._run_git
+    git_calls_seen: list[list[str]] = []
+
+    def _spy_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        git_calls_seen.append(list(args))
+        return real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(wt_sb, "_run_git", _spy_run_git)
+    try:
+        wt_cmd = (
+            "gd=$(sed 's/^gitdir: //' .git) && "
+            'mkdir -p "$gd/info" && '
+            f'printf "{_SHA1_A}\\trefs/heads/main\\n" > "$gd/info/refs"'
         )
         res_wt = wt_sb.run_verify(wt, wt_cmd)
         assert not res_wt.succeeded
