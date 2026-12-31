@@ -9,11 +9,12 @@ import secrets
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable
+import types
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -47,6 +48,106 @@ from forgecruise.runners.codex import CodexRunner, _extract_codex_text
 
 DEFAULT_EVAL_INTERVAL_SEC = 3600.0
 DEFAULT_MIN_MERGES_FOR_EVAL = 1
+_SAFE_ERROR_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MAX_VALIDATION_ERROR_ITEMS = 10
+
+
+def _unwrap_annotation_types(annotation: Any) -> list[Any]:
+    """Return candidate runtime types unwrapped from Optional/Union/Annotated wrappers."""
+    if annotation is None:
+        return []
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _unwrap_annotation_types(args[0]) if args else []
+    if origin in (Union, types.UnionType):
+        out: list[Any] = []
+        for arg in get_args(annotation):
+            if arg is not type(None):
+                out.extend(_unwrap_annotation_types(arg))
+        return out
+    return [annotation]
+
+
+def _unwrap_sequence_element_types(current_types: Sequence[Any]) -> list[Any]:
+    """Return element annotations for sequence/list/tuple/set container types."""
+    elem_types: list[Any] = []
+    for tp in current_types:
+        for unwrapped in _unwrap_annotation_types(tp):
+            origin = get_origin(unwrapped)
+            if origin in (list, set, frozenset, Sequence, Collection):
+                args = get_args(unwrapped)
+                if args:
+                    elem_types.extend(_unwrap_annotation_types(args[0]))
+            elif origin is tuple:
+                for arg in get_args(unwrapped):
+                    if arg is not Ellipsis:
+                        elem_types.extend(_unwrap_annotation_types(arg))
+    return elem_types
+
+
+def _sanitize_validation_loc(
+    loc: Sequence[Any],
+    model_cls: type[BaseModel],
+    *,
+    error_type: str,
+) -> str:
+    """Format a Pydantic `loc` tuple using verified schema field names and integer indices only."""
+    if not loc:
+        return "<root>"
+    current_types: list[Any] = [model_cls]
+    safe_parts: list[str] = []
+    for idx, part in enumerate(loc):
+        if isinstance(part, int) and not isinstance(part, bool):
+            safe_parts.append(str(part))
+            current_types = _unwrap_sequence_element_types(current_types)
+            continue
+        if isinstance(part, str):
+            next_types: list[Any] = []
+            matched = False
+            for tp in current_types:
+                for unwrapped in _unwrap_annotation_types(tp):
+                    if isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel):
+                        field_info = unwrapped.model_fields.get(part)
+                        if field_info is None:
+                            for candidate in unwrapped.model_fields.values():
+                                if candidate.alias == part:
+                                    field_info = candidate
+                                    break
+                        if field_info is not None:
+                            matched = True
+                            next_types.extend(_unwrap_annotation_types(field_info.annotation))
+            if matched:
+                safe_parts.append(part)
+                current_types = next_types
+                continue
+        is_last = idx == len(loc) - 1
+        safe_parts.append("<extra>" if (is_last and error_type == "extra_forbidden") else "<key>")
+        current_types = []
+    return ".".join(safe_parts)
+
+
+def _format_safe_validation_error(
+    exc: ValidationError,
+    model_cls: type[BaseModel],
+    *,
+    max_errors: int = _MAX_VALIDATION_ERROR_ITEMS,
+) -> str:
+    """Format a Pydantic `ValidationError` using safe schema locations and error types only."""
+    entries: list[str] = []
+    raw_errors = exc.errors(include_url=False, include_input=False, include_context=False)
+    for err in raw_errors[:max_errors]:
+        raw_type = str(err.get("type") or "validation_error").strip()
+        safe_type = raw_type if _SAFE_ERROR_TYPE_RE.fullmatch(raw_type) else "validation_error"
+        raw_loc = err.get("loc")
+        loc_seq = raw_loc if isinstance(raw_loc, (tuple, list)) else ()
+        safe_loc = _sanitize_validation_loc(loc_seq, model_cls, error_type=safe_type)
+        entries.append(f"{safe_loc} ({safe_type})")
+    if len(raw_errors) > max_errors:
+        entries.append(f"... (+{len(raw_errors) - max_errors} more)")
+    summary = "; ".join(entries) if entries else "validation_error"
+    return redact_text(summary)
+
 
 __all__ = [
     "DEFAULT_EVAL_INTERVAL_SEC",
@@ -245,6 +346,8 @@ class SubprocessHarnessEvaluator:
             openai_strict=(self.runner_kind == "codex"),
         )
 
+        runner_error: RunnerExecutionError | None = None
+        parsed: Any = None
         with tempfile.TemporaryDirectory(prefix="fc-harness-eval-") as raw_tmp:
             tmp_root = Path(raw_tmp)
             ro_cwd = tmp_root / "ro_cwd"
@@ -307,18 +410,22 @@ class SubprocessHarnessEvaluator:
                             error_label="valid EvaluationDecision JSON",
                         )
             except RunnerExecutionError as exc:
-                raise _redact_runner_error(exc) from None
+                runner_error = _redact_runner_error(exc)
             finally:
                 with suppress(OSError):
                     os.chmod(ro_cwd, 0o700)
 
+        if runner_error is not None:
+            raise runner_error
+
+        validation_detail: str | None = None
         try:
             return EvaluationDecision.model_validate(parsed)
         except ValidationError as exc:
-            raise RunnerExecutionError(
-                f"Evaluator output failed EvaluationDecision schema validation: "
-                f"{redact_text(str(exc))}"
-            ) from None
+            validation_detail = _format_safe_validation_error(exc, EvaluationDecision)
+        raise RunnerExecutionError(
+            f"Evaluator output failed EvaluationDecision schema validation: {validation_detail}"
+        )
 
 
 def _render_evaluation_report(

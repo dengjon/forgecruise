@@ -5692,3 +5692,465 @@ def test_fix_042_evaluator_failure_isolation_per_project_preserves_gardening_and
     assert "alpha" not in saved_eval_state.project_evaluations
     assert "beta" in saved_eval_state.project_evaluations
     assert saved_eval_state.project_evaluations["beta"].last_merged_count == 1
+
+
+def test_les_006_three_scope_coexistence_startup_and_lifecycle_inspection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LES-006: simultaneous 3-scope coexistence with decoy roots for startup & inspection."""
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.cli.run import _resolve_daemon_scope_target
+    from forgecruise.scheduler import ProcessFileLock
+    from typer.testing import CliRunner
+
+    branch = "test/basic_func_v0.0.1"
+    engine_parent = tmp_path / "engine"
+    engine_parent.mkdir()
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(engine_parent, branch=branch)
+
+    # 1. Simultaneously create all 3 scope roots on disk:
+    #    - standalone single-project repo (`single_ctx`)
+    #    - multi-project workspace (`ws_root`) with selected `proj-a` (`ctx_a`) + sibling `proj-b`
+    single_parent = tmp_path / "single"
+    single_parent.mkdir()
+    multi_parent = tmp_path / "multi"
+    multi_parent.mkdir()
+    single_ctx = _make_workspace_context(single_parent, target_repo=engine_repo)
+    ws_root, contexts = _make_multi_project_workspace(multi_parent, target_repo=engine_repo)
+    ctx_a, ctx_b = contexts
+    ws_state_dir = state_dir_path(ws_root)
+
+    # 2. Seed distinct decoy state/receipt/lock roots across all 3 scopes + sibling/wrong locks.
+    scope_specs = {
+        "single": (
+            single_ctx.state_dir / "orchestrator.lock",
+            single_ctx.state_dir / "daemon_state.json",
+            single_ctx.state_dir / "daemon_receipt.json",
+            "nonce-single-scope",
+            "1111111111111111111111111111111111111111",
+        ),
+        "selected": (
+            ctx_a.state_dir / "orchestrator.lock",
+            ctx_a.state_dir / "daemon_state.json",
+            ctx_a.state_dir / "daemon_receipt.json",
+            "nonce-selected-proj-a",
+            "2222222222222222222222222222222222222222",
+        ),
+        "sibling": (
+            ctx_b.state_dir / "orchestrator.lock",
+            ctx_b.state_dir / "daemon_state.json",
+            ctx_b.state_dir / "daemon_receipt.json",
+            "nonce-sibling-proj-b",
+            "3333333333333333333333333333333333333333",
+        ),
+        "all": (
+            ws_state_dir / "scheduler.lock",
+            ws_state_dir / "daemon_state.json",
+            ws_state_dir / "daemon_receipt.json",
+            "nonce-all-projects-ws",
+            "4444444444444444444444444444444444444444",
+        ),
+    }
+
+    for name, (lock_p, state_p, receipt_p, nonce, commit_sha) in scope_specs.items():
+        lock_p.parent.mkdir(parents=True, exist_ok=True)
+        expected_mode = "workspace_daemon" if name == "all" else "daemon"
+        state_p.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "mode": expected_mode,
+                    "daemon_nonce": nonce,
+                    "engine_commit": commit_sha,
+                    "state": "running",
+                }
+            ),
+            encoding="utf-8",
+        )
+        receipt_p.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "mode": expected_mode,
+                    "daemon_nonce": nonce,
+                    "engine_commit": commit_sha,
+                    "outcome": "stopped",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Extra wrong-scope lock decoys coexisting right next to real locks.
+    (single_ctx.state_dir / "scheduler.lock").write_text("decoy-wrong-lock", encoding="utf-8")
+    (ws_state_dir / "orchestrator.lock").write_text("decoy-wrong-lock", encoding="utf-8")
+
+    # 3. Construct all 3 controllers simultaneously.
+    single_ctrl = SelfHostUpgradeController(
+        workspace_root=single_ctx.workspace_root,
+        project_contexts=[single_ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        all_projects=False,
+    )
+    selected_ctrl = SelfHostUpgradeController(
+        workspace_root=ws_root,
+        project_contexts=[ctx_a],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        all_projects=False,
+    )
+    all_ctrl = SelfHostUpgradeController(
+        workspace_root=ws_root,
+        project_contexts=[ctx_a, ctx_b],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        all_projects=True,
+    )
+
+    # 4. Lifecycle path selection (`_daemon_lock_and_state_paths`) matches exact launch scope.
+    assert single_ctrl._daemon_lock_and_state_paths() == scope_specs["single"][:3]
+    assert selected_ctrl._daemon_lock_and_state_paths() == scope_specs["selected"][:3]
+    assert all_ctrl._daemon_lock_and_state_paths() == scope_specs["all"][:3]
+
+    # 5. Live lock on one scope NEVER bleeds into lifecycle inspection of the other two scopes.
+    with ProcessFileLock(
+        scope_specs["all"][0],
+        mode="workspace_daemon",
+        daemon_nonce="nonce-all-projects-ws",
+    ):
+        all_status = all_ctrl._default_inspect_daemon()
+        sel_status = selected_ctrl._default_inspect_daemon()
+        single_status = single_ctrl._default_inspect_daemon()
+        assert all_status["alive"] is True
+        assert all_status["daemon_nonce"] == "nonce-all-projects-ws"
+        assert all_status["engine_commit"] == scope_specs["all"][4]
+        assert all_status["lock_path"] == str(scope_specs["all"][0])
+        assert sel_status["alive"] is False
+        assert sel_status["lock_path"] == str(scope_specs["selected"][0])
+        assert sel_status["last_receipt"]["daemon_nonce"] == "nonce-selected-proj-a"
+        assert sel_status["last_receipt"]["engine_commit"] == scope_specs["selected"][4]
+        assert single_status["alive"] is False
+        assert single_status["lock_path"] == str(scope_specs["single"][0])
+        assert single_status["last_receipt"]["daemon_nonce"] == "nonce-single-scope"
+        assert single_status["last_receipt"]["engine_commit"] == scope_specs["single"][4]
+
+    with ProcessFileLock(
+        scope_specs["selected"][0],
+        mode="daemon",
+        daemon_nonce="nonce-selected-proj-a",
+    ):
+        all_status2 = all_ctrl._default_inspect_daemon()
+        sel_status2 = selected_ctrl._default_inspect_daemon()
+        single_status2 = single_ctrl._default_inspect_daemon()
+        assert sel_status2["alive"] is True
+        assert sel_status2["daemon_nonce"] == "nonce-selected-proj-a"
+        assert sel_status2["engine_commit"] == scope_specs["selected"][4]
+        assert all_status2["alive"] is False
+        assert all_status2["last_receipt"]["daemon_nonce"] == "nonce-all-projects-ws"
+        assert single_status2["alive"] is False
+        assert single_status2["last_receipt"]["daemon_nonce"] == "nonce-single-scope"
+
+    # 6. Startup CLI target resolution (`_resolve_daemon_scope_target`) selects exact scope paths.
+    t_single = _resolve_daemon_scope_target(
+        all_projects=False,
+        path=single_ctx.workspace_root,
+        project=None,
+        repo=None,
+        json_mode=True,
+    )
+    t_selected = _resolve_daemon_scope_target(
+        all_projects=False,
+        path=ws_root,
+        project="proj-a",
+        repo=None,
+        json_mode=True,
+    )
+    t_all = _resolve_daemon_scope_target(
+        all_projects=True,
+        path=ws_root,
+        project=None,
+        repo=None,
+        json_mode=True,
+    )
+    assert (t_single.lock_path, t_single.state_path, t_single.receipt_path) == scope_specs[
+        "single"
+    ][:3]
+    assert t_single.expected_mode == "daemon"
+    assert (t_selected.lock_path, t_selected.state_path, t_selected.receipt_path) == scope_specs[
+        "selected"
+    ][:3]
+    assert t_selected.expected_mode == "daemon"
+    assert (t_all.lock_path, t_all.state_path, t_all.receipt_path) == scope_specs["all"][:3]
+    assert t_all.expected_mode == "workspace_daemon"
+
+    # 7. Controller daemon startup argv matches exact launch-scope flags.
+    spawned: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, argv: list[str], **_kwargs: Any) -> None:
+            spawned.append(list(argv))
+            self.pid = 51000 + len(spawned)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", _FakePopen)
+        single_ctrl._default_start_daemon()
+        selected_ctrl._default_start_daemon()
+        all_ctrl._default_start_daemon()
+    assert len(spawned) == 3
+    assert spawned[0][spawned[0].index("--path") + 1] == str(single_ctx.workspace_root)
+    assert "--project" not in spawned[0] and "--all-projects" not in spawned[0]
+    assert spawned[1][spawned[1].index("--path") + 1] == str(ws_root)
+    assert spawned[1][spawned[1].index("--project") + 1] == "proj-a"
+    assert "--all-projects" not in spawned[1]
+    assert spawned[2][spawned[2].index("--path") + 1] == str(ws_root)
+    assert "--all-projects" in spawned[2] and "--project" not in spawned[2]
+
+    # 8. Real 1-cycle CLI daemon startup for each scope writes live state & drain receipt ONLY to
+    #    its exact launch-scope paths, leaving all decoy states & receipts untouched.
+    from forgecruise.scheduler import ConcurrentScheduler
+
+    cli_runner = CliRunner()
+    sibling_receipt_before = scope_specs["sibling"][2].read_text(encoding="utf-8")
+    sibling_state_before = scope_specs["sibling"][1].read_text(encoding="utf-8")
+
+    observed_live: list[tuple[Path | None, Path | None, dict[str, Any]]] = []
+    orig_write_heartbeat = ConcurrentScheduler._write_heartbeat
+
+    def _spy_write_heartbeat(
+        self: ConcurrentScheduler,
+        state: Any = None,
+        *,
+        strict: bool = False,
+    ) -> None:
+        orig_write_heartbeat(self, state=state, strict=strict)
+        if state == "starting" and self._state_path is not None:
+            observed_live.append(
+                (
+                    self._state_path,
+                    self._receipt_path,
+                    json.loads(self._state_path.read_text(encoding="utf-8")),
+                )
+            )
+            self.request_drain()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ConcurrentScheduler, "_write_heartbeat", _spy_write_heartbeat)
+
+        # 8a. Single-project standalone startup while workspace scheduler.lock is held as decoy.
+        ws_receipt_before = scope_specs["all"][2].read_text(encoding="utf-8")
+        selected_receipt_before = scope_specs["selected"][2].read_text(encoding="utf-8")
+        with ProcessFileLock(scope_specs["all"][0], mode="workspace_daemon"):
+            res_single = cli_runner.invoke(
+                cli_app,
+                [
+                    "run",
+                    "daemon",
+                    "--path",
+                    str(single_ctx.workspace_root),
+                    "--max-cycles",
+                    "1",
+                    "--interval",
+                    "0.2",
+                    "--json",
+                ],
+            )
+        assert res_single.exit_code == 0, res_single.output
+        out_single = json.loads(res_single.output)
+        assert out_single["ok"] is True
+        assert observed_live[-1][0] == scope_specs["single"][1]
+        assert observed_live[-1][1] == scope_specs["single"][2]
+        assert observed_live[-1][2]["daemon_nonce"] == out_single["daemon_nonce"]
+        assert (
+            json.loads(scope_specs["single"][2].read_text(encoding="utf-8"))["daemon_nonce"]
+            == out_single["daemon_nonce"]
+        )
+        assert scope_specs["all"][2].read_text(encoding="utf-8") == ws_receipt_before
+        assert scope_specs["selected"][2].read_text(encoding="utf-8") == selected_receipt_before
+        assert scope_specs["sibling"][2].read_text(encoding="utf-8") == sibling_receipt_before
+        assert scope_specs["sibling"][1].read_text(encoding="utf-8") == sibling_state_before
+
+        # 8b. Multi-project selected (`--project proj-a`) startup while single-repo lock is held.
+        single_receipt_after = scope_specs["single"][2].read_text(encoding="utf-8")
+        with ProcessFileLock(scope_specs["single"][0], mode="daemon"):
+            res_sel = cli_runner.invoke(
+                cli_app,
+                [
+                    "run",
+                    "daemon",
+                    "--path",
+                    str(ws_root),
+                    "--project",
+                    "proj-a",
+                    "--max-cycles",
+                    "1",
+                    "--interval",
+                    "0.2",
+                    "--json",
+                ],
+            )
+        assert res_sel.exit_code == 0, res_sel.output
+        out_sel = json.loads(res_sel.output)
+        assert out_sel["ok"] is True
+        assert observed_live[-1][0] == scope_specs["selected"][1]
+        assert observed_live[-1][1] == scope_specs["selected"][2]
+        assert observed_live[-1][2]["daemon_nonce"] == out_sel["daemon_nonce"]
+        assert (
+            json.loads(scope_specs["selected"][2].read_text(encoding="utf-8"))["daemon_nonce"]
+            == out_sel["daemon_nonce"]
+        )
+        assert scope_specs["all"][2].read_text(encoding="utf-8") == ws_receipt_before
+        assert scope_specs["single"][2].read_text(encoding="utf-8") == single_receipt_after
+        assert scope_specs["sibling"][2].read_text(encoding="utf-8") == sibling_receipt_before
+        assert scope_specs["sibling"][1].read_text(encoding="utf-8") == sibling_state_before
+
+        # 8c. All-project (`--all-projects`) startup while standalone single-repo lock is held.
+        selected_receipt_after = scope_specs["selected"][2].read_text(encoding="utf-8")
+        with ProcessFileLock(scope_specs["single"][0], mode="daemon"):
+            res_all = cli_runner.invoke(
+                cli_app,
+                [
+                    "run",
+                    "daemon",
+                    "--path",
+                    str(ws_root),
+                    "--all-projects",
+                    "--max-cycles",
+                    "1",
+                    "--interval",
+                    "0.2",
+                    "--json",
+                ],
+            )
+        assert res_all.exit_code == 0, res_all.output
+        out_all = json.loads(res_all.output)
+        assert out_all["ok"] is True
+        assert observed_live[-1][0] == scope_specs["all"][1]
+        assert observed_live[-1][1] == scope_specs["all"][2]
+        assert observed_live[-1][2]["daemon_nonce"] == out_all["daemon_nonce"]
+        assert (
+            json.loads(scope_specs["all"][2].read_text(encoding="utf-8"))["daemon_nonce"]
+            == out_all["daemon_nonce"]
+        )
+        assert scope_specs["single"][2].read_text(encoding="utf-8") == single_receipt_after
+        assert scope_specs["selected"][2].read_text(encoding="utf-8") == selected_receipt_after
+        assert scope_specs["sibling"][2].read_text(encoding="utf-8") == sibling_receipt_before
+        assert scope_specs["sibling"][1].read_text(encoding="utf-8") == sibling_state_before
+    assert base_sha  # keep lint clean on unused base_sha
+
+
+@pytest.mark.parametrize("runner_kind", ["codex", "antigravity"])
+def test_les_012_evaluator_malformed_response_validation_diagnostics_zero_secret_leak(
+    runner_kind: str,
+) -> None:
+    """LES-012: SubprocessHarnessEvaluator emits input-free validation diagnostics with 0 leaks."""
+    from typing import Literal, cast
+
+    from forgecruise.models import TelemetryReport
+    from forgecruise.runners._protocol import RunnerExecutionError
+
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+    pem_secret = f"{pem_begin}\n{pem_body}\n{pem_end}"
+    secret_tok = "ghp_" + "EvaluatorSecretSentinel123456789"
+    top_extra_key = f"untrusted_top_{secret_tok}_{pem_secret}"
+    nested_extra_key = f"untrusted_nested_{pem_secret}"
+
+    malformed_payload = {
+        # Wrong type with long prefix + multiline PEM that Pydantic str(exc) would abbreviate.
+        "summary": [f"{'x' * 90}{pem_secret}", secret_tok],
+        top_extra_key: secret_tok,
+        "lesson_proposals": [
+            {
+                "title": "Lesson title",
+                "applies_to_kinds": ["fix"],
+                # Custom validator ValueError embeds raw invalid path in Pydantic msg.
+                "path_globs": [f"../{pem_secret}"],
+                "cue": "cue",
+                "guidance": "guidance",
+                nested_extra_key: "secret-val",
+            }
+        ],
+        "spec_proposals": [
+            {
+                "kind": "fix",
+                "slug": f"{'s' * 85}-{secret_tok}",
+                "title": "Spec title",
+                "allowed_paths": ["forgecruise/ops/evaluator.py"],
+                "goal": "Fix issue",
+                "in_scope": ["item"],
+                "acceptance_criteria": ["check"],
+            }
+        ],
+    }
+
+    def _fake_runner(
+        argv: list[str],
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        if runner_kind == "codex":
+            ndjson = "\n".join(
+                [
+                    json.dumps(
+                        {"type": "item.completed", "item": {"text": json.dumps(malformed_payload)}}
+                    ),
+                    json.dumps({"type": "turn.completed"}),
+                ]
+            )
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=ndjson, stderr="")
+        envelope = {"structured_output": malformed_payload}
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=json.dumps(envelope), stderr=""
+        )
+
+    caps = RunnerCapabilities(
+        runner=runner_kind,
+        available=True,
+        supports_readonly_review=True,
+        review_flags=["--sandbox", "read-only"] if runner_kind == "codex" else ["--sandbox"],
+    )
+    evaluator = SubprocessHarnessEvaluator(
+        runner_kind=cast(Literal["codex", "antigravity"], runner_kind),
+        binary="codex" if runner_kind == "codex" else "agy",
+        runner_fn=_fake_runner,
+        capabilities=caps,
+    )
+    brief = HarnessEvaluationBrief(
+        project_id="demo",
+        telemetry=TelemetryReport(),
+        engine_drift=EngineDriftStatus(
+            watch_branch="main",
+            remote_ref="origin/main",
+            restart_scope=RestartScope.NONE,
+        ),
+    )
+
+    with pytest.raises(RunnerExecutionError) as exc_info:
+        evaluator.evaluate(brief)
+
+    err = exc_info.value
+    msg = str(err)
+    # Suppress raw ValidationError exception chain (both __cause__ and __context__).
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    # Safe schema locations and error types preserved.
+    assert "EvaluationDecision schema validation" in msg
+    assert "summary (string_type)" in msg
+    assert "lesson_proposals.0.path_globs (value_error)" in msg
+    assert "lesson_proposals.0.<extra> (extra_forbidden)" in msg
+    assert "spec_proposals.0.slug (string_too_long)" in msg
+    assert "<extra> (extra_forbidden)" in msg
+    # Zero secret fragments or Pydantic input_value slices leaked.
+    assert "input_value=" not in msg
+    for frag in (
+        "BEGIN PRIVATE KEY",
+        "END PRIVATE KEY",
+        pem_body[:16],
+        secret_tok,
+        "EvaluatorSecretSentinel",
+        "untrusted_top",
+        "untrusted_nested",
+        "../",
+    ):
+        assert frag not in msg

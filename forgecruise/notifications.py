@@ -82,8 +82,12 @@ def sanitize_notification_summary(
 ) -> str:
     """Redact secrets, strip URL query strings, normalize whitespace, and bound length."""
     text = raw or ""
-    for secret in secret_values:
-        if isinstance(secret, str) and len(secret) >= 4 and secret in text:
+    for secret in sorted(
+        (s for s in secret_values if isinstance(s, str) and len(s) >= 4),
+        key=len,
+        reverse=True,
+    ):
+        if secret in text:
             text = text.replace(secret, "[REDACTED]")
     text = _URL_WITH_QUERY_OR_FRAGMENT_RE.sub(r"\1", text)
     text = redact_text(text)
@@ -106,8 +110,12 @@ def sanitize_spec_owner(
     if not raw or not isinstance(raw, str):
         return None
     text = raw
-    for secret in secret_values:
-        if isinstance(secret, str) and len(secret) >= 4 and secret in text:
+    for secret in sorted(
+        (s for s in secret_values if isinstance(s, str) and len(s) >= 4),
+        key=len,
+        reverse=True,
+    ):
+        if secret in text:
             text = text.replace(secret, "[REDACTED]")
     text = redact_text(text)
     text = _CONTROL_CHAR_RE.sub("", text)
@@ -199,6 +207,7 @@ def map_runtime_event_to_notification(
         default_msg = f"{event.spec_id or 'Run'} aborted."
 
     raw_summary = event.message.strip() if event.message and event.message.strip() else default_msg
+    raw_spec_owner = spec_owner if isinstance(spec_owner, str) and spec_owner.strip() else None
     return NotificationEvent(
         event_type=ev_type,
         project_id=project_id,
@@ -207,12 +216,13 @@ def map_runtime_event_to_notification(
         gate=gate,
         severity=severity,
         # Only the destination notifier knows the configured secrets. Preserve the
-        # complete message until it can redact before normalization and truncation.
+        # complete message and spec_owner until it can redact before normalization
+        # and truncation.
         summary=raw_summary,
         pr_url=sanitize_pr_url(pr_url),
         timestamp=event.created_at or utc_now_iso(),
         dedupe_key=dedupe_key,
-        spec_owner=sanitize_spec_owner(spec_owner),
+        spec_owner=raw_spec_owner,
     )
 
 

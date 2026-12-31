@@ -827,3 +827,164 @@ def test_tight_budget_does_not_cut_verification_code_span() -> None:
     verification = body.split("## Verification & Testing")[1].split("## Performance")[0]
     assert verification.count("`") % 2 == 0
     assert validate_pr_body(body).ok and len(body.encode()) <= 4096
+
+
+def test_les_012_multiline_secrets_across_spec_sections_pr_titles_and_blocks() -> None:
+    """LES-012: redact whole payloads before section splitting, title clipping, and block cuts."""
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_line_1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+    pem_line_2 = "SECONDLINEOFMULTILINEPEMKEY999888777666555444333222"
+    pem_across_headings = (
+        f"{pem_begin}\n{pem_line_1}\n## Scope & Non-Goals\n{pem_line_2}\n{pem_end}"
+    )
+    pem_plain = f"{pem_begin}\n{pem_line_1}\n{pem_line_2}\n{pem_end}"
+    cfg_multiline_secret = "CFG_SECRET_ALPHA_LINE_1\nCFG_SECRET_BETA_LINE_2"
+    cfg_heading_secret = "CFG_HEADING_SECRET_START\n## Performance\nCFG_HEADING_SECRET_END"
+
+    leaked_fragments = (
+        "BEGIN PRIVATE KEY",
+        "END PRIVATE KEY",
+        pem_line_1[:20],
+        pem_line_2[:20],
+        "CFG_SECRET_ALPHA",
+        "CFG_SECRET_BETA",
+        "CFG_HEADING_SECRET_START",
+        "CFG_HEADING_SECRET_END",
+    )
+
+    # 1. Spec body with multiline PEM spanning `## Goal` and `## Scope & Non-Goals`, plus
+    #    configured multiline secret straddling a heading.
+    spec_sections = _make_spec(
+        body_markdown=(
+            "## Goal\n"
+            "Benign goal statement before secret.\n"
+            f"{pem_across_headings}\n"
+            f"{cfg_heading_secret}\n\n"
+            "## Performance\n"
+            "None, because scrubbing runs once in linear time.\n"
+        )
+    )
+    rendered_sections = render_structured_pr_body(
+        spec_sections,
+        secrets=(cfg_multiline_secret, cfg_heading_secret),
+    )
+    assert validate_pr_body(rendered_sections).ok is True, validate_pr_body(
+        rendered_sections
+    ).errors
+    assert "Benign goal statement before secret." in rendered_sections
+    assert "None, because scrubbing runs once in linear time." in rendered_sections
+    assert "[REDACTED]" in rendered_sections
+    for frag in leaked_fragments:
+        assert frag not in rendered_sections
+
+    # 2. PR titles (`spec.title` and `PromotionMemberRow.title`) with multiline secrets
+    #    straddling the 800-char `_clean` truncation boundary.
+    title_prefix = "Benign PR title " + ("t" * 775)
+    long_title_pem = f"{title_prefix}\n{pem_plain}"
+    long_title_cfg = f"{title_prefix}\n{cfg_multiline_secret}"
+    spec_title_cut = _make_spec(
+        title=long_title_pem,
+        body_markdown="## Goal\nTODO\n",
+    )
+    rendered_title = render_structured_pr_body(
+        spec_title_cut,
+        secrets=(cfg_multiline_secret,),
+    )
+    assert validate_pr_body(rendered_title).ok is True, validate_pr_body(rendered_title).errors
+    assert "Benign PR title" in rendered_title
+    assert "[REDACTED]" in rendered_title
+    for frag in leaked_fragments:
+        assert frag not in rendered_title
+
+    promo_spec = _make_spec(
+        id="PROMOTE-043",
+        title="Promote release train cleanly",
+        promote_from="feat/redaction",
+        target_branch="main",
+        body_markdown=spec_sections.body_markdown,
+    )
+    rendered_promo = render_promotion_pr_body_structured(
+        promo_spec,
+        [],
+        member_rows=[
+            PromotionMemberRow(spec_id="FIX-101", title=long_title_pem, owner="alice"),
+            PromotionMemberRow(spec_id="FIX-102", title=long_title_cfg, owner="bob"),
+        ],
+        secrets=(cfg_multiline_secret, cfg_heading_secret),
+    )
+    assert validate_pr_body(rendered_promo).ok is True, validate_pr_body(rendered_promo).errors
+    assert "Benign PR title" in rendered_promo
+    assert "alice" in rendered_promo and "bob" in rendered_promo
+    for frag in leaked_fragments:
+        assert frag not in rendered_promo
+
+    # 3. PR coding notes blocks (`parse_coding_pr_notes` + `render_structured_pr_body`) with
+    #    multiline secrets straddling char caps, list-item splits, and byte-budget limits.
+    eli5_prefix = "Benign ELI5 summary " + ("e" * 570)
+    problem_prefix = "Benign problem rationale " + ("p" * 1160)
+    notes_payload = json.dumps(
+        {
+            "eli5": f"{eli5_prefix}\n{pem_plain}",
+            "problem_and_why": f"{problem_prefix}\n{cfg_multiline_secret}",
+            "what_changed": [
+                "Benign bullet before split",
+                pem_begin,
+                pem_line_1,
+                pem_line_2,
+                pem_end,
+                "CFG_SECRET_ALPHA_LINE_1",
+                "CFG_SECRET_BETA_LINE_2",
+                "Benign bullet after split",
+            ],
+            "performance": "None, because redaction executes before splitting.",
+            "risk_notes": f"Benign risk note {'r' * 760}\n{pem_plain}",
+            "unverified": [
+                "Benign unverified note",
+                pem_begin,
+                pem_line_2,
+                pem_end,
+            ],
+        }
+    )
+    parsed_notes = parse_coding_pr_notes(
+        f"```forgecruise-pr-notes\n{notes_payload}\n```",
+        secrets=(cfg_multiline_secret,),
+    )
+    assert parsed_notes is not None
+    rendered_blocks = render_structured_pr_body(
+        _make_spec(),
+        ctx=PrReportContext(coding_notes=parsed_notes),
+        config=PrReportConfig(max_body_bytes=4096),
+        secrets=(cfg_multiline_secret,),
+    )
+    assert validate_pr_body(rendered_blocks).ok is True, validate_pr_body(rendered_blocks).errors
+    assert len(rendered_blocks.encode("utf-8")) <= 4096
+    assert "Benign ELI5 summary" in rendered_blocks
+    assert "Benign problem rationale" in rendered_blocks
+    assert "Benign bullet before split" in rendered_blocks
+    assert "Benign bullet after split" in rendered_blocks
+    for frag in leaked_fragments:
+        assert frag not in rendered_blocks
+
+
+def test_les_012_bound_redacted_research_text_redacts_before_truncation(tmp_path: Path) -> None:
+    """LES-012: `projections.bound_redacted_research_text` redacts complete payload before cut."""
+    from forgecruise.projections import bound_redacted_research_text
+
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_mid = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+    pem_block = f"{pem_begin}\n{pem_mid}\n{pem_end}"
+    secret_path = tmp_path / "private_research_dir" / "artifact.log"
+    # Place the multiline PEM secret straddling the max_chars=120 cut boundary in the raw text.
+    prefix = "Benign research synthesis " + ("x" * 45)
+    raw = f"{prefix} {secret_path}\n{pem_block}\n" + ("y" * 80)
+
+    bounded = bound_redacted_research_text(raw, max_chars=120, extra_roots=(tmp_path,))
+    assert len(bounded) <= 120
+    assert bounded.startswith("Benign research synthesis")
+    assert "[REDACTED_PATH]" in bounded
+    assert "[REDACTED]" in bounded
+    for frag in ("BEGIN PRIVATE KEY", "END PRIVATE KEY", pem_mid[:16], "private_research_dir"):
+        assert frag not in bounded
