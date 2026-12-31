@@ -4670,3 +4670,77 @@ def test_feat_085_workflow_research_type_c_lifecycle_and_no_reaudit_recovery(
     assert res.run_phase == RunPhase.RESEARCH_CLOSED
     assert spec_store.get_spec(spike.id).status == SpecStatus.CLOSED
     assert len(list(exp_dir.glob("*-SPIKE-050-*.md"))) == 1
+
+
+def test_e2e_clean_seed_promote_delivery_lifecycle(
+    temp_repo: Path, runtime_store: RuntimeStore, tmp_path: Path
+) -> None:
+    """FEAT-087 E2E: SPIKE -> 0-Lessons audit -> PROMOTE -> approve -> seeded tick & merge."""
+    from tests.unit.test_research_lane_and_closeout import _setup_research_env
+
+    engine, spec_store, store, _paths, _plan, spike = _setup_research_env(tmp_path, temp_repo)
+    try:
+        # Allow auto-merge onto main for this integration check
+        engine.config = engine.config.model_copy(update={"protected_branches": []})
+        engine.runtime.config = engine.config
+
+        # 1. Research SPIKE completes deterministic replay + 0-Lessons auditor & skeptic
+        r_runs = engine.tick(spec_id=spike.id)
+        assert len(r_runs) == 1
+        assert r_runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+        att = store.get_latest_research_attempt(spike.id, project_id="demo")
+        assert att is not None
+        assert att.auditor_report_sha is not None and att.skeptic_report_sha is not None
+        pinned_base_oid = att.base_oid
+
+        # 2. Clean-seed PROMOTE -> creates FEAT-001 (review_required) + closes SPIKE-001
+        prev = engine.research_lane.preview(
+            spike.id, action="promote", target_kind=SpecKind.FEAT, reason="Ship seed"
+        )
+        dec = engine.research_lane.decide(
+            spike.id,
+            action="promote",
+            target_kind=SpecKind.FEAT,
+            expected_revision=prev.active_revision,
+            expected_decision_sha=prev.decision_sha,
+            reason="Ship seed",
+            actor="alice",
+        )
+        assert dec.created_spec_id == "FEAT-001"
+        assert dec.run_phase == RunPhase.RESEARCH_CLOSED.value
+
+        # 3. Approve FEAT-001 -> scheduled delivery applies seed once & reviews full base..HEAD
+        spec_store.approve_spec("FEAT-001")
+        seen_review_bases: list[str] = []
+
+        class _HardeningRunner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+            ) -> CodingResult:
+                cur = (request.worktree_path / "app" / "algo.py").read_text(encoding="utf-8")
+                assert "SCORE = 2.0" in cur
+                (request.worktree_path / "app" / "algo.py").write_text(
+                    cur + "# hardened\n", encoding="utf-8"
+                )
+                return CodingResult(summary="Hardened promoted seed", duration_ms=10)
+
+            def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+                seen_review_bases.append(request.base_sha)
+                assert "+SCORE = 2.0" in request.diff_text
+                assert "+# hardened" in request.diff_text
+                return ReviewResult(summary="Clean full-diff review", findings=[], duration_ms=5)
+
+        h_runner = _HardeningRunner()
+        engine.runner = h_runner
+        engine.runtime.runner = h_runner
+        engine.review_runner = h_runner
+        engine.runtime.review_runner = h_runner
+        engine.review_orchestrator.runner = h_runner
+
+        d_runs = engine.tick(spec_id="FEAT-001")
+        assert len(d_runs) == 1
+        assert d_runs[0].phase == RunPhase.MERGED
+        assert seen_review_bases == [pinned_base_oid]
+        assert "# hardened" in (temp_repo / "app" / "algo.py").read_text(encoding="utf-8")
+    finally:
+        store.close()

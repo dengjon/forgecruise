@@ -14,15 +14,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from forgecruise._safe_files import fsync_dir, replace_checked
 from forgecruise._safe_files import validate_state_file_target as _validate_state_file_target
 from forgecruise.config import WorkspaceContext
 from forgecruise.harness.lessons import (
+    LES_FILENAME_RE,
     LES_ID_RE,
     FilesystemLessonStore,
     LessonValidationError,
+    _serialize_lesson_yaml,
     validate_lesson_id,
 )
 from forgecruise.models import (
@@ -37,6 +40,7 @@ from forgecruise.models import (
     validate_relative_repo_path,
 )
 from forgecruise.projections import redact_text
+from forgecruise.research.models import ResearchSeedBinding
 from forgecruise.runners._protocol import (
     RunnerAvailabilityError,
     RunnerExecutionError,
@@ -328,6 +332,7 @@ def _render_proposal_spec_body(
     proposal: SpecProposal,
     *,
     rationale_heading: str = "## Evaluator Rationale",
+    hardening_checklist: Sequence[str] = (),
 ) -> str:
     in_scope_lines = [
         f"- {redact_text(item.strip())}" for item in proposal.in_scope if item.strip()
@@ -354,6 +359,11 @@ def _render_proposal_spec_body(
         "## Acceptance Criteria",
         *ac_lines,
     ]
+    checklist_lines = [
+        f"- [ ] {redact_text(item.strip())}" for item in hardening_checklist if item.strip()
+    ]
+    if checklist_lines:
+        lines.extend(["", "## Hardening Checklist", *checklist_lines])
     if proposal.rationale.strip():
         lines.extend(["", rationale_heading, redact_text(proposal.rationale.strip())])
     return "\n".join(lines) + "\n"
@@ -891,6 +901,8 @@ def prepare_reserved_spec_proposal(
     watch_branch: str,
     reserved_spec_id: str | None = None,
     provenance_from: str | None = None,
+    seed_binding: ResearchSeedBinding | None = None,
+    hardening_checklist: Sequence[str] = (),
     extra_occupied_ids: Collection[str] = (),
     default_target_branch: str | None = None,
     max_pending_proposals: int | None = None,
@@ -945,7 +957,11 @@ def prepare_reserved_spec_proposal(
         candidate_id = _next_batch_spec_id(spec_store, proposal.kind, occupied_ids)
 
     depends_on = [dep.strip().upper() for dep in proposal.depends_on if dep.strip()]
-    rendered_body = _render_proposal_spec_body(proposal, rationale_heading=rationale_heading)
+    rendered_body = _render_proposal_spec_body(
+        proposal,
+        rationale_heading=rationale_heading,
+        hardening_checklist=hardening_checklist,
+    )
     if body_sanitizer is not None:
         rendered_body = body_sanitizer(rendered_body)
     rendered_title = redact_text(proposal.title)[:160]
@@ -970,6 +986,7 @@ def prepare_reserved_spec_proposal(
             spec_approved=False,
             allowed_paths=narrow_paths,
             provenance_from=clean_provenance,
+            seed_binding=seed_binding,
             body_markdown=rendered_body,
             archived=False,
         )
@@ -1005,6 +1022,7 @@ def apply_reserved_spec_proposal(
     rendered_bytes: bytes,
     expected_digest: str,
     expected_provenance_from: str | None = None,
+    expected_seed_binding: ResearchSeedBinding | None = None,
     lock_mode: str = "research_proposal",
 ) -> tuple[Path, bool]:
     """Create-only locked materializer adopting exact digest matches and halting on conflicts."""
@@ -1052,6 +1070,15 @@ def apply_reserved_spec_proposal(
                 f"Materialized Spec {parsed.id} provenance_from mismatch: "
                 f"expected {expected_provenance_from!r}, got {parsed.provenance_from!r}."
             )
+        if expected_seed_binding is not None:
+            if parsed.seed_binding != expected_seed_binding:
+                raise SpecValidationError(
+                    f"Materialized Spec {parsed.id} seed_binding mismatch against reservation."
+                )
+            if not parsed.spec_review:
+                raise SpecValidationError(
+                    f"Materialized seeded Spec {parsed.id} must enforce spec_review=true."
+                )
 
         all_specs = spec_store.list_specs(include_archived=True)
         if any(s.id == parsed.id for s in all_specs):
@@ -1129,3 +1156,161 @@ def write_create_only_markdown_artifact(
         expected_digest=expected_digest,
     )
     return target, created
+
+
+@dataclass(frozen=True)
+class PreparedCandidateLesson:
+    """Deterministically prepared, validated, non-mutating create-only `candidate` Lesson."""
+
+    lesson: Lesson
+    dest_file: Path
+    rendered_bytes: bytes
+    digest: str
+
+
+def _next_reserved_lesson_id(
+    lessons_dir: Path,
+    *,
+    extra_occupied_ids: Collection[str] = (),
+) -> str:
+    """Allocate next sequential `LES-NNN` avoiding on-disk files and outbox reservations."""
+    max_num = 0
+    if lessons_dir.is_dir() and not lessons_dir.is_symlink():
+        for path in lessons_dir.glob("*.yaml"):
+            match = LES_FILENAME_RE.match(path.name)
+            if match:
+                max_num = max(max_num, int(match.group(1)))
+    for raw_id in extra_occupied_ids:
+        if not raw_id:
+            continue
+        match = LES_ID_RE.match(raw_id.strip().upper())
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+    return f"LES-{max_num + 1:03d}"
+
+
+def prepare_reserved_candidate_lesson(
+    lessons_dir: Path,
+    *,
+    title: str,
+    applies_to_kinds: Sequence[SpecKind],
+    path_globs: Sequence[str],
+    cue: str,
+    guidance: str,
+    counterexample: str,
+    provenance_spec_id: str,
+    provenance_audit_sha: str,
+    applicability_condition: str,
+    created_at: str,
+    review_after_days: int = 90,
+    source_run_id: str | None = None,
+    reserved_lesson_id: str | None = None,
+    extra_occupied_ids: Collection[str] = (),
+) -> PreparedCandidateLesson:
+    """Deterministically validate & render a create-only research `candidate` Lesson."""
+    _assert_no_symlink_ancestors(lessons_dir, label="lessons directory")
+    occupied = {lid.strip().upper() for lid in extra_occupied_ids if lid and lid.strip()}
+    if lessons_dir.is_dir() and not lessons_dir.is_symlink():
+        for path in lessons_dir.glob("*.yaml"):
+            match = LES_FILENAME_RE.match(path.name)
+            if match:
+                occupied.add(f"LES-{int(match.group(1)):03d}")
+                occupied.add(path.stem.upper())
+
+    if reserved_lesson_id is not None:
+        candidate_id = validate_lesson_id(reserved_lesson_id)
+        if candidate_id in occupied:
+            raise LessonValidationError(f"Reserved Lesson ID {candidate_id!r} is already occupied.")
+    else:
+        candidate_id = _next_reserved_lesson_id(lessons_dir, extra_occupied_ids=occupied)
+
+    lesson = Lesson(
+        id=candidate_id,
+        title=redact_text(title).strip()[:160],
+        status=LessonStatus.CANDIDATE,
+        applies_to_kinds=list(applies_to_kinds),
+        path_globs=[redact_text(g).strip() for g in path_globs if g and g.strip()],
+        cue=redact_text(cue).strip(),
+        guidance=redact_text(guidance).strip(),
+        counterexample=redact_text(counterexample).strip(),
+        source_run_id=source_run_id,
+        created_at=created_at.strip(),
+        review_after_days=int(review_after_days),
+        provenance_spec_id=provenance_spec_id.strip().upper(),
+        provenance_audit_sha=provenance_audit_sha.strip().lower(),
+        applicability_condition=redact_text(applicability_condition).strip()[:512],
+    )
+    dest_file = lessons_dir / f"{lesson.id}.yaml"
+    _validate_state_file_target(dest_file, state_dir=lessons_dir)
+    rendered_bytes = _serialize_lesson_yaml(lesson).encode("utf-8")
+    digest = hashlib.sha256(rendered_bytes).hexdigest()
+    return PreparedCandidateLesson(
+        lesson=lesson,
+        dest_file=dest_file,
+        rendered_bytes=rendered_bytes,
+        digest=digest,
+    )
+
+
+def apply_reserved_candidate_lesson(
+    lessons_dir: Path,
+    *,
+    state_dir: Path,
+    reserved_lesson_id: str,
+    dest_file: Path,
+    rendered_bytes: bytes,
+    expected_digest: str,
+    lock_mode: str = "research_outbox_lesson",
+) -> tuple[Path, bool]:
+    """Create-only locked candidate Lesson materializer (never overwrites/auto-activates)."""
+    norm_id = validate_lesson_id(reserved_lesson_id)
+    actual_digest = hashlib.sha256(rendered_bytes).hexdigest()
+    if actual_digest != expected_digest:
+        raise SpecProposalConflictError(
+            f"Rendered lesson bytes digest mismatch for {norm_id}: "
+            f"expected {expected_digest}, got {actual_digest}."
+        )
+
+    with ProcessFileLock(state_dir / "lessons.lock", mode=lock_mode):
+        _assert_no_symlink_ancestors(lessons_dir, label="lessons directory")
+        _assert_no_symlink_ancestors(dest_file, label="lesson destination")
+        lessons_dir.mkdir(parents=True, exist_ok=True)
+        validated_dest = _validate_state_file_target(dest_file, state_dir=lessons_dir)
+        if validated_dest.name != f"{norm_id}.yaml":
+            raise SpecProposalConflictError(
+                f"Lesson destination filename {validated_dest.name!r} != {norm_id}.yaml"
+            )
+        if os.path.lexists(validated_dest):
+            existing_bytes = _read_regular_file_nofollow(validated_dest)
+            existing_digest = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_digest == expected_digest:
+                return validated_dest, False
+            raise SpecProposalConflictError(
+                f"Lesson file {validated_dest} already exists with conflicting digest "
+                f"({existing_digest} != {expected_digest})."
+            )
+
+        try:
+            raw_parsed = yaml.safe_load(rendered_bytes.decode("utf-8"))
+            parsed = Lesson.model_validate(raw_parsed)
+        except (yaml.YAMLError, UnicodeDecodeError, ValidationError) as exc:
+            raise LessonValidationError(
+                f"Invalid rendered research lesson {norm_id}: {exc}"
+            ) from exc
+
+        if parsed.id != norm_id:
+            raise LessonValidationError(
+                f"Parsed lesson ID {parsed.id!r} != reserved_lesson_id {norm_id!r}."
+            )
+        if parsed.status != LessonStatus.CANDIDATE:
+            raise LessonValidationError(
+                f"Research-distilled lesson {parsed.id} must remain status='candidate', "
+                f"got {parsed.status.value!r}."
+            )
+
+        created = _write_file_create_only(
+            validated_dest,
+            content_bytes=rendered_bytes,
+            expected_digest=expected_digest,
+        )
+        return validated_dest, created

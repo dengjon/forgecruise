@@ -2323,3 +2323,48 @@ def test_research_decision_required_is_not_a_failure_cluster_or_convergence_fail
     clusters = cluster_failures([run], [])
     assert clusters == []
     assert NeedsHumanGate.RESEARCH_DECISION_REQUIRED in EXPECTED_NON_FAILURE_GATES
+
+
+def test_research_lesson_prompt_rendering_redaction_and_legacy_yaml_stability(
+    tmp_path: Path,
+) -> None:
+    """FEAT-087: applicability_condition renders in prompt block, redacts, and omits on legacy."""
+    from forgecruise.harness.lessons import render_lesson_prompt_block
+    from forgecruise.projections import redact_lesson
+
+    lessons_dir = tmp_path / "lessons"
+    store = FilesystemLessonStore(lessons_dir)
+
+    legacy = Lesson(
+        id="LES-001",
+        title="Legacy rule",
+        status=LessonStatus.ACTIVE,
+        path_globs=["app/**"],
+        cue="Editing app",
+        guidance="Keep behavior deterministic.",
+        created_at="2026-12-01T00:00:00Z",
+    )
+    store.save_lesson(legacy)
+    legacy_yaml = (lessons_dir / "LES-001.yaml").read_text(encoding="utf-8")
+    assert "provenance_spec_id" not in legacy_yaml
+    assert "applicability_condition" not in legacy_yaml
+    assert "- Applicability:" not in render_lesson_prompt_block(legacy)
+
+    fake_pat = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
+    research_les = Lesson(
+        id="LES-002",
+        title="Avoid falsified retry heuristic",
+        status=LessonStatus.ACTIVE,
+        path_globs=["app/service.py"],
+        cue="Editing app/service.py",
+        guidance="Do not bypass backoff.",
+        counterexample="Throughput dropped 40% in SPIKE-009.",
+        created_at="2026-12-01T00:00:00Z",
+        review_after_days=90,
+        provenance_spec_id="SPIKE-009",
+        provenance_audit_sha="a" * 64,
+        applicability_condition=f"Applies under high contention ({fake_pat})",
+    )
+    redacted = redact_lesson(research_les)
+    assert fake_pat not in (redacted.applicability_condition or "")
+    assert "- Applicability:" in render_lesson_prompt_block(redacted)

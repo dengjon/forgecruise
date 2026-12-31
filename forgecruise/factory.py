@@ -446,6 +446,7 @@ def build_research_paths(ctx: WorkspaceContext) -> ResearchPathsContext | None:
         state_dir=ctx.state_dir,
         experiments_docs_dir=docs.experiments_dir,
         adr_docs_dir=docs.adr_dir,
+        lessons_dir=ctx.lessons_dir,
     )
 
 

@@ -12,10 +12,34 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forgecruise.research.models import ResearchContract, ResearchSeedBinding
+from forgecruise.research.models import DIGEST_RE, ResearchContract, ResearchSeedBinding
 
 SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
 LESSON_ID_PATTERN = re.compile(r"^LES-\d{3,}$")
+
+_BROAD_RESEARCH_LESSON_GLOBS: frozenset[str] = frozenset(
+    {"**", "*", ".", "./", "/*", "/", "**/*", "*/**"}
+)
+
+
+def is_anchored_non_global_glob(raw_glob: str) -> bool:
+    """Return True iff `raw_glob` is a repo-relative anchored non-global path glob.
+
+    Rejects global/unanchored patterns such as `**`, `*`, `.`, `./`, `/*`, `**/*`,
+    `*.py`, or paths containing `..` or starting with `/` or `~`.
+    """
+    raw = raw_glob.strip().replace("\\", "/")
+    if not raw or raw in _BROAD_RESEARCH_LESSON_GLOBS:
+        return False
+    if raw.startswith(("/", "~", "./")) or ".." in Path(raw).parts:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    parts = [part for part in raw.split("/") if part]
+    if not parts:
+        return False
+    first = parts[0]
+    return not (first in {".", ".."} or any(ch in first for ch in "*?["))
 
 
 def utc_now_iso() -> str:
@@ -1391,6 +1415,9 @@ class Lesson(BaseModel):
     deprecated_at: str | None = None
     last_validated_at: str | None = None
     review_after_days: int | None = Field(default=None, ge=1, le=3650)
+    provenance_spec_id: str | None = None
+    provenance_audit_sha: str | None = None
+    applicability_condition: str | None = Field(default=None, max_length=512)
 
     @model_validator(mode="before")
     @classmethod
@@ -1479,12 +1506,70 @@ class Lesson(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
+    @field_validator("provenance_spec_id")
+    @classmethod
+    def _validate_provenance_spec_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned or not SPEC_ID_PATTERN.match(cleaned):
+            raise ValueError(
+                f"Invalid provenance_spec_id: {value!r}; expected '<PREFIX>[-<SCOPE>]-<NNN>'."
+            )
+        return cleaned
+
+    @field_validator("provenance_audit_sha")
+    @classmethod
+    def _validate_provenance_audit_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not DIGEST_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid provenance_audit_sha: {value!r}; expected 64-char lowercase SHA-256 hex."
+            )
+        return cleaned
+
+    @field_validator("applicability_condition")
+    @classmethod
+    def _validate_applicability_condition(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("applicability_condition cannot contain NUL bytes")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("applicability_condition cannot be empty or whitespace-only")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_no_self_lineage(self) -> Lesson:
         if self.id in self.proposed_replaces:
             raise ValueError(f"Lesson {self.id} cannot include itself in proposed_replaces")
         if self.superseded_by is not None and self.superseded_by == self.id:
             raise ValueError(f"Lesson {self.id} cannot set superseded_by to itself")
+        prov_fields = (
+            self.provenance_spec_id,
+            self.provenance_audit_sha,
+            self.applicability_condition,
+        )
+        if any(field is not None for field in prov_fields):
+            if not all(field is not None for field in prov_fields):
+                raise ValueError(
+                    f"Lesson {self.id}: research provenance fields (provenance_spec_id, "
+                    "provenance_audit_sha, applicability_condition) must be set all-or-none"
+                )
+            if self.review_after_days is None or self.review_after_days < 1:
+                raise ValueError(
+                    f"Lesson {self.id}: research-derived lessons require positive review_after_days"
+                )
+            if not self.path_globs or not all(
+                is_anchored_non_global_glob(glob) for glob in self.path_globs
+            ):
+                raise ValueError(
+                    f"Lesson {self.id}: research-derived lessons require non-empty anchored "
+                    "non-global path_globs (rejecting **, *, ., ./, /*)"
+                )
         return self
 
 

@@ -5942,7 +5942,7 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
     assert replay_defer.exit_code == 0, replay_defer.stdout
     assert json.loads(replay_defer.stdout)["replayed"] is True
 
-    # PROMOTE fails closed via CLI
+    # PROMOTE fails closed via CLI when --to is omitted or audit is incomplete
     bad_promote = cli_runner.invoke(
         app,
         [
@@ -5962,7 +5962,27 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
         ],
     )
     assert bad_promote.exit_code == 1
-    assert "FEAT-087" in bad_promote.stdout or "FEAT-087" in bad_promote.stderr
+    assert "--to" in bad_promote.stdout or "--to" in bad_promote.stderr
+
+    bad_promote_incomplete = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "preview",
+            spike.id,
+            "--action",
+            "promote",
+            "--to",
+            "feat",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert bad_promote_incomplete.exit_code == 1
+    assert (
+        "reusable_patch" in bad_promote_incomplete.stdout
+        or "incomplete" in bad_promote_incomplete.stdout
+    )
 
     from forgecruise.models import ControlIntentKind, ControlIntentStatus
     from forgecruise.scheduler import ProcessFileLock
@@ -6134,3 +6154,221 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
     blocked_claim = cli_runner.invoke(app, ["spec", "claim", stripped_spike.id, *p_args, "--json"])
     assert blocked_claim.exit_code == 1
     assert "research" in json.loads(blocked_claim.stdout)["error"].lower()
+
+
+def test_feat_087_cli_research_promote_preview_without_sha_and_decide(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """CLI `research preview --action promote --to feat` (no SHA/rev) -> `decide` -> closed."""
+    import hashlib
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        ControlPolicyConfig,
+        ResearchPolicyConfig,
+        local_overrides_path,
+        specs_root_path,
+    )
+    from forgecruise.models import SpecContract, SpecKind, SpecStatus, compute_spec_sha
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+        compute_research_policy_sha,
+    )
+    from forgecruise.research.seed import persist_verified_seed_blob
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    cli_runner = CliRunner()
+    ext_docs = tmp_path / "ext-promote-docs"
+    ext_docs.mkdir()
+    fake_bin = tmp_path / "fake_backend.sh"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "control_policy": ControlPolicyConfig(
+                research_deciders=["alice"],
+                require_actor=True,
+            ),
+            "research_policy": ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["local-sim"],
+                max_budget=ResearchBudget(wall_seconds=120, trials=10, parallelism=1),
+                require_isolated_for_untrusted=False,
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    local_overrides_path(temp_repo).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "experiments_docs_root": str(ext_docs),
+                    "backend_bindings": {
+                        "local-sim": {
+                            "isolation_mode": "trusted_local",
+                            "executable": str(fake_bin),
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded_cfg = load_config(temp_repo)
+    policy_sha = compute_research_policy_sha(backend="local-sim", policy=loaded_cfg.research_policy)
+    base_oid = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Build a real valid unified diff patch against app/service.py at base_oid
+    orig_service = (temp_repo / "app" / "service.py").read_text(encoding="utf-8")
+    (temp_repo / "app" / "service.py").write_text(
+        orig_service + "\n# promoted seed improvement\n", encoding="utf-8"
+    )
+    patch_bytes = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "diff", "app/service.py"],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+    ).stdout
+    (temp_repo / "app" / "service.py").write_text(orig_service, encoding="utf-8")
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, loaded_cfg), repo_root=temp_repo)
+    spike = SpecContract(
+        id="SPIKE-087",
+        slug="cli-clean-promote",
+        title="CLI clean-seed promote test",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/service.py"],
+        research=ResearchContract(
+            version=1,
+            question="Does clean-seed promote work from CLI?",
+            backend="local-sim",
+            policy_sha=policy_sha,
+            budget=ResearchBudget(wall_seconds=60, trials=4, parallelism=1),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="baseline",
+                intervention_h1="seed improvement",
+                falsifier="effect <= 0",
+                evaluation_plan_sha="a" * 64,
+            ),
+        ),
+        body_markdown="## Goal\nCLI promote.\n",
+    )
+    spec_store.save_spec(spike)
+
+    state_dir = temp_repo / ".forgecruise" / "state"
+    with RuntimeStore(state_dir / "runtime.db") as store:
+        claimed = store.claim_research_attempt(
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            spec_sha=compute_spec_sha(spike),
+            base_oid=base_oid,
+            policy_sha=policy_sha,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=4, parallelism=1),
+            branch_name=f"fc/research-{spike.id}",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+        persist_verified_seed_blob(
+            state_dir,
+            attempt_id=att.attempt_id,
+            seed_patch_sha=patch_sha,
+            patch_bytes=patch_bytes,
+        )
+        store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            owner=None,
+            bundle_sha="b" * 64,
+            audit_sha="c" * 64,
+            auditor_report_sha="d" * 64,
+            skeptic_report_sha="e" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "Verified gain with 0-Lessons auditor and skeptic",
+                "reusable_patch": True,
+                "evidence_audit_complete": True,
+                "finalist_patch_sha": patch_sha,
+                "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+            },
+            reason="Verified gain",
+            suggested_cli=f"forgecruise research preview {spike.id} --action promote --to feat",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+
+    p_args = ["--path", str(temp_repo)]
+    # Preview requires NO --revision or --decision-sha!
+    prev_res = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "preview",
+            spike.id,
+            "--action",
+            "promote",
+            "--to",
+            "feat",
+            "--reason",
+            "Promote clean seed",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert prev_res.exit_code == 0, prev_res.stdout
+    prev_data = json.loads(prev_res.stdout)
+    assert prev_data["action"] == "PROMOTE"
+    assert prev_data["reserved_spec_id"] == "FEAT-001"
+
+    dec_res = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "promote",
+            "--to",
+            "feat",
+            "--revision",
+            str(prev_data["active_revision"]),
+            "--decision-sha",
+            prev_data["decision_sha"],
+            "--reason",
+            "Promote clean seed",
+            "--actor",
+            "alice",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert dec_res.exit_code == 0, dec_res.stdout
+    dec_data = json.loads(dec_res.stdout)
+    assert dec_data["created_spec_id"] == "FEAT-001"
+    assert dec_data["run_phase"] == "research_closed"
+    promoted_spec = spec_store.get_spec("FEAT-001")
+    assert promoted_spec.seed_binding is not None
+    assert promoted_spec.seed_binding.seed_patch_sha == patch_sha
+    assert promoted_spec.spec_review is True and promoted_spec.spec_approved is False

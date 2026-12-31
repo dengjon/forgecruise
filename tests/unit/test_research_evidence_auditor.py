@@ -1,0 +1,637 @@
+"""Unit tests for the dedicated 0-Lessons Evidence Auditor & Skeptic (FEAT-087)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.ade.orca import OrcaAgentRunner
+from forgecruise.config import (
+    OrcaConfig,
+    RunnerKind,
+)
+from forgecruise.harness.lessons import FilesystemLessonStore
+from forgecruise.models import (
+    Lesson,
+    LessonStatus,
+    NeedsHumanGate,
+    RunPhase,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+)
+from forgecruise.research.audit import (
+    ReplayEvaluationPlan,
+    ReplayMetricSummary,
+    ResearchAuditResult,
+    ScenarioFixture,
+)
+from forgecruise.research.evidence_auditor import (
+    EvidenceAuditConfigError,
+    HeadlessEvidenceSchemaAdapter,
+    MockEvidenceSchemaAdapter,
+    compile_sealed_evidence_packet,
+    resolve_evidence_audit_adapters,
+    run_evidence_audit_and_skeptic,
+)
+from forgecruise.research.exchange import (
+    EventsReadResult,
+    SealedArtifactBundle,
+    SealedFileRecord,
+)
+from forgecruise.research.models import (
+    FeasibilityTask,
+    ResearchArtifact,
+    ResearchArtifactBundle,
+    ResearchBudget,
+    ResearchContract,
+    ResearchRequest,
+    ResearchVerdict,
+    compute_research_bundle_sha,
+    compute_research_request_sha,
+)
+from forgecruise.runners._protocol import RunnerTimeoutError
+from forgecruise.runners.antigravity import AntigravityRunner
+from forgecruise.runners.codex import CodexRunner
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+DIGEST_C = "c" * 64
+BASE_OID = "1" * 40
+
+
+def _make_sample_context(
+    tmp_path: Path,
+    *,
+    det_finding: str = "supported",
+    reusable_patch: bool = True,
+    report_text: str = "Observed clean gain on holdout benchmark.\n",
+    diff_text: str = (
+        "--- a/app/algo.py\n+++ b/app/algo.py\n@@ -1 +1 @@\n-SCORE = 1.0\n+SCORE = 2.0\n"
+    ),
+) -> tuple[
+    ResearchRequest,
+    SpecContract,
+    SealedArtifactBundle,
+    ResearchAuditResult,
+    ReplayEvaluationPlan,
+]:
+    blobs_dir = tmp_path / "sealed" / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    report_bytes = report_text.encode("utf-8")
+    report_sha = hashlib.sha256(report_bytes).hexdigest()
+    report_path = blobs_dir / report_sha
+    report_path.write_bytes(report_bytes)
+
+    patch_bytes = diff_text.encode("utf-8")
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    patch_path = blobs_dir / patch_sha
+    patch_path.write_bytes(patch_bytes)
+
+    plan = ReplayEvaluationPlan(
+        plan_id="plan-ev-audit",
+        scenarios=(
+            ScenarioFixture(
+                scenario_id="scen-1",
+                command="echo ok",
+                holdout_labels={"secret_expected_answer": "TOP_SECRET_HOLDOUT_42"},
+                seeds=(0,),
+            ),
+        ),
+        metric_name="score",
+        unit="pts",
+        direction="maximize",
+        min_effect=0.5,
+    )
+    contract = ResearchContract(
+        version=1,
+        question="Does doubling SCORE improve the verified benchmark?",
+        backend="local-sim",
+        policy_sha=DIGEST_A,
+        budget=ResearchBudget(wall_seconds=60, trials=4, parallelism=1),
+        task=FeasibilityTask(
+            mode="C",
+            baseline_h0="SCORE = 1.0",
+            intervention_h1="SCORE = 2.0",
+            falsifier="Effect <= 0.0",
+            evaluation_plan_sha=plan.compute_seal_sha(),
+        ),
+    )
+    spec = SpecContract(
+        id="SPIKE-087",
+        slug="audit-check",
+        title="Audit check spike",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/algo.py"],
+        research=contract,
+        body_markdown="## Goal\nCheck 0-Lessons evidence audit.\n",
+    )
+    request = ResearchRequest(
+        project_id="demo",
+        spec_id=spec.id,
+        run_id="run-001",
+        attempt_id="att-001",
+        epoch=1,
+        spec_sha=DIGEST_B,
+        base_oid=BASE_OID,
+        input_manifest_sha=DIGEST_C,
+        effective_budget=contract.budget,
+        contract=contract,
+    )
+    req_sha = compute_research_request_sha(request)
+    bundle = ResearchArtifactBundle(
+        request_sha=req_sha,
+        journal_sha=DIGEST_C,
+        final_seq=1,
+        files=(
+            ResearchArtifact(
+                path=f"blobs/{report_sha}",
+                sha256=report_sha,
+                size_bytes=len(report_bytes),
+                role="report",
+            ),
+            ResearchArtifact(
+                path=f"blobs/{patch_sha}",
+                sha256=patch_sha,
+                size_bytes=len(patch_bytes),
+                role="patch",
+            ),
+        ),
+        trials=(),
+        report_sha=report_sha,
+        finalist_patch_sha=patch_sha,
+    )
+    bundle_sha = compute_research_bundle_sha(bundle)
+    sealed = SealedArtifactBundle(
+        bundle=bundle,
+        bundle_sha=bundle_sha,
+        store_dir=tmp_path / "sealed",
+        files={
+            "events.jsonl": SealedFileRecord(
+                rel_path="events.jsonl",
+                stored_path=tmp_path / "sealed" / "events.jsonl",
+                sha256=DIGEST_C,
+                size_bytes=0,
+            ),
+        },
+        blob_paths={report_sha: report_path, patch_sha: patch_path},
+        events_result=EventsReadResult(
+            events=(),
+            seq_hashes={},
+            highest_seq=1,
+            missing_seqs=(),
+            has_partial_tail=False,
+            bytes_read=0,
+        ),
+        total_bytes_sealed=len(report_bytes) + len(patch_bytes),
+        undeclared_files=(),
+    )
+    det_verdict = ResearchVerdict(
+        bundle_sha=bundle_sha,
+        audit_sha=DIGEST_A,
+        finding=det_finding,  # type: ignore[arg-type]
+        rationale=f"Deterministic replay returned {det_finding}.",
+        reusable_patch=reusable_patch if det_finding == "supported" else False,
+    )
+    det_audit = ResearchAuditResult(
+        verdict=det_verdict,
+        recommended_gate=NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+        admissible_actions=("PROMOTE", "REWRITE", "DROP", "DEFER")
+        if det_finding == "supported"
+        else ("DROP", "DEFER"),
+        metric_summary=ReplayMetricSummary(
+            metric_name="score",
+            unit="pts",
+            direction="maximize",
+            baseline_mean=1.0,
+            candidate_mean=2.0,
+            effect=1.0,
+            ci_low=0.8,
+            ci_high=1.2,
+            critical_slice_regressions=(),
+            falsifiers_triggered=(),
+            paired_results=(),
+            baseline_invocations=1,
+            candidate_invocations=1,
+        ),
+    )
+    return request, spec, sealed, det_audit, plan
+
+
+def test_zero_lessons_epistemic_isolation_and_secret_redaction_before_truncation(
+    tmp_path: Path,
+) -> None:
+    """Zero `specs/lessons/` or `holdout_labels` enter auditor/skeptic prompts; secrets redact."""
+    lessons_dir = tmp_path / "specs" / "lessons"
+    lesson_store = FilesystemLessonStore(lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="CANARY_LESSON_TITLE_999",
+            status=LessonStatus.ACTIVE,
+            path_globs=["app/**"],
+            cue="CANARY_LESSON_CUE_999",
+            guidance="CANARY_LESSON_GUIDANCE_999",
+            counterexample="CANARY_LESSON_COUNTER_999",
+        )
+    )
+
+    secret_token = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
+    secret_report = ("A" * 7990) + f"\nBearer {secret_token}\n"
+    request, spec, sealed, det_audit, plan = _make_sample_context(
+        tmp_path,
+        report_text=secret_report,
+    )
+
+    packet = compile_sealed_evidence_packet(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        evaluation_plan=plan,
+    )
+    packet_dump = json.dumps(packet.model_dump(mode="json"))
+    assert "TOP_SECRET_HOLDOUT_42" not in packet_dump
+    assert "CANARY_LESSON" not in packet_dump
+    assert secret_token not in packet_dump
+
+    recorder = MockEvidenceSchemaAdapter()
+    combined = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=recorder,
+        skeptic_adapter=recorder,
+        evaluation_plan=plan,
+    )
+    assert combined.evidence_audit_complete is True
+    assert combined.auditor_report_sha is not None and len(combined.auditor_report_sha) == 64
+    assert combined.skeptic_report_sha is not None and len(combined.skeptic_report_sha) == 64
+    assert len(recorder.calls) == 2
+    assert recorder.calls[0]["role_label"] == "evidence_auditor"
+    assert recorder.calls[1]["role_label"] == "evidence_skeptic"
+    for call in recorder.calls:
+        assert "CANARY_LESSON" not in call["prompt"]
+        assert "TOP_SECRET_HOLDOUT_42" not in call["prompt"]
+        assert secret_token not in call["prompt"]
+
+
+def test_headless_schema_adapter_rejects_orca_and_runs_codex_and_agy_in_isolated_dirs(
+    tmp_path: Path,
+) -> None:
+    """Dedicated schema adapter rejects Orca and executes Codex/Agy in separate fresh temp dirs."""
+    with pytest.raises(EvidenceAuditConfigError, match="OrcaAgentRunner"):
+        HeadlessEvidenceSchemaAdapter(runner_kind=RunnerKind.ORCA)
+
+    orca_runner = OrcaAgentRunner(orca_config=OrcaConfig(surface="chat"))
+    with pytest.raises(EvidenceAuditConfigError, match="OrcaAgentRunner"):
+        HeadlessEvidenceSchemaAdapter.from_agent_runner(orca_runner)
+    with pytest.raises(EvidenceAuditConfigError, match="OrcaAgentRunner"):
+        resolve_evidence_audit_adapters(review_runner=orca_runner)
+
+    # Codex headless schema pass
+    codex_invocations: list[dict[str, Any]] = []
+
+    def fake_codex_subproc(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cwd = Path(kwargs["cwd"])
+        # Fresh empty temp dir (NOT repo, ZERO specs/lessons/)
+        assert cwd.is_dir()
+        assert list(cwd.iterdir()) == []
+        assert "--sandbox" in argv and "read-only" in argv
+        assert "--output-schema" in argv
+        schema_path = Path(argv[argv.index("--output-schema") + 1])
+        assert schema_path.is_file()
+        codex_invocations.append({"argv": list(argv), "cwd": str(cwd), "stdin": kwargs["input"]})
+        if len(codex_invocations) == 1:
+            payload = {
+                "status": "complete",
+                "verdict": "supported",
+                "reusable_patch_recommended": True,
+                "summary": "Codex auditor confirmed gain.",
+                "claim_scope_assessment": "Scoped accurately.",
+                "findings": [],
+                "incomplete_reason": None,
+            }
+        else:
+            payload = {
+                "status": "complete",
+                "agrees_with_verdict": True,
+                "recommended_downgrade": "none",
+                "summary": "Codex skeptic found zero leakage.",
+                "challenges": [],
+                "incomplete_reason": None,
+            }
+        stream = "\n".join(
+            [
+                json.dumps({"type": "turn.started"}),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": json.dumps(payload)},
+                    }
+                ),
+                json.dumps({"type": "turn.completed", "status": "completed"}),
+            ]
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=stream + "\n", stderr="")
+
+    codex_runner = CodexRunner(codex_bin="codex", runner_fn=fake_codex_subproc)
+    codex_adapter = HeadlessEvidenceSchemaAdapter.from_agent_runner(codex_runner)
+    request, spec, sealed, det_audit, plan = _make_sample_context(tmp_path)
+    combined_codex = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=codex_adapter,
+        evaluation_plan=plan,
+    )
+    assert combined_codex.evidence_audit_complete is True
+    assert len(codex_invocations) == 2
+    # Auditor and Skeptic ran in SEPARATE fresh temp directories!
+    assert codex_invocations[0]["cwd"] != codex_invocations[1]["cwd"]
+    assert combined_codex.verdict.finding == "supported"
+    assert combined_codex.verdict.reusable_patch is True
+
+    # Antigravity (agy) headless schema pass
+    agy_invocations: list[dict[str, Any]] = []
+
+    def fake_agy_subproc(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cwd = Path(kwargs["cwd"])
+        assert cwd.is_dir() and list(cwd.iterdir()) == []
+        assert "--sandbox" in argv
+        assert "--json-schema" in argv
+        agy_invocations.append({"argv": list(argv), "cwd": str(cwd)})
+        if len(agy_invocations) == 1:
+            structured: dict[str, Any] = {
+                "status": "complete",
+                "verdict": "supported",
+                "reusable_patch_recommended": True,
+                "summary": "Agy auditor confirmed.",
+                "claim_scope_assessment": "Valid.",
+                "findings": [],
+                "incomplete_reason": None,
+            }
+        else:
+            structured = {
+                "status": "complete",
+                "agrees_with_verdict": True,
+                "recommended_downgrade": "none",
+                "summary": "Agy skeptic confirmed.",
+                "challenges": [],
+                "incomplete_reason": None,
+            }
+        out = json.dumps({"event": "result", "result": {"structured_output": structured}}) + "\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    agy_runner = AntigravityRunner(agy_bin="agy", runner_fn=fake_agy_subproc)
+    agy_adapter = HeadlessEvidenceSchemaAdapter.from_agent_runner(agy_runner)
+    combined_agy = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=agy_adapter,
+        evaluation_plan=plan,
+    )
+    assert combined_agy.evidence_audit_complete is True
+    assert len(agy_invocations) == 2
+    assert agy_invocations[0]["cwd"] != agy_invocations[1]["cwd"]
+    # Different auditor/skeptic report digests produce distinct folded audit_sha!
+    assert combined_agy.auditor_report_sha != combined_codex.auditor_report_sha
+    assert combined_agy.verdict.audit_sha != combined_codex.verdict.audit_sha
+
+
+@pytest.mark.parametrize("det_veto", ["invalid", "falsified", "inconclusive"])
+def test_deterministic_veto_precedence_never_upgraded_by_llm(tmp_path: Path, det_veto: str) -> None:
+    """Deterministic invalid/falsified/inconclusive can NEVER be upgraded by LLM passes."""
+    request, spec, sealed, det_audit, plan = _make_sample_context(
+        tmp_path,
+        det_finding=det_veto,
+        reusable_patch=False,
+    )
+    optimistic = MockEvidenceSchemaAdapter(
+        auditor_override={
+            "status": "complete",
+            "verdict": "supported",
+            "reusable_patch_recommended": True,
+            "summary": "LLM incorrectly tries to upgrade deterministic veto.",
+            "claim_scope_assessment": "Looks great.",
+            "findings": [],
+            "incomplete_reason": None,
+        },
+        skeptic_override={
+            "status": "complete",
+            "agrees_with_verdict": True,
+            "recommended_downgrade": "none",
+            "summary": "Skeptic also agrees.",
+            "challenges": [],
+            "incomplete_reason": None,
+        },
+    )
+    combined = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=optimistic,
+        evaluation_plan=plan,
+    )
+    assert combined.verdict.finding == det_veto
+    assert combined.verdict.reusable_patch is False
+    assert "PROMOTE" not in combined.admissible_actions
+
+
+def test_skeptic_downgrade_and_incomplete_timeout_block_promote_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Skeptic leakage downgrade and timed-out/incomplete passes block PROMOTE fail-closed."""
+    request, spec, sealed, det_audit, plan = _make_sample_context(tmp_path)
+
+    # 1. Skeptic catches leakage -> downgrades supported -> invalid & blocks PROMOTE
+    skeptic_veto = MockEvidenceSchemaAdapter(
+        skeptic_override={
+            "status": "complete",
+            "agrees_with_verdict": False,
+            "recommended_downgrade": "invalid",
+            "summary": "Leakage found in candidate diff.",
+            "challenges": [
+                {
+                    "category": "leakage",
+                    "severity": "blocker",
+                    "title": "Test split leakage",
+                    "detail": "Candidate hardcoded holdout constant.",
+                    "sustained": True,
+                }
+            ],
+            "incomplete_reason": None,
+        }
+    )
+    downgraded = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=skeptic_veto,
+        evaluation_plan=plan,
+    )
+    assert downgraded.verdict.finding == "invalid"
+    assert downgraded.verdict.reusable_patch is False
+    assert downgraded.admissible_actions == ("DROP", "DEFER")
+
+    # 2. Timed-out skeptic pass marks audit incomplete & blocks PROMOTE fail-closed
+    timeout_pat = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
+
+    class _TimeoutSkeptic:
+        def run_schema_pass(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["role_label"] == "evidence_skeptic":
+                raise RunnerTimeoutError(
+                    f"skeptic timed out with token {timeout_pat}",
+                    timeout_sec=10,
+                    elapsed_ms=10000,
+                    partial_output="",
+                )
+            return {
+                "status": "complete",
+                "verdict": "supported",
+                "reusable_patch_recommended": True,
+                "summary": "Auditor passed.",
+                "claim_scope_assessment": "OK.",
+                "findings": [],
+                "incomplete_reason": None,
+            }
+
+    timed_out = run_evidence_audit_and_skeptic(
+        request=request,
+        spec=spec,
+        sealed_bundle=sealed,
+        deterministic_audit=det_audit,
+        auditor_adapter=_TimeoutSkeptic(),
+        evaluation_plan=plan,
+    )
+    assert timed_out.evidence_audit_complete is False
+    assert timed_out.auditor_report_sha is not None
+    assert timed_out.skeptic_report_sha is None
+    assert timed_out.verdict.reusable_patch is False
+    assert "PROMOTE" not in timed_out.admissible_actions
+    assert timeout_pat not in timed_out.verdict.rationale
+    assert timed_out.incomplete_reasons
+
+
+def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_lessons_audit(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Recovered exited attempts & pre-FEAT-087 pending attempts run identical 0-Lessons audit."""
+    from tests.unit.test_research_lane_and_closeout import _setup_research_env
+
+    # 1. Recovered exited attempt after daemon restart
+    engine, _spec_store, store, _paths, _plan, spec = _setup_research_env(tmp_path, temp_repo)
+    try:
+        # Claim, stage, launch, wait for job to exit without calling _collect_and_audit
+        claimed = engine.research_lane.claim_research_spec(spec)
+        assert claimed is not None
+        run, _ = claimed
+        att = store.get_active_research_attempt("demo", spec.id)
+        assert att is not None
+        eval_plan = engine.research_lane._resolve_evaluation_plan(spec)
+        split = engine.research_lane._allocator(att).plan_budget(
+            spec.research.budget,  # type: ignore[union-attr]
+            replay_pairs=1,
+        )
+        req, staged, req_sha = engine.research_lane._build_and_stage_request(
+            spec,
+            att,
+            search_budget=split.search_budget,
+            evaluation_plan=eval_plan,
+        )
+        backend = engine.research_lane._resolve_backend("local-sim", for_dispatch=True)
+        backend.register_exchange(att.attempt_id, staged)
+        job = backend.ensure_started(req)
+        # Wait for worker subprocess to finish cleanly
+        for _ in range(200):
+            job = backend.status(job.job_handle)
+            if job.state == "succeeded":
+                break
+            import time
+
+            time.sleep(0.05)
+        assert job.state == "succeeded"
+        # Persist executing state as if daemon crashed right before collection/audit
+        refreshed = store.get_research_attempt(att.attempt_id)
+        assert refreshed is not None
+        store.update_research_attempt(
+            refreshed.attempt_id,
+            refreshed.epoch,
+            lease_generation=refreshed.lease_generation,
+            substate="executing",
+            job_handle=job.job_handle,
+            expected_substates=("launching", "executing"),
+        )
+        # Clear in-memory caches so reconciler reconstructs strictly from disk!
+        engine.research_lane._requests_by_attempt.clear()
+        engine.research_lane._exchanges_by_attempt.clear()
+
+        auditor_spy = MockEvidenceSchemaAdapter()
+        engine.research_lane._evidence_auditor_adapter = auditor_spy
+        engine.research_lane._evidence_skeptic_adapter = auditor_spy
+
+        recovered = engine.reconcile_interrupted_runs()
+        assert any(
+            r.id == run.id and r.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+            for r in recovered
+        )
+        final_att = store.get_research_attempt(att.attempt_id)
+        assert final_att is not None
+        assert final_att.substate == "awaiting_decision"
+        assert final_att.auditor_report_sha is not None
+        assert final_att.skeptic_report_sha is not None
+        assert len(auditor_spy.calls) == 2
+
+        # 2. Simulate pre-FEAT-087 pending attempt (awaiting_decision, run still RESEARCHING,
+        # skeptic_report_sha=None) -> reconciler MUST route through 0-Lessons audit before Gate #5!
+        store._conn.execute(
+            """
+            UPDATE research_attempts
+            SET skeptic_report_sha = NULL,
+                verdict_json = ?
+            WHERE attempt_id = ?
+            """,
+            (
+                json.dumps(
+                    {
+                        "finding": "supported",
+                        "rationale": "Legacy pre-FEAT-087 deterministic audit only",
+                        "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                    }
+                ),
+                att.attempt_id,
+            ),
+        )
+        store._conn.execute(
+            "UPDATE runs SET phase = ?, needs_human_gate = NULL WHERE id = ?",
+            (RunPhase.RESEARCHING.value, run.id),
+        )
+        store._conn.commit()
+        auditor_spy.calls.clear()
+
+        recovered_legacy = engine.reconcile_interrupted_runs()
+        assert any(
+            r.id == run.id and r.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+            for r in recovered_legacy
+        )
+        post_legacy_att = store.get_research_attempt(att.attempt_id)
+        assert post_legacy_att is not None
+        assert post_legacy_att.auditor_report_sha is not None
+        assert post_legacy_att.skeptic_report_sha is not None
+        assert len(auditor_spy.calls) == 2
+    finally:
+        store.close()

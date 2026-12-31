@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from forgecruise.config import ProjectConfig, authorize_control_actor
+from forgecruise.harness.lessons import LES_FILENAME_RE, LessonValidationError
 from forgecruise.models import (
     ControlIntentKind,
     NeedsHumanGate,
@@ -21,28 +22,37 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     compute_spec_sha,
+    is_anchored_non_global_glob,
     validate_relative_repo_path,
 )
 from forgecruise.ports import WorkspaceSandbox
 from forgecruise.projections import redact_text
+from forgecruise.research.audit import ResearchAuditInfraError, _evaluate_finalist_hard_boundary
 from forgecruise.research.budget import ResearchBudgetAllocator
 from forgecruise.research.exchange import cleanup_staged_exchange
 from forgecruise.research.models import (
+    DIGEST_RE,
     DiscoveryTask,
     FeasibilityTask,
     OptimizationTask,
+    ResearchSeedBinding,
     sha256_canonical_json,
 )
+from forgecruise.research.seed import ResearchSeedError, read_verified_seed_blob
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, slugify
 from forgecruise.store import ResearchAttemptRecord, RuntimeStore
-from forgecruise.workspace import WorkspaceError
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
 
 CLOSEOUT_TEMPLATE_VERSION = 1
+DEFAULT_RESEARCH_LESSON_REVIEW_DAYS = 90
 _ADR_FILE_RE = re.compile(r"^(\d{4})-.*\.md$")
 _PINNED_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _OVERLY_BROAD_PATHS: frozenset[str] = frozenset({"**", "*", ".", "./", "/"})
 _REWRITE_TARGET_KINDS: frozenset[SpecKind] = frozenset(
     {SpecKind.FEAT, SpecKind.FIX, SpecKind.PERF, SpecKind.REFACTOR, SpecKind.SPIKE}
+)
+_PROMOTE_TARGET_KINDS: frozenset[SpecKind] = frozenset(
+    {SpecKind.FEAT, SpecKind.FIX, SpecKind.PERF, SpecKind.REFACTOR}
 )
 _LIVE_ATTEMPT_SUBSTATES: frozenset[str] = frozenset(
     {"staging", "launching", "executing", "collecting", "auditing"}
@@ -65,6 +75,10 @@ class ResearchDocsContext:
     state_dir: Path
     experiments_docs_dir: Path
     adr_docs_dir: Path
+    lessons_dir: Path | None = None
+
+    def resolved_lessons_dir(self) -> Path:
+        return self.lessons_dir if self.lessons_dir is not None else (self.specs_root / "lessons")
 
 
 @dataclass(frozen=True)
@@ -95,6 +109,7 @@ class ResearchDecisionPreview:
     outbox_effects: tuple[dict[str, Any], ...]
     decision_sha: str
     verdict_json: str
+    reserved_lesson_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize preview for `--json` CLI output."""
@@ -118,6 +133,7 @@ class ResearchDecisionPreview:
             "active_revision": self.active_revision,
             "admissible_actions": list(self.admissible_actions),
             "reserved_spec_id": self.reserved_spec_id,
+            "reserved_lesson_id": self.reserved_lesson_id,
             "rendered_files": dict(self.rendered_files),
             "rendered_digests": dict(self.rendered_digests),
             "outbox_effects": [
@@ -139,6 +155,7 @@ class ResearchDecisionResult:
     revision: int
     status: str
     created_spec_id: str | None = None
+    created_lesson_id: str | None = None
     written_files: tuple[str, ...] = ()
     run_phase: str | None = None
 
@@ -153,6 +170,7 @@ class ResearchDecisionResult:
             "revision": self.revision,
             "status": self.status,
             "created_spec_id": self.created_spec_id,
+            "created_lesson_id": self.created_lesson_id,
             "written_files": list(self.written_files),
             "run_phase": self.run_phase,
         }
@@ -175,9 +193,11 @@ def compute_closeout_decision_sha(
     reason: str,
     rendered_digests: Mapping[str, str],
     revision: int,
+    auditor_report_sha: str | None = None,
+    skeptic_report_sha: str | None = None,
 ) -> str:
     """Compute canonical per-action/target/reason/rendered-files `decision_sha`."""
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": CLOSEOUT_TEMPLATE_VERSION,
         "project_id": project_id,
         "spec_sha": spec_sha,
@@ -195,6 +215,10 @@ def compute_closeout_decision_sha(
         "rendered_digests": {str(k): str(v) for k, v in sorted(rendered_digests.items())},
         "revision": int(revision),
     }
+    if auditor_report_sha is not None:
+        payload["auditor_report_sha"] = auditor_report_sha
+    if skeptic_report_sha is not None:
+        payload["skeptic_report_sha"] = skeptic_report_sha
     return sha256_canonical_json(payload, exclude_fields=())
 
 
@@ -302,6 +326,11 @@ def _render_experiment_report(
 ) -> str:
     """Render deterministic, redacted creation-only experiment report Markdown."""
     contract = spec.research
+    outcome_display = (
+        f"PROMOTED -> {reserved_spec_id}"
+        if action.upper() == "PROMOTE" and reserved_spec_id
+        else outcome_tag
+    )
     lines: list[str] = [
         f"# Research Experiment Report — {spec.id}: {redact_text(spec.title)}",
         "",
@@ -310,7 +339,7 @@ def _render_experiment_report(
         f"(epoch `{attempt.epoch}`, run `{attempt.run_id}`)",
         f"- **Pinned Period**: `{pinned_date}`",
         f"- **Decision Action**: `{action}`",
-        f"- **Outcome**: `{outcome_tag}`",
+        f"- **Outcome**: `{outcome_display}`",
         f"- **Base OID**: `{attempt.base_oid}`",
         f"- **Policy SHA**: `{attempt.policy_sha}`",
         f"- **Bundle SHA**: `{attempt.bundle_sha or 'none'}`",
@@ -445,6 +474,250 @@ def _render_proposed_adr(
     return redact_text("\n".join(lines).rstrip() + "\n")
 
 
+def _render_spike_evidence(
+    *,
+    spec: SpecContract,
+    attempt: ResearchAttemptRecord,
+    reserved_spec_id: str,
+    seed_patch_sha: str,
+    verdict_meta: Mapping[str, Any],
+) -> str:
+    """Render deterministic plain-language companion `spike-evidence.md` for `PROMOTE`."""
+    contract = spec.research
+    lines: list[str] = [
+        f"# Spike Evidence Summary — {spec.id} -> {reserved_spec_id}",
+        "",
+        f"- **Source Research Spec**: `{spec.id}` ({redact_text(spec.title)})",
+        f"- **Source Attempt ID**: `{attempt.attempt_id}` (epoch `{attempt.epoch}`)",
+        f"- **Target Delivery Spec**: `{reserved_spec_id}`",
+        f"- **Pinned Base OID**: `{attempt.base_oid}`",
+        f"- **Bundle SHA**: `{attempt.bundle_sha or 'none'}`",
+        f"- **Audit SHA**: `{attempt.audit_sha or 'none'}`",
+        f"- **Auditor Report SHA**: `{attempt.auditor_report_sha or 'none'}`",
+        f"- **Skeptic Report SHA**: `{attempt.skeptic_report_sha or 'none'}`",
+        f"- **Seed Patch SHA**: `{seed_patch_sha}`",
+        "",
+        "## Hypothesis ($H_0$ / $H_1$) & Research Question",
+    ]
+    if contract is not None:
+        lines.append(f"- **Question**: {redact_text(contract.question)}")
+        task = contract.task
+        if isinstance(task, FeasibilityTask):
+            lines.append(f"- **Baseline ($H_0$)**: {redact_text(task.baseline_h0)}")
+            lines.append(f"- **Intervention ($H_1$)**: {redact_text(task.intervention_h1)}")
+            lines.append(f"- **Falsifier**: {redact_text(task.falsifier)}")
+        elif isinstance(task, OptimizationTask):
+            lines.append(
+                f"- **Objective ($H_1$ vs $H_0$)**: {task.direction} "
+                f"`{redact_text(task.metric_name)}` "
+                f"(unit=`{redact_text(task.unit)}`, min_effect=`{task.min_effect}`)"
+            )
+    else:
+        lines.append("- Research framing recovered from durable audit ledger.")
+
+    lines.extend(["", "## Observed Independent Replay Summary"])
+    metric_summary = verdict_meta.get("metric_summary")
+    if isinstance(metric_summary, Mapping):
+        lines.extend(
+            [
+                "| Metric | Direction | Baseline Mean | Candidate Mean | Effect | 95% CI |",
+                "| --- | --- | ---: | ---: | ---: | --- |",
+                (
+                    f"| `{redact_text(str(metric_summary.get('metric_name', '-')))}` "
+                    f"| `{metric_summary.get('direction', '-')}` "
+                    f"| `{metric_summary.get('baseline_mean', '-')}` "
+                    f"| `{metric_summary.get('candidate_mean', '-')}` "
+                    f"| `{metric_summary.get('effect', '-')}` "
+                    f"| `[{metric_summary.get('ci_low', '-')}, "
+                    f"{metric_summary.get('ci_high', '-')}]` |"
+                ),
+            ]
+        )
+    else:
+        lines.append("- No paired quantitative replay summary recorded.")
+
+    lines.extend(["", "## 0-Lessons Evidence Audit & Skeptic Summary"])
+    if verdict_meta.get("auditor_summary"):
+        lines.append(f"- **Auditor**: {redact_text(str(verdict_meta['auditor_summary']))}")
+    if verdict_meta.get("skeptic_summary"):
+        lines.append(f"- **Skeptic**: {redact_text(str(verdict_meta['skeptic_summary']))}")
+    rationale = str(verdict_meta.get("rationale") or "")
+    if rationale:
+        lines.append(f"- **Audit Rationale**: {redact_text(rationale)}")
+    return redact_text("\n".join(lines).rstrip() + "\n")
+
+
+def _derive_anchored_lesson_globs(spec: SpecContract) -> list[str]:
+    """Derive anchored non-global path globs from `spec.allowed_paths`."""
+    globs: list[str] = []
+    for raw_path in spec.allowed_paths:
+        try:
+            cleaned = validate_relative_repo_path(raw_path)
+        except ValueError:
+            continue
+        candidate = f"{cleaned.rstrip('/')}/**" if cleaned.endswith("/") else cleaned
+        if not is_anchored_non_global_glob(candidate):
+            continue
+        if candidate not in globs:
+            globs.append(candidate)
+    return globs
+
+
+def _extract_falsified_counterexample(verdict_meta: Mapping[str, Any]) -> str | None:
+    """Return concrete counterexample evidence for a confirmed `falsified` verdict, else None."""
+    parts: list[str] = []
+    metric_summary = verdict_meta.get("metric_summary")
+    if isinstance(metric_summary, Mapping):
+        for key in ("falsifiers_triggered", "critical_slice_regressions"):
+            raw_items = metric_summary.get(key)
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    text = str(item).strip()
+                    if text:
+                        parts.append(redact_text(text))
+    if parts:
+        return "; ".join(parts)[:1000]
+    rationale = str(verdict_meta.get("rationale") or "").strip()
+    if rationale:
+        return redact_text(rationale)[:1000]
+    return None
+
+
+def _build_applicability_condition(
+    spec: SpecContract,
+    verdict_meta: Mapping[str, Any],
+) -> str:
+    """Build bounded non-blank applicability condition for a research negative Lesson."""
+    contract = spec.research
+    if contract is not None:
+        task = contract.task
+        if isinstance(task, FeasibilityTask):
+            cond = (
+                f"Applies when considering '{task.intervention_h1}' against baseline "
+                f"'{task.baseline_h0}' (falsifier: {task.falsifier})."
+            )
+            return redact_text(cond).strip()[:512]
+        if isinstance(task, OptimizationTask):
+            cond = (
+                f"Applies when optimizing '{task.metric_name}' ({task.direction}, "
+                f"min_effect={task.min_effect} {task.unit}) for: {contract.question}"
+            )
+            return redact_text(cond).strip()[:512]
+        return redact_text(f"Applies when investigating: {contract.question}").strip()[:512]
+    rationale = str(verdict_meta.get("rationale") or spec.title).strip()
+    return redact_text(f"Applies to changes matching {spec.id}: {rationale}").strip()[:512]
+
+
+def _extract_occupied_lesson_ids(outbox_rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    occupied: set[str] = set()
+    for row in outbox_rows:
+        if row.get("status") not in {"pending", "applied"}:
+            continue
+        target = row.get("canonical_target")
+        if isinstance(target, str) and target:
+            match = LES_FILENAME_RE.match(Path(target).name)
+            if match:
+                occupied.add(f"LES-{int(match.group(1)):03d}")
+        raw_payload = row.get("payload_json")
+        if isinstance(raw_payload, str) and raw_payload:
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(raw_payload)
+                if isinstance(parsed, dict) and isinstance(parsed.get("reserved_lesson_id"), str):
+                    occupied.add(str(parsed["reserved_lesson_id"]).strip().upper())
+    return occupied
+
+
+def _validate_promote_preconditions(
+    *,
+    spec: SpecContract,
+    attempt: ResearchAttemptRecord,
+    verdict_meta: Mapping[str, Any],
+    docs: ResearchDocsContext,
+    sandbox: WorkspaceSandbox | None,
+    narrow_paths: list[str],
+) -> tuple[str, bytes]:
+    """Fail-closed validation of all clean-seed `PROMOTE` preconditions and `git apply --check`."""
+    if verdict_meta.get("finding") != "supported":
+        raise ResearchCloseoutError(
+            f"PROMOTE requires audited finding='supported', got {verdict_meta.get('finding')!r}."
+        )
+    if verdict_meta.get("reusable_patch") is not True:
+        raise ResearchCloseoutError(
+            f"PROMOTE requires verdict.reusable_patch == True for {spec.id} ({attempt.attempt_id})."
+        )
+    if (spec.research is not None and spec.research.stage_two != "none") or verdict_meta.get(
+        "promote_blocked_by_stage_two"
+    ) is True:
+        raise ResearchCloseoutError(
+            f"PROMOTE is blocked for {spec.id}: stage_two external attestation is required."
+        )
+    if (
+        not attempt.bundle_sha
+        or not attempt.audit_sha
+        or not attempt.auditor_report_sha
+        or not attempt.skeptic_report_sha
+        or not DIGEST_RE.fullmatch(attempt.auditor_report_sha)
+        or not DIGEST_RE.fullmatch(attempt.skeptic_report_sha)
+        or verdict_meta.get("evidence_audit_complete") is not True
+    ):
+        raise ResearchCloseoutError(
+            f"PROMOTE requires completed deterministic + 0-Lessons evidence audit & skeptic "
+            f"reports for {spec.id} ({attempt.attempt_id}); audit is incomplete."
+        )
+    raw_patch_sha = verdict_meta.get("finalist_patch_sha")
+    if not isinstance(raw_patch_sha, str) or not DIGEST_RE.fullmatch(raw_patch_sha.strip().lower()):
+        raise ResearchCloseoutError(
+            f"PROMOTE requires a verified finalist_patch_sha on {spec.id} ({attempt.attempt_id})."
+        )
+    seed_patch_sha = raw_patch_sha.strip().lower()
+    if not narrow_paths:
+        raise ResearchCloseoutError(
+            f"PROMOTE requires non-empty narrow allowed_paths on {spec.id}."
+        )
+    if not isinstance(sandbox, GitWorktreeSandbox):
+        raise ResearchCloseoutError(
+            "Clean-seed PROMOTE requires a GitWorktreeSandbox to validate clean "
+            "`git apply --check` and hard path boundaries against pinned base_oid."
+        )
+    try:
+        patch_bytes = read_verified_seed_blob(
+            docs.state_dir,
+            attempt_id=attempt.attempt_id,
+            seed_patch_sha=seed_patch_sha,
+        )
+    except ResearchSeedError as exc:
+        raise ResearchCloseoutError(str(exc)) from exc
+
+    check_spec = spec.model_copy(
+        update={
+            "allowed_paths": list(narrow_paths),
+            "authorized_protected_paths": [],
+        }
+    )
+    try:
+        boundary_check, apply_err = _evaluate_finalist_hard_boundary(
+            sandbox,
+            base_oid=attempt.base_oid,
+            spec=check_spec,
+            patch_bytes=patch_bytes,
+        )
+    except (ResearchAuditInfraError, WorkspaceError) as exc:
+        raise ResearchCloseoutError(
+            f"Clean-seed PROMOTE boundary/apply check failed for {spec.id}: {exc}"
+        ) from exc
+    if apply_err is not None:
+        raise ResearchCloseoutError(
+            f"Clean-seed PROMOTE failed clean `git apply --check` against {attempt.base_oid}: "
+            f"{apply_err}"
+        )
+    if boundary_check is None or not boundary_check.passed:
+        detail = boundary_check.reason if boundary_check is not None else "missing boundary check"
+        raise ResearchCloseoutError(
+            f"Clean-seed PROMOTE failed zero-waiver hard boundary check: {detail}"
+        )
+    return seed_patch_sha, patch_bytes
+
+
 def show_research_status(
     *,
     store: RuntimeStore,
@@ -492,6 +765,8 @@ def show_research_status(
             "policy_sha": latest_attempt.policy_sha,
             "bundle_sha": latest_attempt.bundle_sha,
             "audit_sha": latest_attempt.audit_sha,
+            "auditor_report_sha": latest_attempt.auditor_report_sha,
+            "skeptic_report_sha": latest_attempt.skeptic_report_sha,
             "last_seq": latest_attempt.last_seq,
             "active_revision": latest_attempt.active_revision,
             "deadline_at": latest_attempt.deadline_at,
@@ -562,18 +837,15 @@ def preview_research_decision(
     include_adr: bool = False,
     now_utc: datetime | None = None,
     pinned_date_override: str | None = None,
+    sandbox: WorkspaceSandbox | None = None,
 ) -> ResearchDecisionPreview:
     """Build a strictly non-mutating preview pinning files, digests, and `decision_sha`."""
     norm_id = spec_id.strip().upper()
     clean_action = action.strip().upper()
-    if clean_action == "PROMOTE":
+    if clean_action not in {"PROMOTE", "REWRITE", "DROP", "DEFER"}:
         raise ResearchCloseoutError(
-            "Action 'PROMOTE' is not enabled until FEAT-087 (clean-seed consumer & 0-Lessons "
-            "auditor); use REWRITE, DROP, or DEFER."
-        )
-    if clean_action not in {"REWRITE", "DROP", "DEFER"}:
-        raise ResearchCloseoutError(
-            f"Unsupported research decision action {action!r}; expected rewrite, drop, or defer."
+            f"Unsupported research decision action {action!r}; "
+            "expected promote, rewrite, drop, or defer."
         )
 
     spec = spec_store.get_spec(norm_id)
@@ -602,9 +874,23 @@ def preview_research_decision(
             raise ResearchCloseoutError(
                 f"Invalid --to target kind for REWRITE: {resolved_target_kind!r}"
             )
+    elif clean_action == "PROMOTE":
+        if target_kind is None:
+            resolved_target_kind = SpecKind.FEAT
+        else:
+            resolved_target_kind = (
+                target_kind
+                if isinstance(target_kind, SpecKind)
+                else SpecKind(str(target_kind).strip().lower())
+            )
+        if resolved_target_kind not in _PROMOTE_TARGET_KINDS:
+            raise ResearchCloseoutError(
+                f"Invalid --to target kind for PROMOTE: {resolved_target_kind!r}; "
+                "expected feat, fix, perf, or refactor."
+            )
     elif target_kind is not None:
         raise ResearchCloseoutError(
-            f"--to is only valid for action 'rewrite', not {clean_action.lower()!r}."
+            f"--to is only valid for action 'promote' or 'rewrite', not {clean_action.lower()!r}."
         )
 
     clean_reason = redact_text(reason.strip())
@@ -630,8 +916,9 @@ def preview_research_decision(
     rendered_digests: dict[str, str] = {}
     outbox_effects: list[dict[str, Any]] = []
     reserved_spec_id: str | None = None
+    reserved_lesson_id: str | None = None
 
-    if clean_action in {"DROP", "REWRITE"}:
+    if clean_action in {"DROP", "REWRITE", "PROMOTE"}:
         allocator = ResearchBudgetAllocator(store, config.research_policy, project_id=project_id)
         budget_summary = allocator.summarize_attempt_budget(attempt.attempt_id)
         trials = store.list_research_trials(attempt.attempt_id)
@@ -647,9 +934,133 @@ def preview_research_decision(
             for r in existing_outbox
             if r.get("canonical_target") and r.get("status") in {"pending", "applied"}
         }
+        occupied_lesson_ids = _extract_occupied_lesson_ids(existing_outbox)
+
+        narrow_paths: list[str] = []
+        for raw_path in spec.allowed_paths:
+            try:
+                cleaned_path = validate_relative_repo_path(raw_path)
+            except ValueError:
+                continue
+            if cleaned_path in _OVERLY_BROAD_PATHS or cleaned_path.startswith("*"):
+                continue
+            if cleaned_path not in narrow_paths:
+                narrow_paths.append(cleaned_path)
 
         prepared_spec = None
-        if clean_action == "REWRITE":
+        seed_binding_obj: ResearchSeedBinding | None = None
+        evidence_text: str | None = None
+        evidence_digest: str | None = None
+        evidence_path: Path | None = None
+        prepared_lesson = None
+
+        if clean_action == "PROMOTE":
+            from forgecruise.ops.proposal_writer import (
+                SpecProposal,
+                _next_batch_spec_id,
+                prepare_reserved_spec_proposal,
+            )
+
+            assert resolved_target_kind is not None
+            seed_patch_sha, _patch_bytes = _validate_promote_preconditions(
+                spec=spec,
+                attempt=attempt,
+                verdict_meta=verdict_meta,
+                docs=docs,
+                sandbox=sandbox,
+                narrow_paths=narrow_paths,
+            )
+            assert attempt.audit_sha is not None
+
+            all_specs = spec_store.list_specs(include_archived=True)
+            all_occupied_ids = {s.id for s in all_specs} | occupied_reserved_ids
+            reserved_spec_id = _next_batch_spec_id(
+                spec_store, resolved_target_kind, all_occupied_ids
+            )
+            promote_slug = (
+                slugify(f"promote-{safe_spec_slug}")[:80].rstrip("-")
+                or f"promote-{spec.id.lower()}"
+            )
+            title_suffix = f" (from {spec.id})"
+            max_title_base = max(1, 160 - len(title_suffix))
+            clamped_title = f"{spec.title.strip()[:max_title_base]}{title_suffix}"[:160]
+
+            # Companion `spike-evidence.md` rendered FIRST so its SHA-256 binds into `seed_binding`.
+            evidence_text = _render_spike_evidence(
+                spec=spec,
+                attempt=attempt,
+                reserved_spec_id=reserved_spec_id,
+                seed_patch_sha=seed_patch_sha,
+                verdict_meta=verdict_meta,
+            )
+            evidence_digest = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
+            seed_binding_obj = ResearchSeedBinding(
+                source_spec_id=spec.id,
+                source_attempt_id=attempt.attempt_id,
+                audit_sha=attempt.audit_sha,
+                base_oid=attempt.base_oid,
+                seed_patch_sha=seed_patch_sha,
+                evidence_sha=evidence_digest,
+            )
+            rationale_text = str(
+                verdict_meta.get("rationale")
+                or clean_reason
+                or f"Promoted clean seed from research SPIKE {spec.id} ({attempt.attempt_id})."
+            )
+            proposal = SpecProposal(
+                kind=resolved_target_kind,
+                slug=promote_slug,
+                title=clamped_title,
+                target_branch=spec.target_branch,
+                base_branch=spec.base_branch,
+                depends_on=[],
+                allowed_paths=narrow_paths,
+                goal=(
+                    f"Harden and deliver verified clean seed promoted from research SPIKE "
+                    f"{spec.id} (attempt={attempt.attempt_id}, audit_sha={attempt.audit_sha})."
+                ),
+                in_scope=[
+                    f"Import verified immutable seed patch (`{seed_patch_sha[:12]}`) onto fresh "
+                    "initial delivery checkout before first coding turn.",
+                    "Harden production code quality, error handling, edge cases, and tests.",
+                    "Review companion `spike-evidence.md` alongside full base-to-head diff.",
+                ],
+                out_of_scope=[
+                    "Unrelated refactors outside `allowed_paths`.",
+                    "Bypassing fresh delivery independent review or `verify_cmd`.",
+                ],
+                acceptance_criteria=[
+                    f"Human spec review approves this seeded Spec promoted from {spec.id}.",
+                    "Verified seed applies cleanly onto pinned `base_oid` with zero boundary "
+                    "violations.",
+                    "Fresh delivery Independent Review and full `verify_cmd` pass cleanly.",
+                ],
+                rationale=rationale_text,
+            )
+            hardening_checklist = (
+                "Verify imported seed behavior against `spike-evidence.md` claims and edge cases.",
+                "Add focused regression tests without weakening any existing assertions.",
+                "Ensure full base-to-head diff satisfies Independent Review and `verify_cmd`.",
+            )
+            prepared_spec = prepare_reserved_spec_proposal(
+                spec_store,
+                proposal,
+                watch_branch=config.default_branch,
+                reserved_spec_id=reserved_spec_id,
+                provenance_from=spec.id,
+                seed_binding=seed_binding_obj,
+                hardening_checklist=hardening_checklist,
+                extra_occupied_ids=occupied_reserved_ids,
+                default_target_branch=spec.target_branch,
+                max_pending_proposals=None,
+                rationale_heading="## Research Provenance & Rationale",
+            )
+            reserved_spec_id = prepared_spec.spec.id
+            evidence_path = _checked_artifact_path(
+                prepared_spec.dest_file.parent / "spike-evidence.md"
+            )
+
+        elif clean_action == "REWRITE":
             from forgecruise.ops.proposal_writer import (
                 SpecProposal,
                 prepare_reserved_spec_proposal,
@@ -663,18 +1074,7 @@ def preview_research_decision(
             title_suffix = f" (from {spec.id})"
             max_title_base = max(1, 160 - len(title_suffix))
             clamped_title = f"{spec.title.strip()[:max_title_base]}{title_suffix}"[:160]
-            narrow_paths: list[str] = []
-            for raw_path in spec.allowed_paths:
-                try:
-                    cleaned_path = validate_relative_repo_path(raw_path)
-                except ValueError:
-                    continue
-                if cleaned_path in _OVERLY_BROAD_PATHS or cleaned_path.startswith("*"):
-                    continue
-                if cleaned_path not in narrow_paths:
-                    narrow_paths.append(cleaned_path)
-            if not narrow_paths:
-                narrow_paths = ["src/"]
+            rewrite_paths = list(narrow_paths) if narrow_paths else ["src/"]
             rationale_text = str(
                 verdict_meta.get("rationale")
                 or clean_reason
@@ -687,7 +1087,7 @@ def preview_research_decision(
                 target_branch=spec.target_branch,
                 base_branch=spec.base_branch,
                 depends_on=[],
-                allowed_paths=narrow_paths,
+                allowed_paths=rewrite_paths,
                 goal=(
                     f"Implement clean follow-up derived from research SPIKE {spec.id} "
                     f"(audit_sha={attempt.audit_sha or 'none'}; zero patch import)."
@@ -716,6 +1116,53 @@ def preview_research_decision(
                 rationale_heading="## Research Provenance & Rationale",
             )
             reserved_spec_id = prepared_spec.spec.id
+
+        elif (
+            clean_action == "DROP"
+            and verdict_meta.get("finding") == "falsified"
+            and attempt.audit_sha is not None
+            and DIGEST_RE.fullmatch(attempt.audit_sha)
+        ):
+            # Distill a scoped `candidate` Lesson ONLY on confirmed `falsified` outcomes
+            # with a concrete counterexample and anchored non-global path globs.
+            counterexample = _extract_falsified_counterexample(verdict_meta)
+            anchored_globs = _derive_anchored_lesson_globs(spec)
+            if counterexample and anchored_globs:
+                from forgecruise.ops.proposal_writer import prepare_reserved_candidate_lesson
+
+                lessons_dir = _checked_artifact_path(docs.resolved_lessons_dir())
+                deterministic_created_at = str(verdict_meta.get("audited_at") or attempt.created_at)
+                app_cond = _build_applicability_condition(spec, verdict_meta)
+                lesson_title = f"Avoid falsified approach from {spec.id}: {spec.title}"[:160]
+                lesson_cue = f"Modifying {', '.join(anchored_globs[:3])} (see {spec.id})"
+                lesson_guidance = (
+                    f"Research SPIKE {spec.id} falsified this approach under independent "
+                    f"confirmation replay (audit_sha={attempt.audit_sha[:12]}). "
+                    f"Do not re-introduce this intervention without invalidating the "
+                    f"applicability condition."
+                )
+                prepared_lesson = prepare_reserved_candidate_lesson(
+                    lessons_dir,
+                    title=lesson_title,
+                    applies_to_kinds=[
+                        SpecKind.FEAT,
+                        SpecKind.FIX,
+                        SpecKind.REFACTOR,
+                        SpecKind.PERF,
+                    ],
+                    path_globs=anchored_globs,
+                    cue=lesson_cue,
+                    guidance=lesson_guidance,
+                    counterexample=counterexample,
+                    provenance_spec_id=spec.id,
+                    provenance_audit_sha=attempt.audit_sha,
+                    applicability_condition=app_cond,
+                    created_at=deterministic_created_at,
+                    review_after_days=DEFAULT_RESEARCH_LESSON_REVIEW_DAYS,
+                    source_run_id=attempt.run_id,
+                    extra_occupied_ids=occupied_lesson_ids,
+                )
+                reserved_lesson_id = prepared_lesson.lesson.id
 
         # 1. Companion experiment report (ALWAYS written BEFORE spec.md!)
         report_filename = f"{pinned_date}-{spec.id}-{safe_spec_slug}.md"
@@ -753,8 +1200,33 @@ def preview_research_decision(
             }
         )
 
-        # 2. Optional companion proposed ADR (written BEFORE spec.md!)
-        if clean_action == "REWRITE" and include_adr and reserved_spec_id is not None:
+        # 2. Companion `spike-evidence.md` for `PROMOTE` (written strictly BEFORE `spec.md`!)
+        if (
+            clean_action == "PROMOTE"
+            and evidence_path is not None
+            and evidence_text is not None
+            and evidence_digest is not None
+        ):
+            ev_canonical = str(evidence_path)
+            rendered_files[ev_canonical] = evidence_text
+            rendered_digests[ev_canonical] = evidence_digest
+            outbox_effects.append(
+                {
+                    "effect_key": "02_spike_evidence",
+                    "effect_kind": "spike_evidence",
+                    "canonical_target": ev_canonical,
+                    "reserved_spec_id": None,
+                    "expected_digest": evidence_digest,
+                    "payload": {
+                        "dir": str(evidence_path.parent),
+                        "filename": "spike-evidence.md",
+                        "content": evidence_text,
+                    },
+                }
+            )
+
+        # 3. Optional companion proposed ADR (written BEFORE `spec.md`!)
+        if clean_action in {"REWRITE", "PROMOTE"} and include_adr and reserved_spec_id is not None:
             adr_num = _next_adr_number(
                 _checked_artifact_path(docs.adr_docs_dir), occupied_targets=occupied_targets
             )
@@ -775,7 +1247,7 @@ def preview_research_decision(
             rendered_digests[adr_canonical] = adr_digest
             outbox_effects.append(
                 {
-                    "effect_key": "02_adr_doc",
+                    "effect_key": "03_adr_doc" if clean_action == "PROMOTE" else "02_adr_doc",
                     "effect_kind": "adr_doc",
                     "canonical_target": adr_canonical,
                     "reserved_spec_id": None,
@@ -788,12 +1260,44 @@ def preview_research_decision(
                 }
             )
 
-        # 3. Follow-up Spec proposal (effect_key '99_spec_proposal' strictly AFTER companions!)
+        # 4. Distilled negative-knowledge candidate Lesson for confirmed `falsified` `DROP`!
+        if prepared_lesson is not None and attempt.audit_sha is not None:
+            lesson_canonical = str(_checked_artifact_path(prepared_lesson.dest_file))
+            lesson_text = prepared_lesson.rendered_bytes.decode("utf-8")
+            rendered_files[lesson_canonical] = lesson_text
+            rendered_digests[lesson_canonical] = prepared_lesson.digest
+            outbox_effects.append(
+                {
+                    "effect_key": f"05_research_lesson:{attempt.audit_sha[:16]}",
+                    "effect_kind": "research_lesson",
+                    "canonical_target": lesson_canonical,
+                    "reserved_spec_id": None,
+                    "expected_digest": prepared_lesson.digest,
+                    "payload": {
+                        "lessons_dir": str(prepared_lesson.dest_file.parent),
+                        "dest_file": lesson_canonical,
+                        "reserved_lesson_id": prepared_lesson.lesson.id,
+                        "provenance_spec_id": spec.id,
+                        "provenance_audit_sha": attempt.audit_sha,
+                        "content": lesson_text,
+                    },
+                }
+            )
+
+        # 5. Follow-up Spec proposal (effect_key '99_spec_proposal' strictly AFTER companions!)
         if prepared_spec is not None:
             spec_canonical = str(_checked_artifact_path(prepared_spec.dest_file))
             spec_text = prepared_spec.rendered_bytes.decode("utf-8")
             rendered_files[spec_canonical] = spec_text
             rendered_digests[spec_canonical] = prepared_spec.digest
+            spec_payload: dict[str, Any] = {
+                "dest_file": spec_canonical,
+                "reserved_spec_id": prepared_spec.spec.id,
+                "provenance_from": spec.id,
+                "content": spec_text,
+            }
+            if seed_binding_obj is not None:
+                spec_payload["seed_binding"] = seed_binding_obj.model_dump(mode="json")
             outbox_effects.append(
                 {
                     "effect_key": "99_spec_proposal",
@@ -801,12 +1305,7 @@ def preview_research_decision(
                     "canonical_target": spec_canonical,
                     "reserved_spec_id": prepared_spec.spec.id,
                     "expected_digest": prepared_spec.digest,
-                    "payload": {
-                        "dest_file": spec_canonical,
-                        "reserved_spec_id": prepared_spec.spec.id,
-                        "provenance_from": spec.id,
-                        "content": spec_text,
-                    },
+                    "payload": spec_payload,
                 }
             )
 
@@ -820,6 +1319,8 @@ def preview_research_decision(
         policy_sha=attempt.policy_sha,
         bundle_sha=attempt.bundle_sha,
         audit_sha=attempt.audit_sha,
+        auditor_report_sha=attempt.auditor_report_sha,
+        skeptic_report_sha=attempt.skeptic_report_sha,
         outcome_tag=outcome_tag,
         action=clean_action,
         target_kind=resolved_target_kind.value if resolved_target_kind else None,
@@ -848,6 +1349,7 @@ def preview_research_decision(
         active_revision=attempt.active_revision,
         admissible_actions=admissible,
         reserved_spec_id=reserved_spec_id,
+        reserved_lesson_id=reserved_lesson_id,
         rendered_files=rendered_files,
         rendered_digests=rendered_digests,
         outbox_effects=tuple(outbox_effects),
@@ -950,12 +1452,15 @@ def apply_research_outbox_for_decision(
         raise ResearchCloseoutError("DEFER has no outbox effects.")
 
     rows = store.list_research_outbox(decision_sha=decision_sha)
-    # Strict deterministic ordering: companion docs (`01_*`, `02_*`) before `99_spec_proposal`.
+    # Strict deterministic ordering: companion docs (`01_*`, `02_*`, `03_*`, `05_*`) before
+    # `99_spec_proposal`.
     rows_sorted = sorted(rows, key=lambda r: str(r["effect_key"]))
     written_files: list[str] = []
     created_spec_id: str | None = None
+    created_lesson_id: str | None = None
     from forgecruise.ops.proposal_writer import (
         SpecProposalConflictError,
+        apply_reserved_candidate_lesson,
         apply_reserved_spec_proposal,
         write_create_only_markdown_artifact,
     )
@@ -971,9 +1476,11 @@ def apply_research_outbox_for_decision(
                 written_files.append(canonical_target)
             if effect_kind == "spec_proposal" and payload.get("reserved_spec_id"):
                 created_spec_id = str(payload["reserved_spec_id"])
+            if effect_kind == "research_lesson" and payload.get("reserved_lesson_id"):
+                created_lesson_id = str(payload["reserved_lesson_id"])
             continue
 
-        if effect_kind in {"experiment_report", "adr_doc"}:
+        if effect_kind in {"experiment_report", "adr_doc", "spike_evidence"}:
             target_dir = Path(str(payload["dir"]))
             filename = str(payload["filename"])
             content_bytes = str(payload["content"]).encode("utf-8")
@@ -988,10 +1495,36 @@ def apply_research_outbox_for_decision(
                 raise ResearchDecisionConflictError(str(exc)) from exc
             written_files.append(str(target_path))
             store.mark_research_outbox_applied(decision_sha, effect_key)
+        elif effect_kind == "research_lesson":
+            lessons_dir = Path(str(payload["lessons_dir"]))
+            dest_file = Path(str(payload["dest_file"]))
+            reserved_lid = str(payload["reserved_lesson_id"])
+            content_bytes = str(payload["content"]).encode("utf-8")
+            try:
+                lesson_path, _created = apply_reserved_candidate_lesson(
+                    lessons_dir,
+                    state_dir=state_dir,
+                    reserved_lesson_id=reserved_lid,
+                    dest_file=dest_file,
+                    rendered_bytes=content_bytes,
+                    expected_digest=expected_digest,
+                    lock_mode="research_outbox_lesson",
+                )
+            except (SpecProposalConflictError, LessonValidationError) as exc:
+                raise ResearchDecisionConflictError(str(exc)) from exc
+            created_lesson_id = reserved_lid
+            written_files.append(str(lesson_path))
+            store.mark_research_outbox_applied(decision_sha, effect_key)
         elif effect_kind == "spec_proposal":
             dest_file = Path(str(payload["dest_file"]))
             reserved_id = str(payload["reserved_spec_id"])
             provenance_from = payload.get("provenance_from")
+            raw_seed_binding = payload.get("seed_binding")
+            expected_seed_binding = (
+                ResearchSeedBinding.model_validate(raw_seed_binding)
+                if isinstance(raw_seed_binding, Mapping)
+                else None
+            )
             content_bytes = str(payload["content"]).encode("utf-8")
             try:
                 spec_path, _created = apply_reserved_spec_proposal(
@@ -1002,6 +1535,7 @@ def apply_research_outbox_for_decision(
                     rendered_bytes=content_bytes,
                     expected_digest=expected_digest,
                     expected_provenance_from=str(provenance_from) if provenance_from else None,
+                    expected_seed_binding=expected_seed_binding,
                     lock_mode="research_outbox_spec",
                 )
             except SpecProposalConflictError as exc:
@@ -1032,6 +1566,7 @@ def apply_research_outbox_for_decision(
         revision=int(decision["revision"]),
         status="applied",
         created_spec_id=created_spec_id,
+        created_lesson_id=created_lesson_id,
         written_files=tuple(written_files),
         run_phase=closed_run.phase.value,
     )
@@ -1106,14 +1641,10 @@ def decide_research_spec(
     norm_id = spec_id.strip().upper()
     clean_sha = expected_decision_sha.strip().lower()
     clean_action = action.strip().upper()
-    if clean_action == "PROMOTE":
+    if clean_action not in {"PROMOTE", "REWRITE", "DROP", "DEFER"}:
         raise ResearchCloseoutError(
-            "Action 'PROMOTE' is not enabled until FEAT-087 (clean-seed consumer & 0-Lessons "
-            "auditor); use REWRITE, DROP, or DEFER."
-        )
-    if clean_action not in {"REWRITE", "DROP", "DEFER"}:
-        raise ResearchCloseoutError(
-            f"Unsupported research decision action: {action!r}. Expected rewrite, drop, or defer."
+            f"Unsupported research decision action: {action!r}. "
+            "Expected promote, rewrite, drop, or defer."
         )
     resolved_target_kind: SpecKind | None = None
     if clean_action == "REWRITE":
@@ -1128,9 +1659,24 @@ def decide_research_spec(
             raise ResearchCloseoutError(
                 f"Invalid --to target kind for REWRITE: {resolved_target_kind!r}"
             )
+    elif clean_action == "PROMOTE":
+        if target_kind is None:
+            raise ResearchCloseoutError(
+                "Action 'PROMOTE' requires `--to <kind>` (feat, fix, perf, or refactor)."
+            )
+        resolved_target_kind = (
+            target_kind
+            if isinstance(target_kind, SpecKind)
+            else SpecKind(str(target_kind).strip().lower())
+        )
+        if resolved_target_kind not in _PROMOTE_TARGET_KINDS:
+            raise ResearchCloseoutError(
+                f"Invalid --to target kind for PROMOTE: {resolved_target_kind!r}; "
+                "expected feat, fix, perf, or refactor."
+            )
     elif target_kind is not None:
         raise ResearchCloseoutError(
-            f"--to is only valid for action 'rewrite', not {clean_action.lower()!r}."
+            f"--to is only valid for action 'promote' or 'rewrite', not {clean_action.lower()!r}."
         )
     if pinned_date_override is not None and not _PINNED_DATE_RE.fullmatch(
         pinned_date_override.strip()
@@ -1184,6 +1730,13 @@ def decide_research_spec(
                 (str(r["reserved_spec_id"]) for r in outbox_rows if r.get("reserved_spec_id")),
                 None,
             )
+            created_lesson_id: str | None = None
+            for ob_row in outbox_rows:
+                if ob_row.get("effect_kind") == "research_lesson":
+                    with suppress(ValueError, TypeError):
+                        pl = json.loads(str(ob_row.get("payload_json") or "{}"))
+                        if isinstance(pl, dict) and pl.get("reserved_lesson_id"):
+                            created_lesson_id = str(pl["reserved_lesson_id"])
             return ResearchDecisionResult(
                 decision_sha=clean_sha,
                 action=clean_action,
@@ -1193,6 +1746,7 @@ def decide_research_spec(
                 revision=int(matched_existing["revision"]),
                 status="applied",
                 created_spec_id=created_spec_id,
+                created_lesson_id=created_lesson_id,
                 written_files=written_files,
                 run_phase=run.phase.value if run else RunPhase.RESEARCH_CLOSED.value,
             )
@@ -1214,6 +1768,7 @@ def decide_research_spec(
         spec_store=spec_store,
         config=config,
         docs=docs,
+        sandbox=sandbox,
         project_id=project_id,
         spec_id=norm_id,
         action=action,

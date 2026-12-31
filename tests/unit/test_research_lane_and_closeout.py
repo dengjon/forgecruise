@@ -664,11 +664,20 @@ def test_research_outbox_crash_recovery_idempotent_single_spec(
         assert replay_after_edit.status == "applied"
         assert replay_after_edit.created_spec_id == "FEAT-001"
         assert replay_after_edit.run_phase == RunPhase.RESEARCH_CLOSED.value
-        # Replay with mismatched action/revision/PROMOTE MUST fail closed!
-        with pytest.raises(ResearchCloseoutError, match="FEAT-087"):
+        # Replay with mismatched action/revision/missing --to on PROMOTE MUST fail closed!
+        with pytest.raises(ResearchCloseoutError, match="--to"):
             engine.research_lane.decide(
                 spec.id,
                 action="promote",
+                expected_revision=0,
+                expected_decision_sha=preview.decision_sha,
+                actor="alice",
+            )
+        with pytest.raises(ResearchDecisionConflictError):
+            engine.research_lane.decide(
+                spec.id,
+                action="promote",
+                target_kind=SpecKind.FEAT,
                 expected_revision=0,
                 expected_decision_sha=preview.decision_sha,
                 actor="alice",
@@ -722,9 +731,15 @@ def test_defer_atomic_zero_outbox_promote_fail_closed_and_infra_aborted_drop(
         runs = engine.tick(spec_id=spec.id)
         assert runs[0].needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
 
-        # PROMOTE fails closed until FEAT-087
-        with pytest.raises(ResearchCloseoutError, match="FEAT-087"):
-            engine.research_lane.preview(spec.id, action="promote")
+        # PROMOTE rejects --to spike fail-closed, while valid --to feat previews non-mutatingly
+        with pytest.raises(ResearchCloseoutError, match="Invalid --to target kind for PROMOTE"):
+            engine.research_lane.preview(spec.id, action="promote", target_kind=SpecKind.SPIKE)
+        promote_prev = engine.research_lane.preview(
+            spec.id, action="promote", target_kind=SpecKind.FEAT
+        )
+        assert promote_prev.action == "PROMOTE"
+        assert promote_prev.reserved_spec_id == "FEAT-001"
+        assert list(paths.experiments_docs_dir.iterdir()) == []
 
         # DEFER settles atomically in SQLite with ZERO outbox rows and bumps active_revision
         defer_prev = engine.research_lane.preview(spec.id, action="defer", reason="Need more data")

@@ -4677,6 +4677,7 @@ class RuntimeStore:
         bundle_sha: str,
         audit_sha: str,
         auditor_report_sha: str | None,
+        skeptic_report_sha: str | None = None,
         verdict_payload: Mapping[str, Any],
         reason: str,
         suggested_cli: str,
@@ -4712,6 +4713,7 @@ class RuntimeStore:
                     bundle_sha = ?,
                     audit_sha = ?,
                     auditor_report_sha = COALESCE(?, auditor_report_sha),
+                    skeptic_report_sha = COALESCE(?, skeptic_report_sha),
                     verdict_json = ?,
                     updated_at = ?
                 WHERE attempt_id = ?
@@ -4722,6 +4724,7 @@ class RuntimeStore:
                     bundle_sha,
                     audit_sha,
                     auditor_report_sha,
+                    skeptic_report_sha,
                     redacted_verdict_json,
                     now,
                     attempt_id,
@@ -4761,6 +4764,8 @@ class RuntimeStore:
                 "revision": att.active_revision,
                 "bundle_sha": bundle_sha,
                 "audit_sha": audit_sha,
+                "auditor_report_sha": att.auditor_report_sha,
+                "skeptic_report_sha": att.skeptic_report_sha,
                 "finding": finding,
                 "admissible_actions": list(admissible_actions),
             }
@@ -5178,6 +5183,104 @@ class RuntimeStore:
                     return []
                 raise
         return [dict(row) for row in rows]
+
+    def find_applied_promote_seed_binding(
+        self,
+        *,
+        project_id: str,
+        reserved_spec_id: str,
+    ) -> dict[str, Any] | None:
+        """Return verified applied `PROMOTE` reservation metadata for `reserved_spec_id`."""
+        clean_project = project_id.strip()
+        clean_spec_id = reserved_spec_id.strip().upper()
+        if not clean_project or not clean_spec_id:
+            return None
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT
+                        d.decision_sha AS decision_sha,
+                        d.action AS decision_action,
+                        d.status AS decision_status,
+                        o.status AS spec_outbox_status,
+                        o.reserved_spec_id AS reserved_spec_id,
+                        o.payload_json AS spec_payload_json,
+                        a.project_id AS project_id,
+                        a.spec_id AS source_spec_id,
+                        a.attempt_id AS source_attempt_id,
+                        a.audit_sha AS audit_sha,
+                        a.base_oid AS base_oid,
+                        a.auditor_report_sha AS auditor_report_sha,
+                        a.skeptic_report_sha AS skeptic_report_sha,
+                        a.substate AS attempt_substate
+                    FROM research_outbox AS o
+                    JOIN research_decisions AS d ON d.decision_sha = o.decision_sha
+                    JOIN research_attempts AS a ON a.attempt_id = d.attempt_id
+                    WHERE o.effect_kind = 'spec_proposal'
+                      AND o.reserved_spec_id = ?
+                      AND o.status = 'applied'
+                      AND d.action = 'PROMOTE'
+                      AND d.status = 'applied'
+                      AND a.project_id = ?
+                    LIMIT 1
+                    """,
+                    (clean_spec_id, clean_project),
+                ).fetchone()
+                if row is None:
+                    return None
+                ev_row = self._conn.execute(
+                    """
+                    SELECT status, expected_digest
+                    FROM research_outbox
+                    WHERE decision_sha = ?
+                      AND effect_kind = 'spike_evidence'
+                    LIMIT 1
+                    """,
+                    (str(row["decision_sha"]),),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return None
+                raise
+
+        if ev_row is None:
+            return None
+        try:
+            payload = json.loads(str(row["spec_payload_json"] or "{}"))
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        seed_meta = payload.get("seed_binding")
+        if not isinstance(seed_meta, dict):
+            return None
+        if (
+            seed_meta.get("source_spec_id") != row["source_spec_id"]
+            or seed_meta.get("source_attempt_id") != row["source_attempt_id"]
+            or seed_meta.get("audit_sha") != row["audit_sha"]
+            or seed_meta.get("base_oid") != row["base_oid"]
+        ):
+            return None
+        return {
+            "project_id": str(row["project_id"]),
+            "reserved_spec_id": str(row["reserved_spec_id"]),
+            "decision_sha": str(row["decision_sha"]),
+            "decision_action": str(row["decision_action"]),
+            "decision_status": str(row["decision_status"]),
+            "spec_outbox_status": str(row["spec_outbox_status"]),
+            "evidence_outbox_status": str(ev_row["status"]),
+            "evidence_outbox_digest": str(ev_row["expected_digest"] or ""),
+            "source_spec_id": str(row["source_spec_id"]),
+            "source_attempt_id": str(row["source_attempt_id"]),
+            "audit_sha": str(row["audit_sha"] or ""),
+            "base_oid": str(row["base_oid"] or ""),
+            "seed_patch_sha": str(seed_meta.get("seed_patch_sha") or ""),
+            "evidence_sha": str(seed_meta.get("evidence_sha") or ""),
+            "auditor_report_sha": row["auditor_report_sha"],
+            "skeptic_report_sha": row["skeptic_report_sha"],
+            "attempt_substate": str(row["attempt_substate"] or ""),
+        }
 
     def list_pending_terminal_research_decisions(
         self, *, project_id: str | None = None
