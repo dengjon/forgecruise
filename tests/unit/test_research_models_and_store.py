@@ -34,6 +34,7 @@ from forgecruise.config import (
     save_workspace_config,
 )
 from forgecruise.engine._planner_rules import promotion_members_ready
+from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.reconciler import RunReconciler
 from forgecruise.engine.workflow import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
@@ -1428,7 +1429,7 @@ def test_research_policy_trust_split_actor_auth_and_docs_root_resolution(
 
 
 def test_reconciler_skips_expired_researching_runs_and_delivery_controls_isolated(
-    temp_repo: Path,
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """f1 & f2: Reconciler skips RESEARCHING; delivery controls reject research/Gate #5 runs."""
     cfg = load_config(temp_repo)
@@ -1525,6 +1526,13 @@ def test_reconciler_skips_expired_researching_runs_and_delivery_controls_isolate
                 lease_expires_at="2020-01-01T00:00:00Z",
             )
         )
+
+        # Exercise scheduler accounting without DeliveryRuntime's phase filter.
+        with monkeypatch.context() as patch:
+            patch.setattr(type(engine.runtime), "list_active_runs", EngineRuntime.list_active_runs)
+            assert engine.runtime.list_active_runs() == [coding_run, res_run]
+            scheduler = ConcurrentScheduler(engine, global_max_concurrent_runs=1)
+            assert scheduler._count_live_slots_by_project() == ({engine.project_id: 1}, 1)
 
         recovered = engine.reconcile_interrupted_runs()
         recovered_ids = [r.id for r in recovered]

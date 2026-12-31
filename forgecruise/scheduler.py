@@ -1521,7 +1521,7 @@ class ConcurrentScheduler:
         )
 
     def _count_live_slots_by_project(self) -> tuple[dict[str, int], int]:
-        """Count live slots per project strictly without double-counting in-flight runs."""
+        """Count live delivery slots per project without double-counting in-flight runs."""
         counts: dict[str, int] = {}
         total = 0
         for proj in self._projects:
@@ -1530,6 +1530,8 @@ class ConcurrentScheduler:
             external_active = 0
             with contextlib.suppress(Exception):
                 for active_run in proj.engine.runtime.list_active_runs():
+                    if active_run.phase == RunPhase.RESEARCHING:
+                        continue
                     if active_run.id in in_flight_run_ids:
                         continue
                     if active_run.stage == RunStage.DISPATCH and active_run.finished_at is not None:
