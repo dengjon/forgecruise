@@ -419,19 +419,12 @@ def run_single_cycle(
             git_runner=git_runner,
         )
 
-    active_evaluator: HarnessEvaluatorAdapter = (
-        evaluator if evaluator is not None else SubprocessHarnessEvaluator(runner_kind=args.runner)
-    )
+    active_evaluator: HarnessEvaluatorAdapter | None = evaluator
     garden_enabled = bool(getattr(args, "garden_lessons", False))
-    active_curator: LessonCuratorAdapter | None = None
+    active_curator: LessonCuratorAdapter | None = curator
     garden_state_path = se_state_dir / "garden_state.json"
-    garden_state = load_garden_state(garden_state_path) if garden_enabled else None
+    garden_lock_path = se_state_dir / "garden.lock"
     garden_git_runner = _adapt_harness_git_runner_for_garden(git_runner) if garden_enabled else None
-    if garden_enabled:
-        if curator is not None:
-            active_curator = curator
-        elif not bool(args.dry_run):
-            active_curator = SubprocessLessonCurator(runner_kind=args.runner)
 
     active_controller = (
         controller
@@ -441,121 +434,162 @@ def run_single_cycle(
 
     briefs: list[HarnessEvaluationBrief] = []
     eval_results: list[EvaluationRunResult] = []
+    evaluation_errors: dict[str, str] = {}
     garden_results: list[LessonGardenRunResult] = []
     garden_errors: dict[str, str] = {}
-    garden_state_mutated = False
     allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
     legacy_last_evaluated_at = state.last_evaluated_at
     legacy_last_merged_count = state.last_merged_count
 
     for ctx in contexts:
         proj_key = ctx.project_id or ctx.config.project_name
-        brief = build_harness_evaluation_brief(
-            ctx,
-            engine_repo=args.engine_repo,
-            watch_branch=args.watch_branch,
-            all_projects=bool(args.all_projects),
-            self_evolve_state_path=state_path,
-            git_runner=git_runner,
-            fetch_remote=False,
-            serve_mode=serve_mode,
-        )
-        briefs.append(brief)
-
-        proj_eval = state.project_evaluations.get(proj_key)
-        if proj_eval is not None:
-            prev_evaluated_at = proj_eval.last_evaluated_at
-            prev_merged_count = proj_eval.last_merged_count
-        elif allow_legacy_fallback:
-            prev_evaluated_at = legacy_last_evaluated_at
-            prev_merged_count = legacy_last_merged_count
-        else:
-            prev_evaluated_at = None
-            prev_merged_count = 0
-
-        eval_res = evaluate_and_materialize_proposals(
-            ctx,
-            brief,
-            active_evaluator,
-            watch_branch=args.watch_branch,
-            last_evaluated_at=prev_evaluated_at,
-            last_merged_count=prev_merged_count,
-            eval_interval_sec=float(args.eval_interval),
-            min_merges_for_eval=int(args.min_merges_for_eval),
-            max_pending_proposals=int(args.max_pending_proposals),
-            force_eval=bool(args.force_eval),
-            auto_propose=not bool(args.no_auto_propose),
-            dry_run=bool(args.dry_run),
-        )
-        eval_results.append(eval_res)
-        if eval_res.evaluated and not args.dry_run:
-            state.project_evaluations[proj_key] = ProjectEvaluationState(
-                last_evaluated_run_id=brief.latest_run_id,
-                last_evaluated_at=eval_res.evaluated_at,
-                last_merged_count=brief.merged_runs_count,
+        try:
+            if active_evaluator is None:
+                active_evaluator = SubprocessHarnessEvaluator(runner_kind=args.runner)
+            brief = build_harness_evaluation_brief(
+                ctx,
+                engine_repo=args.engine_repo,
+                watch_branch=args.watch_branch,
+                all_projects=bool(args.all_projects),
+                self_evolve_state_path=state_path,
+                git_runner=git_runner,
+                fetch_remote=False,
+                serve_mode=serve_mode,
             )
-            state.last_evaluated_at = eval_res.evaluated_at
-            if brief.latest_run_id is not None:
-                state.last_evaluated_run_id = brief.latest_run_id
-            state.last_merged_count = sum(
-                entry.last_merged_count for entry in state.project_evaluations.values()
-            )
-            # Preserve completed evaluations even if the independent gardening pass fails.
-            save_self_evolve_state(state_path, state, state_dir=se_state_dir)
+            briefs.append(brief)
 
-        if garden_enabled and garden_state is not None:
+            proj_eval = state.project_evaluations.get(proj_key)
+            if proj_eval is not None:
+                prev_evaluated_at = proj_eval.last_evaluated_at
+                prev_merged_count = proj_eval.last_merged_count
+            elif allow_legacy_fallback:
+                prev_evaluated_at = legacy_last_evaluated_at
+                prev_merged_count = legacy_last_merged_count
+            else:
+                prev_evaluated_at = None
+                prev_merged_count = 0
+
+            eval_res = evaluate_and_materialize_proposals(
+                ctx,
+                brief,
+                active_evaluator,
+                watch_branch=args.watch_branch,
+                last_evaluated_at=prev_evaluated_at,
+                last_merged_count=prev_merged_count,
+                eval_interval_sec=float(args.eval_interval),
+                min_merges_for_eval=int(args.min_merges_for_eval),
+                max_pending_proposals=int(args.max_pending_proposals),
+                force_eval=bool(args.force_eval),
+                auto_propose=not bool(args.no_auto_propose),
+                dry_run=bool(args.dry_run),
+            )
+            eval_results.append(eval_res)
+            if eval_res.evaluated and not args.dry_run:
+                state.project_evaluations[proj_key] = ProjectEvaluationState(
+                    last_evaluated_run_id=brief.latest_run_id,
+                    last_evaluated_at=eval_res.evaluated_at,
+                    last_merged_count=brief.merged_runs_count,
+                )
+                state.last_evaluated_at = eval_res.evaluated_at
+                if brief.latest_run_id is not None:
+                    state.last_evaluated_run_id = brief.latest_run_id
+                state.last_merged_count = sum(
+                    entry.last_merged_count for entry in state.project_evaluations.values()
+                )
+                # Preserve completed evaluations even if the independent gardening pass fails.
+                save_self_evolve_state(state_path, state, state_dir=se_state_dir)
+        except (BriefInputError, ConfigError, OSError, RuntimeError, ValueError) as exc:
+            evaluation_errors[proj_key] = redact_text(str(exc)) or type(exc).__name__
+
+        if garden_enabled:
             try:
-                garden_brief = build_lesson_garden_brief(
-                    ctx,
-                    watch_branch=args.watch_branch,
-                    git_runner=garden_git_runner,
-                )
-                proj_garden = garden_state.projects.get(proj_key)
-                garden_res = garden_lessons_and_materialize(
-                    ctx,
-                    garden_brief,
-                    active_curator,
-                    watch_branch=args.watch_branch,
-                    last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
-                    last_gardened_merged_count=(
-                        proj_garden.last_gardened_merged_count if proj_garden else 0
-                    ),
-                    garden_interval_sec=float(
-                        getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
-                    ),
-                    min_merges_for_garden=int(
-                        getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
-                    ),
-                    max_pending_proposals=int(args.max_pending_proposals),
-                    force_garden=bool(getattr(args, "force_garden", False)),
-                    auto_propose=not bool(args.no_auto_propose),
-                    dry_run=bool(args.dry_run),
-                )
-            except (OSError, RuntimeError, ValueError) as exc:
+
+                def _execute_project_garden(
+                    target_ctx: WorkspaceContext,
+                    target_proj_key: str,
+                ) -> LessonGardenRunResult:
+                    nonlocal active_curator
+                    if active_curator is None and not bool(args.dry_run):
+                        active_curator = SubprocessLessonCurator(runner_kind=args.runner)
+                    garden_state = load_garden_state(garden_state_path)
+                    garden_brief = build_lesson_garden_brief(
+                        target_ctx,
+                        watch_branch=args.watch_branch,
+                        git_runner=garden_git_runner,
+                    )
+                    proj_garden = garden_state.projects.get(target_proj_key)
+                    res = garden_lessons_and_materialize(
+                        target_ctx,
+                        garden_brief,
+                        active_curator,
+                        watch_branch=args.watch_branch,
+                        last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
+                        last_gardened_merged_count=(
+                            proj_garden.last_gardened_merged_count if proj_garden else 0
+                        ),
+                        garden_interval_sec=float(
+                            getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
+                        ),
+                        min_merges_for_garden=int(
+                            getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
+                        ),
+                        max_pending_proposals=int(args.max_pending_proposals),
+                        force_garden=bool(getattr(args, "force_garden", False)),
+                        auto_propose=not bool(args.no_auto_propose),
+                        dry_run=bool(args.dry_run),
+                    )
+                    if res.gardened and not args.dry_run:
+                        garden_state.projects[target_proj_key] = ProjectGardenState(
+                            last_gardened_at=res.gardened_at,
+                            last_gardened_merged_count=garden_brief.merged_runs_count,
+                            last_report_path=res.report_path,
+                        )
+                        save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
+                    return res
+
+                if bool(args.dry_run):
+                    garden_res = _execute_project_garden(ctx, proj_key)
+                else:
+                    with ProcessFileLock(
+                        garden_lock_path,
+                        mode="self_evolve_garden",
+                        skip_if_locked=True,
+                        scope=f"lesson-garden:{workspace_root.name}",
+                    ) as glock:
+                        if glock.skipped:
+                            garden_res = LessonGardenRunResult(
+                                gardened=False,
+                                skipped=True,
+                                skip_reason=redact_text(
+                                    f"garden_lock_contended: {glock.holder_details}"
+                                ),
+                                dry_run=False,
+                            )
+                        else:
+                            garden_res = _execute_project_garden(ctx, proj_key)
+            except (
+                BriefInputError,
+                ConfigError,
+                OrchestratorLockError,
+                OSError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
                 garden_errors[proj_key] = redact_text(str(exc)) or type(exc).__name__
                 continue
             garden_results.append(garden_res)
-            if garden_res.gardened and not args.dry_run:
-                garden_state.projects[proj_key] = ProjectGardenState(
-                    last_gardened_at=garden_res.gardened_at,
-                    last_gardened_merged_count=garden_brief.merged_runs_count,
-                    last_report_path=garden_res.report_path,
-                )
-                garden_state_mutated = True
-
-    if garden_state_mutated and garden_state is not None and not args.dry_run:
-        save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
 
     upgrade_result: UpgradeResult | None = None
-    if briefs and not args.no_auto_restart:
+    if briefs and not args.no_auto_restart and not evaluation_errors:
         primary_drift = briefs[0].engine_drift
         upgrade_result = active_controller.apply_upgrade(
             primary_drift,
             dry_run=bool(args.dry_run),
         )
 
+    cycle_ok = (upgrade_result is None or not upgrade_result.escalated) and not evaluation_errors
     payload: dict[str, Any] = {
-        "ok": upgrade_result is None or not upgrade_result.escalated,
+        "ok": cycle_ok,
         "dry_run": bool(args.dry_run),
         "workspace_root": str(workspace_root),
         "projects": [c.project_id or c.config.project_name for c in contexts],
@@ -564,6 +598,8 @@ def run_single_cycle(
         "gardens": [r.model_dump(mode="json") for r in garden_results],
         "upgrade": upgrade_result.model_dump(mode="json") if upgrade_result is not None else None,
     }
+    if evaluation_errors:
+        payload["evaluation_errors"] = evaluation_errors
     if garden_errors:
         payload["garden_errors"] = garden_errors
     sanitized: dict[str, Any] = redact_payload(payload)
@@ -577,7 +613,21 @@ def _emit_output(payload: dict[str, Any], *, json_mode: bool) -> None:
         return
 
     if not redacted.get("ok"):
-        sys.stderr.write(f"ERROR: {redact_text(str(redacted.get('error') or 'unknown error'))}\n")
+        err_detail = redacted.get("error")
+        if not err_detail and isinstance(redacted.get("cycles"), list):
+            parts: list[str] = []
+            for cyc in redacted["cycles"]:
+                if not isinstance(cyc, dict):
+                    continue
+                if cyc.get("evaluation_errors"):
+                    for proj, msg in cyc["evaluation_errors"].items():
+                        parts.append(f"{proj}: {msg}")
+                elif isinstance(cyc.get("upgrade"), dict) and cyc["upgrade"].get("escalated"):
+                    parts.append(str(cyc["upgrade"].get("reason") or "upgrade escalated"))
+                elif cyc.get("error"):
+                    parts.append(str(cyc["error"]))
+            err_detail = "; ".join(parts) if parts else "unknown error"
+        sys.stderr.write(f"ERROR: {redact_text(str(err_detail or 'unknown error'))}\n")
         return
 
     if "cleared_quarantine" in redacted:
@@ -763,16 +813,24 @@ def main(
                     cycles_output.append(cycle_res)
                     if not cycle_res["ok"]:
                         escalated = True
-                        reason = cycle_res["upgrade"]["reason"]
-                        print(
-                            f"[cycle {cycle_num}] upgrade escalated: {reason}",
-                            file=sys.stderr,
-                            flush=True,
+                        upgrade_info = cycle_res.get("upgrade")
+                        if isinstance(upgrade_info, dict) and upgrade_info.get("escalated"):
+                            reason = upgrade_info.get("reason") or "upgrade escalated"
+                            print(
+                                f"[cycle {cycle_num}] upgrade escalated: {reason}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    for project, error in cycle_res.get("evaluation_errors", {}).items():
+                        sys.stderr.write(
+                            f"[cycle {cycle_num}] evaluation failed for {project}: {error}\n"
                         )
+                        sys.stderr.flush()
                     for project, error in cycle_res.get("garden_errors", {}).items():
                         sys.stderr.write(
                             f"[cycle {cycle_num}] gardening failed for {project}: {error}\n"
                         )
+                        sys.stderr.flush()
                 except BriefInputError as exc:
                     err_msg = redact_text(str(exc))
                     if mode == "once":

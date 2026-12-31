@@ -4749,6 +4749,7 @@ def test_cli_lesson_lifecycle_stats_audit_and_mutations(
                     round_num=0,
                     severity=FindingSeverity.BLOCKER,
                     category="security",
+                    file_path="app/core.py",
                     title="Security recurrence",
                 )
             ]
@@ -4776,6 +4777,74 @@ def test_cli_lesson_lifecycle_stats_audit_and_mutations(
     assert stats_by_id["LES-001"]["matched_files_count"] is None
     assert "LES-001" in stats_tbl_res.stdout
     assert "100%" in stats_tbl_res.stdout
+
+    # Separate unknown-path negative check: missing file_path on an anchored lesson neither
+    # attributes recurrence nor fabricates clean reviewed graduation.
+    from forgecruise.models import StepOutcomeCode
+
+    with RuntimeStore(runtime_db) as store:
+        store.create_run(
+            RunRecord(
+                id="run-unk-path",
+                spec_id=spec.id,
+                phase=RunPhase.MERGED,
+                branch_name="fc/FIX-001-unk",
+                target_branch="main",
+                changed_files=["app/core.py"],
+                lessons_used=["LES-001"],
+                started_at="2026-12-11T00:00:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-unk-1",
+                run_id="run-unk-path",
+                seq=1,
+                round_num=0,
+                kind=StepKind.CODING,
+                status=StepStatus.PASSED,
+                summary="coding",
+                lessons_injected=["LES-001"],
+                started_at="2026-12-11T00:01:00Z",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-unk-2",
+                run_id="run-unk-path",
+                seq=2,
+                round_num=0,
+                kind=StepKind.REVIEW,
+                status=StepStatus.FAILED,
+                outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                summary="blocked",
+                started_at="2026-12-11T00:02:00Z",
+            )
+        )
+        store.add_findings(
+            [
+                ReviewFinding(
+                    id="f-unk-path",
+                    run_id="run-unk-path",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    file_path=None,
+                    title="Missing path finding",
+                )
+            ]
+        )
+    unk_stats = {
+        item["lesson_id"]: item
+        for item in json.loads(
+            cli_runner.invoke(app, ["lesson", "stats", *p_args, "--json"]).stdout
+        )
+    }
+    # run-unk-path counts as an exposure (inject_runs_count == 2) without inflating
+    # reviewed_inject_runs_count (still 1) or recurrence_runs_count (still 1).
+    assert unk_stats["LES-001"]["inject_runs_count"] == 2
+    assert unk_stats["LES-001"]["reviewed_inject_runs_count"] == 1
+    assert unk_stats["LES-001"]["recurrence_runs_count"] == 1
 
     # 3. `lesson audit` runs Git glob/churn checks, overlapping globs, and budget simulation
     audit_json_res = cli_runner.invoke(app, ["lesson", "audit", *p_args, "--json"])

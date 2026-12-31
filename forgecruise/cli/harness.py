@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import (
     Annotated,
     Any,
+    Literal,
 )
 
 import typer
@@ -52,6 +53,7 @@ from forgecruise.config import (
     project_config_path,
     project_dir_path,
     read_default_workspace_hint,
+    state_dir_path,
     workspace_config_path,
 )
 from forgecruise.engine._helpers import resolve_stage_runner_config
@@ -96,6 +98,16 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
 )
+from forgecruise.ops.harness_brief import BriefInputError
+from forgecruise.ops.lesson_curator import (
+    LessonCuratorAdapter,
+    ProjectGardenState,
+    SubprocessLessonCurator,
+    build_lesson_garden_brief,
+    garden_lessons_and_materialize,
+    load_garden_state,
+    save_garden_state,
+)
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import (
     load_project_harness_data,
@@ -103,9 +115,11 @@ from forgecruise.projections import (
     query_project_harness_snapshot,
     redact_lesson,
     redact_lesson_health_summary,
+    redact_payload,
     redact_text,
     resolve_lesson_evidence_scope,
 )
+from forgecruise.runners._protocol import DEFAULT_REVIEW_TIMEOUT_SEC, RunnerExecutionError
 from forgecruise.specs import (
     SpecNotFoundError,
     SpecValidationError,
@@ -980,6 +994,219 @@ def cmd_lesson_audit(
         )
 
 
+def _build_lesson_curator(
+    *,
+    runner_kind: Literal["codex", "antigravity"],
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC,
+) -> LessonCuratorAdapter:
+    """Construct a read-only headless `SubprocessLessonCurator` for `lesson garden`."""
+    return SubprocessLessonCurator(
+        runner_kind=runner_kind,
+        model=model,
+        effort=effort,
+        timeout_sec=timeout_sec,
+    )
+
+
+def cmd_lesson_garden(
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Invoke the read-only curator preview with `auto_propose=False` and "
+                "zero remote fetches, report writes, or state writes."
+            ),
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Bypass gardening cooldown checks only (never mutates active Lesson YAMLs).",
+        ),
+    ] = False,
+    ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            help=(
+                "Optional Git branch or ref to audit against "
+                "(strictly resolved when provided; defaults to target default branch)."
+            ),
+        ),
+    ] = None,
+    runner: Annotated[
+        RunnerKind | None,
+        typer.Option(
+            "--runner",
+            help="Headless curator runner backend (codex or antigravity; never orca).",
+        ),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Run a standalone report-only LessonCurator gardening pass (`auto_propose=False`)."""
+    if runner is not None and runner not in {RunnerKind.CODEX, RunnerKind.ANTIGRAVITY}:
+        _fail(
+            f"`--runner` for `lesson garden` must be `codex` or `antigravity`, "
+            f"got {runner.value!r}.",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return
+
+    ctx, _spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+
+    pinned_audit_ref: str | None = None
+    if ref is not None:
+        clean_ref = ref.strip()
+        if not clean_ref:
+            _fail("--ref cannot be empty.", json_mode=json_mode, exit_code=2)
+            return
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            watch_branch=clean_ref,
+            default_branch=None,
+            allow_direct_ref=True,
+        )
+        if pinned_audit_ref is None:
+            _fail(
+                f"Cannot resolve Git ref {ref!r} in target repository {ctx.target_repo}.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        effective_watch_branch = clean_ref
+    else:
+        pinned_audit_ref = resolve_lesson_audit_ref(
+            ctx.target_repo,
+            default_branch=ctx.config.default_branch,
+        )
+        effective_watch_branch = ctx.config.default_branch
+
+    eff_kind, cfg_model, cfg_effort, _ = resolve_stage_runner_config(
+        ctx.config,
+        "review",
+        execution_stage="dispatch",
+        runner_override=runner,
+    )
+    curator_runner_kind: Literal["codex", "antigravity"]
+    if runner is not None:
+        curator_runner_kind = "antigravity" if runner == RunnerKind.ANTIGRAVITY else "codex"
+        curator_model = cfg_model
+        curator_effort = cfg_effort
+    elif eff_kind in {RunnerKind.CODEX, RunnerKind.ANTIGRAVITY}:
+        curator_runner_kind = "antigravity" if eff_kind == RunnerKind.ANTIGRAVITY else "codex"
+        curator_model = cfg_model
+        curator_effort = cfg_effort
+    else:
+        curator_runner_kind = "codex"
+        curator_model = None
+        curator_effort = None
+
+    se_state_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    garden_state_path = se_state_dir / "garden_state.json"
+    proj_key = ctx.project_id or ctx.config.project_name
+    timeout_sec = ctx.config.review_timeout_sec or DEFAULT_REVIEW_TIMEOUT_SEC
+
+    def _run_garden_pass() -> dict[str, Any]:
+        garden_state = load_garden_state(garden_state_path)
+        proj_garden = garden_state.projects.get(proj_key)
+        garden_brief = build_lesson_garden_brief(
+            ctx,
+            watch_branch=effective_watch_branch,
+            pinned_ref=pinned_audit_ref,
+        )
+        curator = _build_lesson_curator(
+            runner_kind=curator_runner_kind,
+            model=curator_model,
+            effort=curator_effort,
+            timeout_sec=timeout_sec,
+        )
+        garden_res = garden_lessons_and_materialize(
+            ctx,
+            garden_brief,
+            curator,
+            watch_branch=effective_watch_branch,
+            last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
+            last_gardened_merged_count=(
+                proj_garden.last_gardened_merged_count if proj_garden else 0
+            ),
+            force_garden=force,
+            auto_propose=False,
+            dry_run=dry_run,
+        )
+        if garden_res.gardened and not dry_run:
+            garden_state.projects[proj_key] = ProjectGardenState(
+                last_gardened_at=garden_res.gardened_at,
+                last_gardened_merged_count=garden_brief.merged_runs_count,
+                last_report_path=garden_res.report_path,
+            )
+            save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
+        redacted_payload: dict[str, Any] = redact_payload(
+            {
+                "project_name": ctx.config.project_name,
+                "project_id": proj_key,
+                "pinned_ref": pinned_audit_ref,
+                "runner": curator_runner_kind,
+                "auto_propose": False,
+                **garden_res.model_dump(mode="json"),
+            }
+        )
+        return redacted_payload
+
+    try:
+        if dry_run:
+            payload = _run_garden_pass()
+        else:
+            with _resource_lock(
+                se_state_dir / "garden.lock",
+                mode="lesson_garden",
+                scope=f"lesson-garden:{ctx.workspace_root.name}",
+                json_mode=json_mode,
+            ):
+                payload = _run_garden_pass()
+    except (BriefInputError, RunnerExecutionError, ConfigError, ValueError, OSError) as exc:
+        _fail(redact_text(str(exc)), json_mode=json_mode, exit_code=1)
+        return
+
+    if json_mode:
+        _emit_json(payload)
+        return
+
+    if payload.get("skipped"):
+        reason = redact_text(str(payload.get("skip_reason") or "cooldown"))
+        console.print(f"[yellow]Skipped lesson gardening[/yellow]: {rich_escape(reason)}")
+        return
+
+    heading = (
+        "[cyan]Lesson garden preview (dry-run, report-only)[/cyan]"
+        if dry_run
+        else "[green]Lesson garden completed (report-only)[/green]"
+    )
+    console.print(f"{heading} for [bold]{rich_escape(ctx.config.project_name)}[/bold]")
+    decision = payload.get("decision")
+    if isinstance(decision, dict):
+        console.print(f"  Summary: {rich_escape(str(decision.get('summary') or ''))}")
+        console.print(
+            "  Proposals (advisory/report-only): "
+            f"edits={len(decision.get('edit_proposals') or [])}, "
+            f"merges={len(decision.get('merge_proposals') or [])}, "
+            f"deprecations={len(decision.get('deprecate_recommendations') or [])}, "
+            f"conflicts={len(decision.get('conflict_notes') or [])}, "
+            f"graduations={len(decision.get('graduation_spec_proposals') or [])}"
+        )
+    for cmd in payload.get("deprecate_commands") or []:
+        console.print(f"  Suggested deprecate: `{rich_escape(str(cmd))}`")
+    report_path = payload.get("report_path")
+    if report_path:
+        console.print(f"  Report: {rich_escape(str(report_path))}")
+
+
 _DISTILL_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 _DISTILL_GIT_STRIP_ENV_KEYS: frozenset[str] = frozenset(
@@ -1512,6 +1739,7 @@ def register_harness_commands(
     lesson_app.command("list")(cmd_lesson_list)
     lesson_app.command("stats")(cmd_lesson_stats)
     lesson_app.command("audit")(cmd_lesson_audit)
+    lesson_app.command("garden")(cmd_lesson_garden)
     lesson_app.command("distill")(cmd_lesson_distill)
     lesson_app.command("activate")(cmd_lesson_activate)
     lesson_app.command("archive")(cmd_lesson_archive)
@@ -1532,6 +1760,7 @@ __all__ = [
     "cmd_lesson_audit",
     "cmd_lesson_deprecate",
     "cmd_lesson_distill",
+    "cmd_lesson_garden",
     "cmd_lesson_list",
     "cmd_lesson_promote",
     "cmd_lesson_stats",

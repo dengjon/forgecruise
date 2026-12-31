@@ -681,7 +681,9 @@ def test_garden_dry_run_zero_mutation(tmp_path: Path, capsys: pytest.CaptureFixt
     assert proc.returncode == 0, proc.stderr
     out_b = json.loads(proc.stdout)
     assert out_b["ok"] is True
-    assert out_b["cycles"][0]["gardens"][0]["gardened"] is True
+    assert out_b["cycles"][0]["gardens"][0]["gardened"] is False
+    assert out_b["cycles"][0]["gardens"][0]["skipped"] is True
+    assert out_b["cycles"][0]["gardens"][0]["skip_reason"] == "dry_run_curator_disabled"
     assert out_b["cycles"][0]["gardens"][0]["decision"] is None
     assert _snapshot_tree(ctx.workspace_root) == before_ws
     assert _snapshot_tree(repo) == before_repo
@@ -1599,3 +1601,640 @@ def test_materialize_review_required_specs_scoped_uses_auto_namespace(tmp_path: 
     )
     assert res_scoped_2.created_spec_ids == ["FEAT-AUTO-002", "FEAT-AUTO-003"]
     assert res_scoped_2.rejected == []
+
+
+def test_fix_042_curator_excerpts_reuse_attributed_health_evidence(tmp_path: Path) -> None:
+    """FIX-042: Curator finding excerpts include ONLY eligible attributed recurrence/rebound IDs."""
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    cfg = ctx.config.model_copy(
+        update={
+            "lesson_policy": ctx.config.lesson_policy.model_copy(
+                update={"ineffective_min_injections": 1, "ineffective_recurrence_rate": 0.5}
+            )
+        }
+    )
+    save_config(repo, cfg)
+    ctx = WorkspaceContext(
+        mode=ctx.mode,
+        workspace_root=ctx.workspace_root,
+        control_root=ctx.control_root,
+        target_repo=ctx.target_repo,
+        specs_root=ctx.specs_root,
+        lessons_dir=ctx.lessons_dir,
+        state_dir=ctx.state_dir,
+        runtime_db=ctx.runtime_db,
+        worktrees_dir=ctx.worktrees_dir,
+        config=cfg,
+        project_id=ctx.project_id,
+    )
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Core security rule",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py"],
+            cue="Editing core.py",
+            guidance="Validate inputs.",
+            target_categories=["security"],
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        # 1. Eligible attributed recurrence on run-real round 0
+        _insert_run(
+            store,
+            run_id="run-real",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            lessons_used=["LES-001"],
+            steps=[
+                TimelineStep(
+                    id="st-r-1",
+                    run_id="run-real",
+                    seq=1,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.PASSED,
+                    summary="code",
+                    lessons_injected=["LES-001"],
+                ),
+                TimelineStep(
+                    id="st-r-2",
+                    run_id="run-real",
+                    seq=2,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.FAILED,
+                    outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                    summary="blocked",
+                ),
+            ],
+            findings=[
+                ReviewFinding(
+                    id="f-real",
+                    run_id="run-real",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    file_path="forgecruise/core.py",
+                    title="Real attributed recurrence",
+                ),
+                # Same-category finding on a DIFFERENT file path must NOT be included!
+                ReviewFinding(
+                    id="f-wrong-path",
+                    run_id="run-real",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    file_path="web/src/App.tsx",
+                    title="Out-of-scope path finding",
+                ),
+            ],
+        )
+        # 2. Unexposed historical run with same category & path must NOT be pulled into excerpts!
+        _insert_run(
+            store,
+            run_id="run-unexposed",
+            spec_id="FIX-002",
+            phase=RunPhase.MERGED,
+            lessons_used=[],
+            steps=[
+                TimelineStep(
+                    id="st-u-1",
+                    run_id="run-unexposed",
+                    seq=1,
+                    round_num=0,
+                    kind=StepKind.CODING,
+                    status=StepStatus.PASSED,
+                    summary="code",
+                    lessons_injected=[],
+                ),
+                TimelineStep(
+                    id="st-u-2",
+                    run_id="run-unexposed",
+                    seq=2,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.FAILED,
+                    outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                    summary="blocked",
+                ),
+            ],
+            findings=[
+                ReviewFinding(
+                    id="f-unexposed",
+                    run_id="run-unexposed",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    file_path="forgecruise/core.py",
+                    title="Historical unexposed finding",
+                )
+            ],
+        )
+        # 3. Ambiguous same-round retry (REVIEW r=0 before RECOVERY r=0 injection) must be excluded!
+        _insert_run(
+            store,
+            run_id="run-ambig",
+            spec_id="FIX-003",
+            phase=RunPhase.MERGED,
+            lessons_used=["LES-001"],
+            steps=[
+                TimelineStep(
+                    id="st-a-1",
+                    run_id="run-ambig",
+                    seq=1,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.FAILED,
+                    outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                    summary="pre-review",
+                ),
+                TimelineStep(
+                    id="st-a-2",
+                    run_id="run-ambig",
+                    seq=2,
+                    round_num=0,
+                    kind=StepKind.RECOVERY,
+                    status=StepStatus.PASSED,
+                    summary="cr",
+                    lessons_injected=["LES-001"],
+                ),
+                TimelineStep(
+                    id="st-a-3",
+                    run_id="run-ambig",
+                    seq=3,
+                    round_num=0,
+                    kind=StepKind.REVIEW,
+                    status=StepStatus.FAILED,
+                    outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+                    summary="post-review",
+                ),
+            ],
+            findings=[
+                ReviewFinding(
+                    id="f-ambig",
+                    run_id="run-ambig",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    category="security",
+                    file_path="forgecruise/core.py",
+                    title="Ambiguous round finding",
+                )
+            ],
+        )
+
+    brief = build_lesson_garden_brief(ctx)
+    assert [ex.title for ex in brief.ineffective_finding_excerpts] == ["Real attributed recurrence"]
+    assert brief.ineffective_finding_excerpts[0].run_id == "run-real"
+    assert brief.ineffective_finding_excerpts[0].lesson_ids == ["LES-001"]
+
+
+def test_fix_042_garden_brief_32k_eviction_drops_churn_only_before_excerpts_and_active_specs() -> (
+    None
+):
+    """FIX-042: Brief eviction drops churn-only health BEFORE paired excerpts and active specs."""
+    from forgecruise.models import LessonHealthFlag, LessonHealthSummary
+    from forgecruise.ops.harness_brief import ActiveSpecSummary, _json_byte_len
+    from forgecruise.ops.lesson_curator import (
+        IneffectiveFindingExcerpt,
+        _enforce_garden_brief_byte_budget,
+    )
+
+    actionable_health = LessonHealthSummary(
+        lesson_id="LES-001",
+        status=LessonStatus.ACTIVE,
+        attribution_mode="anchored",
+        evidence_scope="project",
+        inject_runs_count=4,
+        reviewed_inject_runs_count=4,
+        recurrence_runs_count=3,
+        recurrence_rate=0.75,
+        prompt_bytes=120,
+        flags=[LessonHealthFlag.INEFFECTIVE, LessonHealthFlag.HIGH_CODE_CHURN],
+    )
+    churn_only_health = [
+        LessonHealthSummary(
+            lesson_id=f"LES-{idx:03d}",
+            status=LessonStatus.ACTIVE,
+            attribution_mode="anchored",
+            evidence_scope="project",
+            prompt_bytes=100,
+            churn_commits=25,
+            flags=[LessonHealthFlag.HIGH_CODE_CHURN],
+        )
+        for idx in range(2, 18)
+    ]
+    unflagged_health = [
+        LessonHealthSummary(
+            lesson_id=f"LES-{idx:03d}",
+            status=LessonStatus.ACTIVE,
+            attribution_mode="unanchored",
+            evidence_scope="project",
+            prompt_bytes=90,
+            flags=[],
+        )
+        for idx in range(20, 26)
+    ]
+    paired_excerpt = IneffectiveFindingExcerpt(
+        lesson_ids=["LES-001"],
+        run_id="run-1",
+        spec_id="FIX-001",
+        category="security",
+        severity="blocker",
+        file_path="forgecruise/core.py",
+        title="Paired security finding",
+        excerpt="Concrete evidence excerpt for LES-001.",
+    )
+    active_spec = ActiveSpecSummary(
+        id="FIX-099",
+        slug="existing-guardrail",
+        status=SpecStatus.READY,
+        kind=SpecKind.FIX,
+        title="Existing guardrail spec",
+        target_branch="main",
+        allowed_paths=["forgecruise/core.py"],
+    )
+
+    full_brief = LessonGardenBrief(
+        project_id="demo",
+        lesson_health=[actionable_health, *churn_only_health, *unflagged_health],
+        ineffective_finding_excerpts=[paired_excerpt],
+        active_specs=[active_spec],
+    )
+    full_size = _json_byte_len(full_brief.model_dump(mode="json"))
+    # Set budget so all unflagged + some churn-only health must be evicted,
+    # while leaving plenty of room for actionable health, paired excerpt, and active spec.
+    target_cap = full_size - 2800
+    trimmed = _enforce_garden_brief_byte_budget(full_brief, max_brief_bytes=target_cap)
+    trimmed_bytes = _json_byte_len(trimmed.model_dump(mode="json"))
+
+    assert trimmed.truncated is True
+    assert trimmed.omitted_items_count > 0
+    assert trimmed_bytes <= target_cap
+    # Paired excerpt, active spec, and actionable health MUST survive ahead of churn-only health!
+    assert len(trimmed.ineffective_finding_excerpts) == 1
+    assert trimmed.ineffective_finding_excerpts[0].title == "Paired security finding"
+    assert len(trimmed.active_specs) == 1
+    assert trimmed.active_specs[0].id == "FIX-099"
+    remaining_ids = [h.lesson_id for h in trimmed.lesson_health]
+    assert "LES-001" in remaining_ids
+    assert len(remaining_ids) < len(full_brief.lesson_health)
+    # All unflagged entries must be gone before any churn-only entry, and churn-only reduced.
+    assert not any(not h.flags for h in trimmed.lesson_health)
+
+
+def test_fix_042_standalone_lesson_garden_cli_dry_run_live_force_and_strict_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-042: Standalone `forgecruise lesson garden` CLI (--dry-run, live, --force, --ref)."""
+    from forgecruise.cli import harness as cli_harness_mod
+    from forgecruise.cli.main import app as cli_app
+    from typer.testing import CliRunner
+
+    repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Keep core deterministic",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["forgecruise/core.py"],
+            cue="Editing core.py",
+            guidance="Keep pure.",
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    active_yaml_before = (ctx.lessons_dir / "LES-001.yaml").read_text(encoding="utf-8")
+    with RuntimeStore(ctx.runtime_db) as store:
+        for idx in range(6):
+            _insert_run(
+                store, run_id=f"run-{idx}", spec_id=f"FIX-00{idx + 1}", phase=RunPhase.MERGED
+            )
+
+    curated_calls: list[dict[str, Any]] = []
+    decision = LessonMaintenanceDecision(
+        summary="Standalone report-only summary",
+        edit_proposals=[
+            LessonEditProposal(
+                target_lesson_id="LES-001",
+                title="Refined core rule",
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["forgecruise/core.py"],
+                cue="Editing core.py",
+                guidance="Validate inputs first.",
+            )
+        ],
+        deprecate_recommendations=[
+            LessonDeprecateRecommendation(lesson_id="LES-001", rationale="Superseded advisory")
+        ],
+        graduation_spec_proposals=[
+            SpecProposal(
+                kind=SpecKind.FIX,
+                slug="grad-core-lint",
+                title="Enforce core lint",
+                allowed_paths=["forgecruise/core.py"],
+                goal="Add deterministic lint check",
+                in_scope=["Add lint rule"],
+                acceptance_criteria=["Lint catches issue"],
+            )
+        ],
+    )
+
+    class _RecordingCurator:
+        def __init__(self, runner_kind: str) -> None:
+            self.runner_kind = runner_kind
+
+        def curate(self, brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            curated_calls.append({"runner": self.runner_kind, "project_id": brief.project_id})
+            return decision
+
+    monkeypatch.setattr(
+        cli_harness_mod,
+        "_build_lesson_curator",
+        lambda *, runner_kind, model=None, effort=None, timeout_sec=300: _RecordingCurator(
+            runner_kind
+        ),
+    )
+
+    # Prove zero remote `git fetch` commands are ever invoked.
+    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+
+    def _forbid_fetch_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(argv, (list, tuple)) and "fetch" in argv:
+            raise AssertionError(f"lesson garden must never run git fetch: {argv}")
+        return orig_run(argv, *args, **kwargs)
+
+    def _forbid_fetch_popen(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(argv, (list, tuple)) and "fetch" in argv:
+            raise AssertionError(f"lesson garden must never run git fetch: {argv}")
+        return orig_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_fetch_run)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_fetch_popen)
+
+    cli_runner = CliRunner()
+    before_ws = _snapshot_tree(ctx.workspace_root)
+
+    # 1. --dry-run invokes read-only curator with auto_propose=False and writes ZERO files!
+    res_dry = cli_runner.invoke(
+        cli_app,
+        [
+            "lesson",
+            "garden",
+            "--path",
+            str(repo),
+            "--dry-run",
+            "--ref",
+            "HEAD",
+            "--runner",
+            "codex",
+            "--json",
+        ],
+    )
+    assert res_dry.exit_code == 0, res_dry.stdout
+    dry_data = json.loads(res_dry.stdout)
+    assert dry_data["gardened"] is True
+    assert dry_data["skipped"] is False
+    assert dry_data["dry_run"] is True
+    assert dry_data["auto_propose"] is False
+    assert dry_data["pinned_ref"] == base_sha
+    assert dry_data["decision"]["summary"] == "Standalone report-only summary"
+    assert dry_data["created_lesson_ids"] == []
+    assert dry_data["created_spec_ids"] == []
+    assert dry_data["planned_lessons"] == []
+    assert dry_data["planned_specs"] == []
+    assert dry_data["report_path"] is None
+    assert len(curated_calls) == 1
+    assert _snapshot_tree(ctx.workspace_root) == before_ws
+
+    # 2. Live report-only mode writes ONLY report + garden_state.json (never Lesson/Spec)
+    res_live = cli_runner.invoke(
+        cli_app,
+        [
+            "lesson",
+            "garden",
+            "--path",
+            str(repo),
+            "--ref",
+            base_sha,
+            "--runner",
+            "antigravity",
+            "--json",
+        ],
+    )
+    assert res_live.exit_code == 0, res_live.stdout
+    live_data = json.loads(res_live.stdout)
+    assert live_data["gardened"] is True
+    assert live_data["dry_run"] is False
+    assert live_data["auto_propose"] is False
+    assert live_data["runner"] == "antigravity"
+    assert live_data["created_lesson_ids"] == []
+    assert live_data["created_spec_ids"] == []
+    assert live_data["report_path"] is not None
+    assert Path(live_data["report_path"]).is_file()
+    assert (ctx.lessons_dir / "LES-001.yaml").read_text(encoding="utf-8") == active_yaml_before
+    assert sorted(p.name for p in ctx.lessons_dir.glob("*.yaml")) == ["LES-001.yaml"]
+    state_path = state_dir_path(ctx.workspace_root) / "self_evolve" / "garden_state.json"
+    saved_state = load_garden_state(state_path)
+    proj_key = ctx.project_id or ctx.config.project_name
+    assert saved_state.projects[proj_key].last_gardened_merged_count == 6
+    assert saved_state.projects[proj_key].last_report_path == live_data["report_path"]
+
+    # 3. Second live call hits coordinated cooldown (skipped, curator NOT called again).
+    calls_before_cd = len(curated_calls)
+    res_cd = cli_runner.invoke(cli_app, ["lesson", "garden", "--path", str(repo), "--json"])
+    assert res_cd.exit_code == 0, res_cd.stdout
+    cd_data = json.loads(res_cd.stdout)
+    assert cd_data["gardened"] is False
+    assert cd_data["skipped"] is True
+    assert "garden_interval_cooldown" in (cd_data["skip_reason"] or "")
+    assert len(curated_calls) == calls_before_cd
+
+    # 4. --force bypasses cooldown ONLY (still report-only, auto_propose=False, zero YAML mutation).
+    res_force = cli_runner.invoke(
+        cli_app, ["lesson", "garden", "--path", str(repo), "--force", "--json"]
+    )
+    assert res_force.exit_code == 0, res_force.stdout
+    force_data = json.loads(res_force.stdout)
+    assert force_data["gardened"] is True
+    assert force_data["auto_propose"] is False
+    assert force_data["created_lesson_ids"] == []
+    assert force_data["created_spec_ids"] == []
+    assert len(curated_calls) == calls_before_cd + 1
+    assert (ctx.lessons_dir / "LES-001.yaml").read_text(encoding="utf-8") == active_yaml_before
+
+    # 5. Strict --ref resolution & invalid --runner fail with exit code 2.
+    res_bad_ref = cli_runner.invoke(
+        cli_app, ["lesson", "garden", "--path", str(repo), "--ref", "nonexistent-ref", "--json"]
+    )
+    assert res_bad_ref.exit_code == 2
+    res_empty_ref = cli_runner.invoke(
+        cli_app, ["lesson", "garden", "--path", str(repo), "--ref", "   ", "--json"]
+    )
+    assert res_empty_ref.exit_code == 2
+    for bad_runner in ("orca", "mock"):
+        res_bad_runner = cli_runner.invoke(
+            cli_app, ["lesson", "garden", "--path", str(repo), "--runner", bad_runner, "--json"]
+        )
+        assert res_bad_runner.exit_code == 2
+
+
+def test_fix_042_garden_lock_coordination_between_cli_and_self_evolve_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression for run-256-dispatch-r0-f1: CLI and loop coordinate via garden.lock."""
+    from forgecruise.cli import harness as cli_harness_mod
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.scheduler import ProcessFileLock
+    from typer.testing import CliRunner
+
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    proj_key = ctx.project_id or ctx.config.project_name
+    with RuntimeStore(ctx.runtime_db) as store:
+        for idx in range(6):
+            _insert_run(
+                store, run_id=f"run-{idx}", spec_id=f"FIX-00{idx + 1}", phase=RunPhase.MERGED
+            )
+
+    cli_curator = _StaticCurator(LessonMaintenanceDecision(summary="CLI garden report"))
+    monkeypatch.setattr(
+        cli_harness_mod,
+        "_build_lesson_curator",
+        lambda *, runner_kind, model=None, effort=None, timeout_sec=300: cli_curator,
+    )
+
+    loop_mod = _load_loop_script_module()
+    cli_runner = CliRunner()
+    se_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    garden_lock_path = se_dir / "garden.lock"
+    garden_state_path = se_dir / "garden_state.json"
+
+    # 1. When `garden.lock` is held (e.g. by concurrent CLI), self_evolve_loop skips gardening
+    #    without invoking its curator or clobbering garden_state.json.
+    loop_curator = _StaticCurator(LessonMaintenanceDecision(summary="Loop garden report"))
+    with ProcessFileLock(garden_lock_path, mode="lesson_garden", scope="test-lock"):
+        rc_contended = loop_mod.main(
+            [
+                "--workspace-path",
+                str(ctx.workspace_root),
+                "--engine-repo",
+                str(repo),
+                "--watch-branch",
+                "main",
+                "--mode",
+                "once",
+                "--garden-lessons",
+                "--force-garden",
+                "--no-auto-restart",
+                "--no-fetch",
+                "--json",
+            ],
+            evaluator=_StaticEvaluator(EvaluationDecision(summary="Eval ok")),
+            curator=loop_curator,
+        )
+    assert rc_contended == 0
+    out_contended = json.loads(capsys.readouterr().out)
+    g_contended = out_contended["cycles"][0]["gardens"][0]
+    assert g_contended["gardened"] is False
+    assert g_contended["skipped"] is True
+    assert "garden_lock_contended" in (g_contended["skip_reason"] or "")
+    assert len(loop_curator.calls) == 0
+    assert not garden_state_path.exists()
+
+    # 2. Mid-evaluation CLI run: `forgecruise lesson garden` runs DURING self_evolve_loop's
+    #    evaluation phase (proving garden.lock is NOT held during evaluation), then
+    #    self_evolve_loop reloads fresh garden_state.json under garden.lock, respects cooldown,
+    #    does NOT duplicate curation, and preserves the CLI's recorded report path.
+    cli_report_holder: dict[str, str] = {}
+
+    class _ConcurrentCliEvaluator:
+        def evaluate(self, _brief: Any) -> EvaluationDecision:
+            cli_res = cli_runner.invoke(
+                cli_app, ["lesson", "garden", "--path", str(repo), "--json"]
+            )
+            assert cli_res.exit_code == 0, cli_res.stdout
+            cli_data = json.loads(cli_res.stdout)
+            assert cli_data["gardened"] is True
+            assert cli_data["report_path"] is not None
+            cli_report_holder["path"] = cli_data["report_path"]
+            return EvaluationDecision(summary="Eval with concurrent CLI garden")
+
+    rc_reload = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--force-eval",
+            "--garden-lessons",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=_ConcurrentCliEvaluator(),
+        curator=loop_curator,
+    )
+    assert rc_reload == 0
+    out_reload = json.loads(capsys.readouterr().out)
+    g_reload = out_reload["cycles"][0]["gardens"][0]
+    assert g_reload["gardened"] is False
+    assert g_reload["skipped"] is True
+    assert "garden_interval_cooldown" in (g_reload["skip_reason"] or "")
+    assert len(loop_curator.calls) == 0
+    assert len(cli_curator.calls) == 1
+    persisted = load_garden_state(garden_state_path)
+    assert persisted.projects[proj_key].last_report_path == cli_report_holder["path"]
+
+    # 3. Conversely, while self_evolve_loop is inside its live gardening pass holding garden.lock,
+    #    concurrent `forgecruise lesson garden` fails cleanly on lock contention with 0 CLI calls.
+    cli_calls_before = len(cli_curator.calls)
+    nested_cli_exit: list[int] = []
+
+    class _NestedCliCurator:
+        def curate(self, _brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            nested = cli_runner.invoke(
+                cli_app, ["lesson", "garden", "--path", str(repo), "--force", "--json"]
+            )
+            nested_cli_exit.append(nested.exit_code)
+            return LessonMaintenanceDecision(summary="Loop owns garden.lock")
+
+    rc_loop_owns = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=_StaticEvaluator(EvaluationDecision(summary="Eval ok")),
+        curator=_NestedCliCurator(),
+    )
+    assert rc_loop_owns == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert nested_cli_exit == [1]
+    assert len(cli_curator.calls) == cli_calls_before

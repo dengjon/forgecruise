@@ -1426,6 +1426,7 @@ def test_lesson_health_causal_attribution_and_shadow_retirement(
             round_num=0,
             severity=FindingSeverity.MAJOR,
             category="security",
+            file_path="app/auth.py",
             title="Post-injection recurrence",
         ),
     ]
@@ -1615,6 +1616,7 @@ def test_lesson_health_causal_attribution_and_shadow_retirement(
         round_num=0,
         severity=FindingSeverity.MAJOR,
         category="security",
+        file_path="app/auth.py",
         title="Security rebound",
     )
     rebound_res = compute_lesson_health(
@@ -1659,10 +1661,16 @@ def test_collect_lesson_git_audit_uses_hook_and_fsmonitor_disabled_commands(tmp_
         timeout_sec=5.0,
     )
     assert audit["LES-001"] == LessonGitAuditResult(
-        matched_files_count=0, unmatched_globs=["deleted_dir/**"], churn_commits=0
+        matched_files_count=0,
+        unmatched_globs=["deleted_dir/**"],
+        churn_commits=0,
+        repo_churn_commits=25,
     )
     assert audit["LES-002"] == LessonGitAuditResult(
-        matched_files_count=2, unmatched_globs=["missing/**"], churn_commits=25
+        matched_files_count=2,
+        unmatched_globs=["missing/**"],
+        churn_commits=25,
+        repo_churn_commits=25,
     )
     assert any("ls-files" in cmd and "-z" in cmd for cmd in calls)
     assert any("rev-list" in cmd and "--since=90.days.ago" in cmd for cmd in calls)
@@ -1734,6 +1742,7 @@ def test_lesson_health_dormant_and_graduation_ready_flags_respect_evidence_scope
             ),
         )
     ]
+    spec_dormant = _make_spec("FIX-001", kind=SpecKind.FIX, allowed_paths=["app/"])
     policy = LessonPolicyConfig(dormant_min_runs=4, graduation_min_injections=4)
     proj_health = {
         s.lesson_id: s
@@ -1741,6 +1750,7 @@ def test_lesson_health_dormant_and_graduation_ready_flags_respect_evidence_scope
             lessons=[les_dormant, les_grad],
             runs=runs,
             steps=steps,
+            specs_by_id={"FIX-001": spec_dormant},
             policy=policy,
             evidence_scope="project",
         )
@@ -1757,6 +1767,7 @@ def test_lesson_health_dormant_and_graduation_ready_flags_respect_evidence_scope
             lessons=[les_dormant, les_grad],
             runs=runs,
             steps=steps,
+            specs_by_id={"FIX-001": spec_dormant},
             policy=policy,
             evidence_scope="owner_filtered",
         )
@@ -2108,10 +2119,10 @@ def test_collect_lesson_git_audit_pinned_ref_both_churn_paths_fallback_and_clean
         pinned_ref=resolved,
     )
     assert live_audit["LES-001"] == LessonGitAuditResult(
-        matched_files_count=2, unmatched_globs=[], churn_commits=3
+        matched_files_count=2, unmatched_globs=[], churn_commits=3, repo_churn_commits=3
     )
     assert live_audit["LES-002"] == LessonGitAuditResult(
-        matched_files_count=2, unmatched_globs=[], churn_commits=3
+        matched_files_count=2, unmatched_globs=[], churn_commits=3, repo_churn_commits=3
     )
 
     # 3. Verify exact commands for pinned_ref (ls-tree + both rev-list paths) and absent fallback.
@@ -2174,10 +2185,13 @@ def test_collect_lesson_git_audit_pinned_ref_both_churn_paths_fallback_and_clean
         pinned_ref="refs/remotes/origin/missing-branch",
     )
     assert fb_audit["LES-001"] == LessonGitAuditResult(
-        matched_files_count=1, unmatched_globs=[], churn_commits=4
+        matched_files_count=1, unmatched_globs=[], churn_commits=4, repo_churn_commits=4
     )
     assert fb_audit["LES-002"] == LessonGitAuditResult(
-        matched_files_count=1, unmatched_globs=["app/watch_only.py"], churn_commits=4
+        matched_files_count=1,
+        unmatched_globs=["app/watch_only.py"],
+        churn_commits=4,
+        repo_churn_commits=4,
     )
     assert any("ls-files" in cmd for cmd in fallback_calls)
     fb_rev_calls = [cmd for cmd in fallback_calls if "rev-list" in cmd]
@@ -2266,3 +2280,973 @@ def test_lesson_health_prompt_bytes_includes_research_applicability_condition() 
     expected_bytes = len(render_lesson_prompt_block(res_lesson).encode("utf-8"))
     assert summary.prompt_bytes == expected_bytes
     assert summary.attribution_mode == "unanchored"
+
+
+def test_fix_042_synthetic_lineage_candidate_scoped_security_and_archived_exclusion(
+    tmp_path: Path,
+) -> None:
+    """FIX-042 AC1: Synthetic archived/successor/candidate/scoped-security cases (no op YAML)."""
+    from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+
+    store = FilesystemLessonStore(tmp_path / "lessons")
+    les_002 = _make_lesson(
+        "LES-002",
+        status=LessonStatus.ARCHIVED,
+        superseded_by="LES-023",
+        path_globs=["forgecruise/workspace.py"],
+        target_categories=["boundary"],
+        created_at="2026-10-01T00:00:00Z",
+    )
+    les_023 = _make_lesson(
+        "LES-023",
+        status=LessonStatus.ACTIVE,
+        path_globs=["forgecruise/workspace/**"],
+        target_categories=["boundary"],
+        created_at="2026-12-01T00:00:00Z",
+    )
+    les_022 = _make_lesson(
+        "LES-022",
+        status=LessonStatus.CANDIDATE,
+        path_globs=["forgecruise/research/adapters/**"],
+        target_categories=["boundary"],
+        created_at="2026-12-01T00:00:00Z",
+    )
+    les_012 = _make_lesson(
+        "LES-012",
+        status=LessonStatus.ACTIVE,
+        path_globs=["forgecruise/pr_report.py", "forgecruise/ops/**"],
+        target_categories=["security"],
+        created_at="2026-12-01T00:00:00Z",
+    )
+    archived_others = [
+        _make_lesson(
+            lid,
+            status=LessonStatus.ARCHIVED,
+            path_globs=["forgecruise/**"],
+            target_categories=["correctness"],
+            created_at="2026-09-01T00:00:00Z",
+        )
+        for lid in ("LES-004", "LES-005", "LES-018")
+    ]
+    all_lessons = [les_002, les_023, les_022, les_012, *archived_others]
+    for item in all_lessons:
+        store.save_lesson(item)
+
+    # Active counts exclude candidate LES-022 and archived LES-002/004/005/018.
+    active_ids = [item.id for item in store.list_lessons(status=LessonStatus.ACTIVE)]
+    assert active_ids == ["LES-012", "LES-023"]
+
+    # Candidate LES-022 is never injected for matching research adapter spec.
+    injector = LessonInjector(store)
+    research_spec = _make_spec(
+        "FIX-022",
+        kind=SpecKind.FIX,
+        allowed_paths=["forgecruise/research/adapters/"],
+    )
+    assert [item.id for item in injector.select_for_coding(research_spec)] == []
+
+    # Exposure on archived LES-002 does NOT transfer to active successor LES-023.
+    # Widened LES-023 matches nested forgecruise/workspace/sub.py while old LES-002 glob would not.
+    runs = [
+        RunRecord(
+            id="run-old-002",
+            spec_id="FIX-002",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-002",
+            target_branch="main",
+            lessons_used=["LES-002"],
+            started_at="2026-11-10T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-new-023",
+            spec_id="FIX-023",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-023",
+            target_branch="main",
+            lessons_used=["LES-023"],
+            started_at="2026-12-10T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-012-in-scope",
+            spec_id="FIX-012",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-012",
+            target_branch="main",
+            lessons_used=["LES-012"],
+            started_at="2026-12-11T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-012-outside-control",
+            spec_id="FIX-013",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-013",
+            target_branch="main",
+            lessons_used=["LES-012"],
+            started_at="2026-12-12T00:00:00Z",
+        ),
+    ]
+    steps = [
+        TimelineStep(
+            id="s-002-c",
+            run_id="run-old-002",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="code",
+            lessons_injected=["LES-002"],
+            started_at="2026-11-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="s-002-r",
+            run_id="run-old-002",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-11-10T00:02:00Z",
+        ),
+        TimelineStep(
+            id="s-023-c",
+            run_id="run-new-023",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="code",
+            lessons_injected=["LES-023"],
+            started_at="2026-12-10T00:01:00Z",
+        ),
+        TimelineStep(
+            id="s-023-r",
+            run_id="run-new-023",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-12-10T00:02:00Z",
+        ),
+        TimelineStep(
+            id="s-012-in-c",
+            run_id="run-012-in-scope",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="code",
+            lessons_injected=["LES-012"],
+            started_at="2026-12-11T00:01:00Z",
+        ),
+        TimelineStep(
+            id="s-012-in-r",
+            run_id="run-012-in-scope",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-12-11T00:02:00Z",
+        ),
+        TimelineStep(
+            id="s-012-out-c",
+            run_id="run-012-outside-control",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="code",
+            lessons_injected=["LES-012"],
+            started_at="2026-12-12T00:01:00Z",
+        ),
+        TimelineStep(
+            id="s-012-out-r",
+            run_id="run-012-outside-control",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-12-12T00:02:00Z",
+        ),
+    ]
+    findings = [
+        # Old LES-002 only matched forgecruise/workspace.py, NOT nested workspace/sub.py.
+        ReviewFinding(
+            id="f-002-nested",
+            run_id="run-old-002",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="boundary",
+            file_path="forgecruise/workspace/sub.py",
+            title="Nested workspace boundary issue",
+        ),
+        # Active LES-023 widened to forgecruise/workspace/** DOES match workspace/sub.py.
+        ReviewFinding(
+            id="f-023-nested",
+            run_id="run-new-023",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="boundary",
+            file_path="forgecruise/workspace/sub.py",
+            title="Nested workspace boundary recurrence",
+        ),
+        # Active LES-012 matches in-scope security finding...
+        ReviewFinding(
+            id="f-012-in",
+            run_id="run-012-in-scope",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path="forgecruise/ops/evaluator.py",
+            title="Unredacted secret on failure path",
+        ),
+        # ...and ignores control security finding outside LES-012 path_globs.
+        ReviewFinding(
+            id="f-012-out",
+            run_id="run-012-outside-control",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path="forgecruise/cli/main.py",
+            title="Unrelated CLI security finding",
+        ),
+    ]
+
+    by_id = {
+        s.lesson_id: s
+        for s in compute_lesson_health(
+            lessons=all_lessons,
+            runs=runs,
+            steps=steps,
+            findings=findings,
+            policy=LessonPolicyConfig(ineffective_min_injections=1, dormant_min_runs=1),
+            now=datetime(2026, 12, 20, 0, 0, 0, tzinfo=UTC),
+        )
+    }
+
+    assert by_id["LES-002"].inject_runs_count == 1
+    assert by_id["LES-002"].recurrence_runs_count == 0
+    assert by_id["LES-002"].flags == []
+    assert by_id["LES-023"].inject_runs_count == 1  # No exposure transfer from LES-002
+    assert by_id["LES-023"].recurrence_runs_count == 1
+    assert LessonHealthFlag.INEFFECTIVE in by_id["LES-023"].flags
+
+    assert by_id["LES-022"].status == LessonStatus.CANDIDATE
+    assert by_id["LES-022"].inject_runs_count == 0
+    assert LessonHealthFlag.DORMANT not in by_id["LES-022"].flags
+
+    assert by_id["LES-012"].reviewed_inject_runs_count == 2
+    assert by_id["LES-012"].recurrence_runs_count == 1  # ONLY in-scope run, not outside control!
+    assert by_id["LES-012"].reviewed_without_recurrence_count == 1
+    assert by_id["LES-012"].recurrence_rate == 0.5
+
+    for archived_id in ("LES-004", "LES-005", "LES-018"):
+        assert by_id[archived_id].status == LessonStatus.ARCHIVED
+        assert by_id[archived_id].flags == []
+
+
+def test_fix_042_shared_path_category_validation_dotfiles_wildcard_and_unknown_graduation() -> None:
+    """FIX-042: Pre-normalization path rejection, dotfiles, ** scoping, and unknown-path safety."""
+    from forgecruise.harness.lesson_health import (
+        _classify_finding_review_anchors,
+        _finding_matches_review_anchors,
+        _validate_finding_file_path,
+    )
+
+    # 1. Strict pre-normalization path validation.
+    for unsafe_path in (
+        None,
+        "",
+        "   ",
+        ".",
+        "./",
+        "/app/core.py",
+        "//server/share/app/core.py",
+        "\\app\\core.py",
+        "\\\\server\\share\\app\\core.py",
+        "C:\\app\\core.py",
+        "c:/app/core.py",
+        "D:app/core.py",
+        "./C:/app/core.py",
+        "../app/core.py",
+        "app/../secret.py",
+        "app/..",
+        "app/\x00core.py",
+        "app/core.py\n",
+    ):
+        assert _validate_finding_file_path(unsafe_path) is None, f"Must reject {unsafe_path!r}"
+
+    # Leading dotfiles preserved cleanly.
+    assert _validate_finding_file_path(".github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert _validate_finding_file_path("./.github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert _validate_finding_file_path(".env") == ".env"
+
+    # 2. Shared matcher treats `**` as scoped (rejects missing/unsafe paths -> "unknown")
+    # and never infers a category from path alone.
+    dot_finding = ReviewFinding(
+        id="f-dot",
+        run_id="r1",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        category="security",
+        file_path="./.github/workflows/ci.yml",
+        title="Workflow injection",
+    )
+    assert _finding_matches_review_anchors(dot_finding, {"security"}, [".github/**"]) is True
+    assert _finding_matches_review_anchors(dot_finding, {"security"}, ["**"]) is True
+    assert _finding_matches_review_anchors(dot_finding, {"correctness"}, [".github/**"]) is False
+
+    unsafe_finding = dot_finding.model_copy(update={"file_path": "/.github/workflows/ci.yml"})
+    assert (
+        _classify_finding_review_anchors(unsafe_finding, {"security"}, [".github/**"]) == "unknown"
+    )
+    assert _classify_finding_review_anchors(unsafe_finding, {"security"}, ["**"]) == "unknown"
+    assert _finding_matches_review_anchors(unsafe_finding, {"security"}, ["**"]) is False
+
+    missing_path_finding = dot_finding.model_copy(update={"file_path": None})
+    assert _classify_finding_review_anchors(missing_path_finding, {"security"}, ["**"]) == "unknown"
+
+    # 3. Unknown/missing file_path never fabricates active GRADUATION_READY or shadow graduation.
+    les_active = _make_lesson(
+        "LES-030",
+        status=LessonStatus.ACTIVE,
+        path_globs=["**"],
+        target_categories=["security"],
+        created_at="2026-12-01T00:00:00Z",
+    )
+    les_dep = _make_lesson(
+        "LES-031",
+        status=LessonStatus.DEPRECATED,
+        path_globs=["app/**"],
+        applies_to_kinds=[SpecKind.FIX],
+        target_categories=["security"],
+        deprecated_at="2026-12-10T00:00:00Z",
+    )
+    spec = _make_spec("FIX-030", kind=SpecKind.FIX, allowed_paths=["app/"])
+
+    runs = [
+        RunRecord(
+            id="run-unk-active",
+            spec_id="FIX-030",
+            phase=RunPhase.MERGED,
+            branch_name="fc/1",
+            target_branch="main",
+            changed_files=["app/auth.py"],
+            lessons_used=["LES-030"],
+            started_at="2026-12-11T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-unk-shadow",
+            spec_id="FIX-030",
+            phase=RunPhase.MERGED,
+            branch_name="fc/2",
+            target_branch="main",
+            changed_files=["app/auth.py"],
+            started_at="2026-12-12T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-inc-shadow",
+            spec_id="FIX-030",
+            phase=RunPhase.MERGED,
+            branch_name="fc/3",
+            target_branch="main",
+            changed_files=["app/auth.py"],
+            started_at="2026-12-13T00:00:00Z",
+        ),
+    ]
+    steps = [
+        TimelineStep(
+            id="sa1",
+            run_id="run-unk-active",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="code",
+            lessons_injected=["LES-030"],
+            started_at="2026-12-11T00:01:00Z",
+        ),
+        TimelineStep(
+            id="sa2",
+            run_id="run-unk-active",
+            seq=2,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-12-11T00:02:00Z",
+        ),
+        TimelineStep(
+            id="ss1",
+            run_id="run-unk-shadow",
+            seq=1,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_BLOCKED.value,
+            summary="blocked",
+            started_at="2026-12-12T00:01:00Z",
+        ),
+        # Completed round 0 (clean) + incomplete round 1 (finding on round 1 must NOT rebound!)
+        TimelineStep(
+            id="si1",
+            run_id="run-inc-shadow",
+            seq=1,
+            round_num=0,
+            kind=StepKind.REVIEW,
+            status=StepStatus.PASSED,
+            outcome_code=StepOutcomeCode.PASSED.value,
+            summary="clean r0",
+            started_at="2026-12-13T00:01:00Z",
+        ),
+        TimelineStep(
+            id="si2",
+            run_id="run-inc-shadow",
+            seq=2,
+            round_num=1,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            outcome_code=StepOutcomeCode.REVIEW_INCOMPLETE.value,
+            summary="incomplete r1",
+            started_at="2026-12-13T00:02:00Z",
+        ),
+    ]
+    findings = [
+        ReviewFinding(
+            id="f-unk-a",
+            run_id="run-unk-active",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path=None,
+            title="Unknown path active",
+        ),
+        ReviewFinding(
+            id="f-unk-s",
+            run_id="run-unk-shadow",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path="../escape.py",
+            title="Traversal path shadow",
+        ),
+        # Finding on INCOMPLETE round 1 must be ignored by shadow rebound (completed-round identity)
+        ReviewFinding(
+            id="f-inc-r1",
+            run_id="run-inc-shadow",
+            round_num=1,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path="app/auth.py",
+            title="Incomplete round finding",
+        ),
+    ]
+    policy = LessonPolicyConfig(graduation_min_injections=1, deprecation_observation_runs=2)
+    by_id = {
+        s.lesson_id: s
+        for s in compute_lesson_health(
+            lessons=[les_active, les_dep],
+            runs=runs,
+            steps=steps,
+            findings=findings,
+            specs_by_id={"FIX-030": spec},
+            policy=policy,
+            evidence_scope="project",
+        )
+    }
+
+    # Active lesson with unknown-path finding: NOT recurred AND NOT graduated!
+    assert by_id["LES-030"].inject_runs_count == 1
+    assert by_id["LES-030"].reviewed_inject_runs_count == 0
+    assert by_id["LES-030"].recurrence_runs_count is None
+    assert LessonHealthFlag.GRADUATION_READY not in by_id["LES-030"].flags
+
+    # Deprecated lesson: unknown-path run excluded (not rebound, not clean);
+    # incomplete round 1 finding excluded -> only run-inc-shadow round 0 counted (1 < 2).
+    assert by_id["LES-031"].post_deprecate_runs_count == 1
+    assert by_id["LES-031"].post_deprecate_recurrences == 0
+    assert LessonHealthFlag.DEPRECATED_REBOUND not in by_id["LES-031"].flags
+    assert LessonHealthFlag.DEPRECATED_SAFE_TO_ARCHIVE not in by_id["LES-031"].flags
+
+
+def test_fix_042_denoised_dormant_opportunities_research_hygiene_and_mixed_projects() -> None:
+    """FIX-042: Dormancy counts only eligible same-project coding opportunities."""
+    from forgecruise.models import NeedsHumanGate
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+    )
+
+    les_scoped = _make_lesson(
+        "LES-040",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FIX],
+        path_globs=["ops/**"],
+        created_at="2026-12-01T00:00:00Z",
+    ).model_copy(update={"project_id": "alpha"})
+    les_research = Lesson(
+        id="LES-041",
+        project_id="alpha",
+        title="Research-derived rule",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FIX],
+        path_globs=["ops/worker.py"],
+        cue="Editing ops/worker.py",
+        guidance="Keep worker synchronous.",
+        created_at="2026-12-01T00:00:00Z",
+        review_after_days=5,  # expires 2026-12-06T00:00:00Z
+        provenance_spec_id="SPIKE-001",
+        provenance_audit_sha="a" * 64,
+        applicability_condition="When worker pool > 4.",
+    )
+    les_bad_ts = _make_lesson(
+        "LES-042",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FIX],
+        path_globs=["ops/**"],
+        created_at="not-a-timestamp",
+    ).model_copy(update={"project_id": "alpha"})
+
+    spec_ops = _make_spec("FIX-401", kind=SpecKind.FIX, allowed_paths=["ops/"])
+    spec_web = _make_spec("FIX-402", kind=SpecKind.FIX, allowed_paths=["web/"])
+    spec_feat = _make_spec("FEAT-403", kind=SpecKind.FEAT, allowed_paths=["ops/"])
+    spec_empty = _make_spec("FIX-404", kind=SpecKind.FIX, allowed_paths=[])
+    spec_research = SpecContract(
+        id="SPIKE-009",
+        slug="research-spike",
+        title="Research spike",
+        kind=SpecKind.SPIKE,
+        spec_review=True,
+        allowed_paths=["ops/"],
+        research=ResearchContract(
+            question="Can worker batching reduce latency?",
+            backend="sandbox",
+            policy_sha="a" * 64,
+            budget=ResearchBudget(wall_seconds=60),
+            task=FeasibilityTask(
+                baseline_h0="Synchronous processing",
+                intervention_h1="Async batching",
+                falsifier="Latency increases > 5%",
+                evaluation_plan_sha="b" * 64,
+            ),
+        ),
+    )
+
+    # Non-eligible noise runs that must NEVER trigger DORMANT:
+    noise_runs = [
+        # 1. Exact created_at timestamp (not strictly after!)
+        RunRecord(
+            id="r-exact-ts",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/1",
+            target_branch="main",
+            started_at="2026-12-01T00:00:00Z",
+        ),
+        # 2. Invalid run timestamp
+        RunRecord(
+            id="r-bad-ts",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/2",
+            target_branch="main",
+            started_at="invalid-date",
+        ),
+        # 3. Unknown spec
+        RunRecord(
+            id="r-unknown-spec",
+            project_id="alpha",
+            spec_id="FIX-499",
+            phase=RunPhase.MERGED,
+            branch_name="fc/3",
+            target_branch="main",
+            started_at="2026-12-02T00:00:00Z",
+        ),
+        # 4. Wrong allowed_paths (even if changed_files touched ops/!)
+        RunRecord(
+            id="r-wrong-scope",
+            project_id="alpha",
+            spec_id="FIX-402",
+            phase=RunPhase.MERGED,
+            branch_name="fc/4",
+            target_branch="main",
+            changed_files=["ops/worker.py"],
+            started_at="2026-12-02T01:00:00Z",
+        ),
+        # 5. Wrong kind (FEAT vs FIX)
+        RunRecord(
+            id="r-wrong-kind",
+            project_id="alpha",
+            spec_id="FEAT-403",
+            phase=RunPhase.MERGED,
+            branch_name="fc/5",
+            target_branch="main",
+            started_at="2026-12-02T02:00:00Z",
+        ),
+        # 6. Research decision alone (no injection opportunity)
+        RunRecord(
+            id="r-research-decision",
+            project_id="alpha",
+            spec_id="SPIKE-009",
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
+            branch_name="fc/6",
+            target_branch="main",
+            started_at="2026-12-02T03:00:00Z",
+        ),
+        # 7. Review-only run with no CODING/AUTOFIX/RECOVERY step
+        RunRecord(
+            id="r-no-coding-step",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/7",
+            target_branch="main",
+            started_at="2026-12-02T04:00:00Z",
+        ),
+        # 8. Different project (beta) run
+        RunRecord(
+            id="r-other-proj",
+            project_id="beta",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/8",
+            target_branch="main",
+            started_at="2026-12-02T05:00:00Z",
+        ),
+        # 9. Empty allowed_paths (no empty-scope fallback for research-derived LES-041!)
+        RunRecord(
+            id="r-empty-scope",
+            project_id="alpha",
+            spec_id="FIX-404",
+            phase=RunPhase.MERGED,
+            branch_name="fc/9",
+            target_branch="main",
+            started_at="2026-12-03T00:00:00Z",
+        ),
+        # 10. Post-expiry run for research-derived LES-041 (Dec 10 > Dec 6 expiry)
+        RunRecord(
+            id="r-post-expiry",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/10",
+            target_branch="main",
+            started_at="2026-12-10T00:00:00Z",
+        ),
+    ]
+    noise_steps = [
+        TimelineStep(
+            id=f"ns-{r.id}",
+            run_id=r.id,
+            seq=1,
+            round_num=0,
+            kind=(
+                StepKind.REVIEW
+                if r.id == "r-no-coding-step"
+                else (StepKind.RECOVERY if r.id == "r-research-decision" else StepKind.CODING)
+            ),
+            status=StepStatus.PASSED,
+            summary="step",
+            started_at=r.started_at,
+        )
+        for r in noise_runs
+    ]
+
+    specs_map = {
+        ("alpha", "FIX-401"): spec_ops,
+        ("alpha", "FIX-402"): spec_web,
+        ("alpha", "FEAT-403"): spec_feat,
+        ("alpha", "FIX-404"): spec_empty,
+        ("alpha", "SPIKE-009"): spec_research,
+        ("beta", "FIX-401"): spec_ops,
+    }
+    policy = LessonPolicyConfig(dormant_min_runs=2)
+
+    # With only noise + 1 post-expiry run + 1 empty-scope run:
+    # - LES-040 (normal lesson) sees r-empty-scope + r-post-expiry = 2 eligible runs -> DORMANT
+    # - LES-041 (research lesson) sees 0 eligible runs (r-empty-scope has no empty-scope fallback;
+    #   r-post-expiry is after Dec 6 expiry!) -> NOT DORMANT!
+    # - LES-042 (invalid created_at) -> skipped -> NOT DORMANT!
+    res1 = {
+        s.lesson_id: s
+        for s in compute_lesson_health(
+            lessons=[les_scoped, les_research, les_bad_ts],
+            runs=noise_runs,
+            steps=noise_steps,
+            specs_by_id=specs_map,
+            policy=policy,
+            evidence_scope="project",
+        )
+    }
+    assert LessonHealthFlag.DORMANT in res1["LES-040"].flags
+    assert LessonHealthFlag.DORMANT not in res1["LES-041"].flags
+    assert LessonHealthFlag.DORMANT not in res1["LES-042"].flags
+
+    # Without r-empty-scope and r-post-expiry, NONE of the noise runs trigger DORMANT for LES-040.
+    pure_noise = [r for r in noise_runs if r.id not in {"r-empty-scope", "r-post-expiry"}]
+    pure_noise_steps = [s for s in noise_steps if s.run_id in {r.id for r in pure_noise}]
+    res_noise = {
+        s.lesson_id: s
+        for s in compute_lesson_health(
+            lessons=[les_scoped],
+            runs=pure_noise,
+            steps=pure_noise_steps,
+            specs_by_id=specs_map,
+            policy=LessonPolicyConfig(dormant_min_runs=1),
+            evidence_scope="project",
+        )
+    }
+    assert LessonHealthFlag.DORMANT not in res_noise["LES-040"].flags
+
+    # Adding 2 pre-expiry eligible ops/ runs triggers DORMANT for research-derived LES-041!
+    eligible_res_runs = [
+        RunRecord(
+            id="r-res-1",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/res1",
+            target_branch="main",
+            started_at="2026-12-03T00:00:00Z",
+        ),
+        RunRecord(
+            id="r-res-2",
+            project_id="alpha",
+            spec_id="FIX-401",
+            phase=RunPhase.MERGED,
+            branch_name="fc/res2",
+            target_branch="main",
+            started_at="2026-12-04T00:00:00Z",
+        ),
+    ]
+    eligible_res_steps = [
+        TimelineStep(
+            id=f"rs-{r.id}",
+            run_id=r.id,
+            seq=1,
+            round_num=0,
+            kind=StepKind.AUTOFIX,
+            status=StepStatus.PASSED,
+            summary="autofix",
+            started_at=r.started_at,
+        )
+        for r in eligible_res_runs
+    ]
+    res2 = compute_lesson_health(
+        lessons=[les_research],
+        runs=eligible_res_runs,
+        steps=eligible_res_steps,
+        specs_by_id=specs_map,
+        policy=policy,
+        evidence_scope="project",
+    )[0]
+    assert LessonHealthFlag.DORMANT in res2.flags
+
+
+def test_fix_042_repo_relative_churn_batching_dedup_literal_pathspecs_and_incomplete_unknown(
+    tmp_path: Path,
+) -> None:
+    """FIX-042: Repo-relative churn threshold, byte-bounded dedup batching, literal pathspecs."""
+    git_base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    repo = tmp_path / "churn-repo"
+    repo.mkdir()
+    subprocess.run([*git_base, "init", "-b", "main"], cwd=repo, check=True)
+    subprocess.run([*git_base, "config", "user.name", "Test Bot"], cwd=repo, check=True)
+    subprocess.run([*git_base, "config", "user.email", "test@example.com"], cwd=repo, check=True)
+
+    # Create files including literal bracket characters `[id]` that would break glob pathspecs.
+    (repo / "app" / "[id]").mkdir(parents=True)
+    (repo / "app" / "alpha_file.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "app" / "beta_file.py").write_text("B = 1\n", encoding="utf-8")
+    (repo / "app" / "[id]" / "page.py").write_text("P = 1\n", encoding="utf-8")
+    (repo / "other").mkdir()
+    (repo / "other" / "noise.py").write_text("N = 1\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_base, "commit", "-m", "c1 shared across all"], cwd=repo, check=True)
+
+    # Commit 2 touches BOTH alpha_file.py and beta_file.py (must deduplicate to 1, not 2!).
+    (repo / "app" / "alpha_file.py").write_text("A = 2\n", encoding="utf-8")
+    (repo / "app" / "beta_file.py").write_text("B = 2\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_base, "commit", "-m", "c2 shared app files"], cwd=repo, check=True)
+
+    # Commit 3 touches only other/noise.py (increases global repo commits to 3, not app churn).
+    (repo / "other" / "noise.py").write_text("N = 2\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_base, "commit", "-m", "c3 other only"], cwd=repo, check=True)
+
+    # Commit 4 touches only app/[id]/page.py.
+    (repo / "app" / "[id]" / "page.py").write_text("P = 2\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git_base, "commit", "-m", "c4 bracket path"], cwd=repo, check=True)
+
+    les_app = _make_lesson("LES-050", path_globs=["app/**"])
+    les_all = _make_lesson("LES-051", path_globs=["**"])
+
+    # Force multiple byte-bounded batches (max_batch_bytes=25 puts each path in its own batch!).
+    live_audit = collect_lesson_git_audit(
+        repo,
+        [les_app, les_all],
+        policy=LessonPolicyConfig(churn_window_days=90),
+        pinned_ref="HEAD",
+        max_batch_bytes=25,
+    )
+    # App touched in c1, c2, c4 -> exactly 3 deduplicated commits (not 5!). Global = 4.
+    assert live_audit["LES-050"].matched_files_count == 3
+    assert live_audit["LES-050"].churn_commits == 3
+    assert live_audit["LES-050"].repo_churn_commits == 4
+    assert live_audit["LES-051"].churn_commits == 4
+    assert live_audit["LES-051"].repo_churn_commits == 4
+
+    # Verify global rev-list --count is executed ONCE per audit window, and multi-batch
+    # deduplicates commit IDs with --literal-pathspecs and sanitized git flags.
+    seen_cmds: list[list[str]] = []
+    sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
+
+    def _multi_batch_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert "-c" in argv and "core.hooksPath=/dev/null" in argv
+        assert "core.fsmonitor=false" in argv
+        seen_cmds.append(list(argv))
+        if "ls-files" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b"app/a.py\x00app/b.py\x00other/c.py\x00", stderr=b""
+            )
+        if "rev-list" in argv and "--count" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"100\n", stderr=b"")
+        if "rev-list" in argv and "app/a.py" in argv:
+            assert "--literal-pathspecs" in argv
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"{sha1}\n{sha2}\n".encode(), stderr=b""
+            )
+        if "rev-list" in argv and "app/b.py" in argv:
+            assert "--literal-pathspecs" in argv
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"{sha2}\n{sha3}\n".encode(), stderr=b""
+            )
+        raise AssertionError(f"Unexpected git cmd: {argv}")
+
+    mock_audit = collect_lesson_git_audit(
+        tmp_path,
+        [les_app, les_all],
+        policy=LessonPolicyConfig(churn_window_days=90),
+        git_runner=_multi_batch_git,
+        max_batch_bytes=12,
+    )
+    global_count_cmds = [
+        c for c in seen_cmds if "rev-list" in c and "--count" in c and "--" not in c
+    ]
+    assert len(global_count_cmds) == 1
+    assert mock_audit["LES-050"].churn_commits == 3  # {sha1, sha2, sha3} deduplicated!
+    assert mock_audit["LES-050"].repo_churn_commits == 100
+    assert mock_audit["LES-051"].churn_commits == 100
+
+    # Incomplete Git results (batch failure or output cap exceeded) -> unknown (None), never 0!
+    def _failing_batch_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "ls-files" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b"app/a.py\x00app/b.py\x00", stderr=b""
+            )
+        if "rev-list" in argv and "--count" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"100\n", stderr=b"")
+        if "app/a.py" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{sha1}\n".encode(), stderr=b"")
+        return subprocess.CompletedProcess(argv, 128, stdout=b"", stderr=b"fatal")
+
+    incomplete_audit = collect_lesson_git_audit(
+        tmp_path,
+        [les_app],
+        git_runner=_failing_batch_git,
+        max_batch_bytes=12,
+    )
+    assert incomplete_audit["LES-050"].churn_commits is None
+
+    cap_exceeded_audit = collect_lesson_git_audit(
+        tmp_path,
+        [les_app],
+        git_runner=_multi_batch_git,
+        max_batch_bytes=12,
+        max_output_bytes=50,  # smaller than 2 x 40-char SHAs
+    )
+    assert cap_exceeded_audit["LES-050"].churn_commits is None
+
+    # Repository-relative HIGH_CODE_CHURN threshold: max(threshold, ceil(fraction * repo_churn)).
+    # 1. fraction=0.0 (backward-compatible default): 25 >= 20 -> flagged even without repo_churn.
+    h_compat = compute_lesson_health(
+        lessons=[les_app],
+        runs=[],
+        policy=LessonPolicyConfig(high_churn_commits=20, high_churn_min_repo_fraction=0.0),
+        git_audit_by_lesson={
+            "LES-050": LessonGitAuditResult(
+                matched_files_count=2, churn_commits=25, repo_churn_commits=None
+            )
+        },
+    )[0]
+    assert LessonHealthFlag.HIGH_CODE_CHURN in h_compat.flags
+    assert h_compat.churn_commits == 25
+
+    # 2. fraction=0.25, repo_churn=200 -> threshold=max(20, 50)=50 -> 25 NOT flagged, 50 flagged.
+    h_denoised = compute_lesson_health(
+        lessons=[les_app],
+        runs=[],
+        policy=LessonPolicyConfig(high_churn_commits=20, high_churn_min_repo_fraction=0.25),
+        git_audit_by_lesson={
+            "LES-050": LessonGitAuditResult(
+                matched_files_count=2, churn_commits=25, repo_churn_commits=200
+            )
+        },
+    )[0]
+    assert LessonHealthFlag.HIGH_CODE_CHURN not in h_denoised.flags
+
+    h_flagged = compute_lesson_health(
+        lessons=[les_app],
+        runs=[],
+        policy=LessonPolicyConfig(high_churn_commits=20, high_churn_min_repo_fraction=0.25),
+        git_audit_by_lesson={
+            "LES-050": LessonGitAuditResult(
+                matched_files_count=2, churn_commits=50, repo_churn_commits=200
+            )
+        },
+    )[0]
+    assert LessonHealthFlag.HIGH_CODE_CHURN in h_flagged.flags
+
+    # 3. Ceil boundary: fraction=0.25, repo_churn=81 -> ceil(20.25)=21 (20 no, 21 yes).
+    for commits, should_flag in ((20, False), (21, True)):
+        h_ceil = compute_lesson_health(
+            lessons=[les_app],
+            runs=[],
+            policy=LessonPolicyConfig(high_churn_commits=20, high_churn_min_repo_fraction=0.25),
+            git_audit_by_lesson={
+                "LES-050": LessonGitAuditResult(
+                    matched_files_count=2, churn_commits=commits, repo_churn_commits=81
+                )
+            },
+        )[0]
+        assert (LessonHealthFlag.HIGH_CODE_CHURN in h_ceil.flags) is should_flag
+
+    # 4. fraction > 0 with unknown repo_churn_commits -> NOT flagged (unknown != 0).
+    h_unknown_repo = compute_lesson_health(
+        lessons=[les_app],
+        runs=[],
+        policy=LessonPolicyConfig(high_churn_commits=20, high_churn_min_repo_fraction=0.25),
+        git_audit_by_lesson={
+            "LES-050": LessonGitAuditResult(
+                matched_files_count=2, churn_commits=99, repo_churn_commits=None
+            )
+        },
+    )[0]
+    assert LessonHealthFlag.HIGH_CODE_CHURN not in h_unknown_repo.flags
