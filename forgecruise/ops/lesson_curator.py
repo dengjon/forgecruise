@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,14 +26,14 @@ from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
 from forgecruise.detect import RunnerCapabilities
 from forgecruise.harness.lesson_health import (
     LessonGitAuditResult,
+    LessonHealthAttributionEvidence,
     collect_lesson_git_audit,
-    compute_lesson_health,
+    compute_lesson_health_with_evidence,
     resolve_lesson_audit_ref,
 )
 from forgecruise.harness.lessons import FilesystemLessonStore, validate_lesson_id
 from forgecruise.models import (
     FailureCluster,
-    FindingDisposition,
     Lesson,
     LessonHealthFlag,
     LessonHealthSummary,
@@ -448,63 +448,112 @@ def _collect_ineffective_finding_excerpts(
     health_summaries: Sequence[LessonHealthSummary],
     runs: Sequence[RunRecord],
     findings: Sequence[ReviewFinding],
+    steps: Sequence[TimelineStep] = (),
+    specs_by_id: Mapping[str, SpecContract] | Mapping[tuple[str, str], SpecContract] | None = None,
+    project_id: str | None = None,
+    attribution_evidence: Mapping[tuple[str, str], LessonHealthAttributionEvidence] | None = None,
     max_excerpts: int = MAX_INEFFECTIVE_EXCERPTS,
     max_excerpt_chars: int = DEFAULT_MAX_EXCERPT_CHARS,
 ) -> list[IneffectiveFindingExcerpt]:
-    """Extract bounded whole-payload-redacted findings for ineffective/rebound lessons."""
-    target_flags = {LessonHealthFlag.INEFFECTIVE, LessonHealthFlag.DEPRECATED_REBOUND}
-    flagged_ids = {
-        summary.lesson_id
-        for summary in health_summaries
-        if any(flag in target_flags for flag in summary.flags)
-    }
-    if not flagged_ids:
+    """Extract bounded whole-payload-redacted findings strictly from attributed health evidence."""
+    ineffective_keys: set[tuple[str, str]] = set()
+    rebound_keys: set[tuple[str, str]] = set()
+    for summary in health_summaries:
+        s_proj = (summary.project_id if summary.project_id is not None else project_id) or ""
+        skey = (s_proj.strip(), summary.lesson_id)
+        if LessonHealthFlag.INEFFECTIVE in summary.flags:
+            ineffective_keys.add(skey)
+        if LessonHealthFlag.DEPRECATED_REBOUND in summary.flags:
+            rebound_keys.add(skey)
+
+    if not ineffective_keys and not rebound_keys:
         return []
 
-    lessons_by_id = {lesson.id: lesson for lesson in lessons}
-    cat_to_lessons: dict[str, list[str]] = {}
-    for lid in sorted(flagged_ids):
-        lesson = lessons_by_id.get(lid)
-        if lesson is None:
+    evidence_map = attribution_evidence
+    if evidence_map is None:
+        _computed_summaries, evidence_map = compute_lesson_health_with_evidence(
+            lessons=lessons,
+            runs=runs,
+            steps=steps,
+            findings=findings,
+            specs_by_id=specs_by_id,
+            project_id=project_id,
+        )
+
+    finding_key_to_lessons: dict[tuple[str, str, int, str], list[str]] = {}
+    for skey in sorted(ineffective_keys | rebound_keys):
+        ev = evidence_map.get(skey)
+        if ev is None:
             continue
-        cats = {c.strip().lower() for c in lesson.target_categories if c.strip()}
-        for key in lesson.target_cluster_keys:
-            lower = key.strip().lower()
-            if lower.startswith("review:") and lower[len("review:") :].strip():
-                cats.add(lower[len("review:") :].strip())
-        for cat in cats:
-            cat_to_lessons.setdefault(cat, []).append(lid)
+        eligible_keys: set[tuple[str, str, int, str]] = set()
+        if skey in ineffective_keys:
+            eligible_keys.update(ev.recurrence_finding_keys)
+        if skey in rebound_keys:
+            eligible_keys.update(ev.rebound_finding_keys)
+        for fkey in eligible_keys:
+            linked = finding_key_to_lessons.setdefault(fkey, [])
+            if ev.lesson_id not in linked:
+                linked.append(ev.lesson_id)
 
-    if not cat_to_lessons:
+    if not finding_key_to_lessons:
         return []
 
-    runs_by_id = {run.id: run for run in runs}
+    runs_by_key: dict[tuple[str, str], RunRecord] = {}
+    distinct_projects: set[str] = set()
+    run_keys_by_id: dict[str, list[tuple[str, str]]] = {}
+    for run in runs:
+        eff_proj = (run.project_id or project_id or "").strip()
+        rkey = (eff_proj, run.id)
+        if rkey not in runs_by_key:
+            runs_by_key[rkey] = run
+            distinct_projects.add(eff_proj)
+            run_keys_by_id.setdefault(run.id, []).append(rkey)
+    single_proj = next(iter(distinct_projects)) if len(distinct_projects) == 1 else None
+
     excerpts: list[IneffectiveFindingExcerpt] = []
-    seen_keys: set[tuple[str, str]] = set()
+    excerpt_index_by_dedupe: dict[tuple[str, str, str], int] = {}
     for finding in findings:
-        if len(excerpts) >= max_excerpts:
-            break
-        if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
+        f_proj = (finding.project_id or "").strip()
+        if f_proj:
+            rkey_opt: tuple[str, str] | None = (f_proj, finding.run_id)
+        elif single_proj is not None:
+            rkey_opt = (single_proj, finding.run_id)
+        else:
+            matches = run_keys_by_id.get(finding.run_id, [])
+            rkey_opt = matches[0] if len(matches) == 1 else None
+        if rkey_opt is None:
             continue
-        cat = finding.category.strip().lower()
-        linked_lessons = cat_to_lessons.get(cat)
+        matched_run = runs_by_key.get(rkey_opt)
+        if matched_run is None:
+            continue
+        fkey = (rkey_opt[0], finding.run_id, finding.round_num, finding.id)
+        linked_lessons = finding_key_to_lessons.get(fkey)
         if not linked_lessons:
             continue
-        run = runs_by_id.get(finding.run_id)
-        if run is None:
+
+        dedupe_key = (
+            rkey_opt[0],
+            finding.run_id,
+            (finding.origin_finding_id or finding.id).strip(),
+        )
+        existing_idx = excerpt_index_by_dedupe.get(dedupe_key)
+        if existing_idx is not None:
+            merged_ids = sorted(set(excerpts[existing_idx].lesson_ids) | set(linked_lessons))
+            excerpts[existing_idx] = excerpts[existing_idx].model_copy(
+                update={"lesson_ids": merged_ids}
+            )
             continue
-        dedupe_key = (finding.run_id, (finding.origin_finding_id or finding.id).strip())
-        if dedupe_key in seen_keys:
+        if len(excerpts) >= max_excerpts:
             continue
-        seen_keys.add(dedupe_key)
 
         raw_excerpt = finding.detail.strip() or finding.evidence_trace.strip() or finding.title
+        excerpt_index_by_dedupe[dedupe_key] = len(excerpts)
         excerpts.append(
             IneffectiveFindingExcerpt(
-                lesson_ids=list(linked_lessons),
+                lesson_ids=sorted(linked_lessons),
                 run_id=finding.run_id,
-                spec_id=run.spec_id,
-                category=cat,
+                spec_id=matched_run.spec_id,
+                category=finding.category.strip().lower(),
                 severity=finding.severity.value,
                 file_path=redact_text(finding.file_path) if finding.file_path else None,
                 title=_truncate_excerpt(finding.title, max_excerpt_chars),
@@ -514,12 +563,22 @@ def _collect_ineffective_finding_excerpts(
     return excerpts
 
 
+def _is_unactionable_health_entry(entry: Mapping[str, Any]) -> bool:
+    """Return True for unflagged or churn-only (`high_code_churn`-only) health summaries."""
+    raw_flags = entry.get("flags") or []
+    return not raw_flags or set(raw_flags) <= {LessonHealthFlag.HIGH_CODE_CHURN.value}
+
+
 def _enforce_garden_brief_byte_budget(
     brief: LessonGardenBrief,
     *,
     max_brief_bytes: int,
 ) -> LessonGardenBrief:
-    """Enforce final UTF-8 JSON byte size by dropping whole low-priority items with counts."""
+    """Enforce final UTF-8 JSON byte size by dropping whole low-priority items with counts.
+
+    Evicts unflagged and churn-only unactionable `lesson_health` entries BEFORE dropping
+    paired `ineffective_finding_excerpts` and `active_specs`.
+    """
     if max_brief_bytes <= 0:
         return brief
     data = brief.model_dump(mode="json")
@@ -532,7 +591,7 @@ def _enforce_garden_brief_byte_budget(
     def _drop_list(key: str, order: Sequence[int]) -> None:
         nonlocal omitted
         lst: list[Any] = data[key]
-        if not lst:
+        if not lst or not order:
             return
         cur_size = _json_byte_len(data)
         if cur_size <= max_brief_bytes:
@@ -544,36 +603,56 @@ def _enforce_garden_brief_byte_budget(
             omitted += dropped
             data["omitted_items_count"] = omitted
 
-    # 1. ineffective_finding_excerpts (tail)
+    # 1. lesson_health: unflagged then churn-only unactionable entries (before excerpts/specs)
+    health_items: list[dict[str, Any]] = data["lesson_health"]
+    unflagged_health = [
+        i for i in range(len(health_items) - 1, -1, -1) if not health_items[i].get("flags")
+    ]
+    churn_only_health = [
+        i
+        for i in range(len(health_items) - 1, -1, -1)
+        if health_items[i].get("flags")
+        and set(health_items[i]["flags"]) <= {LessonHealthFlag.HIGH_CODE_CHURN.value}
+    ]
+    _drop_list("lesson_health", [*unflagged_health, *churn_only_health])
+
+    # 2. ineffective_finding_excerpts (tail)
     _drop_list(
         "ineffective_finding_excerpts",
         range(len(data["ineffective_finding_excerpts"]) - 1, -1, -1),
     )
-    # 2. active_specs (tail)
+    # 3. active_specs (tail)
     _drop_list("active_specs", range(len(data["active_specs"]) - 1, -1, -1))
-    # 3. failure_clusters (lowest occurrence_count first)
+    # 4. failure_clusters (lowest occurrence_count first)
     clusters: list[dict[str, Any]] = data["failure_clusters"]
     cluster_order = sorted(
         range(len(clusters)),
         key=lambda i: (int(clusters[i].get("occurrence_count", 0)), -i),
     )
     _drop_list("failure_clusters", cluster_order)
-    # 4. deprecated_lessons (tail)
+    # 5. deprecated_lessons (tail)
     _drop_list("deprecated_lessons", range(len(data["deprecated_lessons"]) - 1, -1, -1))
-    # 5. candidate_lessons (tail)
+    # 6. candidate_lessons (tail)
     _drop_list("candidate_lessons", range(len(data["candidate_lessons"]) - 1, -1, -1))
-    # 6. lesson_health (unflagged entries first, then tail)
-    health_items: list[dict[str, Any]] = data["lesson_health"]
-    health_order = [
-        i for i in range(len(health_items) - 1, -1, -1) if not health_items[i].get("flags")
-    ] + [i for i in range(len(health_items) - 1, -1, -1) if health_items[i].get("flags")]
-    _drop_list("lesson_health", health_order)
-    # 7. active_lessons (tail)
+    # 7. Remaining actionable lesson_health (tail)
+    _drop_list("lesson_health", range(len(data["lesson_health"]) - 1, -1, -1))
+    # 8. active_lessons (tail)
     _drop_list("active_lessons", range(len(data["active_lessons"]) - 1, -1, -1))
 
     # Final exact check in case `omitted_items_count` digits pushed 1-2 bytes over the cap.
     while _json_byte_len(data) > max_brief_bytes:
         progressed = False
+        # Still prefer dropping any remaining unflagged / churn-only health entry first.
+        rem_health: list[dict[str, Any]] = data["lesson_health"]
+        for idx in range(len(rem_health) - 1, -1, -1):
+            if _is_unactionable_health_entry(rem_health[idx]):
+                rem_health.pop(idx)
+                omitted += 1
+                data["omitted_items_count"] = omitted
+                progressed = True
+                break
+        if progressed:
+            continue
         for key in (
             "ineffective_finding_excerpts",
             "active_specs",
@@ -601,6 +680,7 @@ def build_lesson_garden_brief(
     ctx: WorkspaceContext,
     *,
     watch_branch: str | None = None,
+    pinned_ref: str | None = None,
     git_runner: GardenGitRunnerFn | None = None,
     max_brief_bytes: int = DEFAULT_MAX_BRIEF_BYTES,
     max_excerpt_chars: int = DEFAULT_MAX_EXCERPT_CHARS,
@@ -665,11 +745,15 @@ def build_lesson_garden_brief(
     git_audit: dict[str, LessonGitAuditResult] = {}
     if ctx.target_repo.is_dir() and lessons:
         adapted_git_runner = _adapt_git_runner_to_bytes(git_runner)
-        pinned_audit_ref = resolve_lesson_audit_ref(
-            ctx.target_repo,
-            watch_branch=watch_branch,
-            default_branch=ctx.config.default_branch,
-            git_runner=adapted_git_runner,
+        pinned_audit_ref = (
+            pinned_ref
+            if pinned_ref is not None
+            else resolve_lesson_audit_ref(
+                ctx.target_repo,
+                watch_branch=watch_branch,
+                default_branch=ctx.config.default_branch,
+                git_runner=adapted_git_runner,
+            )
         )
         git_audit = collect_lesson_git_audit(
             ctx.target_repo,
@@ -684,21 +768,19 @@ def build_lesson_garden_brief(
         owner=None,
     )
     specs_by_id = {spec.id.strip().upper(): spec for spec in all_specs}
-    health_summaries = [
-        redact_lesson_health_summary(item)
-        for item in compute_lesson_health(
-            lessons=lessons,
-            runs=runs,
-            steps=steps,
-            findings=findings,
-            specs_by_id=specs_by_id,
-            policy=ctx.config.lesson_policy,
-            project_id=ctx.project_id,
-            evidence_scope=evidence_scope,
-            git_audit_by_lesson=git_audit,
-            now=now_utc,
-        )
-    ]
+    raw_health_summaries, attribution_evidence = compute_lesson_health_with_evidence(
+        lessons=lessons,
+        runs=runs,
+        steps=steps,
+        findings=findings,
+        specs_by_id=specs_by_id,
+        policy=ctx.config.lesson_policy,
+        project_id=ctx.project_id,
+        evidence_scope=evidence_scope,
+        git_audit_by_lesson=git_audit,
+        now=now_utc,
+    )
+    health_summaries = [redact_lesson_health_summary(item) for item in raw_health_summaries]
 
     redacted_lessons = [redact_lesson(item) for item in lessons]
     active_lessons = [item for item in redacted_lessons if item.status == LessonStatus.ACTIVE]
@@ -720,9 +802,13 @@ def build_lesson_garden_brief(
 
     ineffective_excerpts = _collect_ineffective_finding_excerpts(
         lessons=lessons,
-        health_summaries=health_summaries,
+        health_summaries=raw_health_summaries,
         runs=runs,
         findings=findings,
+        steps=steps,
+        specs_by_id=specs_by_id,
+        project_id=ctx.project_id,
+        attribution_evidence=attribution_evidence,
         max_excerpt_chars=max_excerpt_chars,
     )
 
@@ -1155,8 +1241,9 @@ def garden_lessons_and_materialize(
 
     if dry_run and curator is None:
         return LessonGardenRunResult(
-            gardened=True,
-            skipped=False,
+            gardened=False,
+            skipped=True,
+            skip_reason="dry_run_curator_disabled",
             dry_run=True,
             decision=None,
             gardened_at=gardened_iso,

@@ -406,6 +406,7 @@ def test_harness_api_multi_project_lesson_health_owner_filter_db_degradation_and
                             round_num=0,
                             severity=FindingSeverity.BLOCKER,
                             category="security",
+                            file_path="app/core.py",
                             title="Beta security recurrence",
                         )
                     ]
@@ -474,6 +475,21 @@ def test_harness_api_multi_project_lesson_health_owner_filter_db_degradation_and
         assert all(h["evidence_scope"] == "owner_filtered" for h in owner_data["lesson_health"])
         assert all("graduation_ready" not in h["flags"] for h in owner_data["lesson_health"])
         assert not any("graduation-ready" in s["title"] for s in owner_data["suggestions"])
+
+    # Separate unknown-path negative check: missing file_path on a beta finding never attributes
+    # recurrence or fabricates clean graduation.
+    beta_ctx_check = load_workspace_project_context(tmp_path, "beta")
+    with sqlite3.connect(beta_ctx_check.runtime_db) as db:
+        db.execute("UPDATE review_findings SET file_path = NULL WHERE id = 'f-beta-sec'")
+    with TestClient(create_workspace_app(tmp_path)) as client:
+        unk_resp = client.get("/api/harness?project=beta")
+        assert unk_resp.status_code == 200
+        unk_beta = unk_resp.json()["lesson_health"][0]
+        assert unk_beta["inject_runs_count"] == 1
+        assert unk_beta["reviewed_inject_runs_count"] == 0
+        assert unk_beta["recurrence_runs_count"] is None
+        assert "ineffective" not in unk_beta["flags"]
+        assert "graduation_ready" not in unk_beta["flags"]
 
     # Corrupt alpha DB and delete beta DB -> graceful evidence_scope="unavailable"
     alpha_ctx = load_workspace_project_context(tmp_path, "alpha")

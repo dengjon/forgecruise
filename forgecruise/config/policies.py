@@ -572,13 +572,14 @@ class BoundaryPolicyConfig(BaseModel):
 class LessonPolicyConfig(BaseModel):
     """Declarative lesson injection budget and read-only health threshold policy."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     max_injected_lessons: int = Field(default=8, ge=1, le=50)
     max_injected_bytes: int = Field(default=6144, ge=512, le=32768)
     dormant_min_runs: int = Field(default=15, ge=1, le=500)
     candidate_stale_days: int = Field(default=30, ge=1, le=365)
     high_churn_commits: int = Field(default=20, ge=1, le=1000)
+    high_churn_min_repo_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
     churn_window_days: int = Field(default=90, ge=1, le=3650)
     ineffective_min_injections: int = Field(default=3, ge=1, le=100)
     ineffective_recurrence_rate: float = Field(default=0.5, gt=0.0, le=1.0)
@@ -591,6 +592,13 @@ class LessonPolicyConfig(BaseModel):
         if isinstance(data, Mapping):
             return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
         return data
+
+    @field_validator("high_churn_min_repo_fraction", mode="before")
+    @classmethod
+    def _reject_bool_fraction(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("high_churn_min_repo_fraction cannot be a boolean")
+        return value
 
 
 def compute_boundary_policy_digest(

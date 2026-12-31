@@ -1667,6 +1667,9 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
     spec_web = SpecContract(
         id="FIX-002", slug="web-fix", title="Web fix", kind=SpecKind.FIX, allowed_paths=["web/"]
     )
+    spec_ops = SpecContract(
+        id="FIX-003", slug="ops-fix", title="Ops fix", kind=SpecKind.FIX, allowed_paths=["ops/"]
+    )
     runs = [
         RunRecord(
             id="run-001",
@@ -1694,6 +1697,24 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
             target_branch="main",
             changed_files=["web/index.ts"],
             started_at="2026-12-12T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-004",
+            spec_id="FIX-003",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-003-1",
+            target_branch="main",
+            changed_files=["ops/job.py"],
+            started_at="2026-12-13T00:00:00Z",
+        ),
+        RunRecord(
+            id="run-005",
+            spec_id="FIX-003",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-003-2",
+            target_branch="main",
+            changed_files=["ops/job.py"],
+            started_at="2026-12-14T00:00:00Z",
         ),
     ]
     all_steps = [
@@ -1762,6 +1783,27 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
             summary="review",
             started_at="2026-12-12T00:02:00Z",
         ),
+        # run-004 & run-005: eligible ops/ coding opportunities where LES-006 was never injected
+        TimelineStep(
+            id="st-4a",
+            run_id="run-004",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            started_at="2026-12-13T00:01:00Z",
+        ),
+        TimelineStep(
+            id="st-5a",
+            run_id="run-005",
+            seq=1,
+            round_num=0,
+            kind=StepKind.CODING,
+            status=StepStatus.PASSED,
+            summary="coding",
+            started_at="2026-12-14T00:01:00Z",
+        ),
     ]
     findings = [
         ReviewFinding(
@@ -1770,6 +1812,7 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
             round_num=0,
             severity=FindingSeverity.BLOCKER,
             category="security",
+            file_path="app/core.py",
             title="Rebound security bug",
             detail="FINDING_DETAIL_SECRET_995",
         ),
@@ -1779,6 +1822,7 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
             round_num=0,
             severity=FindingSeverity.MAJOR,
             category="correctness",
+            file_path="app/core.py",
             title="Correctness issue 1",
             detail="FINDING_DETAIL_SECRET_996",
         ),
@@ -1788,6 +1832,7 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
             round_num=0,
             severity=FindingSeverity.MAJOR,
             category="correctness",
+            file_path="app/core.py",
             title="Correctness issue 2",
             detail="FINDING_DETAIL_SECRET_997",
         ),
@@ -1807,7 +1852,7 @@ def test_lesson_health_suggestions_are_template_only_with_zero_guidance_leak() -
         lessons=lessons,
         steps=[],  # failed_steps empty; all_steps passed separately (B3)
         all_steps=all_steps,
-        specs_by_id={"FIX-001": spec_app, "FIX-002": spec_web},
+        specs_by_id={"FIX-001": spec_app, "FIX-002": spec_web, "FIX-003": spec_ops},
         lesson_policy=policy,
         cli_project_flag="--project my proj",
         evidence_scope="project",
@@ -2127,6 +2172,7 @@ def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
             round_num=0,
             severity=FindingSeverity.BLOCKER,
             category="security",
+            file_path="app/auth.py",
             title="Beta recurrence only",
         )
     ]
@@ -2158,6 +2204,17 @@ def test_build_harness_snapshot_multi_project_lesson_health_isolation() -> None:
         runs=[runs[0], beta], findings=findings, lessons=lessons[:1], steps_by_run=steps_by_run
     )
     assert mixed.lesson_health[0] == by_proj[("alpha", "LES-001")]
+
+    # Unknown/missing finding file_path never falsely attributes recurrence or clean graduation.
+    unknown_path_snap = build_harness_snapshot(
+        runs=runs,
+        findings=[findings[0].model_copy(update={"file_path": None})],
+        lessons=lessons,
+        steps_by_run=steps_by_run,
+    )
+    unknown_by_proj = {(h.project_id, h.lesson_id): h for h in unknown_path_snap.lesson_health}
+    assert unknown_by_proj[("beta", "LES-001")].reviewed_inject_runs_count == 0
+    assert unknown_by_proj[("beta", "LES-001")].recurrence_runs_count is None
 
 
 def test_distill_from_run_filters_refuted_and_labels_change_context_honestly(

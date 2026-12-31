@@ -3401,6 +3401,7 @@ def test_harness_multi_project_lesson_health_aggregation_and_redaction_parity(
                             round_num=0,
                             severity=FindingSeverity.MAJOR,
                             category="security",
+                            file_path="app/core.py",
                             title="Security issue",
                         )
                     ]
@@ -3435,6 +3436,20 @@ def test_harness_multi_project_lesson_health_aggregation_and_redaction_parity(
         assert cli_alpha.exit_code == 0, cli_alpha.stdout
         api_alpha = client.get("/api/harness", params={"project": "alpha"}).json()
         assert json.loads(cli_alpha.stdout) == api_alpha
+
+    # Separate unknown-path negative check: missing file_path neither attributes recurrence
+    # nor fabricates clean reviewed observation.
+    import sqlite3
+
+    alpha_ctx = load_workspace_project_context(ws, "alpha")
+    with sqlite3.connect(alpha_ctx.runtime_db) as db:
+        db.execute("UPDATE review_findings SET file_path = NULL WHERE id = 'f-a-1'")
+    with TestClient(create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")) as client:
+        unk_alpha = client.get("/api/harness", params={"project": "alpha"}).json()
+        h_unk = unk_alpha["lesson_health"][0]
+        assert h_unk["inject_runs_count"] == 1
+        assert h_unk["reviewed_inject_runs_count"] == 0
+        assert h_unk["recurrence_runs_count"] is None
 
 
 def test_api_exposes_boundary_pause_digest_and_ro_v7_fallback(temp_repo: Path) -> None:

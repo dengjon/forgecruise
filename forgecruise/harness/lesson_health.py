@@ -4,16 +4,27 @@ from __future__ import annotations
 
 import os
 import re
+import selectors
 import subprocess
+import time
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Literal
 
 from forgecruise.config import LessonPolicyConfig
-from forgecruise.harness.lessons import render_lesson_prompt_block
+from forgecruise.harness.lessons import (
+    _matching_globs_for_scope,
+    _research_lesson_passes_hygiene,
+    is_research_derived_lesson,
+    render_lesson_prompt_block,
+)
+from forgecruise.harness.telemetry import is_research_run
 from forgecruise.models import (
     FindingDisposition,
     Lesson,
@@ -34,8 +45,10 @@ from forgecruise.projections import parse_iso_utc, pick_newer_iso
 from forgecruise.workspace import match_repo_path_rule, paths_may_overlap
 
 GitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]
+FindingAnchorMatch = Literal["match", "no_match", "unknown"]
 
-_MAX_CHURN_PATHSPECS = 200
+_MAX_CHURN_BATCH_BYTES = 32 * 1024
+_MAX_CHURN_OUTPUT_BYTES = 4 * 1024 * 1024
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _DIRECT_GIT_PSEUDOREFS: frozenset[str] = frozenset(
     {
@@ -89,6 +102,17 @@ class LessonGitAuditResult:
     matched_files_count: int | None = None
     unmatched_globs: list[str] = field(default_factory=list)
     churn_commits: int | None = None
+    repo_churn_commits: int | None = None
+
+
+@dataclass(frozen=True)
+class LessonHealthAttributionEvidence:
+    """Internal project-scoped finding IDs attributed to one Lesson (never exposed in API)."""
+
+    project_id: str | None
+    lesson_id: str
+    recurrence_finding_keys: frozenset[tuple[str, str, int, str]] = frozenset()
+    rebound_finding_keys: frozenset[tuple[str, str, int, str]] = frozenset()
 
 
 def _build_git_clean_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -134,6 +158,131 @@ def _default_git_runner(
         timeout=timeout_sec,
         check=False,
     )
+
+
+def _run_git_bounded_bytes(
+    argv: list[str],
+    repo_dir: Path,
+    *,
+    timeout_sec: float,
+    max_output_bytes: int,
+) -> subprocess.CompletedProcess[bytes] | None:
+    """Execute a local read-only Git command with strict deadline and stdout byte cap.
+
+    Returns `None` on spawn error, timeout, or stdout exceeding `max_output_bytes`.
+    """
+    run_argv = (
+        [argv[0], "--no-optional-locks", *argv[1:]]
+        if argv and argv[0] == "git" and "--no-optional-locks" not in argv
+        else argv
+    )
+    try:
+        proc = subprocess.Popen(
+            run_argv,
+            cwd=repo_dir,
+            env=_build_git_clean_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        return None
+
+    assert proc.stdout is not None
+    out_buf = bytearray()
+    deadline = time.monotonic() + max(0.001, timeout_sec)
+    cap = max(1, max_output_bytes)
+    exceeded = False
+    timed_out = False
+
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = selector.select(min(0.05, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        with suppress(BlockingIOError, OSError):
+                            while True:
+                                tail = os.read(
+                                    proc.stdout.fileno(),
+                                    min(4096, cap + 1 - len(out_buf)),
+                                )
+                                if not tail:
+                                    break
+                                out_buf.extend(tail)
+                                if len(out_buf) > cap:
+                                    exceeded = True
+                                    break
+                        break
+                    continue
+                try:
+                    chunk = os.read(proc.stdout.fileno(), min(4096, cap + 1 - len(out_buf)))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    exceeded = True
+                    break
+                if not chunk:
+                    break
+                out_buf.extend(chunk)
+                if len(out_buf) > cap:
+                    exceeded = True
+                    break
+    finally:
+        with suppress(OSError):
+            proc.stdout.close()
+        if not timed_out and not exceeded:
+            try:
+                proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        if timed_out or exceeded or proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+
+    if timed_out or exceeded or proc.returncode is None:
+        return None
+    return subprocess.CompletedProcess(
+        args=run_argv,
+        returncode=proc.returncode,
+        stdout=bytes(out_buf),
+        stderr=b"",
+    )
+
+
+def _chunk_pathspecs_by_bytes(
+    paths: Sequence[str],
+    *,
+    max_batch_bytes: int = _MAX_CHURN_BATCH_BYTES,
+) -> list[list[str]]:
+    """Partition repo-relative literal pathspecs into UTF-8 byte-bounded argv batches."""
+    if not paths:
+        return []
+    limit = max(1, max_batch_bytes)
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for rel_path in paths:
+        item_bytes = len(rel_path.encode("utf-8")) + 1
+        if current and current_bytes + item_bytes > limit:
+            batches.append(current)
+            current = [rel_path]
+            current_bytes = item_bytes
+        else:
+            current.append(rel_path)
+            current_bytes += item_bytes
+    if current:
+        batches.append(current)
+    return batches
 
 
 def resolve_lesson_audit_ref(
@@ -223,13 +372,41 @@ def collect_lesson_git_audit(
     git_runner: GitRunnerFn | None = None,
     timeout_sec: float = 10.0,
     pinned_ref: str | None = None,
+    max_batch_bytes: int = _MAX_CHURN_BATCH_BYTES,
+    max_output_bytes: int = _MAX_CHURN_OUTPUT_BYTES,
 ) -> dict[str, LessonGitAuditResult]:
     """Explicit opt-in Git glob coverage and code-churn audit (never invoked on hot HTTP paths)."""
     if not lessons:
         return {}
     eff_policy = policy or LessonPolicyConfig()
-    runner = git_runner or _default_git_runner
     base_git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    literal_git = [*base_git, "--literal-pathspecs"]
+    deadline = time.monotonic() + max(0.001, timeout_sec)
+
+    def _invoke_git(
+        argv: list[str],
+        *,
+        output_cap: int = max_output_bytes,
+    ) -> subprocess.CompletedProcess[bytes] | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or output_cap <= 0:
+            return None
+        if git_runner is None:
+            return _run_git_bounded_bytes(
+                argv,
+                repo_dir,
+                timeout_sec=remaining,
+                max_output_bytes=output_cap,
+            )
+        try:
+            proc = git_runner(argv, repo_dir, timeout_sec)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if time.monotonic() > deadline:
+            return None
+        if len(proc.stdout) > output_cap:
+            return None
+        return proc
 
     clean_ref: str | None = None
     if pinned_ref is not None and pinned_ref.strip():
@@ -238,34 +415,29 @@ def collect_lesson_git_audit(
     used_pinned_ref = False
     ls_proc: subprocess.CompletedProcess[bytes] | None = None
     if clean_ref is not None:
-        try:
-            pinned_proc = runner(
-                [*base_git, "ls-tree", "-r", "-z", "--name-only", clean_ref],
-                repo_dir,
-                timeout_sec,
-            )
-        except (OSError, subprocess.SubprocessError):
+        pinned_proc = _invoke_git(
+            [*base_git, "ls-tree", "-r", "-z", "--name-only", clean_ref],
+            output_cap=max_output_bytes,
+        )
+        if pinned_proc is None:
             return {}
         if pinned_proc.returncode == 0:
             ls_proc = pinned_proc
             used_pinned_ref = True
 
     if ls_proc is None:
-        try:
-            ls_proc = runner([*base_git, "ls-files", "-z"], repo_dir, timeout_sec)
-        except (OSError, subprocess.SubprocessError):
-            return {}
-        if ls_proc.returncode != 0:
+        ls_proc = _invoke_git([*base_git, "ls-files", "-z"], output_cap=max_output_bytes)
+        if ls_proc is None or ls_proc.returncode != 0:
             return {}
 
     tracked_files = [
         entry.decode("utf-8", errors="replace") for entry in ls_proc.stdout.split(b"\x00") if entry
     ]
     audit_rev = clean_ref if (used_pinned_ref and clean_ref is not None) else "HEAD"
-
-    results: dict[str, LessonGitAuditResult] = {}
     since_arg = f"--since={eff_policy.churn_window_days}.days.ago"
 
+    matched_by_lesson: list[tuple[Lesson, list[str], list[str], list[str]]] = []
+    any_matched = False
     for lesson in lessons:
         clean_globs = [g.strip() for g in lesson.path_globs if g.strip()]
         matched_set: set[str] = set()
@@ -285,37 +457,84 @@ def collect_lesson_git_audit(
                 unmatched_globs.append(glob)
 
         matched_files = sorted(matched_set)
-        matched_count = len(matched_files)
+        if matched_files:
+            any_matched = True
+        matched_by_lesson.append((lesson, clean_globs, matched_files, unmatched_globs))
 
+    # Count global pinned-ref commits ONCE per audit window whenever any lesson matches files.
+    repo_churn_commits: int | None = None
+    if any_matched:
+        global_proc = _invoke_git(
+            [*base_git, "rev-list", "--count", since_arg, audit_rev],
+            output_cap=min(max_output_bytes, 64),
+        )
+        if global_proc is not None and global_proc.returncode == 0:
+            raw_global = global_proc.stdout.decode("utf-8", errors="replace").strip()
+            if raw_global.isdigit():
+                repo_churn_commits = int(raw_global)
+
+    results: dict[str, LessonGitAuditResult] = {}
+    for lesson, clean_globs, matched_files, unmatched_globs in matched_by_lesson:
+        matched_count = len(matched_files)
         churn_commits: int | None = 0
         if matched_count > 0:
             if "**" in clean_globs:
-                rev_argv = [*base_git, "rev-list", "--count", since_arg, audit_rev]
+                churn_commits = repo_churn_commits
             else:
-                rev_argv = [
-                    *base_git,
-                    "rev-list",
-                    "--count",
-                    since_arg,
-                    audit_rev,
-                    "--",
-                    *matched_files[:_MAX_CHURN_PATHSPECS],
-                ]
-            try:
-                rev_proc = runner(rev_argv, repo_dir, timeout_sec)
-            except (OSError, subprocess.SubprocessError):
-                churn_commits = None
-            else:
-                if rev_proc.returncode == 0:
-                    raw_count = rev_proc.stdout.decode("utf-8", errors="replace").strip()
-                    churn_commits = int(raw_count) if raw_count.isdigit() else None
+                batches = _chunk_pathspecs_by_bytes(matched_files, max_batch_bytes=max_batch_bytes)
+                if len(batches) == 1:
+                    rev_proc = _invoke_git(
+                        [
+                            *literal_git,
+                            "rev-list",
+                            "--count",
+                            since_arg,
+                            audit_rev,
+                            "--",
+                            *batches[0],
+                        ],
+                        output_cap=min(max_output_bytes, 64),
+                    )
+                    if rev_proc is not None and rev_proc.returncode == 0:
+                        raw_count = rev_proc.stdout.decode("utf-8", errors="replace").strip()
+                        churn_commits = int(raw_count) if raw_count.isdigit() else None
+                    else:
+                        churn_commits = None
                 else:
-                    churn_commits = None
+                    seen_commits: set[str] = set()
+                    remaining_output = max_output_bytes
+                    complete = True
+                    for batch in batches:
+                        if remaining_output <= 0:
+                            complete = False
+                            break
+                        rev_proc = _invoke_git(
+                            [*literal_git, "rev-list", since_arg, audit_rev, "--", *batch],
+                            output_cap=remaining_output,
+                        )
+                        if rev_proc is None or rev_proc.returncode != 0:
+                            complete = False
+                            break
+                        remaining_output -= len(rev_proc.stdout)
+                        for raw_line in rev_proc.stdout.decode(
+                            "utf-8", errors="replace"
+                        ).splitlines():
+                            sha = raw_line.strip()
+                            if not sha:
+                                continue
+                            if not _HEX_SHA_RE.fullmatch(sha):
+                                complete = False
+                                break
+                            seen_commits.add(sha.lower())
+                        if not complete:
+                            break
+                    churn_commits = len(seen_commits) if complete else None
 
         results[lesson.id] = LessonGitAuditResult(
             matched_files_count=matched_count,
             unmatched_globs=unmatched_globs,
             churn_commits=churn_commits,
+            repo_churn_commits=repo_churn_commits,
         )
     return results
 
@@ -351,11 +570,81 @@ def _target_step_kinds_for_anchors(step_keys: set[str], gate_keys: set[str]) -> 
     return kinds or {StepKind.VERIFY}
 
 
-def _finding_matches_review_anchors(finding: ReviewFinding, review_cats: set[str]) -> bool:
-    """Return True iff `finding` is active, merge-blocking, and matches `review_cats`."""
+def _validate_finding_file_path(raw_path: str | None) -> str | None:
+    """Strictly validate a finding's repo-relative path BEFORE workspace normalization.
+
+    Rejects missing/empty paths, NUL bytes/control characters, absolute paths, UNC paths,
+    Windows drive prefixes, and `..` traversal segments while preserving leading dotfiles
+    (e.g., `.github/...`).
+    """
+    if raw_path is None or not isinstance(raw_path, str):
+        return None
+    if "\x00" in raw_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+        return None
+    stripped = raw_path.strip()
+    if not stripped:
+        return None
+    # Reject POSIX absolute (`/...`), Windows rooted (`\...`), and UNC (`//...`, `\\...`).
+    if stripped.startswith(("/", "\\")):
+        return None
+    # Reject Windows drive prefixes (`C:\...`, `C:/...`, `c:foo`).
+    if len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":":
+        return None
+
+    posix_path = stripped.replace("\\", "/")
+    while posix_path.startswith("./"):
+        posix_path = posix_path[2:]
+    if not posix_path or posix_path.startswith("/"):
+        return None
+    if len(posix_path) >= 2 and posix_path[0].isalpha() and posix_path[1] == ":":
+        return None
+
+    raw_segments = posix_path.split("/")
+    if any(seg == ".." for seg in raw_segments):
+        return None
+    segments = [seg for seg in raw_segments if seg not in {"", "."}]
+    if not segments:
+        return None
+    return unicodedata.normalize("NFC", "/".join(segments))
+
+
+def _classify_finding_review_anchors(
+    finding: ReviewFinding,
+    review_cats: set[str],
+    path_globs: Sequence[str] = (),
+) -> FindingAnchorMatch:
+    """Classify an active merge-blocking finding against category + path_globs anchors.
+
+    Returns:
+      - `"match"`: active, merge-blocking, matching category, and matching `path_globs` (when set).
+      - `"unknown"`: active, merge-blocking, matching category, non-empty `path_globs` (including
+        `**`), but `finding.file_path` is missing or failed strict pre-normalization validation.
+      - `"no_match"`: otherwise (non-active, non-blocking, category mismatch, or valid path
+        outside `path_globs`).
+    """
     if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
-        return False
-    return finding.category.strip().lower() in review_cats
+        return "no_match"
+    if finding.category.strip().lower() not in review_cats:
+        return "no_match"
+    clean_globs = [g.strip() for g in path_globs if g and g.strip()]
+    if not clean_globs:
+        return "match"
+    valid_path = _validate_finding_file_path(finding.file_path)
+    if valid_path is None:
+        return "unknown"
+    for glob in clean_globs:
+        if glob == "**" or match_repo_path_rule(valid_path, glob):
+            return "match"
+    return "no_match"
+
+
+def _finding_matches_review_anchors(
+    finding: ReviewFinding,
+    review_cats: set[str],
+    path_globs: Sequence[str] = (),
+) -> bool:
+    """Return True iff `finding` is active, merge-blocking, and matches category + path anchors."""
+    return _classify_finding_review_anchors(finding, review_cats, path_globs) == "match"
 
 
 def _step_matches_vg_anchors(
@@ -460,33 +749,102 @@ def _strict_shadow_scope_matches(
     return False
 
 
-def compute_lesson_health(
+def _is_dormancy_opportunity_run(
+    lesson: Lesson,
+    run: RunRecord,
+    run_steps: Sequence[TimelineStep],
+    spec: SpecContract | None,
+    *,
+    baseline_dt: datetime,
+    run_dt: datetime | None,
+) -> bool:
+    """Return True iff `run` offered a real post-baseline coding/autofix/recovery opportunity."""
+    if lesson.superseded_by is not None:
+        return False
+    if run_dt is None or run_dt <= baseline_dt:
+        return False
+    if is_research_run(run):
+        return False
+    if spec is None or spec.research is not None:
+        return False
+    if spec.kind not in lesson.applies_to_kinds:
+        return False
+
+    is_research = is_research_derived_lesson(lesson)
+    # Production selection (`LessonProvider = Callable[[SpecContract], list[Lesson]]`)
+    # matches against `spec.allowed_paths`, never `run.changed_files`.
+    matched_globs = _matching_globs_for_scope(
+        spec.allowed_paths,
+        lesson.path_globs,
+        changed_files=None,
+        allow_empty_scope_fallback=not is_research,
+    )
+    if not matched_globs:
+        return False
+
+    for step in run_steps:
+        if step.kind not in _INJECTION_STEP_KINDS or step.status == StepStatus.SKIPPED:
+            continue
+        step_dt = parse_iso_utc(step.started_at)
+        if step_dt is None or step_dt <= baseline_dt:
+            continue
+        if is_research and not _research_lesson_passes_hygiene(lesson, now_utc=step_dt):
+            continue
+        return True
+    return False
+
+
+def _compute_repo_relative_churn_threshold(
+    policy: LessonPolicyConfig,
+    repo_churn_commits: int,
+) -> int:
+    """Compute `max(high_churn_commits, ceil(fraction * repo_churn_commits))`."""
+    frac_dec = Decimal(str(policy.high_churn_min_repo_fraction))
+    scaled = int((frac_dec * repo_churn_commits).to_integral_value(rounding=ROUND_CEILING))
+    return max(policy.high_churn_commits, scaled)
+
+
+def compute_lesson_health_with_evidence(
     *,
     lessons: Sequence[Lesson],
     runs: Sequence[RunRecord],
     steps: Sequence[TimelineStep] = (),
     findings: Sequence[ReviewFinding] = (),
-    specs_by_id: Mapping[str, SpecContract] | None = None,
+    specs_by_id: Mapping[str, SpecContract] | Mapping[tuple[str, str], SpecContract] | None = None,
     policy: LessonPolicyConfig | None = None,
     project_id: str | None = None,
     evidence_scope: Literal["project", "owner_filtered", "unavailable"] = "project",
     git_audit_by_lesson: Mapping[str, LessonGitAuditResult] | None = None,
     now: datetime | None = None,
-) -> list[LessonHealthSummary]:
-    """Compute pure zero-subprocess read-only health metrics and flags for every Lesson."""
+) -> tuple[list[LessonHealthSummary], dict[tuple[str, str], LessonHealthAttributionEvidence]]:
+    """Compute pure zero-subprocess read-only health metrics and internal attribution evidence."""
     if not lessons:
-        return []
+        return [], {}
 
     eff_policy = policy or LessonPolicyConfig()
     now_dt = now.astimezone(UTC) if now is not None else datetime.now(UTC)
-    specs_lookup: dict[str, SpecContract] = {
-        k.strip().upper(): v for k, v in (specs_by_id or {}).items() if k.strip()
-    }
+
+    specs_by_str: dict[str, SpecContract] = {}
+    specs_by_proj_and_id: dict[tuple[str, str], SpecContract] = {}
+    for raw_key, spec_obj in (specs_by_id or {}).items():
+        if isinstance(raw_key, tuple) and len(raw_key) == 2:
+            p_norm = (raw_key[0] or "").strip()
+            s_norm = raw_key[1].strip().upper()
+            if s_norm:
+                specs_by_proj_and_id[(p_norm, s_norm)] = spec_obj
+        elif isinstance(raw_key, str) and raw_key.strip():
+            s_norm = raw_key.strip().upper()
+            spec_proj = getattr(spec_obj, "project_id", None)
+            if isinstance(spec_proj, str) and spec_proj.strip():
+                specs_by_proj_and_id[(spec_proj.strip(), s_norm)] = spec_obj
+            specs_by_str[s_norm] = spec_obj
 
     # Deduplicate runs strictly by `(project_id, run_id)`.
     unique_runs: list[tuple[tuple[str, str], RunRecord]] = []
     seen_run_keys: set[tuple[str, str]] = set()
     distinct_projects: set[str] = set()
+    run_keys_by_id: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    spec_projects_seen: dict[str, set[str]] = defaultdict(set)
     for run in runs:
         eff_proj = (run.project_id or project_id or "").strip()
         rkey = (eff_proj, run.id)
@@ -495,13 +853,38 @@ def compute_lesson_health(
         seen_run_keys.add(rkey)
         distinct_projects.add(eff_proj)
         unique_runs.append((rkey, run))
+        run_keys_by_id[run.id].append(rkey)
+        spec_projects_seen[run.spec_id.strip().upper()].add(eff_proj)
 
     single_proj = next(iter(distinct_projects)) if len(distinct_projects) == 1 else None
 
+    def _resolve_same_project_spec(eff_proj: str, spec_id: str) -> SpecContract | None:
+        s_norm = spec_id.strip().upper()
+        if not s_norm:
+            return None
+        direct = specs_by_proj_and_id.get((eff_proj, s_norm))
+        if direct is not None:
+            return direct
+        candidate = specs_by_str.get(s_norm)
+        if candidate is None:
+            return None
+        cand_proj = getattr(candidate, "project_id", None)
+        if isinstance(cand_proj, str) and cand_proj.strip():
+            return candidate if cand_proj.strip() == eff_proj else None
+        if len(distinct_projects) <= 1:
+            return candidate
+        if spec_projects_seen.get(s_norm) == {eff_proj}:
+            return candidate
+        return None
+
     steps_by_run: dict[tuple[str, str], list[TimelineStep]] = defaultdict(list)
     for step in steps:
-        skey = (single_proj, step.run_id) if single_proj is not None else ("", step.run_id)
-        if skey in seen_run_keys:
+        if single_proj is not None:
+            skey: tuple[str, str] | None = (single_proj, step.run_id)
+        else:
+            matches = run_keys_by_id.get(step.run_id, ())
+            skey = matches[0] if len(matches) == 1 else None
+        if skey is not None and skey in seen_run_keys:
             steps_by_run[skey].append(step)
     for step_list in steps_by_run.values():
         if len(step_list) > 1 and any(s.seq > 0 for s in step_list):
@@ -511,12 +894,13 @@ def compute_lesson_health(
     for finding in findings:
         f_proj = (finding.project_id or "").strip()
         if f_proj:
-            fkey = (f_proj, finding.run_id)
+            fkey: tuple[str, str] | None = (f_proj, finding.run_id)
         elif single_proj is not None:
             fkey = (single_proj, finding.run_id)
         else:
-            fkey = ("", finding.run_id)
-        if fkey in seen_run_keys:
+            matches = run_keys_by_id.get(finding.run_id, ())
+            fkey = matches[0] if len(matches) == 1 else None
+        if fkey is not None and fkey in seen_run_keys:
             findings_by_run[fkey].append(finding)
 
     run_started_dts: dict[tuple[str, str], datetime | None] = {
@@ -524,9 +908,11 @@ def compute_lesson_health(
     }
 
     summaries: list[LessonHealthSummary] = []
+    evidence_by_key: dict[tuple[str, str], LessonHealthAttributionEvidence] = {}
 
     for lesson in lessons:
         eff_lesson_proj = lesson.project_id if lesson.project_id is not None else project_id
+        eff_lesson_proj_key = (eff_lesson_proj or "").strip()
         prompt_bytes = len(render_lesson_prompt_block(lesson).encode("utf-8"))
 
         target_cats = {c.strip().lower() for c in lesson.target_categories if c.strip()}
@@ -568,8 +954,15 @@ def compute_lesson_health(
             else None
         )
 
+        recurrence_finding_keys: set[tuple[str, str, int, str]] = set()
+        rebound_finding_keys: set[tuple[str, str, int, str]] = set()
+        exposed_run_keys: set[tuple[str, str]] = set()
+        same_project_runs = [
+            (rkey, run) for rkey, run in unique_runs if rkey[0] == eff_lesson_proj_key
+        ]
+
         if evidence_scope != "unavailable":
-            for rkey, run in unique_runs:
+            for rkey, run in same_project_runs:
                 rsteps: Sequence[TimelineStep] = steps_by_run.get(rkey, [])
                 rfindings: Sequence[ReviewFinding] = findings_by_run.get(rkey, [])
 
@@ -581,6 +974,7 @@ def compute_lesson_health(
                 has_any_exposure = bool(inject_indices) or (lesson.id in run.lessons_used)
 
                 if has_any_exposure:
+                    exposed_run_keys.add(rkey)
                     inject_runs_count += 1
                     if inject_indices:
                         for idx in inject_indices:
@@ -632,17 +1026,22 @@ def compute_lesson_health(
                             observed = bool(valid_review_rounds)
 
                         if observed:
-                            reviewed_inject_runs_count += 1
                             if is_anchored:
-                                rev_recurred = bool(
-                                    has_review_anchor
-                                    and valid_review_rounds
-                                    and any(
-                                        f.round_num in valid_review_rounds
-                                        and _finding_matches_review_anchors(f, all_review_cats)
-                                        for f in rfindings
-                                    )
-                                )
+                                matched_rev_findings: list[ReviewFinding] = []
+                                has_unknown_rev = False
+                                if has_review_anchor and valid_review_rounds:
+                                    for finding in rfindings:
+                                        if finding.round_num not in valid_review_rounds:
+                                            continue
+                                        verdict = _classify_finding_review_anchors(
+                                            finding, all_review_cats, lesson.path_globs
+                                        )
+                                        if verdict == "match":
+                                            matched_rev_findings.append(finding)
+                                        elif verdict == "unknown":
+                                            has_unknown_rev = True
+
+                                rev_recurred = bool(matched_rev_findings)
                                 vg_recurred = bool(
                                     has_vg_anchor
                                     and has_vg_obs
@@ -657,20 +1056,33 @@ def compute_lesson_health(
                                     )
                                 )
                                 if rev_recurred or vg_recurred:
+                                    reviewed_inject_runs_count += 1
                                     recurrence_runs_raw += 1
+                                    for finding in matched_rev_findings:
+                                        recurrence_finding_keys.add(
+                                            (rkey[0], run.id, finding.round_num, finding.id)
+                                        )
+                                elif not has_unknown_rev:
+                                    # Unknown/missing path never fabricates clean graduation.
+                                    reviewed_inject_runs_count += 1
+                            else:
+                                reviewed_inject_runs_count += 1
 
                 # Strict shadow-retirement eligibility for DEPRECATED lessons.
                 elif lesson.status == LessonStatus.DEPRECATED and deprecated_dt is not None:
                     run_dt = run_started_dts.get(rkey)
                     if run_dt is None or run_dt <= deprecated_dt:
                         continue
-                    spec = specs_lookup.get(run.spec_id.strip().upper())
+                    spec = _resolve_same_project_spec(rkey[0], run.spec_id)
                     if spec is None or spec.kind not in lesson.applies_to_kinds:
                         continue
                     if not _strict_shadow_scope_matches(lesson, run, spec):
                         continue
 
-                    has_completed_rev = any(_is_completed_review_step(s) for s in rsteps)
+                    completed_review_rounds = {
+                        s.round_num for s in rsteps if _is_completed_review_step(s)
+                    }
+                    has_completed_rev = bool(completed_review_rounds)
                     has_completed_vg = has_vg_anchor and (
                         any(
                             s.kind in vg_target_kinds
@@ -688,15 +1100,22 @@ def compute_lesson_health(
                     if not obs_ok:
                         continue
 
-                    post_deprecate_runs_count += 1
                     if is_anchored:
-                        rev_rebound = bool(
-                            has_review_anchor
-                            and any(
-                                _finding_matches_review_anchors(f, all_review_cats)
-                                for f in rfindings
-                            )
-                        )
+                        matched_rebound_findings: list[ReviewFinding] = []
+                        has_unknown_rebound = False
+                        if has_review_anchor and completed_review_rounds:
+                            for finding in rfindings:
+                                if finding.round_num not in completed_review_rounds:
+                                    continue
+                                verdict = _classify_finding_review_anchors(
+                                    finding, all_review_cats, lesson.path_globs
+                                )
+                                if verdict == "match":
+                                    matched_rebound_findings.append(finding)
+                                elif verdict == "unknown":
+                                    has_unknown_rebound = True
+
+                        rev_rebound = bool(matched_rebound_findings)
                         vg_rebound = bool(
                             has_vg_anchor
                             and (
@@ -708,7 +1127,17 @@ def compute_lesson_health(
                             )
                         )
                         if rev_rebound or vg_rebound:
+                            post_deprecate_runs_count += 1
                             post_deprecate_rebounds_raw += 1
+                            for finding in matched_rebound_findings:
+                                rebound_finding_keys.add(
+                                    (rkey[0], run.id, finding.round_num, finding.id)
+                                )
+                        elif not has_unknown_rebound:
+                            # Unknown/missing finding path never fabricates clean shadow graduation.
+                            post_deprecate_runs_count += 1
+                    else:
+                        post_deprecate_runs_count += 1
 
         if is_anchored and reviewed_inject_runs_count > 0 and evidence_scope != "unavailable":
             recurrence_runs_count: int | None = recurrence_runs_raw
@@ -747,8 +1176,17 @@ def compute_lesson_health(
                     flags.append(LessonHealthFlag.GLOB_ZERO_MATCH)
                 elif unmatched_globs:
                     flags.append(LessonHealthFlag.GLOB_PARTIAL_MISS)
-            if churn_commits is not None and churn_commits >= eff_policy.high_churn_commits:
-                flags.append(LessonHealthFlag.HIGH_CODE_CHURN)
+            if churn_commits is not None:
+                if eff_policy.high_churn_min_repo_fraction > 0.0:
+                    repo_churn = git_audit.repo_churn_commits if git_audit is not None else None
+                    if repo_churn is not None:
+                        churn_threshold = _compute_repo_relative_churn_threshold(
+                            eff_policy, repo_churn
+                        )
+                        if churn_commits >= churn_threshold:
+                            flags.append(LessonHealthFlag.HIGH_CODE_CHURN)
+                elif churn_commits >= eff_policy.high_churn_commits:
+                    flags.append(LessonHealthFlag.HIGH_CODE_CHURN)
 
         if lesson.status == LessonStatus.CANDIDATE:
             created_dt = parse_iso_utc(lesson.created_at)
@@ -772,25 +1210,28 @@ def compute_lesson_health(
                     flags.append(LessonHealthFlag.REVIEW_DUE)
 
             if evidence_scope == "project":
-                if inject_runs_count == 0:
-                    created_dt = parse_iso_utc(lesson.created_at)
-                    eligible_runs = 0
-                    for rkey, _run in unique_runs:
-                        r_dt = run_started_dts[rkey]
-                        if r_dt is None or created_dt is None or r_dt >= created_dt:
-                            eligible_runs += 1
-                    if eligible_runs >= eff_policy.dormant_min_runs:
+                baseline_dt = (
+                    parse_iso_utc(last_injected_at)
+                    if inject_runs_count > 0
+                    else parse_iso_utc(lesson.created_at)
+                )
+                if baseline_dt is not None:
+                    eligible_opportunities = 0
+                    for rkey, run in same_project_runs:
+                        if rkey in exposed_run_keys:
+                            continue
+                        spec = _resolve_same_project_spec(rkey[0], run.spec_id)
+                        if _is_dormancy_opportunity_run(
+                            lesson,
+                            run,
+                            steps_by_run.get(rkey, ()),
+                            spec,
+                            baseline_dt=baseline_dt,
+                            run_dt=run_started_dts.get(rkey),
+                        ):
+                            eligible_opportunities += 1
+                    if eligible_opportunities >= eff_policy.dormant_min_runs:
                         flags.append(LessonHealthFlag.DORMANT)
-                else:
-                    last_inj_dt = parse_iso_utc(last_injected_at)
-                    if last_inj_dt is not None:
-                        runs_since_inj = 0
-                        for rkey, _run in unique_runs:
-                            r_dt = run_started_dts[rkey]
-                            if r_dt is not None and r_dt > last_inj_dt:
-                                runs_since_inj += 1
-                        if runs_since_inj >= eff_policy.dormant_min_runs:
-                            flags.append(LessonHealthFlag.DORMANT)
 
             if (
                 is_anchored
@@ -848,5 +1289,40 @@ def compute_lesson_health(
                 flags=flags,
             )
         )
+        evidence_by_key[(eff_lesson_proj_key, lesson.id)] = LessonHealthAttributionEvidence(
+            project_id=eff_lesson_proj,
+            lesson_id=lesson.id,
+            recurrence_finding_keys=frozenset(recurrence_finding_keys),
+            rebound_finding_keys=frozenset(rebound_finding_keys),
+        )
 
+    return summaries, evidence_by_key
+
+
+def compute_lesson_health(
+    *,
+    lessons: Sequence[Lesson],
+    runs: Sequence[RunRecord],
+    steps: Sequence[TimelineStep] = (),
+    findings: Sequence[ReviewFinding] = (),
+    specs_by_id: Mapping[str, SpecContract] | Mapping[tuple[str, str], SpecContract] | None = None,
+    policy: LessonPolicyConfig | None = None,
+    project_id: str | None = None,
+    evidence_scope: Literal["project", "owner_filtered", "unavailable"] = "project",
+    git_audit_by_lesson: Mapping[str, LessonGitAuditResult] | None = None,
+    now: datetime | None = None,
+) -> list[LessonHealthSummary]:
+    """Compute pure zero-subprocess read-only health metrics and flags for every Lesson."""
+    summaries, _evidence = compute_lesson_health_with_evidence(
+        lessons=lessons,
+        runs=runs,
+        steps=steps,
+        findings=findings,
+        specs_by_id=specs_by_id,
+        policy=policy,
+        project_id=project_id,
+        evidence_scope=evidence_scope,
+        git_audit_by_lesson=git_audit_by_lesson,
+        now=now,
+    )
     return summaries

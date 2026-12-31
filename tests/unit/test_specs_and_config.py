@@ -3807,6 +3807,7 @@ def test_lesson_policy_config_defaults_layering_null_strip_and_validation(tmp_pa
     assert default_lp.dormant_min_runs == 15
     assert default_lp.candidate_stale_days == 30
     assert default_lp.high_churn_commits == 20
+    assert default_lp.high_churn_min_repo_fraction == 0.0
     assert default_lp.churn_window_days == 90
     assert default_lp.ineffective_min_injections == 3
     assert default_lp.ineffective_recurrence_rate == 0.5
@@ -3877,6 +3878,45 @@ def test_lesson_policy_config_defaults_layering_null_strip_and_validation(tmp_pa
     # ProjectConfig(lesson_policy=None) resets cleanly to default LessonPolicyConfig.
     reset_cfg = ProjectConfig.model_validate({"project_name": "demo", "lesson_policy": None})
     assert reset_cfg.lesson_policy == LessonPolicyConfig()
+
+    # FIX-042: high_churn_min_repo_fraction backward compatibility, layering, null-strip, bounds.
+    assert LessonPolicyConfig(high_churn_min_repo_fraction=0.0).high_churn_min_repo_fraction == 0.0
+    assert (
+        LessonPolicyConfig(high_churn_min_repo_fraction=0.25).high_churn_min_repo_fraction == 0.25
+    )
+    assert LessonPolicyConfig(high_churn_min_repo_fraction=1.0).high_churn_min_repo_fraction == 1.0
+    stripped_frac = LessonPolicyConfig.model_validate({"high_churn_min_repo_fraction": None})
+    assert stripped_frac.high_churn_min_repo_fraction == 0.0
+    for bad_fraction in (-0.01, 1.01, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            LessonPolicyConfig.model_validate({"high_churn_min_repo_fraction": bad_fraction})
+
+    # Partial local overlay layering preserves inherited fraction and supports null clearing.
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            defaults={
+                "lesson_policy": {
+                    "high_churn_commits": 25,
+                    "high_churn_min_repo_fraction": 0.2,
+                }
+            }
+        ),
+    )
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"dormant_min_runs": 10}}),
+        encoding="utf-8",
+    )
+    ctx_frac = load_workspace_project_context(ws, "alpha")
+    assert ctx_frac.config.lesson_policy.high_churn_commits == 25
+    assert ctx_frac.config.lesson_policy.high_churn_min_repo_fraction == 0.2
+    assert ctx_frac.config.lesson_policy.dormant_min_runs == 10
+    local_overrides_path(ws).write_text(
+        yaml.safe_dump({"lesson_policy": {"high_churn_min_repo_fraction": None}}),
+        encoding="utf-8",
+    )
+    ctx_cleared = load_workspace_project_context(ws, "alpha")
+    assert ctx_cleared.config.lesson_policy.high_churn_min_repo_fraction == 0.0
 
 
 def test_orca_cli_bin_local_only_rejection_stripping_and_provenance(

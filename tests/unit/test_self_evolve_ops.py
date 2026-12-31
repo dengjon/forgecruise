@@ -5540,3 +5540,155 @@ def test_brief_excludes_research_attempts_in_every_phase(tmp_path: Path) -> None
     assert not brief.transient_interruptions
     assert not brief.convergence_failures
     assert not brief.finding_groups
+
+
+def test_fix_042_evaluator_failure_isolation_per_project_preserves_gardening_and_blocks_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """FIX-042: Evaluator construction/eval failures isolate per project & never block garden."""
+    import yaml
+    from forgecruise.config import (
+        HostKind,
+        RunnerKind,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+        state_dir_path,
+    )
+    from forgecruise.ops.lesson_curator import (
+        LessonGardenBrief,
+        LessonMaintenanceDecision,
+        load_garden_state,
+    )
+
+    branch = "main"
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    engine_repo, _bare, _sha = _init_git_repo_with_remote(engine_dir, branch=branch)
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    save_workspace_config(ws_root, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for pid in ("alpha", "beta"):
+        proj_parent = tmp_path / f"repo-{pid}"
+        proj_parent.mkdir()
+        proj_repo, _, _ = _init_git_repo_with_remote(proj_parent, branch=branch)
+        pdir = ws_root / "projects" / pid
+        pdir.mkdir(parents=True)
+        (pdir / "config.yaml").write_text(
+            yaml.safe_dump({"project_name": pid, "repo_path": str(proj_repo)}),
+            encoding="utf-8",
+        )
+        pctx = load_workspace_project_context(ws_root, pid)
+        with RuntimeStore(pctx.runtime_db) as store:
+            _insert_run(store, run_id=f"{pid}-run-1", spec_id="FIX-001", phase=RunPhase.MERGED)
+
+    loop_mod = _load_loop_script_module()
+    secret_token = "ghp_" + "EvalLeakSecret9876543210"
+    garden_calls: list[str] = []
+    upgrade_calls: list[Any] = []
+
+    class _RecordingCurator:
+        def curate(self, brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            garden_calls.append(brief.project_id)
+            return LessonMaintenanceDecision(summary=f"Gardened {brief.project_id}")
+
+    class _RecordingController:
+        def apply_upgrade(self, drift: Any, *, dry_run: bool = False) -> Any:
+            upgrade_calls.append((drift, dry_run))
+            raise AssertionError("apply_upgrade must NEVER run when evaluation fails")
+
+    # Case 1: Evaluator construction failure does NOT block gardening or trigger auto-restart.
+    monkeypatch.setattr(
+        loop_mod,
+        "SubprocessHarnessEvaluator",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError(f"evaluator init boom {secret_token}")),
+    )
+    rc_init = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--no-fetch",
+            "--json",
+        ],
+        curator=_RecordingCurator(),
+        controller_factory=lambda *_a: _RecordingController(),
+    )
+    assert rc_init == loop_mod.EXIT_ERROR
+    cap_init = capsys.readouterr()
+    assert secret_token not in cap_init.out + cap_init.err
+    out_init = json.loads(cap_init.out)
+    assert out_init["ok"] is False
+    cycle_init = out_init["cycles"][0]
+    assert cycle_init["ok"] is False
+    assert set(cycle_init["evaluation_errors"]) == {"alpha", "beta"}
+    assert "[REDACTED]" in cycle_init["evaluation_errors"]["alpha"]
+    assert cycle_init["upgrade"] is None
+    assert upgrade_calls == []
+    # Independent gardening STILL succeeded for both projects!
+    assert sorted(garden_calls) == ["alpha", "beta"]
+    assert len(cycle_init["gardens"]) == 2
+    assert all(g["gardened"] is True for g in cycle_init["gardens"])
+    se_dir = state_dir_path(ws_root) / "self_evolve"
+    assert not (se_dir / "state.json").exists()
+    g_state = load_garden_state(se_dir / "garden_state.json")
+    assert set(g_state.projects) == {"alpha", "beta"}
+
+    # Case 2: Per-project evaluation failure (alpha fails, beta succeeds) saves ONLY beta
+    # checkpoint, runs gardening for BOTH, redacts secrets, and blocks auto-restart.
+    garden_calls.clear()
+
+    class _PartialFailingEvaluator:
+        def evaluate(self, brief: HarnessEvaluationBrief) -> EvaluationDecision:
+            if brief.project_id == "alpha":
+                raise RuntimeError(f"alpha eval failed with {secret_token}")
+            return EvaluationDecision(summary=f"beta ok {brief.project_id}")
+
+    rc_partial = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--force-eval",
+            "--garden-lessons",
+            "--force-garden",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=_PartialFailingEvaluator(),
+        curator=_RecordingCurator(),
+        controller_factory=lambda *_a: _RecordingController(),
+    )
+    assert rc_partial == loop_mod.EXIT_ERROR
+    cap_partial = capsys.readouterr()
+    assert secret_token not in cap_partial.out + cap_partial.err
+    out_partial = json.loads(cap_partial.out)
+    assert out_partial["ok"] is False
+    cycle_partial = out_partial["cycles"][0]
+    assert set(cycle_partial["evaluation_errors"]) == {"alpha"}
+    assert "beta" not in cycle_partial["evaluation_errors"]
+    assert cycle_partial["upgrade"] is None
+    assert upgrade_calls == []
+    assert sorted(garden_calls) == ["alpha", "beta"]
+
+    saved_eval_state = load_self_evolve_state(se_dir / "state.json")
+    assert "alpha" not in saved_eval_state.project_evaluations
+    assert "beta" in saved_eval_state.project_evaluations
+    assert saved_eval_state.project_evaluations["beta"].last_merged_count == 1
