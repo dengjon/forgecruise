@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
 from forgecruise.config import (
@@ -4963,6 +4964,13 @@ def test_research_sealed_report_loading_and_colon_prefixed_host_path_redaction(
         assert safe_https in detail["report_excerpt"]
         assert safe_https in detail["contract_summary"]["question"]
 
+        # An in-state symlink must not redirect the sealed report read.
+        moved_blobs = blobs_dir.rename(state_dir / "other-blobs")
+        blobs_dir.symlink_to(moved_blobs, target_is_directory=True)
+        fallback = client.get("/api/specs/SPIKE-089/research").json()["report_excerpt"]
+        assert "Audit note" in fallback
+        assert "Sealed Production Report" not in fallback
+
         # 2. List endpoint also redacts colon-prefixed host paths while keeping safe HTTPS URL
         list_resp = client.get("/api/specs")
         assert list_resp.status_code == 200
@@ -4980,3 +4988,50 @@ def test_research_sealed_report_loading_and_colon_prefixed_host_path_redaction(
         for tok in leaked_tokens:
             assert tok not in sse_text, f"Unredacted host path {tok!r} in SSE stream"
         assert safe_https in sse_text
+
+
+def test_research_report_rejects_relative_and_parent_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.projections import _read_regular_file_safe_bounded
+
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.md"
+    report.write_text("report", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    assert _read_regular_file_safe_bounded(report, allowed_root=tmp_path) == "report"
+    assert _read_regular_file_safe_bounded(Path("report.md"), allowed_root=tmp_path) is None
+    traversal = tmp_path / "docs" / ".." / "report.md"
+    assert _read_regular_file_safe_bounded(traversal, allowed_root=tmp_path) is None
+
+
+def test_research_infra_pause_sse_redacts_paths_and_bounds_payload(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.projections import MAX_RESEARCH_SSE_STRING_CHARS
+
+    exchange = temp_repo / ".forgecruise/state/research/exchanges/private-exchange"
+    runtime_store.append_event(
+        "run.needs_human",
+        f"Exchange failed: {exchange}",
+        spec_id="SPIKE-090",
+        payload={
+            "gate": "circuit_breaker_tripped",
+            "attempt_id": "attempt-090",
+            "outcome": "infra_aborted",
+            "suggested_cli": f"inspect {exchange} " + "x" * 2000,
+        },
+    )
+    with TestClient(create_app(temp_repo, store=runtime_store)) as client:
+        response = client.get("/api/events", params={"since_id": 0, "max_events": 1})
+    assert "event: run.needs_human" in response.text
+    assert "private-exchange" not in response.text
+    event = json.loads(response.text.split("data: ", 1)[1])
+    assert event["message"] == "Exchange failed: [REDACTED_PATH]"
+    assert event["payload"]["attempt_id"] == "attempt-090"
+    cli = event["payload"]["suggested_cli"]
+    assert cli.startswith("inspect [REDACTED_PATH]")
+    assert len(cli) <= MAX_RESEARCH_SSE_STRING_CHARS

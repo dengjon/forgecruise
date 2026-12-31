@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shlex
 import sqlite3
+import stat
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from forgecruise._safe_files import _parent
 from forgecruise.models import (
     BoundaryNonWaivableReason,
     BoundaryPauseSummary,
@@ -1412,9 +1415,10 @@ def redact_runtime_event(
     extra_roots: Sequence[Path | str] = (),
 ) -> RuntimeEvent:
     """Return a copy of `event` with secrets (and research host paths) redacted & bounded."""
-    if event.event_type.startswith("research.") or (
-        isinstance(event.payload, dict)
-        and event.payload.get("gate") == NeedsHumanGate.RESEARCH_DECISION_REQUIRED.value
+    if (
+        event.event_type.startswith("research.")
+        or event.payload.get("gate") == NeedsHumanGate.RESEARCH_DECISION_REQUIRED.value
+        or event.payload.get("attempt_id")
     ):
         redacted_msg = redact_research_text(event.message, extra_roots=extra_roots)
         if len(redacted_msg) > MAX_RESEARCH_SSE_STRING_CHARS:
@@ -2085,32 +2089,25 @@ def _read_regular_file_safe_bounded(
     max_bytes: int = 256 * 1024,
 ) -> str | None:
     """Safely read a regular file within `allowed_root` without following symlinks."""
-    from forgecruise.research.exchange import (
-        ExchangeError,
-        _open_regular_file_nofollow_bounded,
-    )
-
+    if not target.is_absolute():
+        return None
     try:
-        resolved_root = allowed_root.expanduser().resolve(strict=True)
-        resolved_target = target.expanduser().resolve(strict=True)
-        if not resolved_target.is_relative_to(resolved_root):
-            return None
-        # Walk relative path components below `allowed_root` rejecting any symlink.
-        rel_parts = resolved_target.relative_to(resolved_root).parts
-        cur = resolved_root
-        for part in rel_parts:
-            cur = cur / part
-            if cur.is_symlink():
-                return None
-        if target.is_symlink():
-            return None
-        raw_bytes = _open_regular_file_nofollow_bounded(
-            resolved_target,
-            max_bytes=max_bytes,
-            reject_hardlinks=False,
-        )
-        return raw_bytes.decode("utf-8", errors="replace")
-    except (ExchangeError, OSError, ValueError):
+        # Keep the lexical path so _parent rejects '..' and opens each directory no-follow.
+        relative = target.relative_to(allowed_root)
+        with _parent(allowed_root, relative, create=False) as parent:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(relative.name, flags, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                    return None
+                data = os.read(fd, info.st_size + 1)
+                if len(data) != info.st_size:
+                    return None
+                return data.decode("utf-8", errors="replace")
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
         return None
 
 
