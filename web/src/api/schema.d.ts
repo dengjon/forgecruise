@@ -577,6 +577,8 @@ export interface components {
          * @description Git-persisted engineering lesson stored in `specs/lessons/<LES-ID>.yaml`.
          */
         Lesson: {
+            /** Applicability Condition */
+            applicability_condition?: string | null;
             /** Applies To Kinds */
             applies_to_kinds?: components["schemas"]["SpecKind"][];
             /**
@@ -605,6 +607,10 @@ export interface components {
             promotion_target?: string | null;
             /** Proposed Replaces */
             proposed_replaces?: string[];
+            /** Provenance Audit Sha */
+            provenance_audit_sha?: string | null;
+            /** Provenance Spec Id */
+            provenance_spec_id?: string | null;
             /** Review After Days */
             review_after_days?: number | null;
             /** Source Run Id */

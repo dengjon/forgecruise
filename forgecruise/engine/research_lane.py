@@ -60,6 +60,12 @@ from forgecruise.research.closeout import (
     recover_pending_research_outbox,
     show_research_status,
 )
+from forgecruise.research.evidence_auditor import (
+    EvidenceAuditConfigError,
+    EvidenceSchemaRunner,
+    resolve_evidence_audit_adapters,
+    run_evidence_audit_and_skeptic,
+)
 from forgecruise.research.exchange import (
     DEFAULT_MAX_JSON_BYTES,
     ExchangeError,
@@ -91,6 +97,7 @@ from forgecruise.research.process import (
     ResearchBackendError,
     ResearchCancelError,
 )
+from forgecruise.research.seed import ResearchSeedError, persist_verified_seed_blob
 from forgecruise.store import DEFAULT_RUN_LEASE_TTL_SEC, ResearchAttemptRecord
 from forgecruise.verify_executors import (
     ReplayIsolationError,
@@ -328,6 +335,8 @@ class ResearchLaneCoordinator:
         verify_executor: VerifyExecutor | None = None,
         replay_scorer: ReplayScorer | None = None,
         discovery_claim_resolver: DiscoveryClaimResolver | None = None,
+        evidence_auditor_adapter: EvidenceSchemaRunner | None = None,
+        evidence_skeptic_adapter: EvidenceSchemaRunner | None = None,
         poll_interval_sec: float = _POLL_INTERVAL_SEC,
     ) -> None:
         self.runtime = runtime
@@ -341,6 +350,8 @@ class ResearchLaneCoordinator:
         self._verify_executor = verify_executor
         self._replay_scorer = replay_scorer
         self._discovery_claim_resolver = discovery_claim_resolver
+        self._evidence_auditor_adapter = evidence_auditor_adapter
+        self._evidence_skeptic_adapter = evidence_skeptic_adapter
         self._poll_interval_sec = max(0.01, float(poll_interval_sec))
         # Serialize launch intent through spawn with operator cancellation.
         self._launch_lock = threading.Lock()
@@ -748,6 +759,7 @@ class ResearchLaneCoordinator:
         job_handle: str,
         request: ResearchRequest,
         staged: StagedExchangePaths | None,
+        allow_reaudit_pending: bool = False,
     ) -> RunRecord:
         # Fence against concurrent cancellation before collection/audit.
         live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
@@ -760,12 +772,17 @@ class ResearchLaneCoordinator:
             assert cancelled_run is not None
             return cancelled_run
 
+        expected_subs: tuple[str, ...] = (
+            ("launching", "executing", "collecting", "auditing", "awaiting_decision")
+            if allow_reaudit_pending
+            else ("launching", "executing", "collecting", "auditing")
+        )
         collecting_att = self.runtime.store.update_research_attempt(
             attempt.attempt_id,
             attempt.epoch,
             lease_generation=attempt.lease_generation,
             substate="collecting",
-            expected_substates=("launching", "executing", "collecting", "auditing"),
+            expected_substates=expected_subs,
         )
         if collecting_att is None:
             latest_run = self.runtime.store.get_run(attempt.run_id)
@@ -1026,6 +1043,69 @@ class ResearchLaneCoordinator:
                 reason=f"Research audit infrastructure/isolation error for {spec.id}: {exc}",
             )
 
+        # Persist verified finalist patch blob into controller immutable storage so clean-seed
+        # PROMOTE can consume it long after `cleanup_staged_exchange` removes scratch/out dirs.
+        if sealed.bundle.finalist_patch_sha:
+            patch_blob_path = sealed.blob_paths.get(sealed.bundle.finalist_patch_sha)
+            if patch_blob_path is not None and patch_blob_path.exists():
+                try:
+                    raw_patch = _open_regular_file_nofollow_bounded(
+                        patch_blob_path,
+                        max_bytes=request.effective_budget.output_bytes,
+                        reject_hardlinks=False,
+                    )
+                    persist_verified_seed_blob(
+                        self._state_dir(),
+                        attempt_id=attempt.attempt_id,
+                        seed_patch_sha=sealed.bundle.finalist_patch_sha,
+                        patch_bytes=raw_patch,
+                    )
+                except (ExchangeError, ResearchSeedError, OSError):
+                    pass
+
+        # Run dedicated headless 0-Lessons Evidence Auditor & independent Skeptic pass.
+        try:
+            auditor_adapter, skeptic_adapter = resolve_evidence_audit_adapters(
+                review_runner=self.runtime.review_runner,
+                skeptic_verifier_runner=self.runtime.skeptic_verifier_runner,
+                auditor_adapter=self._evidence_auditor_adapter,
+                skeptic_adapter=self._evidence_skeptic_adapter,
+            )
+        except EvidenceAuditConfigError as exc:
+            allocator.settle(
+                attempt.attempt_id,
+                allocation_id=replay_allocation_id_for(attempt.attempt_id),
+                settlement_id="settle:replay_auditor_config_error",
+                phase="replay",
+                usage=BudgetUsage(
+                    wall_seconds=max(0, int(time.monotonic() - t_audit_start)),
+                    parallelism=1,
+                    source="supervisor",
+                ),
+            )
+            return self._pause_infra_aborted(
+                spec=spec,
+                attempt=attempt,
+                reason=f"Research 0-Lessons auditor configuration error for {spec.id}: {exc}",
+            )
+
+        audit_timeout_sec: float = float(self.runtime.config.review_timeout_sec)
+        if attempt.deadline_at:
+            rem_wall = allocator.remaining_wall_seconds(attempt)
+            audit_timeout_sec = 1.0 if rem_wall <= 0 else min(audit_timeout_sec, float(rem_wall))
+
+        combined_audit = run_evidence_audit_and_skeptic(
+            request=request,
+            spec=spec,
+            sealed_bundle=sealed,
+            deterministic_audit=audit_res,
+            auditor_adapter=auditor_adapter,
+            skeptic_adapter=skeptic_adapter,
+            evaluation_plan=eval_plan,
+            discovery_claim=discovery_claim,
+            timeout_sec=audit_timeout_sec,
+        )
+
         replay_elapsed = max(0, int(time.monotonic() - t_audit_start))
         replay_trials = (
             (
@@ -1059,7 +1139,10 @@ class ResearchLaneCoordinator:
             assert cancelled_run is not None
             return cancelled_run
 
-        verdict_payload = _serialize_audit_verdict_payload(audit_res)
+        det_payload = _serialize_audit_verdict_payload(audit_res)
+        verdict_payload = combined_audit.to_verdict_payload(
+            metric_summary_dict=det_payload.get("metric_summary"),
+        )
         suggested_cli = (
             f"forgecruise research preview {spec.id} --action drop{self.runtime.cli_flag}"
         )
@@ -1072,14 +1155,15 @@ class ResearchLaneCoordinator:
             spec_id=spec.id,
             owner=spec.owner,
             bundle_sha=sealed.bundle_sha,
-            audit_sha=audit_res.verdict.audit_sha,
-            auditor_report_sha=sealed.bundle.report_sha,
+            audit_sha=combined_audit.verdict.audit_sha,
+            auditor_report_sha=combined_audit.auditor_report_sha,
+            skeptic_report_sha=combined_audit.skeptic_report_sha,
             verdict_payload=verdict_payload,
-            reason=f"Research audit completed (finding={audit_res.verdict.finding}): "
-            f"{audit_res.verdict.rationale}",
+            reason=f"Research audit completed (finding={combined_audit.verdict.finding}): "
+            f"{combined_audit.verdict.rationale}",
             suggested_cli=suggested_cli,
-            finding=audit_res.verdict.finding,
-            admissible_actions=audit_res.admissible_actions,
+            finding=combined_audit.verdict.finding,
+            admissible_actions=combined_audit.admissible_actions,
         )
         if paused is None:
             latest = self.runtime.store.get_run(attempt.run_id)
@@ -1779,26 +1863,92 @@ class ResearchLaneCoordinator:
             if run is None:
                 continue
 
-            # Already audited -> ensure run is at RESEARCH_DECISION_REQUIRED without re-auditing.
+            # Already audited -> ensure run is at RESEARCH_DECISION_REQUIRED without re-auditing,
+            # routing pre-FEAT-087 pending attempts (even when already paused at Gate #5) through
+            # the identical 0-Lessons audit pipeline or fail-closed PROMOTE stripping.
             if attempt.substate == "awaiting_decision" or (
                 attempt.audit_sha is not None and attempt.verdict_json is not None
             ):
+                try:
+                    verdict_meta = json.loads(attempt.verdict_json or "{}")
+                except ValueError:
+                    continue
                 if (
-                    run.phase != RunPhase.NEEDS_HUMAN
-                    or run.needs_human_gate != NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+                    not attempt.bundle_sha
+                    or not attempt.audit_sha
+                    or not isinstance(verdict_meta, dict)
+                    or not verdict_meta.get("finding")
                 ):
-                    try:
-                        verdict_meta = json.loads(attempt.verdict_json or "{}")
-                    except ValueError:
-                        continue
-                    if (
-                        not attempt.bundle_sha
-                        or not attempt.audit_sha
-                        or not isinstance(verdict_meta, dict)
-                        or not verdict_meta.get("finding")
-                    ):
-                        # An incomplete audit cannot be reconstructed by inventing a verdict.
-                        continue
+                    # An incomplete audit cannot be reconstructed by inventing a verdict.
+                    continue
+
+                # FEAT-087 attempts always persist explicit bool `evidence_audit_complete`;
+                # legacy pre-FEAT-087 rows omit it (or set it to None).
+                is_legacy_pre_087 = verdict_meta.get("evidence_audit_complete") is None
+                already_paused = (
+                    run.phase == RunPhase.NEEDS_HUMAN
+                    and run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+                )
+                if already_paused and not is_legacy_pre_087:
+                    continue
+
+                if is_legacy_pre_087:
+                    deadline_live = (
+                        not attempt.deadline_at or allocator.remaining_wall_seconds(attempt) > 0
+                    )
+                    if deadline_live and spec is not None and spec.research is not None:
+                        req_rec = self._load_request_for_recovery(attempt, spec)
+                        if req_rec is not None and attempt.job_handle:
+                            with contextlib.suppress(
+                                ResearchBackendError, ResearchLookupUncertainError
+                            ):
+                                rec_backend = self._resolve_backend(attempt.backend)
+                                rec_job = _call_backend_lookup(
+                                    rec_backend,
+                                    attempt.attempt_id,
+                                    request_sha=attempt.request_sha,
+                                    epoch=attempt.epoch,
+                                )
+                                if rec_job is not None and rec_job.state == "succeeded":
+                                    re_audited = self._collect_and_audit(
+                                        spec=spec,
+                                        attempt=attempt,
+                                        backend=rec_backend,
+                                        job_handle=rec_job.job_handle,
+                                        request=req_rec,
+                                        staged=self._exchanges_by_attempt.get(attempt.attempt_id),
+                                        allow_reaudit_pending=True,
+                                    )
+                                    # An infra pause cannot overwrite a sealed audit. If the
+                                    # same legacy verdict is still in flight, finish it via
+                                    # the fail-closed recovery below instead of retrying it.
+                                    current = self.runtime.store.get_research_attempt(
+                                        attempt.attempt_id
+                                    )
+                                    if (
+                                        current is None
+                                        or current.epoch != attempt.epoch
+                                        or current.lease_generation != attempt.lease_generation
+                                        or current.substate not in {"collecting", "auditing"}
+                                        or current.audit_sha != attempt.audit_sha
+                                        or current.verdict_json != attempt.verdict_json
+                                    ):
+                                        recovered.append(re_audited)
+                                        continue
+
+                    # Pre-FEAT-087 attempt without a successful re-audit:
+                    # strip PROMOTE & reusable_patch fail-closed without clobbering REWRITE/DEFER.
+                    verdict_meta = dict(verdict_meta)
+                    verdict_meta["evidence_audit_complete"] = False
+                    verdict_meta["reusable_patch"] = False
+                    verdict_meta["auditor_report_sha"] = None
+                    verdict_meta["skeptic_report_sha"] = None
+                    effective_admissible = [
+                        a
+                        for a in verdict_meta.get("admissible_actions", ["DROP", "DEFER"])
+                        if str(a).upper() != "PROMOTE"
+                    ] or ["DROP", "DEFER"]
+                    verdict_meta["admissible_actions"] = effective_admissible
                     paused = self.runtime.store.record_research_audit_and_pause(
                         lease_generation=attempt.lease_generation,
                         attempt_id=attempt.attempt_id,
@@ -1809,23 +1959,54 @@ class ResearchLaneCoordinator:
                         owner=spec.owner if spec else None,
                         bundle_sha=attempt.bundle_sha,
                         audit_sha=attempt.audit_sha,
-                        auditor_report_sha=attempt.auditor_report_sha,
+                        auditor_report_sha=None,
+                        skeptic_report_sha=None,
                         verdict_payload=verdict_meta,
                         reason=str(
                             verdict_meta.get("rationale")
-                            or "Recovered already-audited research attempt."
+                            or "Recovered pre-FEAT-087 research attempt (PROMOTE blocked)."
                         ),
                         suggested_cli=(
                             f"forgecruise research preview {attempt.spec_id} "
                             f"--action drop{self.runtime.cli_flag}"
                         ),
                         finding=str(verdict_meta["finding"]),
-                        admissible_actions=verdict_meta.get(
-                            "admissible_actions", ["DROP", "DEFER"]
-                        ),
+                        admissible_actions=effective_admissible,
                     )
                     if paused is not None:
                         recovered.append(paused[0])
+                    continue
+
+                # Already FEAT-087 audited, just crashed before pausing at Gate #5.
+                effective_admissible = list(
+                    verdict_meta.get("admissible_actions", ["DROP", "DEFER"])
+                )
+                paused = self.runtime.store.record_research_audit_and_pause(
+                    lease_generation=attempt.lease_generation,
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    run_id=attempt.run_id,
+                    project_id=attempt.project_id,
+                    spec_id=attempt.spec_id,
+                    owner=spec.owner if spec else None,
+                    bundle_sha=attempt.bundle_sha,
+                    audit_sha=attempt.audit_sha,
+                    auditor_report_sha=attempt.auditor_report_sha,
+                    skeptic_report_sha=attempt.skeptic_report_sha,
+                    verdict_payload=verdict_meta,
+                    reason=str(
+                        verdict_meta.get("rationale")
+                        or "Recovered already-audited research attempt."
+                    ),
+                    suggested_cli=(
+                        f"forgecruise research preview {attempt.spec_id} "
+                        f"--action drop{self.runtime.cli_flag}"
+                    ),
+                    finding=str(verdict_meta["finding"]),
+                    admissible_actions=effective_admissible,
+                )
+                if paused is not None:
+                    recovered.append(paused[0])
                 continue
 
             # Proven never-launched (`staging` with `request_sha is None`): CAS FIRST, then release!
@@ -2348,6 +2529,7 @@ class ResearchLaneCoordinator:
             spec_store=self.runtime.spec_store,
             config=self.runtime.config,
             docs=self._require_docs_context(),
+            sandbox=self.runtime.sandbox,
             project_id=self.runtime.project_id,
             spec_id=spec_id,
             action=action,

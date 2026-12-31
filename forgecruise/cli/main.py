@@ -6859,6 +6859,7 @@ def _resolve_cli_research_docs(ctx: WorkspaceContext) -> Any:
         state_dir=ctx.state_dir,
         experiments_docs_dir=docs.experiments_dir,
         adr_docs_dir=docs.adr_dir,
+        lessons_dir=ctx.lessons_dir,
     )
 
 
@@ -6993,13 +6994,17 @@ def cmd_research_preview(
     spec_id: str,
     action: Annotated[
         str,
-        typer.Option("--action", help="Synthesis decision action: rewrite, drop, or defer."),
+        typer.Option(
+            "--action",
+            help="Synthesis decision action: promote, rewrite, drop, or defer.",
+        ),
     ],
     to: Annotated[
         SpecKind | None,
         typer.Option(
             "--to",
-            help="Follow-up Spec kind when `--action rewrite` (feat, fix, perf, refactor, spike).",
+            help="Follow-up Spec kind when `--action promote` (feat, fix, perf, refactor) "
+            "or `--action rewrite` (feat, fix, perf, refactor, spike).",
         ),
     ] = None,
     reason: Annotated[
@@ -7008,7 +7013,10 @@ def cmd_research_preview(
     ] = "",
     adr: Annotated[
         bool,
-        typer.Option("--adr", help="Include an optional proposed ADR when `--action rewrite`."),
+        typer.Option(
+            "--adr",
+            help="Include an optional proposed ADR when `--action promote` or `--action rewrite`.",
+        ),
     ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
@@ -7037,11 +7045,13 @@ def cmd_research_preview(
         )
         return
     try:
+        preview_sandbox = build_sandbox(ctx) if action.strip().upper() == "PROMOTE" else None
         preview = preview_research_decision(
             store=store_res.store,
             spec_store=spec_store,
             config=ctx.config,
             docs=docs,
+            sandbox=preview_sandbox,
             project_id=proj_id,
             spec_id=spec_id,
             action=action,
@@ -7072,6 +7082,8 @@ def cmd_research_preview(
         console.print(f"  decision_sha: [green]{rich_escape(preview.decision_sha)}[/green]")
         if preview.reserved_spec_id:
             console.print(f"  reserved_spec_id: {rich_escape(preview.reserved_spec_id)}")
+        if preview.reserved_lesson_id:
+            console.print(f"  reserved_lesson_id: {rich_escape(preview.reserved_lesson_id)}")
         for target_path, digest in preview.rendered_digests.items():
             console.print(f"  file: {rich_escape(target_path)} ({rich_escape(digest[:12])})")
 
@@ -7363,7 +7375,7 @@ def cmd_research_decide(
     spec_id: str,
     action: Annotated[
         str,
-        typer.Option("--action", help="Synthesis action: rewrite, drop, or defer."),
+        typer.Option("--action", help="Synthesis action: promote, rewrite, drop, or defer."),
     ],
     revision: Annotated[
         int,
@@ -7377,7 +7389,8 @@ def cmd_research_decide(
         SpecKind | None,
         typer.Option(
             "--to",
-            help="Follow-up Spec kind when `--action rewrite` (feat, fix, perf, refactor, spike).",
+            help="Follow-up Spec kind when `--action promote` (feat, fix, perf, refactor) "
+            "or `--action rewrite` (feat, fix, perf, refactor, spike).",
         ),
     ] = None,
     reason: Annotated[
@@ -7386,7 +7399,10 @@ def cmd_research_decide(
     ] = "",
     adr: Annotated[
         bool,
-        typer.Option("--adr", help="Include proposed ADR when `--action rewrite`."),
+        typer.Option(
+            "--adr",
+            help="Include proposed ADR when `--action promote` or `--action rewrite`.",
+        ),
     ] = False,
     actor: Annotated[
         str | None,
@@ -7405,7 +7421,7 @@ def cmd_research_decide(
     repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
-    """Commit and materialize a pinned research decision (`REWRITE`, `DROP`, or `DEFER`)."""
+    """Commit and materialize a pinned research decision (`PROMOTE`, `REWRITE`, `DROP`, `DEFER`)."""
     from forgecruise.research.closeout import ResearchCloseoutError
 
     ctx, spec_store, lesson_store = _load_workspace(
@@ -7414,17 +7430,10 @@ def cmd_research_decide(
     proj_id = ctx.project_id or ctx.config.project_name
     norm_id = spec_id.strip().upper()
     clean_action = action.strip().upper()
-    if clean_action == "PROMOTE":
+    if clean_action not in {"PROMOTE", "REWRITE", "DROP", "DEFER"}:
         _fail(
-            "Action 'PROMOTE' is not enabled until FEAT-087 (clean-seed consumer & 0-Lessons "
-            "auditor); use REWRITE, DROP, or DEFER.",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
-    if clean_action not in {"REWRITE", "DROP", "DEFER"}:
-        _fail(
-            f"Unsupported research decision action: {action!r}. Expected rewrite, drop, or defer.",
+            f"Unsupported research decision action: {action!r}. "
+            "Expected promote, rewrite, drop, or defer.",
             json_mode=json_mode,
             exit_code=1,
         )
@@ -7436,9 +7445,25 @@ def cmd_research_decide(
             exit_code=1,
         )
         return
-    if clean_action != "REWRITE" and to is not None:
+    if clean_action == "PROMOTE":
+        if to is None:
+            _fail(
+                "Action 'PROMOTE' requires `--to <kind>` (feat, fix, perf, or refactor).",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        if to == SpecKind.SPIKE:
+            _fail(
+                "Invalid --to target kind for PROMOTE: 'spike'; "
+                "expected feat, fix, perf, or refactor.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+    if clean_action not in {"REWRITE", "PROMOTE"} and to is not None:
         _fail(
-            f"--to is only valid for action 'rewrite', not {clean_action.lower()!r}.",
+            f"--to is only valid for action 'promote' or 'rewrite', not {clean_action.lower()!r}.",
             json_mode=json_mode,
             exit_code=1,
         )
@@ -7543,11 +7568,13 @@ def cmd_research_decide(
                     None,
                 )
                 if already is None:
+                    preview_sandbox = build_sandbox(ctx) if clean_action == "PROMOTE" else None
                     preview = preview_research_decision(
                         store=inspect_store,
                         spec_store=spec_store,
                         config=ctx.config,
                         docs=docs,
+                        sandbox=preview_sandbox,
                         project_id=proj_id,
                         spec_id=norm_id,
                         action=clean_action,

@@ -12,6 +12,7 @@ import re
 import secrets
 import threading
 from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
+    is_anchored_non_global_glob,
     utc_now_iso,
 )
 from forgecruise.projections import parse_iso_utc, redact_text
@@ -68,6 +70,9 @@ _OPTIONAL_NEW_LESSON_DEFAULTS: dict[str, Any] = {
     "deprecated_at": None,
     "last_validated_at": None,
     "review_after_days": None,
+    "provenance_spec_id": None,
+    "provenance_audit_sha": None,
+    "applicability_condition": None,
 }
 
 _STEP_KIND_CIRCUIT_BREAKER_KEY: dict[StepKind, str] = {
@@ -107,6 +112,8 @@ def render_lesson_prompt_block(lesson: Lesson) -> str:
         f"- Cue: {lesson.cue}",
         f"- Guidance: {lesson.guidance}",
     ]
+    if lesson.applicability_condition:
+        lines.append(f"- Applicability: {lesson.applicability_condition}")
     if lesson.counterexample:
         lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
     return "\n".join(lines)
@@ -1059,11 +1066,21 @@ def _matches_path_rule(rel_path: str, rule: str) -> bool:
     return match_repo_path_rule(rel_path, rule)
 
 
+def is_research_derived_lesson(lesson: Lesson) -> bool:
+    """Return True iff `lesson` carries research provenance metadata."""
+    return (
+        lesson.provenance_spec_id is not None
+        or lesson.provenance_audit_sha is not None
+        or lesson.applicability_condition is not None
+    )
+
+
 def _matching_globs_for_scope(
     allowed_paths: list[str],
     lesson_globs: list[str],
     *,
     changed_files: list[str] | None = None,
+    allow_empty_scope_fallback: bool = True,
 ) -> list[str]:
     """Return lesson globs matching `changed_files` (if given) or `allowed_paths`."""
     clean_globs = [g.strip() for g in lesson_globs if g.strip()]
@@ -1078,10 +1095,11 @@ def _matching_globs_for_scope(
                 if glob == "**"
                 or any(_matches_path_rule(rel_path, glob) for rel_path in clean_files)
             ]
-    if not allowed_paths:
-        return clean_globs
+    clean_allowed = [p.strip() for p in allowed_paths if p and p.strip()]
+    if not clean_allowed:
+        return clean_globs if allow_empty_scope_fallback else []
     return [
-        glob for glob in clean_globs if glob == "**" or paths_may_overlap(allowed_paths, [glob])
+        glob for glob in clean_globs if glob == "**" or paths_may_overlap(clean_allowed, [glob])
     ]
 
 
@@ -1099,6 +1117,33 @@ def _path_scope_matches(
             changed_files=changed_files,
         )
     )
+
+
+def _research_lesson_passes_hygiene(lesson: Lesson, *, now_utc: datetime) -> bool:
+    """Enforce strict pre-ranking hygiene for research-derived negative lessons."""
+    if lesson.status != LessonStatus.ACTIVE:
+        return False
+    if lesson.superseded_by is not None:
+        return False
+    if (
+        not lesson.provenance_spec_id
+        or not lesson.provenance_audit_sha
+        or not lesson.applicability_condition
+        or not lesson.applicability_condition.strip()
+    ):
+        return False
+    if lesson.review_after_days is None or lesson.review_after_days < 1:
+        return False
+    if not lesson.path_globs or not all(
+        is_anchored_non_global_glob(glob) for glob in lesson.path_globs
+    ):
+        return False
+    anchor_raw = lesson.last_validated_at or lesson.created_at
+    anchor_dt = parse_iso_utc(anchor_raw)
+    if anchor_dt is None:
+        return False
+    expiry_dt = anchor_dt + timedelta(days=int(lesson.review_after_days))
+    return now_utc <= expiry_dt
 
 
 _LessonRankKey = tuple[int, tuple[int, int, int, int], tuple[int, float], str]
@@ -1121,17 +1166,27 @@ class LessonInjector:
         spec: SpecContract,
         *,
         changed_files: list[str] | None = None,
+        now_utc: datetime | None = None,
     ) -> list[Lesson]:
         """Return deterministically ranked & budgeted `active` lessons for `spec`."""
+        effective_now = now_utc if now_utc is not None else datetime.now(UTC)
+        if effective_now.tzinfo is None:
+            effective_now = effective_now.replace(tzinfo=UTC)
         active_lessons = self.lesson_store.list_lessons(status=LessonStatus.ACTIVE, strict=False)
         candidates: list[tuple[_LessonRankKey, Lesson]] = []
         for lesson in active_lessons:
+            if lesson.superseded_by is not None:
+                continue
             if spec.kind not in lesson.applies_to_kinds:
+                continue
+            is_research = is_research_derived_lesson(lesson)
+            if is_research and not _research_lesson_passes_hygiene(lesson, now_utc=effective_now):
                 continue
             matched_globs = _matching_globs_for_scope(
                 spec.allowed_paths,
                 lesson.path_globs,
                 changed_files=changed_files,
+                allow_empty_scope_fallback=not is_research,
             )
             if not matched_globs:
                 continue

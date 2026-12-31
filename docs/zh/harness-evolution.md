@@ -76,6 +76,15 @@ target_cluster_keys:
    - `forgecruise lesson promote LES-001 --to "<guardrail-ref>"`：当规则已固化为静态 Linter、单测或 CI 护栏时，记录 `promotion_target` 并归档；
    - `forgecruise lesson supersede LES-001 LES-002 --by LES-005`：基于防崩溃持久化事务日志原子替代一条或多条旧经验（写入 `superseded_by` 并默认激活继任候选经验）。
 
+### 研究负向经验提炼与作用域卫生约束
+
+当研究型 `SPIKE` 经确定性重放与零经验证据审计确认为 `falsified`（证伪）并带有具体反例时，执行 `forgecruise research decide <SPIKE-ID> --action drop ...` 会通过 `research_outbox` 与 [`forgecruise/ops/proposal_writer.py`](../../forgecruise/ops/proposal_writer.py) 仅创建一条 `status: candidate` 的研究负向 `Lesson`（默认 `review_after_days: 90`，绝不自动激活；对 `inconclusive`/`invalid` 绝不提炼）。研究来源经验新增三个向后兼容的可选字段（未设置时在 YAML 序列化中省略，保持旧版 `LES-*.yaml` 字节稳定）：
+
+- `provenance_spec_id` / `provenance_audit_sha` / `applicability_condition` 强制**全有或全无（all-or-none）**校验，同时要求正数 `review_after_days` 与非空锚定非全局 `path_globs`（拒绝 `**`、`*`、`.`、`./`、`/*`）；
+- `applicability_condition` 纳入规范 `render_lesson_prompt_block()` 渲染，确保 `select_lessons_within_budget` 与 `prompt_bytes` 精确计量包含适用条件的 UTF-8 字节数；
+- `LessonInjector.select_for_coding` 在排序前严格过滤研究来源经验：要求 `status == active`、`superseded_by is None`、具体非空 `allowed_paths`/`changed_files`（禁用全局回退）、合法 UTC 时间戳以及未过期边界（`now_utc <= anchor + timedelta(days=review_after_days)`）；
+- 零经验研究证据审计员与独立质疑员（[`forgecruise/research/evidence_auditor.py`](../../forgecruise/research/evidence_auditor.py)）同样严格保持 0-Lessons 认识论隔离，绝不注入 `specs/lessons/` 且拒绝 `OrcaAgentRunner`。
+
 ### 经验健康度观测与只读 Web 控制台徽章
 
 [`forgecruise/harness/lesson_health.py`](../../forgecruise/harness/lesson_health.py) 在零子进程热路径上计算每条经验的注入次数、复发率、提示词字节占用与退役反弹计数，并结合显式触发的 Git glob/代码变更频次审计（`collect_lesson_git_audit()`）：

@@ -1080,6 +1080,7 @@ def redact_lesson(lesson: Lesson) -> Lesson:
             "guidance": redact_text(lesson.guidance),
             "counterexample": redact_text(lesson.counterexample),
             "promotion_target": redact_optional_text(lesson.promotion_target),
+            "applicability_condition": redact_optional_text(lesson.applicability_condition),
             "path_globs": [redact_text(g) for g in lesson.path_globs],
             "target_categories": [redact_text(c) for c in lesson.target_categories],
             "target_cluster_keys": [redact_text(k) for k in lesson.target_cluster_keys],
