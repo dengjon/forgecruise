@@ -423,7 +423,7 @@ def run_single_cycle(
     garden_enabled = bool(getattr(args, "garden_lessons", False))
     active_curator: LessonCuratorAdapter | None = curator
     garden_state_path = se_state_dir / "garden_state.json"
-    garden_state = load_garden_state(garden_state_path) if garden_enabled else None
+    garden_lock_path = se_state_dir / "garden.lock"
     garden_git_runner = _adapt_harness_git_runner_for_garden(git_runner) if garden_enabled else None
 
     active_controller = (
@@ -437,7 +437,6 @@ def run_single_cycle(
     evaluation_errors: dict[str, str] = {}
     garden_results: list[LessonGardenRunResult] = []
     garden_errors: dict[str, str] = {}
-    garden_state_mutated = False
     allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
     legacy_last_evaluated_at = state.last_evaluated_at
     legacy_last_merged_count = state.last_merged_count
@@ -502,50 +501,83 @@ def run_single_cycle(
         except (BriefInputError, ConfigError, OSError, RuntimeError, ValueError) as exc:
             evaluation_errors[proj_key] = redact_text(str(exc)) or type(exc).__name__
 
-        if garden_enabled and garden_state is not None:
+        if garden_enabled:
             try:
-                if active_curator is None and not bool(args.dry_run):
-                    active_curator = SubprocessLessonCurator(runner_kind=args.runner)
-                garden_brief = build_lesson_garden_brief(
-                    ctx,
-                    watch_branch=args.watch_branch,
-                    git_runner=garden_git_runner,
-                )
-                proj_garden = garden_state.projects.get(proj_key)
-                garden_res = garden_lessons_and_materialize(
-                    ctx,
-                    garden_brief,
-                    active_curator,
-                    watch_branch=args.watch_branch,
-                    last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
-                    last_gardened_merged_count=(
-                        proj_garden.last_gardened_merged_count if proj_garden else 0
-                    ),
-                    garden_interval_sec=float(
-                        getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
-                    ),
-                    min_merges_for_garden=int(
-                        getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
-                    ),
-                    max_pending_proposals=int(args.max_pending_proposals),
-                    force_garden=bool(getattr(args, "force_garden", False)),
-                    auto_propose=not bool(args.no_auto_propose),
-                    dry_run=bool(args.dry_run),
-                )
-            except (BriefInputError, ConfigError, OSError, RuntimeError, ValueError) as exc:
+
+                def _execute_project_garden(
+                    target_ctx: WorkspaceContext,
+                    target_proj_key: str,
+                ) -> LessonGardenRunResult:
+                    nonlocal active_curator
+                    if active_curator is None and not bool(args.dry_run):
+                        active_curator = SubprocessLessonCurator(runner_kind=args.runner)
+                    garden_state = load_garden_state(garden_state_path)
+                    garden_brief = build_lesson_garden_brief(
+                        target_ctx,
+                        watch_branch=args.watch_branch,
+                        git_runner=garden_git_runner,
+                    )
+                    proj_garden = garden_state.projects.get(target_proj_key)
+                    res = garden_lessons_and_materialize(
+                        target_ctx,
+                        garden_brief,
+                        active_curator,
+                        watch_branch=args.watch_branch,
+                        last_gardened_at=proj_garden.last_gardened_at if proj_garden else None,
+                        last_gardened_merged_count=(
+                            proj_garden.last_gardened_merged_count if proj_garden else 0
+                        ),
+                        garden_interval_sec=float(
+                            getattr(args, "garden_interval", DEFAULT_GARDEN_INTERVAL_SEC)
+                        ),
+                        min_merges_for_garden=int(
+                            getattr(args, "min_merges_for_garden", DEFAULT_MIN_MERGES_FOR_GARDEN)
+                        ),
+                        max_pending_proposals=int(args.max_pending_proposals),
+                        force_garden=bool(getattr(args, "force_garden", False)),
+                        auto_propose=not bool(args.no_auto_propose),
+                        dry_run=bool(args.dry_run),
+                    )
+                    if res.gardened and not args.dry_run:
+                        garden_state.projects[target_proj_key] = ProjectGardenState(
+                            last_gardened_at=res.gardened_at,
+                            last_gardened_merged_count=garden_brief.merged_runs_count,
+                            last_report_path=res.report_path,
+                        )
+                        save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
+                    return res
+
+                if bool(args.dry_run):
+                    garden_res = _execute_project_garden(ctx, proj_key)
+                else:
+                    with ProcessFileLock(
+                        garden_lock_path,
+                        mode="self_evolve_garden",
+                        skip_if_locked=True,
+                        scope=f"lesson-garden:{workspace_root.name}",
+                    ) as glock:
+                        if glock.skipped:
+                            garden_res = LessonGardenRunResult(
+                                gardened=False,
+                                skipped=True,
+                                skip_reason=redact_text(
+                                    f"garden_lock_contended: {glock.holder_details}"
+                                ),
+                                dry_run=False,
+                            )
+                        else:
+                            garden_res = _execute_project_garden(ctx, proj_key)
+            except (
+                BriefInputError,
+                ConfigError,
+                OrchestratorLockError,
+                OSError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
                 garden_errors[proj_key] = redact_text(str(exc)) or type(exc).__name__
                 continue
             garden_results.append(garden_res)
-            if garden_res.gardened and not args.dry_run:
-                garden_state.projects[proj_key] = ProjectGardenState(
-                    last_gardened_at=garden_res.gardened_at,
-                    last_gardened_merged_count=garden_brief.merged_runs_count,
-                    last_report_path=garden_res.report_path,
-                )
-                garden_state_mutated = True
-
-    if garden_state_mutated and garden_state is not None and not args.dry_run:
-        save_garden_state(garden_state_path, garden_state, state_dir=se_state_dir)
 
     upgrade_result: UpgradeResult | None = None
     if briefs and not args.no_auto_restart and not evaluation_errors:

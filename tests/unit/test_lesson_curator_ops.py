@@ -2087,3 +2087,154 @@ def test_fix_042_standalone_lesson_garden_cli_dry_run_live_force_and_strict_ref(
             cli_app, ["lesson", "garden", "--path", str(repo), "--runner", bad_runner, "--json"]
         )
         assert res_bad_runner.exit_code == 2
+
+
+def test_fix_042_garden_lock_coordination_between_cli_and_self_evolve_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression for run-256-dispatch-r0-f1: CLI and loop coordinate via garden.lock."""
+    from forgecruise.cli import harness as cli_harness_mod
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.scheduler import ProcessFileLock
+    from typer.testing import CliRunner
+
+    repo, _bare, _sha = _init_git_repo_with_remote(tmp_path, branch="main")
+    ctx = _make_context(tmp_path, target_repo=repo)
+    proj_key = ctx.project_id or ctx.config.project_name
+    with RuntimeStore(ctx.runtime_db) as store:
+        for idx in range(6):
+            _insert_run(
+                store, run_id=f"run-{idx}", spec_id=f"FIX-00{idx + 1}", phase=RunPhase.MERGED
+            )
+
+    cli_curator = _StaticCurator(LessonMaintenanceDecision(summary="CLI garden report"))
+    monkeypatch.setattr(
+        cli_harness_mod,
+        "_build_lesson_curator",
+        lambda *, runner_kind, model=None, effort=None, timeout_sec=300: cli_curator,
+    )
+
+    loop_mod = _load_loop_script_module()
+    cli_runner = CliRunner()
+    se_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    garden_lock_path = se_dir / "garden.lock"
+    garden_state_path = se_dir / "garden_state.json"
+
+    # 1. When `garden.lock` is held (e.g. by concurrent CLI), self_evolve_loop skips gardening
+    #    without invoking its curator or clobbering garden_state.json.
+    loop_curator = _StaticCurator(LessonMaintenanceDecision(summary="Loop garden report"))
+    with ProcessFileLock(garden_lock_path, mode="lesson_garden", scope="test-lock"):
+        rc_contended = loop_mod.main(
+            [
+                "--workspace-path",
+                str(ctx.workspace_root),
+                "--engine-repo",
+                str(repo),
+                "--watch-branch",
+                "main",
+                "--mode",
+                "once",
+                "--garden-lessons",
+                "--force-garden",
+                "--no-auto-restart",
+                "--no-fetch",
+                "--json",
+            ],
+            evaluator=_StaticEvaluator(EvaluationDecision(summary="Eval ok")),
+            curator=loop_curator,
+        )
+    assert rc_contended == 0
+    out_contended = json.loads(capsys.readouterr().out)
+    g_contended = out_contended["cycles"][0]["gardens"][0]
+    assert g_contended["gardened"] is False
+    assert g_contended["skipped"] is True
+    assert "garden_lock_contended" in (g_contended["skip_reason"] or "")
+    assert len(loop_curator.calls) == 0
+    assert not garden_state_path.exists()
+
+    # 2. Mid-evaluation CLI run: `forgecruise lesson garden` runs DURING self_evolve_loop's
+    #    evaluation phase (proving garden.lock is NOT held during evaluation), then
+    #    self_evolve_loop reloads fresh garden_state.json under garden.lock, respects cooldown,
+    #    does NOT duplicate curation, and preserves the CLI's recorded report path.
+    cli_report_holder: dict[str, str] = {}
+
+    class _ConcurrentCliEvaluator:
+        def evaluate(self, _brief: Any) -> EvaluationDecision:
+            cli_res = cli_runner.invoke(
+                cli_app, ["lesson", "garden", "--path", str(repo), "--json"]
+            )
+            assert cli_res.exit_code == 0, cli_res.stdout
+            cli_data = json.loads(cli_res.stdout)
+            assert cli_data["gardened"] is True
+            assert cli_data["report_path"] is not None
+            cli_report_holder["path"] = cli_data["report_path"]
+            return EvaluationDecision(summary="Eval with concurrent CLI garden")
+
+    rc_reload = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--force-eval",
+            "--garden-lessons",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=_ConcurrentCliEvaluator(),
+        curator=loop_curator,
+    )
+    assert rc_reload == 0
+    out_reload = json.loads(capsys.readouterr().out)
+    g_reload = out_reload["cycles"][0]["gardens"][0]
+    assert g_reload["gardened"] is False
+    assert g_reload["skipped"] is True
+    assert "garden_interval_cooldown" in (g_reload["skip_reason"] or "")
+    assert len(loop_curator.calls) == 0
+    assert len(cli_curator.calls) == 1
+    persisted = load_garden_state(garden_state_path)
+    assert persisted.projects[proj_key].last_report_path == cli_report_holder["path"]
+
+    # 3. Conversely, while self_evolve_loop is inside its live gardening pass holding garden.lock,
+    #    concurrent `forgecruise lesson garden` fails cleanly on lock contention with 0 CLI calls.
+    cli_calls_before = len(cli_curator.calls)
+    nested_cli_exit: list[int] = []
+
+    class _NestedCliCurator:
+        def curate(self, _brief: LessonGardenBrief) -> LessonMaintenanceDecision:
+            nested = cli_runner.invoke(
+                cli_app, ["lesson", "garden", "--path", str(repo), "--force", "--json"]
+            )
+            nested_cli_exit.append(nested.exit_code)
+            return LessonMaintenanceDecision(summary="Loop owns garden.lock")
+
+    rc_loop_owns = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--engine-repo",
+            str(repo),
+            "--watch-branch",
+            "main",
+            "--mode",
+            "once",
+            "--garden-lessons",
+            "--force-garden",
+            "--no-auto-restart",
+            "--no-fetch",
+            "--json",
+        ],
+        evaluator=_StaticEvaluator(EvaluationDecision(summary="Eval ok")),
+        curator=_NestedCliCurator(),
+    )
+    assert rc_loop_owns == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert nested_cli_exit == [1]
+    assert len(cli_curator.calls) == cli_calls_before
