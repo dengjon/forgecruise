@@ -369,13 +369,14 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
   forgecruise research show <ID> [-p <project>] [--json]
 
   # 2. 只读预览渲染结果、预留 Spec ID、active_revision 与绑定决策内容的 decision_sha（无需提供 SHA/revision）
-  forgecruise research preview <ID> --action rewrite|drop|defer [--to feat|fix|perf|refactor|spike] [--reason "..."] [-p <project>] [--json]
+  forgecruise research preview <ID> --action promote|rewrite|drop|defer [--to feat|fix|perf|refactor|spike] [--reason "..."] [-p <project>] [--json]
 
-  # 3. 提交并落盘幂等决策（校验 control_policy.research_deciders；DEFER 原子落库且零 outbox；PROMOTE 在 FEAT-087 前 fail-closed）
-  forgecruise research decide <ID> --action rewrite|drop|defer [--to feat] --revision <N> --decision-sha <SHA> [--actor <ACTOR>] [--request-id <ID>] [-p <project>] [--json]
+  # 3. 提交并落盘幂等决策（校验 control_policy.research_deciders；DEFER 原子落库且零 outbox；PROMOTE 需要 supported + reusable_patch + 完整 0-Lessons 审计与零豁免边界校验）
+  forgecruise research decide <ID> --action promote|rewrite|drop|defer [--to feat] --revision <N> --decision-sha <SHA> [--actor <ACTOR>] [--request-id <ID>] [-p <project>] [--json]
 
   # 4. 取消在途或状态不确定的研究尝试（绑定 attempt_id + epoch，校验 control_policy.research_operators）
   forgecruise research cancel <ID> [--attempt <ATTEMPT_ID> --epoch <N>] [--actor <ACTOR>] [--request-id <ID>] [-p <project>] [--json]
   ```
+- **三视图只读 Web 控制台与实时 SSE**：`Specs` 视图实时追踪 `researching` 运行并渲染 `Needs Decision`（`research_decision_required`）卡片及可复制的 `preview` 命令；`SpecDrawer` 与 `Runs` 视图通过只读 `GET /api/specs/{spec_id}/research`（按 `?project=&run_id=&attempt_id=` 精确绑定历史尝试）展示自然语言 $H_0/H_1$ 对比、内联 SVG 试验轨迹曲线、预算消耗条、声称分数与独立回放对比、确定性一票否决与 0-Lessons Auditor/Skeptic 结论、不可变决策历史以及脱敏 Markdown 摘录（禁用原始 HTML 与远程图片）；`Harness` 视图通过 `ResearchPortfolioSummary` 独立展示研究资产台账，并按 `(project_id, run_id)` 持久化成员关系将所有阶段的研究运行完全排除在普通交付 KPI 与失败聚类之外。`/api/events` SSE 持续推送 `research.trial_recorded`、`research.audited` 与 `research.decided` 并在前端自动合并高频试验事件风暴。
 
 关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。

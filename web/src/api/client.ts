@@ -20,6 +20,18 @@ export type ClusterEvidence = components["schemas"]["ClusterEvidence"];
 export type FailureCluster = components["schemas"]["FailureCluster"];
 export type Suggestion = components["schemas"]["Suggestion"];
 export type Lesson = components["schemas"]["Lesson"];
+export type ResearchDecisionSummary = components["schemas"]["ResearchDecisionSummary"];
+export type ResearchDetailResponse = components["schemas"]["ResearchDetailResponse"];
+export type ResearchContractSummary = components["schemas"]["ResearchContractSummary"];
+export type ResearchTrialSummary = components["schemas"]["ResearchTrialSummary"];
+export type ResearchReplaySummary = components["schemas"]["ResearchReplaySummary"];
+export type ResearchAuditSummary = components["schemas"]["ResearchAuditSummary"];
+export type ResearchBudgetDimensionSummary =
+  components["schemas"]["ResearchBudgetDimensionSummary"];
+export type ResearchBudgetLedgerSummary =
+  components["schemas"]["ResearchBudgetLedgerSummary"];
+export type ResearchDecisionRecord = components["schemas"]["ResearchDecisionRecord"];
+export type ResearchPortfolioSummary = components["schemas"]["ResearchPortfolioSummary"];
 
 export interface ScopeFilters {
   project?: string;
@@ -36,6 +48,13 @@ export interface ListRunsFilters extends ScopeFilters {
   specId?: string;
   phase?: string;
   limit?: number;
+}
+
+export interface FetchSpecResearchOptions {
+  project?: string;
+  runId?: string;
+  attemptId?: string;
+  signal?: AbortSignal;
 }
 
 export interface LiveSseEvent {
@@ -74,15 +93,34 @@ function withQuery(basePath: string, params: Record<string, QueryValue>): string
   return encoded ? `${basePath}?${encoded}` : basePath;
 }
 
-async function getJson<T>(path: string): Promise<T> {
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     method: "GET",
     headers: { Accept: "application/json" },
+    ...(signal ? { signal } : {}),
   });
   if (!response.ok) {
-    throw new Error(`GET ${path} failed with HTTP ${response.status}`);
+    const err = new Error(
+      `GET ${path} failed with HTTP ${response.status}`,
+    ) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
   return (await response.json()) as T;
+}
+
+export function fetchSpecResearch(
+  specId: string,
+  opts?: FetchSpecResearchOptions,
+): Promise<ResearchDetailResponse> {
+  return getJson<ResearchDetailResponse>(
+    withQuery(`/api/specs/${encodeURIComponent(specId)}/research`, {
+      project: opts?.project,
+      run_id: opts?.runId,
+      attempt_id: opts?.attemptId,
+    }),
+    opts?.signal,
+  );
 }
 
 export const apiClient = {
@@ -110,6 +148,7 @@ export const apiClient = {
         project,
       }),
     ),
+  getSpecResearch: fetchSpecResearch,
   listRuns: (filters?: ListRunsFilters) =>
     getJson<RunRecord[]>(
       withQuery("/api/runs", {
@@ -169,6 +208,9 @@ export const SSE_EVENT_NAMES = [
   "pr.approved",
   "lesson.updated",
   "handoff.updated",
+  "research.trial_recorded",
+  "research.audited",
+  "research.decided",
 ] as const;
 
 function parseSseMessage(fallbackType: string, evt: Event): LiveSseEvent {

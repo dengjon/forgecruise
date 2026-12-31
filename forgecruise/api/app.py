@@ -53,6 +53,8 @@ from forgecruise.models import (
     LessonStatus,
     OverviewResponse,
     ProjectSummary,
+    ResearchDetailResponse,
+    ResearchPortfolioSummary,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -71,10 +73,12 @@ from forgecruise.projections import (
     load_handoff_envelopes_readonly,
     load_project_harness_data,
     matches_owner_filter,
+    merge_research_portfolios,
     open_readonly_runtime_store,
     pick_newer_iso,
     query_project_harness_snapshot,
     query_project_spec_views,
+    query_spec_research_detail,
     redact_harness_snapshot,
     redact_repo_url,
     redact_run_detail,
@@ -652,6 +656,12 @@ class _AppRuntime:
                             if tip > last_id
                             else []
                         )
+                        extra_roots = (
+                            ctx.workspace_root,
+                            ctx.control_root,
+                            ctx.target_repo,
+                            ctx.state_dir,
+                        )
                         for ev in batch:
                             if ev.id > last_id:
                                 last_id = ev.id
@@ -660,7 +670,7 @@ class _AppRuntime:
                                 if tag_project_id is not None and ev.project_id is None
                                 else ev
                             )
-                            redacted = redact_runtime_event(tagged)
+                            redacted = redact_runtime_event(tagged, extra_roots=extra_roots)
                             ev_owner = (
                                 str(redacted.payload["owner"])
                                 if isinstance(redacted.payload.get("owner"), str)
@@ -1336,6 +1346,53 @@ def _build_unified_app(
                     return view
         raise HTTPException(status_code=404, detail=f"Spec {target!r} not found")
 
+    @app.get(
+        "/api/specs/{spec_id}/research",
+        response_model=ResearchDetailResponse,
+        operation_id="getSpecResearch",
+    )
+    def get_spec_research(
+        spec_id: str,
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        run_id: str | None = Query(
+            default=None,
+            description="Optional Run ID pinning an exact historical research attempt",
+        ),
+        attempt_id: str | None = Query(
+            default=None,
+            description="Optional Research Attempt ID",
+        ),
+    ) -> ResearchDetailResponse:
+        target = spec_id.strip().upper()
+        norm_run_id = _normalize_filter(run_id)
+        norm_attempt_id = _normalize_filter(attempt_id)
+        for ctx in runtime.resolve_contexts(project):
+            store_res = runtime.open_store_for_context(ctx)
+            if store_res.store is None:
+                continue
+            try:
+                detail = query_spec_research_detail(
+                    ctx,
+                    target,
+                    store=store_res.store,
+                    run_id=norm_run_id,
+                    attempt_id=norm_attempt_id,
+                    redact=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Isolated runtime DB read error for %s in get_spec_research: %s",
+                    runtime.project_key(ctx),
+                    exc,
+                )
+                continue
+            if detail is not None:
+                return detail
+        raise HTTPException(
+            status_code=404,
+            detail=f"Research attempt for Spec {target!r} not found",
+        )
+
     @app.get("/api/runs", response_model=list[RunRecord], operation_id="listRuns")
     def list_runs(
         project: str | None = Query(default=None, description="Optional Project ID filter"),
@@ -1467,6 +1524,8 @@ def _build_unified_app(
         all_runs: list[RunRecord] = []
         all_findings: list[ReviewFinding] = []
         all_events: list[RuntimeEvent] = []
+        all_research_run_keys: set[tuple[str, str]] = set()
+        per_project_portfolios: list[ResearchPortfolioSummary | None] = []
         per_project_clusters: list[FailureCluster] = []
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
@@ -1488,6 +1547,8 @@ def _build_unified_app(
             all_runs.extend(data.runs)
             all_findings.extend(data.findings)
             all_events.extend(data.events)
+            all_research_run_keys.update(data.research_run_keys)
+            per_project_portfolios.append(data.research_portfolio)
 
             coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
             review_identity = resolve_effective_runner_identity(ctx.config, "review")
@@ -1512,6 +1573,8 @@ def _build_unified_app(
                 merged_spec_ids=data.merged_spec_ids,
                 project_id=proj_id,
                 evidence_scope=evidence_scope,
+                research_run_keys=data.research_run_keys,
+                research_portfolio=data.research_portfolio,
             )
             hydrated_clusters = hydrate_cluster_evidence_excerpts(store_res.store, snap.clusters)
             per_project_clusters.extend(hydrated_clusters)
@@ -1528,8 +1591,14 @@ def _build_unified_app(
                     )
                 )
 
-        telemetry = compute_telemetry(all_runs, all_findings, events=all_events)
+        telemetry = compute_telemetry(
+            all_runs,
+            all_findings,
+            events=all_events,
+            research_run_keys=all_research_run_keys,
+        )
         clusters = merge_failure_clusters(per_project_clusters)
+        merged_portfolio = merge_research_portfolios(per_project_portfolios)
         return redact_harness_snapshot(
             HarnessSnapshot(
                 telemetry=telemetry,
@@ -1537,6 +1606,7 @@ def _build_unified_app(
                 suggestions=merged_suggestions,
                 lessons=all_lessons,
                 lesson_health=all_lesson_health,
+                research_portfolio=merged_portfolio,
             )
         )
 

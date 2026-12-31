@@ -16,6 +16,7 @@ const TRANSIENT_RUN_PHASES = new Set<string>([
   "auto_fixing",
   "verifying",
   "merging",
+  "researching",
 ]);
 
 export function isLiveRun(run: RunRecord): boolean {

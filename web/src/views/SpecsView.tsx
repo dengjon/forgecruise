@@ -23,6 +23,7 @@ import {
   formatSuggestedBoundaryCli,
 } from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
+import { ResearchSummaryCard } from "../components/ResearchSignals";
 import { SpecTable } from "../components/SpecTable";
 import { StacksDagView } from "../components/StacksDagView";
 import { AdeContextBadges, SpecStageBadge } from "../components/StageBadges";
@@ -286,6 +287,9 @@ export function SpecsView({
         (spec.hold_reason?.toLowerCase().includes(q) ?? false) ||
         (spec.held_by?.toLowerCase().includes(q) ?? false) ||
         (spec.forced_verify_profile?.toLowerCase().includes(q) ?? false) ||
+        (spec.research_summary?.attempt_id?.toLowerCase().includes(q) ?? false) ||
+        (spec.research_summary?.backend?.toLowerCase().includes(q) ?? false) ||
+        (spec.research_summary?.finding?.toLowerCase().includes(q) ?? false) ||
         (Boolean(spec.held) && "held".includes(q)) ||
         allowedPathsText.includes(q) ||
         boundaryPathsText.includes(q) ||
@@ -536,6 +540,12 @@ export function SpecsView({
                     {item.boundary_pause ? (
                       <BoundaryPausePanel
                         pause={item.boundary_pause}
+                        compact
+                      />
+                    ) : null}
+                    {item.research_summary ? (
+                      <ResearchSummaryCard
+                        summary={item.research_summary}
                         compact
                       />
                     ) : null}
