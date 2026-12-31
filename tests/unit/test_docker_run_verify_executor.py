@@ -14,6 +14,7 @@ import pytest
 from forgecruise.config import (
     HostReadOnlyMount,
     VerifyCacheMount,
+    VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
 )
@@ -22,6 +23,7 @@ from forgecruise.verify_executors import (
     VerifyExecutionRequest,
     inspect_docker_image_id,
     probe_docker_daemon_version,
+    resolve_cache_mount_host_dir,
     resolve_docker_bin,
 )
 from forgecruise.workspace import (
@@ -1236,3 +1238,555 @@ def test_docker_run_research_replay_qualification_gate() -> None:
                 DockerRunVerifyExecutor(cfg),
                 require_isolated=True,
             )
+
+
+def test_docker_run_per_slot_cache_resolution_disjointness_and_fail_closed_guards(
+    tmp_path: Path,
+) -> None:
+    """FEAT-089: `per_slot` paths are strictly disjoint across scopes/projects/workspaces."""
+    shared_cache_root = tmp_path / "shared-verify-cache"
+    state_ws1_a = tmp_path / "ws1" / "state-a"
+    state_ws1_b = tmp_path / "ws1" / "state-b"
+    state_ws2_a = tmp_path / "ws2" / "state-a"
+    state_single_1 = tmp_path / "single1" / "state"
+    state_single_2 = tmp_path / "single2" / "state"
+    for d in (state_ws1_a, state_ws1_b, state_ws2_a, state_single_1, state_single_2):
+        d.mkdir(parents=True)
+
+    mount_shared = VerifyCacheMount(
+        name="cmake-build", target="/cache/build", scope=VerifyCacheMountScope.SHARED
+    )
+    mount_per_slot = VerifyCacheMount(
+        name="cmake-build", target="/cache/build", scope=VerifyCacheMountScope.PER_SLOT
+    )
+
+    # 1. Mixed scopes, named projects, same project_id across workspaces, unnamed single-repos
+    p_shared = resolve_cache_mount_host_dir(
+        mount_shared,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_ws1_a,
+        workdir="/work",
+        create=True,
+    )
+    p_ws1_a_s0 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_ws1_a,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id="proj-a",
+    )
+    p_ws1_a_s1 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_ws1_a,
+        workdir="/work",
+        create=True,
+        slot_id=1,
+        project_id="proj-a",
+    )
+    p_ws1_b_s0 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_ws1_b,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id="proj-b",
+    )
+    p_ws2_a_s0 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_ws2_a,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id="proj-a",
+    )
+    p_single1_s0 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_single_1,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id=None,
+    )
+    p_single2_s0 = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=shared_cache_root,
+        state_dir=state_single_2,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id="",
+    )
+
+    all_paths = [
+        p_shared,
+        p_ws1_a_s0,
+        p_ws1_a_s1,
+        p_ws1_b_s0,
+        p_ws2_a_s0,
+        p_single1_s0,
+        p_single2_s0,
+    ]
+    for i, path_a in enumerate(all_paths):
+        assert path_a.is_dir()
+        for j, path_b in enumerate(all_paths):
+            if i == j:
+                continue
+            assert path_a != path_b
+            assert not path_a.is_relative_to(path_b), f"{path_a} nested in {path_b}"
+            assert not path_b.is_relative_to(path_a), f"{path_b} nested in {path_a}"
+
+    assert p_shared == (shared_cache_root / "cmake-build").resolve()
+    assert p_ws1_a_s0.parent.parent.parent == (shared_cache_root / ".per-slot").resolve()
+    assert p_ws1_a_s0.parent.name.startswith("proj-proj-a-")
+    assert p_ws2_a_s0.parent.name.startswith("proj-proj-a-")
+    assert p_ws1_a_s0.parent.name != p_ws2_a_s0.parent.name
+    assert p_single1_s0.parent.name.startswith("ctx-")
+    assert p_single2_s0.parent.name.startswith("ctx-")
+    assert p_single1_s0.parent.name != p_single2_s0.parent.name
+
+    # State-dir fallback (verify_cache_dir=None) uses <state_dir>/verify-caches/.per-slot/...
+    p_state_fallback = resolve_cache_mount_host_dir(
+        mount_per_slot,
+        verify_cache_dir=None,
+        state_dir=state_single_1,
+        workdir="/work",
+        create=True,
+        slot_id=0,
+        project_id="ignored-in-state-dir",
+    )
+    assert (
+        p_state_fallback
+        == (state_single_1 / "verify-caches" / ".per-slot" / "cmake-build" / "slot-0").resolve()
+    )
+
+    # 2. Reject missing/invalid slot_id, missing state_dir, and invalid project_id
+    for bad_slot in (None, -1, True):
+        with pytest.raises(WorkspaceError, match="verify_slot_id"):
+            resolve_cache_mount_host_dir(
+                mount_per_slot,
+                verify_cache_dir=shared_cache_root,
+                state_dir=state_ws1_a,
+                workdir="/work",
+                create=True,
+                slot_id=bad_slot,  # type: ignore[arg-type]
+                project_id="proj-a",
+            )
+
+    with pytest.raises(WorkspaceError, match="requires `state_dir`"):
+        resolve_cache_mount_host_dir(
+            mount_per_slot,
+            verify_cache_dir=shared_cache_root,
+            state_dir=None,
+            workdir="/work",
+            create=True,
+            slot_id=0,
+            project_id="proj-a",
+        )
+
+    for bad_pid in ("../escape", "a/b", "a:b", "a..b", "   ", "-leading"):
+        with pytest.raises(WorkspaceError, match="project_id"):
+            resolve_cache_mount_host_dir(
+                mount_per_slot,
+                verify_cache_dir=shared_cache_root,
+                state_dir=state_ws1_a,
+                workdir="/work",
+                create=True,
+                slot_id=0,
+                project_id=bad_pid,
+            )
+
+    # 3. Symlinked .per-slot, namespace, slot-N dirs, and quarantine markers fail closed
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+
+    # (a) symlinked .per-slot
+    root_a = tmp_path / "sym-a"
+    root_a.mkdir()
+    (root_a / ".per-slot").symlink_to(outside)
+    with pytest.raises(WorkspaceError, match="symlink"):
+        resolve_cache_mount_host_dir(
+            mount_per_slot,
+            verify_cache_dir=root_a,
+            state_dir=state_ws1_a,
+            workdir="/work",
+            create=True,
+            slot_id=0,
+            project_id="proj-a",
+        )
+
+    # (b) symlinked namespace dir
+    root_b = tmp_path / "sym-b"
+    ns_parent = root_b / ".per-slot" / "cmake-build"
+    ns_parent.mkdir(parents=True)
+    ns_name = p_ws1_a_s0.parent.name
+    (ns_parent / ns_name).symlink_to(outside)
+    with pytest.raises(WorkspaceError, match="symlink"):
+        resolve_cache_mount_host_dir(
+            mount_per_slot,
+            verify_cache_dir=root_b,
+            state_dir=state_ws1_a,
+            workdir="/work",
+            create=True,
+            slot_id=0,
+            project_id="proj-a",
+        )
+
+    # (c) symlinked slot-0 dir
+    root_c = tmp_path / "sym-c"
+    slot_parent = root_c / ".per-slot" / "cmake-build" / ns_name
+    slot_parent.mkdir(parents=True)
+    (slot_parent / "slot-0").symlink_to(outside)
+    with pytest.raises(WorkspaceError, match="symlink"):
+        resolve_cache_mount_host_dir(
+            mount_per_slot,
+            verify_cache_dir=root_c,
+            state_dir=state_ws1_a,
+            workdir="/work",
+            create=True,
+            slot_id=0,
+            project_id="proj-a",
+        )
+
+    # (d) symlinked quarantine marker in read-only probe fails closed
+    root_d = tmp_path / "sym-d"
+    marker_parent = root_d / ".per-slot" / "cmake-build" / ns_name
+    marker_parent.mkdir(parents=True)
+    marker_target = tmp_path / "fake-marker.json"
+    marker_target.write_text('{"container_name":"fc-verify-1","nonce":"1","slot_id":0}\n')
+    (marker_parent / ".slot-0.quarantined.json").symlink_to(marker_target)
+    with pytest.raises(WorkspaceError, match="quarantine marker"):
+        resolve_cache_mount_host_dir(
+            mount_per_slot,
+            verify_cache_dir=root_d,
+            state_dir=state_ws1_a,
+            workdir="/work",
+            create=False,
+            slot_id=0,
+            project_id="proj-a",
+        )
+
+
+def test_docker_run_per_slot_env_export_write_ahead_quarantine_and_cross_process_recovery(
+    temp_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FEAT-089: Verify FORGECRUISE_VERIFY_SLOT_ID, write-ahead markers, rollback, and recovery."""
+    import json as _json
+
+    from forgecruise._safe_files import atomic_write_bytes_nofollow as real_atomic_write
+    from forgecruise.workspace import run_subprocess_bounded as real_run
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    cache_root = tmp_path / "cache-root"
+
+    cfg_two_mounts = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN,
+        image=PINNED_IMAGE,
+        cache_mounts=[
+            VerifyCacheMount(
+                name="build-a", target="/cache/build-a", scope=VerifyCacheMountScope.PER_SLOT
+            ),
+            VerifyCacheMount(
+                name="build-b", target="/cache/build-b", scope=VerifyCacheMountScope.PER_SLOT
+            ),
+        ],
+    )
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /host/secret/.git/worktrees/x\n", encoding="utf-8")
+
+    # 1. Rollback provisional markers and refuse to launch docker run if 2nd marker write fails
+    docker_run_calls: list[list[str]] = []
+    write_count = {"n": 0}
+
+    def fail_second_write(*args: Any, **kwargs: Any) -> None:
+        write_count["n"] += 1
+        if write_count["n"] == 2:
+            raise OSError(28, "No space left on device")
+        real_atomic_write(*args, **kwargs)
+
+    def fake_docker_simple(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            docker_run_calls.append(list(cmd))
+            return BoundedSubprocessResult(0, "ok\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.atomic_write_bytes_nofollow", fail_second_write
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_docker_simple)
+
+    exec_rollback = DockerRunVerifyExecutor(
+        cfg_two_mounts, state_dir=state_dir, verify_cache_dir=cache_root
+    )
+    with pytest.raises(WorkspaceError, match="write-ahead quarantine marker"):
+        exec_rollback.execute(
+            VerifyExecutionRequest(
+                checkout_path=checkout,
+                verify_cmd="true",
+                env={"FORGECRUISE_VERIFY_SLOT_ID": "999"},
+                timeout_sec=30.0,
+                project_id="cpp-app",
+                verify_slot_id=0,
+            )
+        )
+    assert docker_run_calls == []
+    # First provisional marker was rolled back cleanly!
+    slot_a_dir = resolve_cache_mount_host_dir(
+        cfg_two_mounts.cache_mounts[0],
+        verify_cache_dir=cache_root,
+        state_dir=state_dir,
+        workdir="/work",
+        create=False,
+        slot_id=0,
+        project_id="cpp-app",
+    )
+    marker_a = slot_a_dir.parent / ".slot-0.quarantined.json"
+    assert not marker_a.exists()
+
+    # Restore real atomic_write_bytes_nofollow for remaining checks
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.atomic_write_bytes_nofollow", real_atomic_write
+    )
+
+    # 2. Normal exit: exports FORGECRUISE_VERIFY_SLOT_ID (overriding spoofed host env), writes
+    #    0600 provisional markers BEFORE docker run, and clears them on normal completion
+    observed_during_run: list[dict[str, Any]] = []
+    scenario = {"mode": "normal", "inspect_absent": False}
+
+    def fake_docker_lifecycle(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[0] != "/usr/bin/docker":
+            return real_run(cmd, **kwargs)
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            docker_run_calls.append(list(cmd))
+            env_file = Path(_extract_flag_values(cmd, "--env-file")[0])
+            cenv = _parse_env_file(env_file)
+            cname = _extract_flag_values(cmd, "--name")[0]
+            # Marker MUST already be persisted on disk with mode 0600 before docker run executes!
+            assert marker_a.is_file()
+            assert stat.S_IMODE(marker_a.stat().st_mode) == 0o600
+            marker_data = _json.loads(marker_a.read_text(encoding="utf-8"))
+            assert marker_data["container_name"] == cname
+            assert marker_data["slot_id"] == 0
+            observed_during_run.append({"cenv": cenv, "cname": cname, "marker": marker_data})
+            if scenario["mode"] == "normal":
+                return BoundedSubprocessResult(0, "ok\n", "", 5)
+            if scenario["mode"] in {"timeout_confirmed", "timeout_unconfirmed"}:
+                return BoundedSubprocessResult(124, "", "", 100, timed_out=True)
+            raise AssertionError(f"Unknown scenario: {scenario['mode']}")
+        if cmd[1:3] == ["rm", "-f"]:
+            return BoundedSubprocessResult(0, f"{cmd[3]}\n", "", 2)
+        if cmd[1] == "inspect":
+            if scenario["mode"] == "timeout_confirmed" or scenario["inspect_absent"]:
+                return BoundedSubprocessResult(1, "", f"Error: No such object: {cmd[2]}\n", 2)
+            return BoundedSubprocessResult(0, '[{"State":{"Running":true}}]\n', "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_docker_lifecycle)
+
+    # Normal run clears marker and exports FORGECRUISE_VERIFY_SLOT_ID=0 (not spoofed 999)
+    res_ok = exec_rollback.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="true",
+            env={"FORGECRUISE_VERIFY_SLOT_ID": "999"},
+            timeout_sec=30.0,
+            project_id="cpp-app",
+            verify_slot_id=0,
+        )
+    )
+    assert res_ok.returncode == 0
+    assert observed_during_run[-1]["cenv"]["FORGECRUISE_VERIFY_SLOT_ID"] == "0"
+    assert not marker_a.exists()
+
+    # Spoofed host env is stripped when verify_slot_id is None (shared/no per_slot mounts)
+    cfg_no_perslot = VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE)
+    no_slot_env: dict[str, str] = {}
+
+    def fake_no_slot(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1:3] == ["image", "inspect"]:
+            return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 2)
+        if cmd[1] == "run":
+            no_slot_env.update(_parse_env_file(Path(_extract_flag_values(cmd, "--env-file")[0])))
+            return BoundedSubprocessResult(0, "ok\n", "", 2)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_no_slot)
+    DockerRunVerifyExecutor(cfg_no_perslot).execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="true",
+            env={"FORGECRUISE_VERIFY_SLOT_ID": "777"},
+            timeout_sec=30.0,
+            verify_slot_id=None,
+        )
+    )
+    assert "FORGECRUISE_VERIFY_SLOT_ID" not in no_slot_env
+
+    # 3. Confirmed timeout cleanup clears markers and allows normal reuse
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_docker_lifecycle)
+    scenario["mode"] = "timeout_confirmed"
+    res_tc = exec_rollback.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="sleep 60",
+            env={},
+            timeout_sec=5.0,
+            project_id="cpp-app",
+            verify_slot_id=0,
+        )
+    )
+    assert res_tc.timed_out is True
+    assert not marker_a.exists()
+
+    # 4. Unconfirmed cleanup leaves marker intact across a brand-new DockerRunVerifyExecutor
+    #    instance (simulating fresh `run once`), refuses launch without leaking semaphore,
+    #    and self-clears once `docker inspect` confirms container absence!
+    scenario["mode"] = "timeout_unconfirmed"
+    scenario["inspect_absent"] = False
+    verify_sem = threading.Semaphore(1)
+    sb1 = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        state_dir=state_dir,
+        project_id="cpp-app",
+        verify_cache_dir=str(cache_root),
+        verify_scratch_root=tmp_path / "scratch-1",
+        verify_executor=DockerRunVerifyExecutor(
+            cfg_two_mounts, state_dir=state_dir, verify_cache_dir=cache_root
+        ),
+        verify_semaphore=verify_sem,
+    )
+    wt, _ = sb1.prepare_worktree("FEAT-089", "fc/FEAT-089-quarantine", "main")
+    try:
+        res_unconf = sb1.run_verify(wt, "sleep 60", timeout_sec=5)
+        assert not res_unconf.succeeded
+        assert "cleanup unconfirmed" in res_unconf.stderr.lower()
+        assert marker_a.is_file()
+        stuck_cname = observed_during_run[-1]["cname"]
+
+        # Brand-new executor + sandbox instance (fresh `run once` process) fails closed while
+        # container is still alive, does NOT spawn `docker run`, and releases semaphore capacity!
+        docker_run_calls.clear()
+        sb2 = GitWorktreeSandbox(
+            temp_repo,
+            protected_paths=[],
+            state_dir=state_dir,
+            project_id="cpp-app",
+            verify_cache_dir=str(cache_root),
+            verify_scratch_root=tmp_path / "scratch-2",
+            verify_executor=DockerRunVerifyExecutor(
+                cfg_two_mounts, state_dir=state_dir, verify_cache_dir=cache_root
+            ),
+            verify_semaphore=verify_sem,
+        )
+        with pytest.raises(WorkspaceError) as exc_info:
+            sb2.run_verify(wt, "true", timeout_sec=5)
+        err_text = str(exc_info.value)
+        assert "slot-0" in err_text
+        assert stuck_cname in err_text
+        assert f"docker rm -f {stuck_cname}" in err_text
+        assert docker_run_calls == []
+        # Verify semaphore was NOT leaked
+        assert verify_sem.acquire(blocking=False) is True
+        verify_sem.release()
+
+        # Once `docker inspect` confirms absence, fresh executor auto-clears marker & reuses slot-0
+        scenario["mode"] = "normal"
+        scenario["inspect_absent"] = True
+        res_recovered = sb2.run_verify(wt, "true", timeout_sec=5)
+        assert res_recovered.succeeded, res_recovered.stderr
+        assert observed_during_run[-1]["cenv"]["FORGECRUISE_VERIFY_SLOT_ID"] == "0"
+        assert not marker_a.exists()
+    finally:
+        sb1.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("exit_code", [-9, 125, 1])
+def test_per_slot_lock_covers_inspection_through_abnormal_client_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    from dataclasses import replace
+
+    state = tmp_path / "state"
+    state.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    mounts = [
+        VerifyCacheMount(name=name, target=f"/cache/{name}", scope=VerifyCacheMountScope.PER_SLOT)
+        for name in ("b", "a")
+    ]
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE, cache_mounts=mounts
+    )
+    request = VerifyExecutionRequest(
+        checkout_path=checkout, verify_cmd="true", env={}, timeout_sec=5, verify_slot_id=0
+    )
+    monkeypatch.setattr("forgecruise.verify_executors.resolve_docker_bin", lambda _: "/bin/docker")
+    calls: list[str] = []
+    absent = False
+
+    def assert_busy() -> None:
+        # Independent executors sharing even one mount must fail before inspecting Docker.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "forgecruise.workspace.run_subprocess_bounded",
+                lambda *a, **kw: pytest.fail("contender reached Docker"),
+            )
+            for mount in mounts:
+                other = cfg.model_copy(update={"cache_mounts": [mount]})
+                with pytest.raises(WorkspaceError, match="slot-0.*in use"):
+                    DockerRunVerifyExecutor(other, state_dir=state).execute(request)
+
+    def docker(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        calls.append(cmd[1])
+        if cmd[1] == "image":
+            if len(calls) == 1:
+                assert_busy()
+            return BoundedSubprocessResult(0, IMAGE_ID_V1, "", 1)
+        if cmd[1] == "run":
+            return BoundedSubprocessResult(exit_code, "", "client failed", 1)
+        if cmd[1] == "rm":
+            if not absent:
+                assert_busy()
+            return BoundedSubprocessResult(1, "", "daemon unavailable", 1)
+        assert cmd[1] == "inspect"
+        if absent:
+            return BoundedSubprocessResult(1, "", f"Error: No such object: {cmd[2]}", 1)
+        return BoundedSubprocessResult(0, "still running", "", 1)
+
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", docker)
+    executor = DockerRunVerifyExecutor(cfg, state_dir=state)
+    result = executor.execute(request)
+    assert calls == ["image", "run", "rm", "inspect"]
+    assert result.returncode == exit_code and "cleanup unconfirmed" in result.stderr
+    markers = list(state.rglob(".slot-0.quarantined.json"))
+    assert len(markers) == 2
+    with pytest.raises(WorkspaceError, match="quarantined"):
+        DockerRunVerifyExecutor(cfg, state_dir=state).execute(request)
+    assert calls.count("run") == 1
+    absent = True
+    assert executor.execute(replace(request, verify_slot_id=1)).returncode == exit_code
+    assert all(marker.exists() for marker in markers)
+    retry = executor.execute(request)
+    assert retry.returncode == exit_code and retry.stderr == "client failed"
+    assert not list(state.rglob("*.quarantined.json"))

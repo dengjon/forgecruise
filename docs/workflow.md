@@ -45,7 +45,7 @@ L0 Solo persists all state strictly outside the target repository under `~/.loca
 
 Do **not** conflate deterministic fake-CLI or `--agent mock` integration tests with real-model convergence behavior or wall-clock speed. Before qualifying a real local runner upgrade (`codex` 0.178+ or `agy`), run this repeatable smoke benchmark checklist on a representative local repository and record real observed metrics:
 
-1. **Runner Capability & Auth Probe**: Verify `codex --version`, `codex exec --help` (confirming `--sandbox workspace-write --approve-for-me` and `--sandbox read-only`), or `agy --version` / `agy --help`, and confirm `forgecruise doctor --json` reports healthy binaries.
+1. **Runner Capability & Auth Probe**: Verify `codex --version`, `codex exec --help` (confirming coding flag `--approve-for-me` on Codex `0.178+`—or `--full-auto` on legacy `0.105–0.177`—and read-only review `--sandbox read-only`, plus probed optional flags), or `agy --version` (`1.6.x`) / `agy --help`, and confirm `forgecruise doctor --json` reports healthy binaries.
 2. **Bounded Feature Task (Real Coding + Real Review + Real Verify)**:
    ```bash
    forgecruise do "Add a pure helper function and a brand-new unit test covering normal and edge inputs" \

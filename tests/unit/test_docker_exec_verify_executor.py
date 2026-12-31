@@ -1977,3 +1977,85 @@ def test_docker_exec_forwards_idle_timeout_and_preserves_timeout_reason(
     if stash_marker in res_diag.stderr:
         stash_path = Path(res_diag.stderr.split(stash_marker, 1)[1].split(")", 1)[0])
         shutil.rmtree(stash_path.parent.parent, ignore_errors=True)
+
+
+def test_docker_exec_exports_verify_slot_id_strips_spoofed_env_and_keeps_zero_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-089: Export FORGECRUISE_VERIFY_SLOT_ID, strip spoofed host env, preserve zero reuse."""
+    mapped_host = tmp_path / "mapped"
+    checkout = mapped_host / "wt"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: /host/repo/.git/worktrees/s\n", encoding="utf-8")
+
+    inspect_json = _inspect_payload(
+        mounts=[{"Type": "bind", "Source": str(mapped_host), "Destination": "/ws", "RW": True}]
+    )
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> BoundedSubprocessResult:
+        if cmd[1] == "inspect":
+            return BoundedSubprocessResult(0, inspect_json + "\n", "", 2)
+        if cmd[1] == "exec" and "fc-exec-cleanup" in cmd:
+            return BoundedSubprocessResult(0, "FC_CLEANUP_OK: confirmed_absent\n", "", 2)
+        if cmd[1] == "exec":
+            env_file = Path(_extract_flag_values(cmd, "--env-file")[0])
+            captured_envs.append(_parse_env_file(env_file))
+            return BoundedSubprocessResult(0, "ok\n", "", 3)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _b: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", fake_run)
+
+    cfg = VerifyExecutorConfig(
+        mode=VerifyExecutorMode.DOCKER_EXEC,
+        container="dev-box",
+        mount_mappings=[
+            ContainerMountMapping(host_prefix=str(mapped_host), container_prefix="/ws")
+        ],
+    )
+    executor = DockerExecVerifyExecutor(cfg)
+    assert executor.runtime_identity() is None
+    assert executor.allows_same_host_reuse() is False
+    assert executor.allows_cross_host_reuse() is False
+
+    # 1. Exports verify_slot_id and overrides any spoofed host value
+    res_set = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="true",
+            env={"FORGECRUISE_VERIFY_SLOT_ID": "888"},
+            timeout_sec=30.0,
+            verify_slot_id=3,
+        )
+    )
+    assert res_set.returncode == 0
+    assert captured_envs[-1]["FORGECRUISE_VERIFY_SLOT_ID"] == "3"
+
+    # 2. Strips spoofed host value when verify_slot_id is None
+    res_unset = executor.execute(
+        VerifyExecutionRequest(
+            checkout_path=checkout,
+            verify_cmd="true",
+            env={"FORGECRUISE_VERIFY_SLOT_ID": "888"},
+            timeout_sec=30.0,
+            verify_slot_id=None,
+        )
+    )
+    assert res_unset.returncode == 0
+    assert "FORGECRUISE_VERIFY_SLOT_ID" not in captured_envs[-1]
+
+    # 3. Rejects invalid verify_slot_id fail-closed
+    for bad_slot in (-1, True):
+        with pytest.raises(WorkspaceError, match="verify_slot_id"):
+            executor.execute(
+                VerifyExecutionRequest(
+                    checkout_path=checkout,
+                    verify_cmd="true",
+                    env={},
+                    timeout_sec=30.0,
+                    verify_slot_id=bad_slot,  # type: ignore[arg-type]
+                )
+            )

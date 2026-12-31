@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
 import sqlite3
 from pathlib import Path
 
@@ -28,6 +27,7 @@ from forgecruise.config import (
     ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
+    ENV_SPEC_SCOPE,
     ENV_VERIFY_TIMEOUT_SEC,
     ENV_WORKER_ROLE,
     ApprovalPolicyConfig,
@@ -52,6 +52,7 @@ from forgecruise.config import (
     project_dir_path,
     runtime_db_path,
     save_config,
+    save_project_config,
     save_workspace_config,
     specs_root_path,
 )
@@ -84,6 +85,7 @@ from forgecruise.specs import (
     SpecValidationError,
     parse_spec_markdown,
     render_spec_markdown,
+    resolve_spec_scope,
 )
 from forgecruise.specs import compute_spec_sha as specs_compute_spec_sha
 from forgecruise.store import RuntimeStore
@@ -576,13 +578,30 @@ Keep backward compatibility.
     )
     assert s2.id == "FEAT-DS-002"
 
-    # Without owner, scoped strategy uses UTC YYMM date namespace (4 digits)
-    s_date = store.create_spec(
+    # Without owner (or with non-ASCII / out-of-range owner), scoped strategy fails closed
+    for bad_owner in (None, "", "   ", "张三", "Dennis 张", "a", "christopher"):
+        with pytest.raises(SpecValidationError) as exc_info:
+            store.create_spec(
+                kind=SpecKind.FIX,
+                slug="fail-closed-scoped",
+                spec_id_strategy=SpecIdStrategy.SCOPED,
+                owner=bad_owner,
+            )
+        msg = str(exc_info.value)
+        assert "--scope <TOKEN>" in msg
+        assert "FORGECRUISE_SPEC_SCOPE" in msg
+        assert ".forgecruise/local.yaml" in msg
+        assert "spec_id_scope" in msg
+
+    # Explicit spec_scope overrides missing or Chinese owner cleanly
+    s_scoped = store.create_spec(
         kind=SpecKind.FIX,
-        slug="date-scoped",
+        slug="explicit-scope",
         spec_id_strategy=SpecIdStrategy.SCOPED,
+        spec_scope="zh1",
+        owner="张三",
     )
-    assert re.match(r"^FIX-\d{4}-001$", s_date.id)
+    assert s_scoped.id == "FIX-ZH1-001"
 
     # Explicit scoped ID and invalid ID validation
     s_explicit = store.create_spec(
@@ -594,6 +613,14 @@ Keep backward compatibility.
     )
     assert s_explicit.id == "PERF-2612-007"
     assert s_explicit.dispatch_mode == DispatchMode.SHARED
+
+    with pytest.raises(SpecValidationError, match="spec_id"):
+        store.create_spec(
+            kind=SpecKind.FIX,
+            slug="both-id-and-scope",
+            spec_id="FIX-DS-009",
+            spec_scope="DS",
+        )
 
     with pytest.raises(SpecValidationError, match="Spec ID"):
         store.create_spec(kind=SpecKind.FIX, slug="bad-id", spec_id="INVALID")
@@ -4453,3 +4480,205 @@ def test_research_policy_and_control_policy_research_actors_config_roundtrip(
     assert loaded.research_policy.allowed_backends == ["sandbox-local"]
     assert loaded.research_policy.max_budget is not None
     assert loaded.research_policy.max_budget.wall_seconds == 900
+
+
+def test_spec_id_scope_local_only_env_and_fail_closed_resolution(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `spec_id_scope` local-only enforcement, env overrides, and fail-closed scope."""
+    # 1. Defaults preserve solo zero-config sequential strategy
+    default_cfg = ProjectConfig()
+    assert default_cfg.spec_id_strategy == SpecIdStrategy.SEQUENTIAL
+    assert default_cfg.spec_id_scope is None
+
+    # 2. ProjectConfig validates raw ASCII ^[A-Za-z0-9]{2,8}$ before uppercasing
+    assert ProjectConfig(spec_id_scope="ds").spec_id_scope == "DS"
+    assert ProjectConfig(spec_id_scope="a1B2c3d4").spec_id_scope == "A1B2C3D4"
+    assert ProjectConfig(spec_id_scope="").spec_id_scope is None
+    assert ProjectConfig(spec_id_scope="   ").spec_id_scope is None
+    assert ProjectConfig(spec_id_scope=None).spec_id_scope is None
+
+    for bad_scope in ("a", "123456789", "a-b", "a_b", "a b", "ß", "ﬁ", "张三", 123):
+        with pytest.raises(ConfigError):
+            ProjectConfig(spec_id_scope=bad_scope)  # type: ignore[arg-type]
+
+    # 3. Single-repo tracked config rejects spec_id_scope, local.yaml accepts & save strips it
+    single = tmp_path / "single"
+    single.mkdir()
+    save_config(
+        single,
+        ProjectConfig(
+            project_name="single",
+            spec_id_strategy=SpecIdStrategy.SCOPED,
+            spec_id_scope="ds",
+        ),
+    )
+    saved_text = (single / ".forgecruise" / "config.yaml").read_text(encoding="utf-8")
+    assert "spec_id_scope" not in saved_text
+    assert load_config(single, env={}).spec_id_scope is None
+
+    # local.yaml accepts valid spec_id_scope and uppercases it
+    local_overrides_path(single).write_text(
+        yaml.safe_dump({"spec_id_scope": "ab12"}), encoding="utf-8"
+    )
+    assert load_config(single, env={}).spec_id_scope == "AB12"
+
+    # FORGECRUISE_SPEC_SCOPE overrides local.yaml; blank is ignored; invalid raises ConfigError
+    assert load_config(single, env={ENV_SPEC_SCOPE: "env9"}).spec_id_scope == "ENV9"
+    assert load_config(single, env={ENV_SPEC_SCOPE: "   "}).spec_id_scope == "AB12"
+    for bad_env in ("x", "toolongscope", "ß", "张三", "a-b"):
+        with pytest.raises(ConfigError, match=ENV_SPEC_SCOPE):
+            load_config(single, env={ENV_SPEC_SCOPE: bad_env})
+
+    # Invalid value in local.yaml fails closed
+    local_overrides_path(single).write_text(
+        yaml.safe_dump({"spec_id_scope": "ß"}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError):
+        load_config(single, env={})
+    local_overrides_path(single).unlink()
+
+    # Tracked config.yaml rejects spec_id_scope
+    (single / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump({"project_name": "single", "spec_id_scope": "DS"}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="spec_id_scope"):
+        load_config(single, env={})
+
+    # 4. Multi-project workspace rejects spec_id_scope in workspace.yaml / project config.yaml,
+    #    accepts it in local.yaml (global + per-project + explicit null clear), and strips on save
+    ws_root = tmp_path / "ws-scope"
+    ws_cfg_file = ws_root / ".forgecruise" / "workspace.yaml"
+    ws_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_cfg_file.write_text(
+        yaml.safe_dump({"projects_dir": "projects", "spec_id_scope": "DS"}), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="spec_id_scope"):
+        load_workspace_project_context(ws_root, "app", env={})
+
+    ws_cfg_file.write_text(
+        yaml.safe_dump({"projects_dir": "projects", "defaults": {"spec_id_scope": "DS"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="spec_id_scope"):
+        load_workspace_project_context(ws_root, "app", env={})
+
+    save_workspace_config(
+        ws_root,
+        WorkspaceConfig(
+            projects_dir="projects",
+            defaults=ProjectConfig(spec_id_strategy=SpecIdStrategy.SCOPED),
+        ),
+    )
+    proj_dir = project_dir_path(ws_root, WorkspaceConfig(projects_dir="projects"), "app")
+    save_project_config(
+        proj_dir,
+        ProjectConfig(
+            project_name="app",
+            repo_path=str(temp_repo),
+            spec_id_scope="ds",
+        ),
+    )
+    saved_proj_yaml = yaml.safe_load(project_config_path(proj_dir).read_text(encoding="utf-8"))
+    assert "spec_id_scope" not in saved_proj_yaml
+
+    # Project config.yaml rejects tracked spec_id_scope
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "app", "repo_path": str(temp_repo), "spec_id_scope": "DS"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="spec_id_scope"):
+        load_workspace_project_context(ws_root, "app", env={})
+
+    save_project_config(proj_dir, ProjectConfig(project_name="app", repo_path=str(temp_repo)))
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "spec_id_scope": "gl",
+                "projects": {"app": {"spec_id_scope": "pr"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "app", env={}).config.spec_id_scope == "PR"
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "spec_id_scope": "gl",
+                "projects": {"app": {"spec_id_scope": None}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_workspace_project_context(ws_root, "app", env={}).config.spec_id_scope is None
+
+    # 5. resolve_spec_scope strict derivation & fail-closed rules
+    assert resolve_spec_scope(scope="ds") == "DS"
+    assert resolve_spec_scope(owner="alice") == "ALICE"
+    assert resolve_spec_scope(owner="alice@example.com") == "ALICE"
+    assert resolve_spec_scope(owner="dennis.smith@example.com") == "DS"
+    assert resolve_spec_scope(owner="Dennis Smith") == "DS"
+    assert resolve_spec_scope(owner="ForgeCruise Test") == "FT"
+    assert resolve_spec_scope(owner="dennis-smith") == "DS"
+    assert resolve_spec_scope(owner="dennis_smith") == "DS"
+    assert resolve_spec_scope(owner="a b c d e f g h") == "ABCDEFGH"
+
+    for bad_kw in (
+        {"scope": ""},
+        {"scope": "a"},
+        {"scope": "123456789"},
+        {"scope": "ß"},
+        {"scope": "张三"},
+        {"owner": None},
+        {"owner": ""},
+        {"owner": "@example.com"},
+        {"owner": "alice+tag@example.com"},
+        {"owner": "张三"},
+        {"owner": "Dennis 张"},
+        {"owner": "a"},
+        {"owner": "christopher"},
+        {"owner": "a b c d e f g h i"},
+        {"owner": "---"},
+    ):
+        with pytest.raises(SpecValidationError) as exc_info:
+            resolve_spec_scope(**bad_kw)  # type: ignore[arg-type]
+        err = str(exc_info.value)
+        assert "--scope <TOKEN>" in err
+        assert "FORGECRUISE_SPEC_SCOPE" in err
+        assert ".forgecruise/local.yaml" in err
+
+    # 6. FilesystemSpecStore sequential, explicit spec_scope, and promotion spec_scope
+    spec_store = FilesystemSpecStore(
+        specs_root_path(temp_repo, ProjectConfig()), repo_root=temp_repo
+    )
+    seq_spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="solo-seq",
+        spec_id_strategy=SpecIdStrategy.SEQUENTIAL,
+    )
+    assert seq_spec.id == "FEAT-001"
+
+    override_spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="seq-with-scope",
+        spec_id_strategy=SpecIdStrategy.SEQUENTIAL,
+        spec_scope="ds",
+    )
+    assert override_spec.id == "FEAT-DS-001"
+
+    promo_spec = spec_store.create_promotion_spec(
+        promote_from="feat/demo",
+        target_branch="main",
+        spec_id_strategy=SpecIdStrategy.SCOPED,
+        spec_scope="ds",
+        owner="张三",
+    )
+    assert promo_spec.id == "PROMOTE-DS-001"
+
+    with pytest.raises(SpecValidationError, match="spec_id"):
+        spec_store.create_promotion_spec(
+            promote_from="feat/demo-2",
+            target_branch="main",
+            spec_id="PROMOTE-DS-009",
+            spec_scope="ds",
+        )

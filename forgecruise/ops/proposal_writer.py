@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from forgecruise._safe_files import fsync_dir, replace_checked
 from forgecruise._safe_files import validate_state_file_target as _validate_state_file_target
-from forgecruise.config import WorkspaceContext
+from forgecruise.config import SpecIdStrategy, WorkspaceContext
 from forgecruise.harness.lessons import (
     LES_FILENAME_RE,
     LES_ID_RE,
@@ -432,9 +432,13 @@ def _next_batch_spec_id(
     spec_store: FilesystemSpecStore,
     kind: SpecKind,
     occupied_ids: set[str],
+    *,
+    strategy: SpecIdStrategy = SpecIdStrategy.SEQUENTIAL,
 ) -> str:
-    """Allocate the next sequential Spec ID avoiding both on-disk and in-batch IDs."""
+    """Allocate the next Spec ID avoiding both on-disk and in-batch IDs."""
     prefix = kind.value.upper()
+    if strategy == SpecIdStrategy.SCOPED:
+        prefix = f"{prefix}-AUTO"
     pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
     max_num = 0
     for sid in occupied_ids:
@@ -443,7 +447,11 @@ def _next_batch_spec_id(
             max_num = max(max_num, int(match.group(1)))
     candidate_id = f"{prefix}-{max_num + 1:03d}"
     if not occupied_ids:
-        candidate_id = spec_store._next_spec_id(kind)
+        candidate_id = spec_store._next_spec_id(
+            kind,
+            strategy=strategy,
+            spec_scope="AUTO" if strategy == SpecIdStrategy.SCOPED else None,
+        )
     return candidate_id
 
 
@@ -665,7 +673,12 @@ def materialize_review_required_specs(
                 _reject(proposal.title, dup_reason)
                 continue
 
-            candidate_id = _next_batch_spec_id(spec_store, proposal.kind, occupied_ids)
+            candidate_id = _next_batch_spec_id(
+                spec_store,
+                proposal.kind,
+                occupied_ids,
+                strategy=ctx.config.spec_id_strategy,
+            )
             depends_on = [dep.strip().upper() for dep in proposal.depends_on if dep.strip()]
             rendered_body = _render_proposal_spec_body(
                 proposal, rationale_heading=rationale_heading

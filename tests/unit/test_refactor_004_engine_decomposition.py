@@ -3047,6 +3047,7 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         review_runner=RunnerKind.MOCK,
         review_model="shared-rev",
         converge_runner=RunnerKind.MOCK,
+        max_autofix_rounds=4,
         max_dispatch_autofix_rounds=1 if budget_mode == "available" else 0,
         default_verify_cmd="pytest -q",
         fast_verify_cmd="python3 -c 'import app.gate as g; assert g.FAST_OK'"
@@ -3057,6 +3058,7 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
     coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
     pr_created: list[int] = []
     pr_comments: list[str] = []
+    invoked_stages: list[str] = []
 
     class _DispatchCoder(MockRunner):
         def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
@@ -3119,6 +3121,15 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         converge_review_runner=review_runner,
         host=_Host(temp_repo, runtime_store),
     )
+    orig_conv_run = engine.convergence.run
+
+    def _recording_conv_run(*args: Any, **kwargs: Any) -> Any:
+        conv_cfg = kwargs["cfg"]
+        invoked_stages.append(conv_cfg.stage)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _recording_conv_run  # type: ignore[method-assign]
+
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug=f"dfail-{failure_kind.replace('_', '-')[:16]}-{budget_mode[:4]}",
@@ -3138,10 +3149,21 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         assert run.phase == RunPhase.NEEDS_HUMAN
         assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
         assert run.pr_number is None
+        assert run.max_autofix_rounds == 4
         assert pr_created == []
+        assert invoked_stages == ["dispatch"]
         assert coding_log == [("dispatch", 0, "dispatch-m", ReasoningEffort.LOW)]
+        assert "autofix disabled" in run.status_reason
+        assert "dispatch 0/0" in run.status_reason
+        assert "run max_autofix_rounds=4" in run.status_reason
+        assert "after 0 autofix round(s)" not in run.status_reason
+        if failure_kind == "review_blocker":
+            assert "unresolved review findings: Round 0 blocker" in run.status_reason
+        else:
+            assert "verification failed with autofix disabled" in run.status_reason
     else:
         assert run.phase == RunPhase.MERGED, run.status_reason
+        assert invoked_stages == ["dispatch", "converge"]
         assert coding_log == [
             ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
             ("dispatch", 1, "dispatch-m", ReasoningEffort.LOW),
@@ -3151,6 +3173,289 @@ def test_fix_023_dispatch_round0_failure_autofix_and_budget_exhaustion(
         assert len(review_runner.review_calls) == expected_reviews
         assert review_runner.review_calls[-1].round_num == 1
         assert not any("reused dispatch evidence" in c.lower() for c in pr_comments)
+
+
+@pytest.mark.parametrize("failure_kind", ["review_blocker", "fast_verify_fail", "full_verify_fail"])
+def test_fix_047_split_dispatch_exhausted_budget_reports_effective_stage_and_run_ceiling(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    failure_kind: str,
+) -> None:
+    """Split FULL dispatch exhaustion reports `dispatch 2/2` and `run max_autofix_rounds=4`."""
+    branch_name = f"feat/fix047-{failure_kind[:8]}"
+    _create_branch(temp_repo, branch_name)
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-m",
+        coding_effort=ReasoningEffort.LOW,
+        converge_model="converge-m",
+        converge_effort=ReasoningEffort.HIGH,
+        review_runner=RunnerKind.MOCK,
+        review_model="shared-rev",
+        converge_runner=RunnerKind.MOCK,
+        max_autofix_rounds=4,
+        max_dispatch_autofix_rounds=2,
+        default_verify_cmd="pytest -q",
+        fast_verify_cmd="python3 -c 'import app.gate as g; assert g.FAST_OK'"
+        if failure_kind == "fast_verify_fail"
+        else None,
+    )
+
+    coding_log: list[tuple[str, int, str | None, ReasoningEffort | None]] = []
+    pr_created: list[int] = []
+    invoked_stages: list[str] = []
+
+    class _DispatchCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("dispatch", request.round_num, request.model, request.effort))
+            assert pr_created == [], "Dispatch coding/autofix must execute before PR creation"
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCoder(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            coding_log.append(("converge", request.round_num, request.model, request.effort))
+            return super().run_coding(request, active_lessons)
+
+    class _Host(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            pr_created.append(pr.number)
+            return pr
+
+    initial_files: dict[str, str]
+    autofix_files: dict[int, dict[str, str]]
+    findings: dict[int, list[MockFindingSpec]] = {}
+    if failure_kind == "fast_verify_fail":
+        initial_files = {"app/gate.py": "FAST_OK = False\nSTEP = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "FAST_OK = False\nSTEP = 1\n"},
+            2: {"app/gate.py": "FAST_OK = False\nSTEP = 2\n"},
+        }
+    elif failure_kind == "full_verify_fail":
+        initial_files = {"app/gate.py": "FULL_OK = False\nSTEP = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "FULL_OK = False\nSTEP = 1\n"},
+            2: {"app/gate.py": "FULL_OK = False\nSTEP = 2\n"},
+        }
+    else:
+        initial_files = {"app/gate.py": "VAL = 0\n"}
+        autofix_files = {
+            1: {"app/gate.py": "VAL = 1\n"},
+            2: {"app/gate.py": "VAL = 2\n"},
+        }
+        findings = {
+            0: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=1,
+                    title="Round 0 blocker",
+                    detail="Fix round 0.",
+                )
+            ],
+            1: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=2,
+                    title="Round 1 blocker",
+                    detail="Fix round 1.",
+                )
+            ],
+            2: [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/gate.py",
+                    line=3,
+                    title="Round 2 blocker",
+                    detail="Fix round 2.",
+                )
+            ],
+        }
+
+    dispatch_coder = _DispatchCoder(
+        {"FIX-001": MockScenario(initial_files=initial_files, autofix_files_by_round=autofix_files)}
+    )
+    converge_coder = _ConvergeCoder()
+    review_runner = MockRunner({"FIX-001": MockScenario(findings_by_round=findings)})
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=dispatch_coder,
+        review_runner=review_runner,
+        converge_runner=converge_coder,
+        converge_review_runner=review_runner,
+        host=_Host(temp_repo, runtime_store),
+    )
+    orig_conv_run = engine.convergence.run
+
+    def _recording_conv_run(*args: Any, **kwargs: Any) -> Any:
+        invoked_stages.append(kwargs["cfg"].stage)
+        return orig_conv_run(*args, **kwargs)
+
+    engine.convergence.run = _recording_conv_run  # type: ignore[method-assign]
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug=f"fix047-{failure_kind.replace('_', '-')[:16]}",
+        title="Split dispatch budget exhaustion reporting",
+        target_branch=branch_name,
+        allowed_paths=["app/"],
+        verify_cmd="python3 -c 'import app.gate as g; assert g.FULL_OK'"
+        if failure_kind == "full_verify_fail"
+        else "pytest -q",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert run.autofix_round == 2
+    assert run.max_autofix_rounds == 4
+    assert run.pr_number is None
+    assert pr_created == []
+    assert invoked_stages == ["dispatch"]
+    assert coding_log == [
+        ("dispatch", 0, "dispatch-m", ReasoningEffort.LOW),
+        ("dispatch", 1, "dispatch-m", ReasoningEffort.LOW),
+        ("dispatch", 2, "dispatch-m", ReasoningEffort.LOW),
+    ]
+    assert "after 2 autofix round(s)" in run.status_reason
+    assert "dispatch 2/2" in run.status_reason
+    assert "run max_autofix_rounds=4" in run.status_reason
+    assert "autofix disabled" not in run.status_reason
+    if failure_kind == "review_blocker":
+        assert "unresolved review findings: Round 2 blocker" in run.status_reason
+    else:
+        assert "verification failed after 2 autofix round(s)" in run.status_reason
+
+
+def test_fix_047_circuit_breaker_distinguishes_disabled_autofix_and_equal_ceiling(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Disabled autofix (`allow_autofix=False`) and equal converge caps report cleanly."""
+    from forgecruise.engine import _convergence_ops as conv_ops
+
+    cfg = _init_fc_repo(temp_repo, max_autofix_rounds=4)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="fix047-gate-helpers",
+        title="Circuit breaker gate helper reporting",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    runtime_store.upsert_spec(spec)
+    finding = fc_models.ReviewFinding(
+        id="f-1",
+        run_id="run-disabled-eq",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        file_path="app/gate.py",
+        line=1,
+        title="Blocking defect",
+        detail="Must fix.",
+    )
+
+    # 1. allow_autofix=False with matching run ceiling=0 omits redundant run ceiling.
+    run_promo = runtime_store.create_run(
+        RunRecord(
+            id="run-disabled-eq",
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-promo",
+            target_branch="main",
+            max_autofix_rounds=0,
+        )
+    )
+    paused_rev_disabled = conv_ops.check_review_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_promo,
+        round_num=0,
+        blocking=[finding],
+        counts=[1],
+        fingerprints=[{"fp1"}],
+        allow_autofix=False,
+        max_autofix_rounds=0,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_rev_disabled is not None
+    assert paused_rev_disabled.status_reason == (
+        "Circuit breaker tripped: autofix disabled (converge 0/0); "
+        "unresolved review findings: Blocking defect"
+    )
+    assert paused_rev_disabled.max_autofix_rounds == 0
+
+    run_promo_v = runtime_store.create_run(
+        RunRecord(
+            id="run-disabled-verify",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-promo-v",
+            target_branch="main",
+            max_autofix_rounds=4,
+        )
+    )
+    paused_ver_disabled = conv_ops.check_verify_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_promo_v,
+        round_num=0,
+        failure_log="AssertionError",
+        verify_cmd="pytest -q",
+        allow_autofix=False,
+        max_autofix_rounds=2,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_ver_disabled is not None
+    assert paused_ver_disabled.status_reason == (
+        "Circuit breaker tripped: verification failed with autofix disabled "
+        "(converge 0/0, run max_autofix_rounds=4) (pytest -q)."
+    )
+    assert paused_ver_disabled.max_autofix_rounds == 4
+
+    # 2. Exhausted converge budget matching run ceiling=2 omits redundant run ceiling.
+    run_conv_eq = runtime_store.create_run(
+        RunRecord(
+            id="run-conv-eq",
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            stage=RunStage.CONVERGE,
+            branch_name=f"fc/{spec.id}-conv-eq",
+            target_branch="main",
+            max_autofix_rounds=2,
+        )
+    )
+    paused_ver_eq = conv_ops.check_verify_autofix_gate(
+        engine.runtime,
+        spec=spec,
+        run=run_conv_eq,
+        round_num=2,
+        failure_log="AssertionError",
+        verify_cmd="pytest -q",
+        allow_autofix=True,
+        max_autofix_rounds=2,
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        stop_event=None,
+    )
+    assert paused_ver_eq is not None
+    assert paused_ver_eq.status_reason == (
+        "Circuit breaker tripped: verification failed after 2 autofix round(s) "
+        "(converge 2/2) (pytest -q)."
+    )
+    assert paused_ver_eq.max_autofix_rounds == 2
 
 
 @pytest.mark.parametrize(
@@ -6406,3 +6711,575 @@ def test_feat_085_research_lane_module_wiring_and_closed_archival_isolation(
     )
     by_id = {s.id: s for s in spec_store.list_specs(include_archived=True)}
     assert engine.runtime.are_dependencies_merged(downstream, by_id) is False
+
+
+def test_optimistic_trial_merge_bounded_launches_and_verify_ms_accumulation(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continuous target drift caps unlocked launches at 3 and persists cumulative verify_ms."""
+    _create_branch(temp_repo, "feat/bounded-drift")
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, spec_store, sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bounded-drift",
+        title="Bounded optimistic trial-merge launches",
+        target_branch="feat/bounded-drift",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    engine.hold_spec(spec.id, reason="stage")
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN and paused.pr_number is not None
+    engine.unhold_spec(spec.id)
+    _commit_on_branch(temp_repo, "feat/bounded-drift", "app/drift0.py", "D = 0\n", "feat: drift 0")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    durations = [11, 22, 33, 999]
+    launches = 0
+    orig_run_verify = sandbox.run_verify
+
+    def _drifting_verify(worktree_path: Path, verify_cmd: str, **kwargs: Any) -> Any:
+        nonlocal launches
+        ctx = kwargs.get("verify_context")
+        if getattr(ctx, "verify_stage", None) == "merge_trial":
+            launches += 1
+            dur = durations[launches - 1]
+            # Move target branch before lock re-entry on every attempt!
+            _commit_on_branch(
+                temp_repo,
+                "feat/bounded-drift",
+                f"app/drift_{launches}.py",
+                f"D = {launches}\n",
+                f"feat: drift {launches}",
+            )
+            return fc_models.CommandExecutionResult(
+                command=verify_cmd, exit_code=0, duration_ms=dur
+            )
+        return orig_run_verify(worktree_path, verify_cmd, **kwargs)
+
+    monkeypatch.setattr(sandbox, "run_verify", _drifting_verify)
+    base_verify_ms = paused.verify_ms
+    outcome = engine.merge_queue.land(spec, paused, pr, allow_drift_autofix=True)
+    assert launches == 3
+    assert outcome.merged is False
+    assert outcome.drift_verify_failure is None
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.status_reason == "Target changed during merge verification, retry required"
+    expected_ms = base_verify_ms + 11 + 22 + 33
+    assert outcome.run.verify_ms == expected_ms
+    persisted = runtime_store.get_run(paused.id)
+    assert persisted is not None and persisted.verify_ms == expected_ms
+
+
+def test_optimistic_trial_merge_stop_event_between_deferral_and_launch_cancels_cleanly(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setting stop_event between deferral and launch runs 0 verifies, 0 cleanups, cancels fast."""
+    from forgecruise.engine import merge_queue as mq_mod
+    from forgecruise.engine._merge_trial import run_deferred_trial_merge_verify
+
+    _create_branch(temp_repo, "feat/stop-cancel")
+    cfg = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine, spec_store, sandbox, _h = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="stop-cancel",
+        title="Cancel between deferral and launch",
+        target_branch="feat/stop-cancel",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    engine.hold_spec(spec.id, reason="stage")
+    paused = engine.execute_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN and paused.pr_number is not None
+    assert paused.worktree_path is not None and Path(paused.worktree_path).is_dir()
+    engine.unhold_spec(spec.id)
+    _commit_on_branch(temp_repo, "feat/stop-cancel", "app/drift.py", "D = 1\n", "feat: drift")
+    pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+    assert pr is not None
+
+    stop_ev = threading.Event()
+    captured_deferred: list[Any] = []
+    orig_eval = mq_mod.evaluate_branch_freshness_in_lock
+
+    def _defer_then_cancel(*args: Any, **kwargs: Any) -> Any:
+        res = orig_eval(*args, **kwargs)
+        if res.deferred_trial_verify is not None:
+            captured_deferred.append(res.deferred_trial_verify)
+            stop_ev.set()
+        return res
+
+    monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", _defer_then_cancel)
+
+    verify_launches = 0
+    orig_run_verify = sandbox.run_verify
+
+    def _spy_verify(*args: Any, **kwargs: Any) -> Any:
+        nonlocal verify_launches
+        verify_launches += 1
+        return orig_run_verify(*args, **kwargs)
+
+    cleanup_calls: list[Path] = []
+    orig_cleanup = sandbox.cleanup_worktree
+
+    def _spy_cleanup(wt: Path) -> None:
+        cleanup_calls.append(wt)
+        orig_cleanup(wt)
+
+    monkeypatch.setattr(sandbox, "run_verify", _spy_verify)
+    monkeypatch.setattr(sandbox, "cleanup_worktree", _spy_cleanup)
+
+    outcome = engine.merge_queue.land(spec, paused, pr, stop_event=stop_ev)
+    assert len(captured_deferred) == 1
+    assert verify_launches == 0
+    assert cleanup_calls == []
+    assert Path(paused.worktree_path).is_dir()
+    assert outcome.merged is False
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.status_reason == "Landing cancelled"
+
+    # Direct call to run_deferred_trial_merge_verify with stop_event set also launches 0 verifies.
+    direct = run_deferred_trial_merge_verify(
+        engine.runtime,
+        spec=spec,
+        run=paused,
+        deferred=captured_deferred[0],
+        active_wt=Path(paused.worktree_path),
+        verify_cmd="true",
+        step_round=0,
+        stop_event=stop_ev,
+    )
+    assert direct.launched is False
+    assert direct.cancelled is True
+    assert verify_launches == 0
+
+
+def test_optimistic_trial_merge_honors_hold_profile_and_promotion_envelope_on_reentry(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Re-entry blocks HOLD, SET_VERIFY_PROFILE, promotion envelope drift; handoff syncs origin."""
+    from forgecruise.config import VerifyProfileRule
+    from forgecruise.engine import merge_queue as mq_mod
+    from forgecruise.engine._merge_trial import evaluate_branch_freshness_in_lock
+    from forgecruise.models import BaseSyncStrategy
+
+    # --- Part 1 & 2: HOLD and SET_VERIFY_PROFILE arriving during unlocked verify ---
+    for control_mode in ("hold", "set_verify_profile", "pre_launch_hold"):
+        branch = f"feat/reentry-{control_mode}"
+        _create_branch(temp_repo, branch)
+        cfg = _init_fc_repo(
+            temp_repo,
+            protected_branches=[],
+            default_verify_cmd="true",
+            merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+            verify_profiles=[
+                VerifyProfileRule(
+                    name="strict", branches=["release/*"], rank=50, default_verify_cmd="true"
+                )
+            ],
+        )
+        host = LocalGitAdapter(temp_repo, runtime_store)
+        engine, spec_store, sandbox, _h = _make_engine(
+            temp_repo, runtime_store, cfg=cfg, host=host, runner=MockRunner()
+        )
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"reentry-{control_mode}",
+            title=f"Re-entry control {control_mode}",
+            target_branch=branch,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec.id)
+        engine.hold_spec(spec.id, reason="stage")
+        paused = engine.execute_spec(spec)
+        assert paused.pr_number is not None and paused.worktree_path is not None
+        wt_path = Path(paused.worktree_path)
+        engine.unhold_spec(spec.id)
+        _commit_on_branch(temp_repo, branch, f"app/d_{control_mode}.py", "D = 1\n", "feat: drift")
+        pr = host.get_pull_request(branch_name=paused.branch_name, pr_number=paused.pr_number)
+        assert pr is not None
+
+        cleanups: list[Path] = []
+        verify_launches = 0
+        orig_cleanup = sandbox.cleanup_worktree
+        orig_run_verify = sandbox.run_verify
+        orig_eval = mq_mod.evaluate_branch_freshness_in_lock
+        pre_launch_injected = False
+
+        def _spy_cleanup(wt: Path, _orig: Any = orig_cleanup, _out: list[Path] = cleanups) -> None:
+            _out.append(wt)
+            _orig(wt)
+
+        def _inject_during_verify(
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            _mode: str = control_mode,
+            _spec_id: str = spec.id,
+            _orig: Any = orig_run_verify,
+            **kwargs: Any,
+        ) -> Any:
+            nonlocal verify_launches
+            ctx = kwargs.get("verify_context")
+            if getattr(ctx, "verify_stage", None) == "merge_trial":
+                verify_launches += 1
+                if _mode == "hold":
+                    runtime_store.enqueue_intent(
+                        kind=fc_models.ControlIntentKind.HOLD,
+                        spec_id=_spec_id,
+                        payload={"reason": "late freeze"},
+                        actor="ops",
+                    )
+                elif _mode == "set_verify_profile":
+                    runtime_store.enqueue_intent(
+                        kind=fc_models.ControlIntentKind.SET_VERIFY_PROFILE,
+                        spec_id=_spec_id,
+                        payload={"profile": "strict"},
+                        actor="ops",
+                    )
+                return fc_models.CommandExecutionResult(
+                    command=verify_cmd, exit_code=0, duration_ms=12
+                )
+            return _orig(worktree_path, verify_cmd, **kwargs)
+
+        def _inject_pre_launch(
+            *args: Any,
+            _spec_id: str = spec.id,
+            _orig: Any = orig_eval,
+            **kwargs: Any,
+        ) -> Any:
+            nonlocal pre_launch_injected
+            res = _orig(*args, **kwargs)
+            if not pre_launch_injected and res.deferred_trial_verify is not None:
+                pre_launch_injected = True
+                runtime_store.enqueue_intent(
+                    kind=fc_models.ControlIntentKind.HOLD,
+                    spec_id=_spec_id,
+                    payload={"reason": "pre-launch hold"},
+                    actor="ops",
+                )
+            return res
+
+        monkeypatch.setattr(sandbox, "cleanup_worktree", _spy_cleanup)
+        monkeypatch.setattr(sandbox, "run_verify", _inject_during_verify)
+        if control_mode == "pre_launch_hold":
+            monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", _inject_pre_launch)
+        else:
+            monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", orig_eval)
+
+        outcome = engine.merge_queue.land(spec, paused, pr, worktree_path=wt_path)
+        assert outcome.merged is False
+        assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+        assert outcome.run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        if control_mode == "set_verify_profile":
+            assert "verify_profile_escalation_pending" in outcome.run.status_reason
+            assert verify_launches == 1
+        else:
+            assert "spec_held" in outcome.run.status_reason
+            if control_mode == "pre_launch_hold":
+                assert verify_launches == 0
+        assert cleanups == []
+        assert wt_path.is_dir()
+        phase_events = runtime_store.list_events_by_types(
+            ["run.phase_changed"], run_ids=[paused.id]
+        )
+        assert all(ev.payload.get("phase") != RunPhase.MERGING.value for ev in phase_events)
+        monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", orig_eval)
+
+    # --- Part 3: Changed promotion member envelope (still permissive, different digest) ---
+    promo_src = "feat/promo-env-reentry"
+    _create_branch(temp_repo, promo_src)
+    cfg_p = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+    )
+    host_p = LocalGitAdapter(temp_repo, runtime_store)
+    engine_p, spec_store_p, sandbox_p, _hp = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg_p,
+        host=host_p,
+        runner=MockRunner({"FIX-004": MockScenario(initial_files={"app/member_p.py": "P = 1\n"})}),
+    )
+    member = spec_store_p.create_spec(
+        kind=SpecKind.FIX,
+        slug="promo-member",
+        title="Member spec on integration branch",
+        target_branch=promo_src,
+        allowed_paths=["app/"],
+    )
+    spec_store_p.mark_ready(member.id)
+    member_run = engine_p.execute_spec(member)
+    assert member_run.phase == RunPhase.MERGED
+
+    promo = spec_store_p.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-env-check",
+        title="Promote integration branch",
+        target_branch="main",
+        promote_from=promo_src,
+        allowed_paths=["app/"],
+        spec_review=False,
+        integration_review=False,
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+    )
+    spec_store_p.mark_ready(promo.id)
+    engine_p.hold_spec(promo.id, reason="stage promo")
+    promo_run = engine_p.execute_promotion(promo)
+    assert promo_run.phase == RunPhase.NEEDS_HUMAN and promo_run.pr_number is not None
+    assert promo_run.worktree_path is not None
+    promo_wt = Path(promo_run.worktree_path)
+    engine_p.unhold_spec(promo.id)
+    _commit_on_branch(
+        temp_repo, "main", "app/promo_target_drift.py", "TD = 1\n", "feat: main drift"
+    )
+    promo_pr = host_p.get_pull_request(
+        branch_name=promo_run.branch_name, pr_number=promo_run.pr_number
+    )
+    assert promo_pr is not None
+
+    archived_member = spec_store_p.get_spec(member.id)
+    member_spec_file = temp_repo / archived_member.file_path
+    assert member_spec_file.is_file()
+
+    promo_cleanups: list[Path] = []
+    promo_verify_calls = 0
+    captured_first_key: list[Any] = []
+    orig_p_cleanup = sandbox_p.cleanup_worktree
+    orig_p_verify = sandbox_p.run_verify
+    orig_p_eval = mq_mod.evaluate_branch_freshness_in_lock
+
+    def _capture_first_key(*args: Any, **kwargs: Any) -> Any:
+        res = orig_p_eval(*args, **kwargs)
+        if not captured_first_key and res.deferred_trial_verify is not None:
+            captured_first_key.append(res.deferred_trial_verify.key)
+        return res
+
+    def _mutate_member_envelope_during_verify(
+        worktree_path: Path, verify_cmd: str, **kwargs: Any
+    ) -> Any:
+        nonlocal promo_verify_calls
+        ctx = kwargs.get("verify_context")
+        if getattr(ctx, "verify_stage", None) == "merge_trial":
+            promo_verify_calls += 1
+            # Widen member allowed_paths (remains permissive for app/member_p.py, changes digest!)
+            raw = member_spec_file.read_text(encoding="utf-8")
+            updated_raw = raw.replace(
+                "allowed_paths:\n- app/\n", "allowed_paths:\n- app/\n- docs/\n", 1
+            )
+            assert updated_raw != raw
+            member_spec_file.write_text(updated_raw, encoding="utf-8")
+            return fc_models.CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=14)
+        return orig_p_verify(worktree_path, verify_cmd, **kwargs)
+
+    def _spy_p_cleanup(wt: Path) -> None:
+        promo_cleanups.append(wt)
+        orig_p_cleanup(wt)
+
+    monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", _capture_first_key)
+    monkeypatch.setattr(sandbox_p, "run_verify", _mutate_member_envelope_during_verify)
+    monkeypatch.setattr(sandbox_p, "cleanup_worktree", _spy_p_cleanup)
+
+    promo_out = engine_p.merge_queue.land(promo, promo_run, promo_pr, worktree_path=promo_wt)
+    assert promo_verify_calls == 1
+    assert len(captured_first_key) == 1
+    assert promo_out.merged is False
+    assert promo_out.run.phase == RunPhase.NEEDS_HUMAN
+    assert "Promotion member envelope changed during verification" in promo_out.run.status_reason
+    assert promo_cleanups == []
+    assert promo_wt.is_dir()
+    promo_phases = runtime_store.list_events_by_types(["run.phase_changed"], run_ids=[promo_run.id])
+    assert all(ev.payload.get("phase") != RunPhase.MERGING.value for ev in promo_phases)
+
+    # Also verify direct evaluate_branch_freshness_in_lock refuses cache hit on old envelope_digest.
+    recheck = evaluate_branch_freshness_in_lock(
+        engine_p.runtime,
+        spec=promo,
+        run=promo_run,
+        pr_number=promo_pr.number,
+        base_sha=promo_run.base_sha,
+        pinned_head_sha=promo_run.head_sha,
+        active_wt=promo_wt,
+        verify_cmd="true",
+        step_round=0,
+        defer_trial_merge_verify=True,
+        verified_trial_key=captured_first_key[0],
+    )
+    assert recheck.trial_verify_ran is False
+    assert recheck.deferred_trial_verify is not None
+    assert (
+        recheck.deferred_trial_verify.key.envelope_digest != captured_first_key[0].envelope_digest
+    )
+    monkeypatch.setattr(mq_mod, "evaluate_branch_freshness_in_lock", orig_p_eval)
+
+    # --- Part 4: LocalGitAdapter with handoff_enabled() syncs origin before failure disposition ---
+    bare_origin = tmp_path / "origin.git"
+    _git(temp_repo, "init", "--bare", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    handoff_branch = "feat/handoff-sync-disp"
+    _create_branch(temp_repo, handoff_branch)
+    _git(temp_repo, "push", "-u", "origin", "main", handoff_branch)
+
+    cfg_h = _init_fc_repo(
+        temp_repo,
+        protected_branches=[],
+        default_verify_cmd="true",
+        handoff_mode=HandoffMode.GIT_STATE,
+        merge_freshness_policy=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+    )
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    host_h = LocalGitAdapter(temp_repo, runtime_store)
+    engine_h, spec_store_h, sandbox_h, _hh = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg_h,
+        host=host_h,
+        runner=MockRunner({"FIX-005": MockScenario(initial_files={"app/hs.py": "HS = 1\n"})}),
+        handoff_channel=channel,
+    )
+    assert engine_h.runtime.handoff_enabled() is True
+
+    spec_h = spec_store_h.create_spec(
+        kind=SpecKind.FIX,
+        slug="handoff-sync-disp",
+        title="Handoff sync origin before failure disposition",
+        target_branch=handoff_branch,
+        allowed_paths=["app/"],
+    )
+    spec_store_h.mark_ready(spec_h.id)
+    engine_h.hold_spec(spec_h.id, reason="stage handoff")
+    run_h = engine_h.execute_spec(spec_h)
+    assert run_h.phase == RunPhase.NEEDS_HUMAN and run_h.pr_number is not None
+    engine_h.unhold_spec(spec_h.id)
+
+    # Push initial drift commit T1 via isolated clone (LES-002 safe) and sync local branch.
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(bare_origin), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+    _git(ext_clone, "checkout", handoff_branch)
+    (ext_clone / "app" / "remote_drift_1.py").write_text("R1 = 1\n", encoding="utf-8")
+    _git(ext_clone, "add", "app/remote_drift_1.py")
+    _git(ext_clone, "commit", "-m", "feat: remote drift 1")
+    _git(ext_clone, "push", "origin", handoff_branch)
+
+    pr_h = host_h.get_pull_request(branch_name=run_h.branch_name, pr_number=run_h.pr_number)
+    assert pr_h is not None
+
+    sync_calls: list[str] = []
+    orig_sync = engine_h.runtime.sync_local_target_branch_from_origin
+
+    def _spy_sync(tb: str) -> None:
+        sync_calls.append(tb)
+        orig_sync(tb)
+
+    monkeypatch.setattr(engine_h.runtime, "sync_local_target_branch_from_origin", _spy_sync)
+
+    h_attempts = 0
+    orig_h_verify = sandbox_h.run_verify
+
+    def _fail_first_after_remote_push(worktree_path: Path, verify_cmd: str, **kwargs: Any) -> Any:
+        nonlocal h_attempts
+        ctx = kwargs.get("verify_context")
+        if getattr(ctx, "verify_stage", None) == "merge_trial":
+            h_attempts += 1
+            if h_attempts == 1:
+                # Push T2 ONLY to bare_origin (not local branch!); failure disposition must sync!
+                (ext_clone / "app" / "remote_drift_2.py").write_text("R2 = 2\n", encoding="utf-8")
+                _git(ext_clone, "add", "app/remote_drift_2.py")
+                _git(ext_clone, "commit", "-m", "feat: remote drift 2")
+                _git(ext_clone, "push", "origin", handoff_branch)
+                return fc_models.CommandExecutionResult(
+                    command=verify_cmd, exit_code=1, stderr="STALE_REMOTE_FAIL", duration_ms=17
+                )
+            return fc_models.CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=19)
+        return orig_h_verify(worktree_path, verify_cmd, **kwargs)
+
+    monkeypatch.setattr(sandbox_h, "run_verify", _fail_first_after_remote_push)
+    base_ms_h = run_h.verify_ms
+    out_h = engine_h.merge_queue.land(spec_h, run_h, pr_h, allow_drift_autofix=True)
+    assert out_h.merged is True
+    assert out_h.drift_verify_failure is None
+    assert h_attempts == 2
+    # Synced at least on initial lock, failure disposition lock, retry lock, and cache-hit re-entry.
+    assert len(sync_calls) >= 3
+    assert out_h.run.verify_ms == base_ms_h + 17 + 19
+
+
+@pytest.mark.parametrize("cancel_at", ["envelope", "reservation"])
+def test_cancel_during_final_promotion_authorization_retains_worktree(
+    temp_repo: Path, runtime_store: RuntimeStore, monkeypatch: pytest.MonkeyPatch, cancel_at: str
+) -> None:
+    source = "feat/cancel-promotion"
+    _create_branch(temp_repo, source)
+    cfg = _init_fc_repo(temp_repo, protected_branches=[], default_verify_cmd="true")
+    engine, specs, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    member = specs.create_spec(
+        kind=SpecKind.FIX, slug="member", target_branch=source, allowed_paths=["app/"]
+    )
+    specs.mark_ready(member.id)
+    assert engine.execute_spec(member).phase == RunPhase.MERGED
+    spec = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="cancel-promotion",
+        target_branch="main",
+        promote_from=source,
+        allowed_paths=["app/"],
+        spec_review=False,
+        integration_review=False,
+        base_sync_strategy=fc_models.BaseSyncStrategy.TRIAL_MERGE,
+    )
+    specs.mark_ready(spec.id)
+    engine.hold_spec(spec.id, reason="stage promotion")
+    run = engine.execute_promotion(spec)
+    assert run.pr_number and run.worktree_path and Path(run.worktree_path).is_dir()
+    engine.unhold_spec(spec.id)
+    pr = host.get_pull_request(branch_name=run.branch_name, pr_number=run.pr_number)
+    assert pr is not None
+    stop = threading.Event()
+    matches = engine.runtime.promotion_envelope_matches
+    reserve = runtime_store.reserve_merge
+
+    def check_envelope(*args: Any) -> bool:
+        assert matches(*args)
+        if cancel_at == "envelope":
+            stop.set()
+        return True
+
+    def reserve_and_cancel(*args: Any, **kwargs: Any) -> RunRecord | None:
+        assert cancel_at == "reservation", "reserved merge after cancellation"
+        reserved = reserve(*args, **kwargs)
+        assert reserved is not None
+        stop.set()
+        return reserved
+
+    monkeypatch.setattr(engine.runtime, "promotion_envelope_matches", check_envelope)
+    monkeypatch.setattr(runtime_store, "reserve_merge", reserve_and_cancel)
+    outcome = engine.merge_queue.land(spec, run, pr, stop_event=stop)
+    assert stop.is_set() and not outcome.merged
+    assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+    assert outcome.run.status_reason == "Landing cancelled"
+    assert Path(run.worktree_path).is_dir()

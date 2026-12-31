@@ -23,7 +23,7 @@
 
 ## Zero-Config Solo Quickstart (L0)
 
-Requirements: **Python 3.12+**, **Git 2.38+**, and a real local coding runner (**Codex CLI `0.178+`** (`codex`) or **Antigravity CLI** (`agy`) authenticated on your machine).
+Requirements: **Python 3.12+**, **Git 2.38+** (**Git 2.40+** for `rebase` merge/promotion strategy via `git merge-tree --merge-base`), and a real local coding runner (**Codex CLI `0.178+`** (`codex`) or **Antigravity CLI `1.6.x`** (`agy`) authenticated on your machine).
 
 ```bash
 # Install ForgeCruise into an isolated virtual environment
@@ -109,7 +109,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 ## Quickstart
 
-**L1–L4 (Web Console, Single-Repo Specs & Multi-Repo Control Plane)** — Requirements: **Python 3.12+**, **Git 2.38+**, and **Node.js 22+** (for building the Web Console). Optional: GitHub CLI (`gh`) and Codex CLI (`codex` 0.178+) or Antigravity CLI (`agy`) for live GitHub and LLM execution.
+**L1–L4 (Web Console, Single-Repo Specs & Multi-Repo Control Plane)** — Requirements: **Python 3.12+**, **Git 2.38+** (**Git 2.40+** for `rebase` merge/promotion strategy via `git merge-tree --merge-base`), and **Node.js 22+** (for building the Web Console). Optional: GitHub CLI (`gh`) and Codex CLI (`codex` 0.178+) or Antigravity CLI (`agy` 1.6.x) for live GitHub and LLM execution.
 
 ```bash
 # 1. Install ForgeCruise in an isolated virtual environment

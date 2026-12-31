@@ -226,6 +226,8 @@ host: local           # local | github
 | `handoff_branch` | `"fc/state"` | Orphan branch used by `GitStateChannel` to persist handoff envelopes. |
 | `pr_creation_mode` | `"local_bot"` | Whether PRs are opened during local Dispatch (`local_bot`) or by the shared server (`shared_bot`). |
 | `default_dispatch_mode` | `"any"` | Default Spec routing preference (`local`, `shared`, or `any`). |
+| `spec_id_strategy` | `"sequential"` | Spec ID allocation strategy: `sequential` (`<KIND>-<NNN>`, zero-config solo default) or `scoped` (`<KIND>-<SCOPE>-<NNN>`, fail-closed multi-member differentiation; automated proposals allocate `<KIND>-AUTO-<NNN>`). |
+| `spec_id_scope` | `null` | **Machine-local only (`.forgecruise/local.yaml` or `FORGECRUISE_SPEC_SCOPE`)**: optional raw ASCII `^[A-Za-z0-9]{2,8}$` member scope token (uppercased) used under `spec_id_strategy: scoped` for the local engineer; rejected in tracked `workspace.yaml` / `config.yaml`, stripped on tracked saves, and not stamped when explicitly authoring for another `--owner <teammate>`. |
 | `dispatch_verify_cmd` | `null` | Optional fast verification command used during local Dispatch rounds. |
 | `converge_verify_cmd` | `null` | Optional thorough verification command used during shared Converge rounds. |
 | `converge_runner` | `null` | Optional dedicated runner override for shared Converge review/autofix. |
@@ -422,6 +424,7 @@ To prevent shared repository commits from hijacking local containers, mounting a
   - `image`, `workdir`, `network` (`none` | `bridge`), `read_only_rootfs`, `cache_mounts`, `tmpfs_size_mb`, `shm_size_mb`, `shell`, `entrypoint_prefix`
 - **Strictly machine-local (`.forgecruise/local.yaml` only; rejected in tracked configs)**:
   - `worktree_root`
+  - `spec_id_scope` (optional `[A-Za-z0-9]{2,8}` member scope token; also configurable via `FORGECRUISE_SPEC_SCOPE`)
   - `submodule_mirrors` (canonical relative submodule path -> validated absolute local Git mirror directory; layered as a raw dict overlay with `{}` clear semantics)
   - `verify_executor.mode: docker_exec`
   - `verify_executor.container`, `mount_mappings`, `extra_ro_mounts`, `user`, `docker_bin`
@@ -487,13 +490,22 @@ To let diff-aware verification scripts run cleanly inside Git-free containers (`
   - `docker_run`: reserves `/run/fc-meta/changed-files.json` (rejecting overlap with `workdir`, `cache_mounts`, or `extra_ro_mounts`), stages the file `0444` inside a traversable temp dir for non-root UID readability under `--read-only` rootfs, mounts it read-only (`:ro`), and exports `FORGECRUISE_CHANGED_FILES_FILE=/run/fc-meta/changed-files.json` in the `0600` `--env-file` while keeping `<workdir>/.git:ro` masked.
   - `docker_exec`: stages the file in a sibling directory under `verify_scratch_root` validated via `resolve_verified_docker_exec_workdir`, exports the translated container path in the `0600` `--env-file`, removes it unconditionally in `finally:`, and keeps verification reuse disabled.
 
+#### Slot-Scoped Verification Cache Mounts & `FORGECRUISE_VERIFY_SLOT_ID`
+
+To enable safe high-concurrency incremental build caches (CMake, Cargo, Gradle, Bazel, etc.) without concurrent writers colliding in a shared build directory, `GitWorktreeSandbox` leases a deterministic lowest-free non-negative verification slot ID (`0, 1, 2, ...`, bounded by `max_concurrent_verify`) per verification attempt and exports `FORGECRUISE_VERIFY_SLOT_ID` across all executors (`host`, `docker_run`, `docker_exec`), excluding it from `verify_env_equivalence_snapshot` and stripping any spoofed host value:
+
+- **`verify_executor.cache_mounts[].scope` (`shared` | `per_slot`, default `shared`)**:
+  - `shared` (default): preserves the legacy host path `<cache_root>/<name>` and byte-identical executor fingerprints.
+  - `per_slot`: mounts `<cache_root>/.per-slot/<name>/slot-<id>` (or `<cache_root>/.per-slot/<name>/proj-<project_id>-<state_hash>/slot-<id>` / `ctx-<state_hash>/slot-<id>` when explicit `verify_cache_dir` is shared across projects or workspaces). The reserved `.per-slot/` prefix guarantees zero overlap with `shared` mounts, while every component is validated fail-closed against symlinks and root escapes.
+- **Write-Ahead Unconfirmed-Cleanup Slot Quarantine**: Before launching `docker run`, `DockerRunVerifyExecutor` persists a `0600` marker outside the container mount at `<per_slot_base>/.slot-<id>.quarantined.json` (`container_name`, `nonce`, `slot_id`), clearing it only on normal exit or confirmed container absence (`docker rm -f` + `docker inspect`). If cleanup is unconfirmed (or the process is killed), subsequent runs—including fresh `forgecruise run once` invocations—fail closed until `docker inspect` confirms container absence (automatically clearing stale markers once confirmed absent; otherwise recover with `docker rm -f <container_name>`). `forgecruise doctor` probes `per_slot` mounts (`slot-0` and quarantine markers) read-only without mutating disk.
+
 #### Example 1: Reproducible Ephemeral `docker_run` (C++/CMake Toolchain)
 
 ```yaml
 # projects/cpp-core/config.yaml (tracked in Git)
 project_name: cpp-core
 default_branch: main
-default_verify_cmd: "cmake -S . -B /tmp/build -G Ninja && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure"
+default_verify_cmd: "cmake -S . -B /cache/build -G Ninja && cmake --build /cache/build && ctest --test-dir /cache/build --output-on-failure"
 verify_executor:
   mode: docker_run
   image: ghcr.io/example/cpp-cmake-toolchain@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -504,6 +516,10 @@ verify_executor:
   cache_mounts:
     - name: ccache
       target: /cache/ccache
+      scope: shared                   # default: shared across concurrent slots
+    - name: cmake-build
+      target: /cache/build
+      scope: per_slot                 # isolated per concurrent verification slot
   shell: /bin/bash
 ```
 
@@ -580,7 +596,7 @@ Key L0 CLI & Trust Guarantees:
 - **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
 - **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.
 - **Real-Runner Smoke Benchmark Checklist (`codex` 0.178+ / `agy`)**: Never equate `--agent mock` or fake-CLI test timings with live model convergence. To qualify a real runner environment:
-  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising `--sandbox workspace-write --approve-for-me` + `--sandbox read-only`, or `agy --help`).
+  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising coding flag `--approve-for-me` on `0.178+`—or `--full-auto` on legacy `0.105–0.177`—separately from read-only review `--sandbox read-only` plus probed optional flags, or `agy --version` `1.6.x` / `agy --help`).
   2. Run a scoped real-runner `forgecruise do "..." --agent codex --trust-repo --json` (and separately with `--agent agy --trust-repo --json`) against a local repo with real unit tests; record observed `duration_ms`, `review_rounds`, `autofix_rounds`, `added_test_files`, and final `status`.
   3. Inspect `forgecruise diff <ID> --stat`, land with `forgecruise merge <ID> --json`, and confirm zero working-tree or worktree residuals.
 
@@ -597,6 +613,8 @@ forgecruise project add <id> --repo-url <url> [--default-branch main] [--setup-c
 forgecruise project sync <id> [--skip-setup] [--no-fetch] [--path .] [--repo <dir>] [--json]
 forgecruise doctor [--path .] [--project <id>] [--repo <dir>] [--verify-bot] [--json]
 ```
+
+> **`forgecruise doctor --json` runner readiness fields**: Top-level `codex_available` and `antigravity_available` indicate CLI binary discovery on `PATH` only. Role-level CLI compatibility lives under `runner_capabilities.<runner>`: `available` indicates coding flag readiness (`--approve-for-me` on Codex `0.178+`, `--full-auto` on legacy `0.105–0.177`, or `--dangerously-skip-permissions` on `agy 1.6.x`) and `supports_readonly_review` indicates read-only review flag readiness (`--sandbox read-only` on Codex or `--sandbox` on `agy 1.6.x`, plus probed optional flags). These are bounded offline `--version`/`--help` flag probes, not live authentication checks.
 
 ### GitHub App Bot Setup & Verification
 
@@ -622,10 +640,12 @@ forgecruise spec show <ID> [--path .] [--json]
 forgecruise spec new <feat|fix|refactor|perf> <slug> \
   [--title "..."] [--target-branch main] [--base-branch main] [--depends-on FIX-001] \
   [--allowed-path forgecruise/api/] [--owner <handle|me>] [--reviewer <handle>] \
-  [--dispatch-mode local|shared|any] [--spec-review/--no-spec-review] [--json]
+  [--dispatch-mode local|shared|any] [--id <SPEC-ID> | --scope <TOKEN>] \
+  [--spec-review/--no-spec-review] [--json]
 forgecruise spec retarget <ID...> --target-branch <branch> [--base-branch main] [--path .] [--json]
 forgecruise spec promote <source-branch> --into <target-branch> \
   [--merge-strategy squash|merge|rebase] [--base-sync trial_merge|merge_base|none] \
+  [--id <SPEC-ID> | --scope <TOKEN>] [--owner <handle|me>] \
   [--integration-review/--no-integration-review] [--ready] [--path .] [--json]
 forgecruise spec check <ID> [--path .] [--json]
 forgecruise spec ready <ID> [--path .] [--json]

@@ -13,26 +13,37 @@ import pytest
 import yaml
 from forgecruise.ade.orca import OrcaCLIClient
 from forgecruise.config import (
+    BranchPolicyRule,
     HostKind,
     ProjectConfig,
     ResearchPolicyConfig,
     RunnerKind,
     SandboxKind,
     VerifyCacheMount,
+    VerifyCacheMountScope,
     VerifyExecutorConfig,
     VerifyExecutorMode,
+    WorkspaceConfig,
     load_config,
     local_overrides_path,
     save_config,
+    save_project_config,
+    save_workspace_config,
 )
-from forgecruise.doctor import render_doctor_table, run_doctor
-from forgecruise.models import SpecContract, SpecKind, SpecStatus
+from forgecruise.doctor import (
+    _parse_merge_tree_help_supports_merge_base,
+    _probe_git_merge_tree_merge_base_support,
+    render_doctor_table,
+    run_doctor,
+)
+from forgecruise.models import MergeStrategy, SpecContract, SpecKind, SpecStatus
 from forgecruise.research.models import (
     OptimizationTask,
     ResearchBudget,
     ResearchContract,
 )
 from forgecruise.specs import FilesystemSpecStore
+from forgecruise.workspace import BoundedSubprocessResult
 from rich.console import Console
 
 PINNED_ID = "sha256:" + "a" * 64
@@ -1057,3 +1068,394 @@ def test_doctor_research_enabled_healthy_and_fail_closed_checks(
     ar_ve = res_ve_err.report["research"]["backends"][0]
     assert ar_ve["replay_isolation_ok"] is False
     assert any("simulated verify_executor failure" in e for e in ar_ve["errors"])
+
+
+def test_doctor_per_slot_cache_mounts_read_only_scope_symlink_and_quarantine_checks(
+    tmp_path: Path,
+) -> None:
+    """FEAT-089: `doctor` checks per_slot mounts read-only and reports scope on ok & error rows."""
+    from forgecruise.verify_executors import resolve_cache_mount_host_dir
+
+    repo = _init_git_repo(tmp_path / "doctor-perslot-repo")
+    cache_root = tmp_path / "perslot-cache-root"
+    fake_docker = _write_fake_docker(
+        tmp_path,
+        version_out="28.1.0",
+        inspect_map={PINNED_IMAGE: (0, PINNED_ID, "")},
+    )
+
+    shared_mount = VerifyCacheMount(name="ccache", target="/cache/ccache")
+    per_slot_mount = VerifyCacheMount(
+        name="cmake-build", target="/cache/build", scope=VerifyCacheMountScope.PER_SLOT
+    )
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cpp-core",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                cache_mounts=[shared_mount, per_slot_mount],
+            ),
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_cache_dir": str(cache_root),
+                "verify_executor": {"docker_bin": str(fake_docker)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Missing cache_root succeeds read-only without creating any directories; reports scope
+    res_clean = run_doctor(repo)
+    assert res_clean.exit_code == 0, res_clean.report
+    assert not cache_root.exists()
+    ve_clean = res_clean.report["verify_executor"]
+    assert ve_clean["cache_mounts_ok"] is True
+    by_name = {row["name"]: row for row in ve_clean["cache_mounts"]}
+    assert by_name["ccache"]["scope"] == "shared"
+    assert by_name["ccache"]["ok"] is True
+    assert by_name["cmake-build"]["scope"] == "per_slot"
+    assert by_name["cmake-build"]["ok"] is True
+    assert by_name["cmake-build"]["exists"] is False
+    assert "/.per-slot/cmake-build/" in by_name["cmake-build"]["host_path"]
+    assert by_name["cmake-build"]["host_path"].endswith("/slot-0")
+
+    # Compute exact per_slot slot-0 path without mutating disk
+    assert res_clean.ctx is not None
+    slot0_path = resolve_cache_mount_host_dir(
+        per_slot_mount,
+        verify_cache_dir=cache_root,
+        state_dir=res_clean.ctx.state_dir,
+        workdir="/work",
+        create=False,
+        slot_id=0,
+        project_id=res_clean.ctx.project_id,
+    )
+    assert not cache_root.exists()
+
+    # 2. Symlinked slot-0 fails closed and reports scope="per_slot" on error row
+    slot0_path.parent.mkdir(parents=True)
+    outside = tmp_path / "outside-slot"
+    outside.mkdir()
+    slot0_path.symlink_to(outside)
+
+    res_sym = run_doctor(repo)
+    assert res_sym.exit_code == 1
+    assert res_sym.report["verify_executor_ok"] is False
+    ve_sym = res_sym.report["verify_executor"]
+    assert ve_sym["cache_mounts_ok"] is False
+    sym_by_name = {row["name"]: row for row in ve_sym["cache_mounts"]}
+    assert sym_by_name["ccache"]["scope"] == "shared"
+    assert sym_by_name["ccache"]["ok"] is True
+    assert sym_by_name["cmake-build"]["scope"] == "per_slot"
+    assert sym_by_name["cmake-build"]["ok"] is False
+    assert "symlink" in (sym_by_name["cmake-build"]["error"] or "").lower()
+
+    # 3. Non-directory slot-0 fails closed with scope="per_slot"
+    slot0_path.unlink()
+    slot0_path.write_text("not-a-dir\n", encoding="utf-8")
+    res_file = run_doctor(repo)
+    assert res_file.exit_code == 1
+    file_by_name = {row["name"]: row for row in res_file.report["verify_executor"]["cache_mounts"]}
+    assert file_by_name["cmake-build"]["scope"] == "per_slot"
+    assert file_by_name["cmake-build"]["ok"] is False
+    assert "not a directory" in (file_by_name["cmake-build"]["error"] or "").lower()
+
+    # 4. Lingering .slot-0.quarantined.json marker is surfaced read-only without deleting it
+    slot0_path.unlink()
+    slot0_path.mkdir()
+    marker_path = slot0_path.parent / ".slot-0.quarantined.json"
+    marker_path.write_text(
+        json.dumps({"container_name": "fc-verify-deadbeef", "nonce": "deadbeef", "slot_id": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+    res_quar = run_doctor(repo)
+    assert res_quar.exit_code == 1
+    quar_by_name = {row["name"]: row for row in res_quar.report["verify_executor"]["cache_mounts"]}
+    assert quar_by_name["cmake-build"]["scope"] == "per_slot"
+    assert quar_by_name["cmake-build"]["ok"] is False
+    assert "fc-verify-deadbeef" in (quar_by_name["cmake-build"]["error"] or "")
+    assert "quarantined" in (quar_by_name["cmake-build"]["error"] or "").lower()
+    assert marker_path.is_file()
+
+
+def test_doctor_merge_tree_help_parsing_and_probe_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parse `--merge-base` / `--[no-]merge-base` / missing / unparseable and timeout."""
+    git240_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --write-tree          do a real merge\n"
+        "    --[no-]merge-base <commit>\n"
+        "                          specify a merge-base for the merge\n"
+    )
+    plain_flag_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --merge-base <commit> specify a merge-base\n"
+    )
+    git238_help = (
+        "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n"
+        "    --write-tree          do a real merge\n"
+        "    --allow-unrelated-histories\n"
+    )
+
+    assert _parse_merge_tree_help_supports_merge_base(git240_help, "") is True
+    assert _parse_merge_tree_help_supports_merge_base("", git240_help) is True
+    assert _parse_merge_tree_help_supports_merge_base(plain_flag_help, "") is True
+    assert _parse_merge_tree_help_supports_merge_base("", plain_flag_help) is True
+    assert _parse_merge_tree_help_supports_merge_base(git238_help, "") is False
+    assert _parse_merge_tree_help_supports_merge_base("", git238_help) is False
+    assert _parse_merge_tree_help_supports_merge_base("", "") is None
+    assert _parse_merge_tree_help_supports_merge_base("fatal: unexpected", "") is None
+
+    captured: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
+
+    def _fake_probe_ok(
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> BoundedSubprocessResult:
+        captured.append((list(argv), cwd, dict(env) if env is not None else None))
+        return BoundedSubprocessResult(
+            returncode=129,
+            stdout="",
+            stderr=git240_help,
+            duration_ms=5,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr("forgecruise.doctor._run_probe_command", _fake_probe_ok)
+    assert _probe_git_merge_tree_merge_base_support("/usr/bin/git", cwd=tmp_path) is True
+    assert len(captured) == 1
+    argv, cwd, env = captured[0]
+    assert argv[:1] == ["/usr/bin/git"]
+    assert "core.hooksPath=/dev/null" in argv
+    assert argv[-2:] == ["merge-tree", "-h"]
+    assert cwd == tmp_path
+    assert env is not None and env.get("LC_ALL") == "C"
+
+    def _fake_probe_timeout(
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> BoundedSubprocessResult:
+        return BoundedSubprocessResult(
+            returncode=124, stdout="", stderr="", duration_ms=5000, timed_out=True
+        )
+
+    monkeypatch.setattr("forgecruise.doctor._run_probe_command", _fake_probe_timeout)
+    assert _probe_git_merge_tree_merge_base_support("/usr/bin/git", cwd=tmp_path) is None
+
+
+def test_doctor_rebase_capability_config_matrix_and_exit_code_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail exit 1 only when rebase is configured and `--merge-base` is confirmed absent."""
+    repo = _init_git_repo(tmp_path / "doctor-rebase-repo")
+
+    def _render(res: Any) -> str:
+        buf = io.StringIO()
+        render_doctor_table(res, Console(file=buf, width=200, force_terminal=False))
+        return buf.getvalue()
+
+    # 1. Default non-rebase config + capability False -> non-blocking WARN (exit 0),
+    #    even if an active Spec in specs/active/ overrides merge_strategy: rebase (no spec scan).
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="rebase-warn",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="per-spec-rebase",
+        title="Per-spec rebase override",
+        target_branch="main",
+        merge_strategy=MergeStrategy.REBASE,
+        allowed_paths=["README.md"],
+    )
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_default = run_doctor(repo)
+    assert res_default.exit_code == 0, res_default.report
+    assert res_default.report["ok"] is True
+    assert res_default.report["git_available"] is True
+    assert res_default.report["git_merge_tree_merge_base_supported"] is False
+    rendered_default = _render(res_default)
+    assert "Git Rebase Support" in rendered_default
+    assert "WARN" in rendered_default
+    assert "replay time" in rendered_default
+
+    # 2. Disabled promotion rule (`allow_promotion: False`) with `promotion_merge_strategy: rebase`
+    #    is skipped -> still non-blocking exit 0.
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="rebase-disabled-promo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(
+                    branches=["main"],
+                    allow_promotion=False,
+                    promotion_merge_strategy=MergeStrategy.REBASE,
+                )
+            ],
+        ),
+    )
+    res_disabled_promo = run_doctor(repo)
+    assert res_disabled_promo.exit_code == 0, res_disabled_promo.report
+    assert res_disabled_promo.report["git_merge_tree_merge_base_supported"] is False
+
+    # 3. Configured rebase (`default_merge_strategy`, `default_promotion_merge_strategy`,
+    #    active `branch_policies`) + capability False -> exit 1 & FAIL row.
+    configured_rebase_cfgs = [
+        ProjectConfig(
+            project_name="rebase-default",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_merge_strategy=MergeStrategy.REBASE,
+        ),
+        ProjectConfig(
+            project_name="rebase-promo-default",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_promotion_merge_strategy=MergeStrategy.REBASE,
+        ),
+        ProjectConfig(
+            project_name="rebase-policy-ordinary",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(branches=["feat/*"], merge_strategy=MergeStrategy.REBASE)
+            ],
+        ),
+        ProjectConfig(
+            project_name="rebase-policy-promo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            branch_policies=[
+                BranchPolicyRule(
+                    branches=["main"],
+                    allow_promotion=True,
+                    promotion_merge_strategy=MergeStrategy.REBASE,
+                )
+            ],
+        ),
+    ]
+    for cfg in configured_rebase_cfgs:
+        save_config(repo, cfg)
+        res_fail = run_doctor(repo)
+        assert res_fail.exit_code == 1, (cfg.project_name, res_fail.report)
+        assert res_fail.report["ok"] is False
+        assert res_fail.report["git_available"] is True
+        assert res_fail.report["git_merge_tree_merge_base_supported"] is False
+        rendered_fail = _render(res_fail)
+        assert "Git Rebase Support" in rendered_fail
+        assert "FAIL" in rendered_fail
+        assert "Git 2.40+" in rendered_fail
+
+    # 4. Configured rebase + capability None (unknown/timeout) -> non-blocking WARN (exit 0).
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: None,
+    )
+    res_unknown = run_doctor(repo)
+    assert res_unknown.exit_code == 0, res_unknown.report
+    assert res_unknown.report["ok"] is True
+    assert res_unknown.report["git_merge_tree_merge_base_supported"] is None
+    rendered_unknown = _render(res_unknown)
+    assert "Git Rebase Support" in rendered_unknown
+    assert "WARN" in rendered_unknown
+    assert "replay time" in rendered_unknown
+
+    # 5. Preserve `exit_code == 2` precedence when config is invalid or Git is missing.
+    (repo / ".forgecruise" / "config.yaml").write_text(":::invalid-yaml\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_bad_cfg = run_doctor(repo)
+    assert res_bad_cfg.exit_code == 2
+    assert res_bad_cfg.report["git_available"] is True
+
+
+def test_doctor_rebase_capability_independent_of_unsynced_managed_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsynced managed checkouts still probe `git merge-tree -h` in an existing directory."""
+    ws_root = tmp_path / "control-plane"
+    ws_root.mkdir()
+    save_workspace_config(
+        ws_root,
+        WorkspaceConfig(
+            defaults=ProjectConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL),
+        ),
+    )
+    save_project_config(
+        ws_root / "projects" / "svc",
+        ProjectConfig(
+            project_name="svc",
+            repo_url="https://example.com/org/svc.git",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            default_merge_strategy=MergeStrategy.REBASE,
+        ),
+    )
+
+    probed_cwds: list[Path] = []
+    real_probe = _probe_git_merge_tree_merge_base_support
+
+    def _spy_probe(git_bin: str, *, cwd: Path) -> bool | None:
+        probed_cwds.append(cwd)
+        return real_probe(git_bin, cwd=cwd)
+
+    monkeypatch.setattr("forgecruise.doctor._probe_git_merge_tree_merge_base_support", _spy_probe)
+
+    res = run_doctor(ws_root, project="svc")
+    assert res.ctx is not None
+    assert res.ctx.is_managed_checkout is True
+    assert not res.ctx.target_repo.exists()
+    assert res.report["managed_repo_synced"] is False
+    assert len(probed_cwds) == 1
+    assert probed_cwds[0].is_dir()
+    assert probed_cwds[0] != res.ctx.target_repo
+    # On capable Git (2.40+), unsynced managed checkout probes True and stays healthy.
+    assert res.report["git_merge_tree_merge_base_supported"] is True
+    assert res.exit_code == 0, res.report
+
+    # When capability is confirmed False on an unsynced managed checkout with rebase configured,
+    # readiness still fails with exit_code == 1.
+    monkeypatch.setattr(
+        "forgecruise.doctor._probe_git_merge_tree_merge_base_support",
+        lambda _git_bin, *, cwd: False,
+    )
+    res_unsupported = run_doctor(ws_root, project="svc")
+    assert res_unsupported.report["managed_repo_synced"] is False
+    assert res_unsupported.report["git_merge_tree_merge_base_supported"] is False
+    assert res_unsupported.exit_code == 1
