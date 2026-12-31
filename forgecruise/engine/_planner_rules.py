@@ -539,6 +539,8 @@ def _resolve_live_promotion_conflict_eval_spec(
     from forgecruise.engine.promotion import PromotionEnvelope
 
     try:
+        if runtime._check_promotion_target_history(spec, latest.base_sha, target_sha):
+            return None
         _, live_envelope, _ = PromotionEnvelope(runtime).compute_promotion_envelope_and_digest(
             spec,
             source_sha=latest.head_sha,

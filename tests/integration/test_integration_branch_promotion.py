@@ -2918,6 +2918,96 @@ def test_promotion_step5_landing_and_merge_base_conflicts_route_through_bounded_
     assert "mb-resolved" in _git(temp_repo, "show", "main:app/service.py")
 
 
+def _diverge_promotion_target(repo: Path) -> str:
+    """Replace the fixture's main with a conflicting sibling of the audited tip."""
+    _git(repo, "branch", "-m", "main", "audited-main")
+    _git(repo, "checkout", "-b", "main", "audited-main^")
+    return _commit_on_branch(
+        repo, "main", {"app/service.py": "value = 'diverged'\n"}, "divergent target"
+    )
+
+
+def test_promotion_conflict_rechecks_history_after_boundary_resume_preflight(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from unittest.mock import patch
+
+    base = _commit_on_branch(temp_repo, "main", {"base.txt": "audit\n"}, "audited target")
+    _git(temp_repo, "branch", "feat/resume", base)
+    head = _commit_on_branch(
+        temp_repo,
+        "feat/resume",
+        {"app/service.py": "value = 'source'\n", "tests/extra.py": "# protected\n"},
+        "promotion source",
+    )
+    engine, specs, runner, sandbox = _build_engine(temp_repo, runtime_store)
+    promo = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="resume-diverged",
+        target_branch="main",
+        promote_from="feat/resume",
+        allowed_paths=["app/", "tests/"],
+        wait_for_branch_specs=False,
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+        verify_cmd="true",
+    )
+    specs.mark_ready(promo.id)
+    paused = engine.tick(spec_id=promo.id)[0]
+    assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    engine.request_boundary_approval(promo.id, run_id=paused.id, expected_sha=head)
+    plans, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+    claim = engine.claim_spec_run(promo, plan=plans[0])
+    assert claim is not None
+    run = runtime_store.update_run(claim[0].model_copy(update={"pr_approved": True}))
+    assert run.boundary_approval is not None
+    merge = sandbox.merge_target_into_worktree
+
+    def merge_after_divergence(path: Path, branch: str) -> tuple[bool, str, str]:
+        _diverge_promotion_target(temp_repo)
+        return merge(path, branch)
+
+    with patch.object(sandbox, "merge_target_into_worktree", merge_after_divergence):
+        result = engine.promotion.resume_promotion_after_boundary_approval(
+            specs.get_spec(promo.id), run
+        )
+    assert result.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "moved backward or diverged" in result.status_reason
+    assert not runner.coding_calls and not runner.review_calls
+    persisted = runtime_store.get_run(run.id)
+    assert persisted is not None
+    assert (persisted.base_sha, persisted.head_sha) == (base, head)
+    assert persisted.boundary_approval is None and not persisted.pr_approved
+
+
+def test_awaiting_promotion_conflict_on_diverged_target_is_not_dispatched(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    base = _commit_on_branch(temp_repo, "main", {"base.txt": "audit\n"}, "audited target")
+    _git(temp_repo, "branch", "feat/await", base)
+    head = _commit_on_branch(
+        temp_repo, "feat/await", {"app/service.py": "value = 'source'\n"}, "promotion source"
+    )
+    engine, specs, runner, sandbox = _build_engine(temp_repo, runtime_store)
+    promo = specs.create_spec(
+        kind=SpecKind.FEAT,
+        slug="await-diverged",
+        target_branch="main",
+        promote_from="feat/await",
+        allowed_paths=["app/"],
+        wait_for_branch_specs=False,
+        verify_cmd="true",
+    )
+    specs.mark_ready(promo.id)
+    paused = engine.tick(spec_id=promo.id)[0]
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert paused.base_sha == base
+    target = _diverge_promotion_target(temp_repo)
+    assert sandbox.probe_merge_tree(target, head).status == "conflict"
+    plans, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+    assert plans == []
+    assert not runner.coding_calls
+
+
 def test_promotion_awaiting_approval_conflict_defers_in_approve_and_poll_to_planner(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:

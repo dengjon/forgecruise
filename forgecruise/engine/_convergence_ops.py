@@ -2150,6 +2150,32 @@ def handle_convergence_conflict(
             reason=msg,
         )
 
+    audit_base = base_sha or run.base_sha or ""
+    if spec.is_promotion:
+        from forgecruise.engine._promotion_ops import _invalidate_promotion_approvals
+
+        # The fresh probe may have fetched a different target since preflight.
+        try:
+            history_err = runtime._check_promotion_target_history(
+                spec, audit_base, probe.target_sha
+            )
+        except WorkspaceError as exc:
+            history_err = str(exc)
+        if history_err is not None:
+            paused = runtime.pause_cb(
+                spec,
+                _invalidate_promotion_approvals(run),
+                history_err,
+                handoff_stage=cfg.handoff_stage,
+            )
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=audit_base,
+                head_sha=head_sha,
+                reason=history_err,
+            )
+
     if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
         try:
             runtime.sync_local_target_branch_from_origin(spec.target_branch)
@@ -2172,7 +2198,7 @@ def handle_convergence_conflict(
                 spec,
                 source_sha=head_sha,
                 target_sha=probe.target_sha,
-                audit_base_sha=base_sha or run.base_sha or "",
+                audit_base_sha=audit_base,
             )
         except WorkspaceError as exc:
             paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
@@ -2185,7 +2211,7 @@ def handle_convergence_conflict(
             )
     elif boundary_spec_resolver is not None:
         try:
-            live_eval_spec, _ = boundary_spec_resolver(base_sha or run.base_sha or "", head_sha)
+            live_eval_spec, _ = boundary_spec_resolver(audit_base, head_sha)
         except WorkspaceError as exc:
             paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
             return ConflictResolutionOutcome(
