@@ -1152,3 +1152,90 @@ def test_overlay_rejects_symlink_components(tmp_path: Path) -> None:
         with pytest.raises(ReviewEvalError, match="Unsafe"):
             _apply_file_overlay(tmp_path, {path: "replacement"})
     assert (metadata / "config").read_text() == "original"
+
+
+def test_les_009_scoped_discovery_ledger_blinding_contract(
+    followup_case: ReviewEvalCase,
+    tmp_path: Path,
+) -> None:
+    """LES-009: scoped DISCOVERY ledger blinding via frozen-ledger helpers."""
+    from forgecruise.harness.review_eval import _reviews_frozen_ledger, _verify_blinded_ledger
+
+    blinded_spec = build_blinded_spec(followup_case)
+
+    def _make_req(
+        *,
+        mode: ReviewMode,
+        scoped_followup: bool,
+        prior: list[ReviewFinding] | None = None,
+    ) -> ReviewRequest:
+        return ReviewRequest(
+            run_id="eval-les-009",
+            spec=blinded_spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            review_mode=mode,
+            scoped_followup=scoped_followup,
+            prior_findings=prior if prior is not None else list(followup_case.prior_findings),
+        )
+
+    # 1. `_reviews_frozen_ledger` classifies scoped DISCOVERY and LEDGER_AUDIT accurately.
+    assert _reviews_frozen_ledger(_make_req(mode=ReviewMode.DISCOVERY, scoped_followup=True))
+    assert _reviews_frozen_ledger(_make_req(mode=ReviewMode.LEDGER_AUDIT, scoped_followup=False))
+    assert not _reviews_frozen_ledger(_make_req(mode=ReviewMode.DISCOVERY, scoped_followup=False))
+    assert not _reviews_frozen_ledger(
+        _make_req(mode=ReviewMode.FINAL_BLOCKER_AUDIT, scoped_followup=False)
+    )
+
+    # 2. Clean scoped DISCOVERY passes `_verify_blinded_ledger`.
+    clean_req = _make_req(mode=ReviewMode.DISCOVERY, scoped_followup=True)
+    _verify_blinded_ledger(followup_case, clean_req)
+
+    # 3. Every inspected ledger field rejects case_id, oracle.id, and oracle.invariant leaks
+    #    (case-insensitively) under scoped DISCOVERY.
+    oracle = followup_case.expected_defects[0]
+    inspected_fields = [
+        ("id", followup_case.case_id.upper()),
+        ("category", oracle.id.lower()),
+        ("file_path", f"src/{oracle.id}.py"),
+        ("title", f"Leak: {followup_case.case_id}"),
+        ("detail", f"Details referencing {oracle.invariant.upper()}"),
+        ("evidence_trace", f"Trace mentioning {oracle.id}"),
+        ("disposition_reason", oracle.invariant),
+    ]
+    for field_name, leaky_val in inspected_fields:
+        mutated_prior = followup_case.prior_findings[0].model_copy(update={field_name: leaky_val})
+        scoped_req = _make_req(
+            mode=ReviewMode.DISCOVERY,
+            scoped_followup=True,
+            prior=[mutated_prior],
+        )
+        with pytest.raises(ReviewEvalBlindingError):
+            _verify_blinded_ledger(followup_case, scoped_req)
+
+        # Unscoped DISCOVERY does not review the frozen ledger, so verification is a no-op.
+        unscoped_req = _make_req(
+            mode=ReviewMode.DISCOVERY,
+            scoped_followup=False,
+            prior=[mutated_prior],
+        )
+        _verify_blinded_ledger(followup_case, unscoped_req)
+
+    # 4. End-to-end suite execution rejects a leaked prior finding field before invoking runner.
+    leaky_case = followup_case.model_copy(
+        deep=True,
+        update={
+            "prior_findings": [
+                followup_case.prior_findings[0].model_copy(
+                    update={"detail": f"Contains leaked oracle {oracle.invariant}"}
+                )
+            ]
+        },
+    )
+    runner = MockRunner()
+    with pytest.raises(ReviewEvalBlindingError):
+        run_review_eval_suite([leaky_case], runner=runner)
+    assert runner.review_calls == []

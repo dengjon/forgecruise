@@ -255,11 +255,10 @@ def validate_pr_body(
 
 def _scrub(text: str, secrets: Sequence[str] = ()) -> str:
     s = text or ""
-    for sec in secrets:
-        if sec:
-            s = s.replace(sec, "[REDACTED]")
-            if (q := urllib.parse.quote(sec, safe="")) and q != sec:
-                s = s.replace(q, "[REDACTED]")
+    for sec in sorted((item for item in secrets if item), key=len, reverse=True):
+        s = s.replace(sec, "[REDACTED]")
+        if (q := urllib.parse.quote(sec, safe="")) and q != sec:
+            s = s.replace(q, "[REDACTED]")
     s = _SECRET_RE.sub("[REDACTED]", _CRED_RE.sub(r"\1[REDACTED]", s))
     return _URL_USER_RE.sub(
         lambda m: m.group() if m.group().lower() == "ssh://git@" else f"{m.group(1)}://[REDACTED]@",
@@ -271,6 +270,8 @@ def _clean(
     text: str, secrets: Sequence[str] = (), cap: int | None = 800, single: bool = False
 ) -> str:
     s = _HTML_RE.sub("", _scrub(text, secrets)).replace("<!--", "").replace("-->", "")
+    # Removing comments can join credential fragments; scrub again before splitting/truncating.
+    s = _scrub(s, secrets)
     lines = [
         ln
         for raw in s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -338,6 +339,8 @@ def _render_report(
     ctx: PrReportContext | None,
     config: PrReportConfig | None,
     rows: Sequence[PromotionMemberRow] | None = None,
+    *,
+    secrets: Sequence[str] = (),
 ) -> str:
     """Reserve control-plane outcomes and required answers before optional Markdown blocks."""
     c = ctx or PrReportContext()
@@ -351,9 +354,9 @@ def _render_report(
 
     def add(name: str, text: str) -> bool:
         nonlocal budget
-        text = re.sub(r"<!--.*?-->", "", _scrub(text), flags=re.S)
+        text = re.sub(r"<!--.*?-->", "", _scrub(text, secrets), flags=re.S)
         # Removing comments can join credential fragments. Budget the redacted result.
-        text = _scrub(text.replace("<!--", "").replace("-->", "").strip())
+        text = _scrub(text.replace("<!--", "").replace("-->", "").strip(), secrets)
         if not text:
             return False
         prefix = "" if minimal or sections[name] else f"## {name}\n\n"
@@ -384,7 +387,9 @@ def _render_report(
         notes = (
             c.coding_notes if not config or config.enable_coding_notes else None
         ) or CodingPrNotes()
-        source = parse_spec_sections(spec.body_markdown)
+        # Scrub the complete Spec Markdown before splitting into sections so multiline
+        # secrets straddling headings or output cuts never leak partial fragments.
+        source = parse_spec_sections(_scrub(spec.body_markdown, secrets))
         files = list(dict.fromkeys(p.removeprefix("./") for p in c.changed_files if p))
         strategy = c.merge_strategy or spec.merge_strategy or ("merge" if promo else "squash")
         revert = "git revert -m 1 <merge_sha>" if strategy == "merge" else "git revert <merge_sha>"
@@ -415,7 +420,7 @@ def _render_report(
 
         def answer(name: str, *options: str, fallback: str) -> None:
             for value in options:
-                clean = _clean(value, cap=900)
+                clean = _clean(value, secrets, cap=900)
                 if clean and not _check_section(name, name.lower(), clean) and add(name, clean):
                     return
             add(name, fallback)
@@ -457,8 +462,8 @@ def _render_report(
         "| Spec | Title | Owner | Sub-PR | Merge SHA |\n| --- | --- | --- | --- | --- |",
     ):
         for i, row in enumerate(rows):
-            title = _clean(row.title, single=True).replace("|", "\\|")
-            owner = _clean(row.owner or "-", single=True).replace("|", "\\|")
+            title = _clean(row.title, secrets, single=True).replace("|", "\\|")
+            owner = _clean(row.owner or "-", secrets, single=True).replace("|", "\\|")
             pr = f"#{row.pr_number}" if row.pr_number is not None else "-"
             sha = f"`{row.merge_sha[:8]}`" if row.merge_sha else "-"
             if not add(changes, f"| `{row.spec_id}` | {title} | {owner} | {pr} | {sha} |"):
@@ -469,16 +474,19 @@ def _render_report(
 
     if not minimal:
         answer(
-            summary, notes.eli5, source.get("Goal", ""), fallback=_clean(spec.title, single=True)
+            summary,
+            notes.eli5,
+            source.get("Goal", ""),
+            fallback=_clean(spec.title, secrets, single=True),
         )
         if cmd := c.verify_cmd or spec.verify_cmd:
-            add(verify, f"- **Command:** `{' '.join(_scrub(cmd).splitlines())}`")
+            add(verify, f"- **Command:** `{' '.join(_scrub(cmd, secrets).splitlines())}`")
         if c.remote_ci_summary and c.remote_ci_status != "not_applicable":
-            add(verify, f"- **CI summary:** {_clean(c.remote_ci_summary, single=True)}")
-        for item in _clean_list(notes.unverified):
+            add(verify, f"- **CI summary:** {_clean(c.remote_ci_summary, secrets, single=True)}")
+        for item in _clean_list(notes.unverified, secrets):
             add(verify, f"- **Unverified:** {item}")
         if notes.risk_notes and not _is_placeholder(notes.risk_notes):
-            add(risk, f"- **Notes:** {_clean(notes.risk_notes, single=True)}")
+            add(risk, f"- **Notes:** {_clean(notes.risk_notes, secrets, single=True)}")
         add(
             review,
             f"- **Findings summary:** {c.review_blocking_count} blocking, "
@@ -488,26 +496,30 @@ def _render_report(
         )
         ui = [p for p in files if p.startswith(("web/", "ui/")) or p.endswith((".tsx", ".css"))]
         add(visual, "UI files changed." if ui else "N/A — no UI files.")
-        for item in _clean_list(notes.what_changed):
+        for item in _clean_list(notes.what_changed, secrets):
             add(changes, f"- {item}")
         if files and (not config or config.include_diff_summary):
             limit = config.max_changed_files_listed if config else DEFAULT_MAX_CHANGED_FILES
             add(changes, f"Changed **{len(files)}** file(s).")
             for i, path in enumerate(files):
-                path = " ".join(_scrub(path).splitlines())
+                path = " ".join(_scrub(path, secrets).splitlines())
                 if i >= limit or not add(changes, f"- `{path}`"):
                     add(changes, f"- _... {len(files) - i} more omitted._")
                     break
         if not sections[changes]:
-            add(changes, f"- Implements `{spec.id}`: {_clean(spec.title, single=True)}.")
+            add(changes, f"- Implements `{spec.id}`: {_clean(spec.title, secrets, single=True)}.")
     body = "\n".join("".join(blocks) for blocks in sections.values() if blocks)
-    return _scrub(body)
+    return _scrub(body, secrets)
 
 
 def render_structured_pr_body(
-    spec: SpecContract, *, ctx: PrReportContext | None = None, config: PrReportConfig | None = None
+    spec: SpecContract,
+    *,
+    ctx: PrReportContext | None = None,
+    config: PrReportConfig | None = None,
+    secrets: Sequence[str] = (),
 ) -> str:
-    return _render_report(spec, ctx, config)
+    return _render_report(spec, ctx, config, secrets=secrets)
 
 
 def render_promotion_pr_body_structured(
@@ -517,9 +529,10 @@ def render_promotion_pr_body_structured(
     member_rows: Sequence[PromotionMemberRow] = (),
     ctx: PrReportContext | None = None,
     config: PrReportConfig | None = None,
+    secrets: Sequence[str] = (),
 ) -> str:
     rows = member_rows or [PromotionMemberRow(m.id, m.title, m.owner) for m in merged_members]
-    return _render_report(spec, ctx, config, rows)
+    return _render_report(spec, ctx, config, rows, secrets=secrets)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

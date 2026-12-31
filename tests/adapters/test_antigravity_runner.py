@@ -2031,3 +2031,325 @@ def test_antigravity_print_timeout_0s_sole_outer_deadline_and_idle_watchdog(
     assert exc_ceil.value.timeout_sec == 1800
     assert calls[1]["timeout_sec"] == 1800
     assert calls[1]["idle_timeout_sec"] is None
+
+
+def test_les_009_shared_structured_review_fixture_end_to_end_contract(tmp_path: Path) -> None:
+    """LES-009: validate one shared structured-review JSON fixture end-to-end across all layers."""
+    from forgecruise.config import ReviewPolicyConfig
+    from forgecruise.models import ReviewFinding, ReviewResult
+    from forgecruise.review import ReviewOrchestrator, reconcile_prior_findings
+    from forgecruise.runners._protocol import (
+        _ReviewVerdictSchema,
+        review_json_schema_for_mode,
+    )
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.runners.mock import MockRunner, MockScenario
+
+    # 1. Shared Round-1 scoped DISCOVERY JSON fixture: resolves prior-1, leaves prior-2 open,
+    #    and reports one new blocking regression finding.
+    shared_fixture: dict[str, Any] = {
+        "summary": "Prior retry guard is fixed; timeout handling still leaks and new race found.",
+        "incomplete_reason": None,
+        "resolved_finding_ids": ["run-1-r0-f1"],
+        "findings": [
+            {
+                "severity": "major",
+                "category": "concurrency",
+                "file_path": "forgecruise/hosts/github.py",
+                "line": 28,
+                "title": "Shared backoff counter mutated without lock",
+                "detail": "Concurrent retries increment shared counter unsafely.",
+                "evidence_trace": "forgecruise/hosts/github.py:28 mutates self._attempts unlocked.",
+                "spec_clause": "Retry transient 5xx responses safely",
+                "origin_finding_id": None,
+            }
+        ],
+    }
+
+    # 2. Validate shared fixture against BOTH Antigravity and Codex strict JSON schemas.
+    def _assert_matches_json_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> None:
+        if "anyOf" in schema:
+            errors: list[str] = []
+            for branch in schema["anyOf"]:
+                try:
+                    _assert_matches_json_schema(instance, branch, path)
+                    return
+                except AssertionError as exc:
+                    errors.append(str(exc))
+            raise AssertionError(f"{path}: failed all anyOf branches: {errors}")
+
+        expected_type = schema.get("type")
+        if isinstance(expected_type, list):
+            if instance is None and "null" in expected_type:
+                return
+            non_null = [t for t in expected_type if t != "null"]
+            expected_type = non_null[0] if len(non_null) == 1 else expected_type
+
+        if expected_type == "null":
+            assert instance is None, f"{path}: expected null, got {type(instance).__name__}"
+            return
+        if expected_type == "object":
+            assert isinstance(instance, dict), f"{path}: expected object"
+            props = schema.get("properties", {})
+            for req_key in schema.get("required", ()):
+                assert req_key in instance, f"{path}: missing required key {req_key!r}"
+            if schema.get("additionalProperties") is False:
+                extra = set(instance) - set(props)
+                assert not extra, f"{path}: unexpected extra keys {sorted(extra)}"
+            for key, val in instance.items():
+                if key in props:
+                    _assert_matches_json_schema(val, props[key], f"{path}.{key}")
+            return
+        if expected_type == "array":
+            assert isinstance(instance, list), f"{path}: expected array"
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict):
+                for idx, item in enumerate(instance):
+                    _assert_matches_json_schema(item, item_schema, f"{path}[{idx}]")
+            return
+        if expected_type == "string":
+            assert isinstance(instance, str), f"{path}: expected string"
+        elif expected_type == "integer":
+            assert isinstance(instance, int) and not isinstance(instance, bool), (
+                f"{path}: expected integer"
+            )
+        elif expected_type == "boolean":
+            assert isinstance(instance, bool), f"{path}: expected boolean"
+
+        if "enum" in schema:
+            assert instance in schema["enum"], f"{path}: {instance!r} not in {schema['enum']!r}"
+
+    for openai_strict in (False, True):
+        schema_doc = json.loads(
+            review_json_schema_for_mode(ReviewMode.DISCOVERY, openai_strict=openai_strict)
+        )
+        assert schema_doc.get("additionalProperties") is False
+        assert "resolved_finding_ids" in schema_doc["properties"]
+        _assert_matches_json_schema(shared_fixture, schema_doc)
+
+    # 3. Validate shared fixture through Pydantic schema model and typed ReviewResult model.
+    parsed_schema_model = _ReviewVerdictSchema.model_validate(shared_fixture)
+    assert parsed_schema_model.resolved_finding_ids == ["run-1-r0-f1"]
+    assert len(parsed_schema_model.findings) == 1
+
+    typed_review_result = ReviewResult(
+        summary=parsed_schema_model.summary,
+        incomplete_reason=parsed_schema_model.incomplete_reason,
+        resolved_finding_ids=list(parsed_schema_model.resolved_finding_ids),
+        findings=[
+            ReviewFinding(
+                id="run-1-r1-f1",
+                run_id="run-1",
+                round_num=1,
+                severity=item.severity,
+                category=item.category,
+                file_path=item.file_path,
+                line=item.line,
+                title=item.title,
+                detail=item.detail,
+                evidence_trace=item.evidence_trace,
+                spec_clause=item.spec_clause,
+                origin_finding_id=item.origin_finding_id,
+            )
+            for item in parsed_schema_model.findings
+        ],
+    )
+    assert "resolved_finding_ids" in typed_review_result.model_fields_set
+
+    # 4. Prepare a minimal real Git worktree so ReviewOrchestrator can also consume all 3 runners.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            text=True,
+        ).strip()
+
+    _git("init", "-b", "master")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    target_file = repo / "forgecruise" / "hosts" / "github.py"
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text("class Adapter:\n    pass\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "base")
+    base_sha = _git("rev-parse", "HEAD")
+
+    target_file.write_text(
+        "class Adapter:\n    def retry(self):\n        return 1\n", encoding="utf-8"
+    )
+    _git("add", ".")
+    _git("commit", "-m", "round0")
+    prev_head_sha = _git("rev-parse", "HEAD")
+
+    target_file.write_text(
+        "class Adapter:\n"
+        "    _attempts = 0\n"
+        "    def retry(self):\n"
+        "        self._attempts += 1\n"
+        "        return self._attempts\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "round1")
+    head_sha = _git("rev-parse", "HEAD")
+
+    spec = _sample_spec()
+    prior_1 = ReviewFinding(
+        id="run-1-r0-f1",
+        run_id="run-1",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        category="correctness",
+        file_path="forgecruise/hosts/github.py",
+        line=2,
+        title="Missing retry backoff guard",
+        detail="Retry loop lacks backoff.",
+    )
+    prior_2 = ReviewFinding(
+        id="run-1-r0-f2",
+        run_id="run-1",
+        round_num=0,
+        severity=FindingSeverity.MAJOR,
+        category="reliability",
+        file_path="forgecruise/hosts/github.py",
+        line=3,
+        title="Timeout propagation drops status code",
+        detail="Caller cannot distinguish HTTP timeout.",
+    )
+    prior_findings = [prior_1, prior_2]
+    req = ReviewRequest(
+        run_id="run-1",
+        spec=spec,
+        worktree_path=repo,
+        base_sha=base_sha,
+        prev_head_sha=prev_head_sha,
+        head_sha=head_sha,
+        round_num=1,
+        review_mode=ReviewMode.DISCOVERY,
+        scoped_followup=True,
+        changed_files=["forgecruise/hosts/github.py"],
+        delta_changed_files=["forgecruise/hosts/github.py"],
+        prior_findings=prior_findings,
+    )
+
+    # 5. Parse the SAME shared JSON fixture through AntigravityRunner, CodexRunner, and MockRunner.
+    def _agy_fn(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {"status": "SUCCESS", "response": "", "structured_output": shared_fixture}
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    def _codex_fn(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        stdout = (
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-les009"},
+                    {"type": "turn.started"},
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": json.dumps(shared_fixture)},
+                    },
+                    {"type": "turn.completed"},
+                )
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    agy_runner = AntigravityRunner(agy_bin="agy", runner_fn=_agy_fn)
+    codex_runner = CodexRunner(codex_bin="codex", runner_fn=_codex_fn)
+    mock_runner = MockRunner(
+        scenarios={
+            spec.id: MockScenario(
+                review_results_by_mode={(ReviewMode.DISCOVERY, 1): typed_review_result}
+            )
+        }
+    )
+
+    def _semantic_signature(res: ReviewResult) -> tuple[Any, ...]:
+        return (
+            res.summary,
+            res.incomplete_reason,
+            list(res.resolved_finding_ids),
+            "resolved_finding_ids" in res.model_fields_set,
+            [
+                (
+                    f.severity,
+                    f.category,
+                    f.file_path,
+                    f.line,
+                    f.title,
+                    f.detail,
+                    f.evidence_trace,
+                    f.spec_clause,
+                    f.origin_finding_id,
+                )
+                for f in res.findings
+            ],
+        )
+
+    agy_res = agy_runner.run_review(req)
+    codex_res = codex_runner.run_review(req)
+    mock_res = mock_runner.run_review(req)
+
+    # All 3 adapters produce identical semantic fields (including MockRunner typed pass-through).
+    expected_sig = _semantic_signature(typed_review_result)
+    assert _semantic_signature(agy_res) == expected_sig
+    assert _semantic_signature(codex_res) == expected_sig
+    assert _semantic_signature(mock_res) == expected_sig
+
+    # 6. Engine consumers (`reconcile_prior_findings` + `ReviewOrchestrator`) agree semantically.
+    for label, res in (("antigravity", agy_res), ("codex", codex_res), ("mock", mock_res)):
+        retained, new_items, closed_ids, err = reconcile_prior_findings(
+            prior_findings, res, round_num=1
+        )
+        assert err is None, label
+        assert closed_ids == ["run-1-r0-f1"], label
+        assert [f.origin_finding_id for f in retained] == ["run-1-r0-f2"], label
+        assert [f.title for f in new_items] == ["Shared backoff counter mutated without lock"], (
+            label
+        )
+
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    orch_policy = ReviewPolicyConfig(skeptic_verifier_mode="off")
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[".github/", ".forgecruise/"])
+    orch_outcomes: dict[str, tuple[Any, ...]] = {}
+    for label, runner_obj in (
+        ("antigravity", agy_runner),
+        ("codex", codex_runner),
+        ("mock", mock_runner),
+    ):
+        orch = ReviewOrchestrator(sandbox=sandbox, runner=runner_obj, policy=orch_policy)
+        outcome = orch.execute_review(
+            run_id="run-1",
+            spec=spec,
+            worktree_path=repo,
+            base_sha=base_sha,
+            prev_head_sha=prev_head_sha,
+            head_sha=head_sha,
+            diff_text=_git("diff", base_sha, head_sha),
+            changed_files=["forgecruise/hosts/github.py"],
+            round_num=1,
+            prior_findings=prior_findings,
+        )
+        orch_outcomes[label] = (
+            outcome.completion_status,
+            list(outcome.resolved_finding_ids),
+            sorted(f.title for f in outcome.findings),
+            sorted(f.origin_finding_id or "" for f in outcome.findings),
+        )
+
+    assert orch_outcomes["antigravity"] == (
+        ReviewCompletionStatus.COMPLETE,
+        ["run-1-r0-f1"],
+        [
+            "Shared backoff counter mutated without lock",
+            "Timeout propagation drops status code",
+        ],
+        ["", "run-1-r0-f2"],
+    )
+    assert orch_outcomes["codex"] == orch_outcomes["antigravity"]
+    assert orch_outcomes["mock"] == orch_outcomes["antigravity"]

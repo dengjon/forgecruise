@@ -5178,3 +5178,236 @@ def test_research_projection_chunking(temp_repo: Path, runtime_store: RuntimeSto
     assert data.runtime_status == "ok"
     assert len(data.research_run_keys) >= len(specs)
     assert not data.runs
+
+
+def test_les_001_all_registered_routes_strictly_readonly_and_sqlite_zero_write(
+    tmp_path: Path,
+) -> None:
+    """LES-001: inspect ALL registered FastAPI routes across factories/SPA + SQLite zero-write."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import project_config_path
+    from forgecruise.models import SpecContract
+    from forgecruise.research.models import OptimizationTask, ResearchBudget, ResearchContract
+    from starlette.routing import BaseRoute, Mount, Route, WebSocketRoute
+    from starlette.staticfiles import StaticFiles
+
+    # 1. Build single-repo workspace and multi-project workspace (each with a research attempt).
+    single_repo = create_demo_workspace(tmp_path / "single")
+    single_specs = FilesystemSpecStore(
+        specs_root_path(single_repo, load_config(single_repo)), repo_root=single_repo
+    )
+    research_spec = SpecContract(
+        id="SPIKE-077",
+        kind=SpecKind.SPIKE,
+        slug="les-001-readonly-check",
+        title="Read-only research endpoint check",
+        spec_review=True,
+        research=ResearchContract(
+            question="Verify read-only research route?",
+            backend="sandbox",
+            policy_sha="a" * 64,
+            budget=ResearchBudget(wall_seconds=60),
+            task=OptimizationTask(
+                metric_name="latency_ms",
+                direction="minimize",
+                unit="ms",
+                min_effect=1.0,
+                evaluation_plan_sha="b" * 64,
+            ),
+        ),
+    )
+    single_specs.save_spec(research_spec)
+    with RuntimeStore(runtime_db_path(single_repo)) as rw_single:
+        _claim_api_research_run(rw_single, "SPIKE-077")
+        rw_single.append_event("run.updated", "les-001 probe", spec_id="SPIKE-077")
+
+    ws_root = tmp_path / "workspace"
+    save_workspace_config(ws_root, WorkspaceConfig(projects_dir="projects"))
+    proj_dir = ws_root / "projects" / "alpha"
+    proj_dir.mkdir(parents=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "alpha",
+                "repo_path": str(single_repo),
+                "default_branch": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
+    alpha_ctx = load_workspace_project_context(ws_root, "alpha", env={})
+    alpha_specs = FilesystemSpecStore(alpha_ctx.specs_root, repo_root=alpha_ctx.control_root)
+    alpha_specs.save_spec(research_spec)
+    with RuntimeStore(alpha_ctx.runtime_db) as rw_alpha:
+        _claim_api_research_run(rw_alpha, "SPIKE-077")
+        rw_alpha.append_event("run.updated", "les-001 probe", spec_id="SPIKE-077")
+
+    # 2. Build static SPA directory with assets/ and index.html.
+    spa_dist = tmp_path / "spa-dist"
+    (spa_dist / "assets").mkdir(parents=True)
+    (spa_dist / "index.html").write_text("<!doctype html><title>FC</title>", encoding="utf-8")
+    (spa_dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    no_dist = tmp_path / "no-dist"
+
+    expected_api_paths = {
+        "/api/health",
+        "/api/projects",
+        "/api/overview",
+        "/api/specs",
+        "/api/specs/{spec_id}",
+        "/api/specs/{spec_id}/research",
+        "/api/runs",
+        "/api/runs/{run_id}",
+        "/api/harness",
+        "/api/events",
+    }
+    allowed_methods = {"GET", "HEAD"}
+
+    def _collect_and_verify_routes(routes: list[BaseRoute], *, has_spa: bool) -> set[str]:
+        seen_paths: set[str] = set()
+        saw_assets_mount = False
+        for route in routes:
+            assert not isinstance(route, WebSocketRoute), f"Unexpected websocket route: {route!r}"
+            if isinstance(route, Mount):
+                assert has_spa, f"Unexpected Mount without SPA: {route.path!r}"
+                assert route.path == "/assets", f"Unexpected Mount path: {route.path!r}"
+                assert isinstance(route.app, StaticFiles), (
+                    f"Mount {route.path!r} must be read-only StaticFiles, got {type(route.app)}"
+                )
+                saw_assets_mount = True
+                if getattr(route, "routes", None):
+                    seen_paths.update(_collect_and_verify_routes(list(route.routes), has_spa=True))
+                continue
+            assert isinstance(route, Route), f"Unexpected route type: {type(route)}"
+            methods = set(route.methods or set())
+            assert methods, f"Route {route.path!r} has empty methods"
+            assert methods <= allowed_methods, (
+                f"Route {route.path!r} registered non-read-only methods: "
+                f"{sorted(methods - allowed_methods)}"
+            )
+            seen_paths.add(route.path)
+        if has_spa:
+            assert saw_assets_mount, "Expected /assets StaticFiles mount when SPA is enabled"
+        return seen_paths
+
+    # 3. Inspect ALL registered routes across create_app & create_workspace_app x (no SPA, SPA).
+    matrix = [
+        ("single_no_spa", create_app(single_repo, web_dist_dir=no_dist), False),
+        ("single_spa", create_app(single_repo, web_dist_dir=spa_dist), True),
+        ("ws_no_spa", create_workspace_app(ws_root, web_dist_dir=no_dist), False),
+        ("ws_spa", create_workspace_app(ws_root, web_dist_dir=spa_dist), True),
+    ]
+    for label, app, has_spa in matrix:
+        registered_paths = _collect_and_verify_routes(list(app.routes), has_spa=has_spa)
+        assert expected_api_paths <= registered_paths, (
+            f"{label}: missing API paths {sorted(expected_api_paths - registered_paths)}"
+        )
+        if has_spa:
+            assert {"/", "/{spa_path:path}"} <= registered_paths, label
+        else:
+            assert {"/api", "/api/"} <= registered_paths, label
+
+        schema_paths = app.openapi().get("paths", {})
+        assert expected_api_paths <= set(schema_paths), label
+        for route_path, methods_map in schema_paths.items():
+            assert {m.lower() for m in methods_map} == {"get"}, (label, route_path)
+
+        with TestClient(app) as client:
+            for probe in (
+                "/api/specs",
+                "/api/specs/SPIKE-077/research",
+                "/api/events",
+                "/api",
+                "/api/",
+            ):
+                for verb in ("post", "put", "patch", "delete"):
+                    resp = getattr(client, verb)(probe)
+                    assert resp.status_code == 405, (label, verb, probe, resp.status_code)
+            if has_spa:
+                assert client.get("/assets/app.js").status_code == 200
+                for verb in ("post", "put", "patch", "delete"):
+                    resp = getattr(client, verb)("/assets/app.js")
+                    assert resp.status_code == 405, (
+                        label,
+                        verb,
+                        "/assets/app.js",
+                        resp.status_code,
+                    )
+
+    # 4. Pair route inspection with strict mode=ro SQLite authorizer zero-write trace.
+    disallowed_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_REINDEX,
+    }
+
+    for label, db_path, build_fn in (
+        (
+            "single",
+            runtime_db_path(single_repo),
+            lambda ro: create_app(single_repo, store=ro, web_dist_dir=no_dist),
+        ),
+        (
+            "workspace",
+            alpha_ctx.runtime_db,
+            lambda ro: create_workspace_app(ws_root, stores={"alpha": ro}, web_dist_dir=no_dist),
+        ),
+    ):
+        ro_store = RuntimeStore(db_path, read_only=True)
+        write_attempts: list[tuple[int, str | None, str | None]] = []
+        traced_sql: list[str] = []
+
+        def _authorizer(
+            action: int,
+            arg1: str | None,
+            arg2: str | None,
+            _db: str | None,
+            _trigger: str | None,
+            *,
+            _writes: list[tuple[int, str | None, str | None]] = write_attempts,
+        ) -> int:
+            if action in disallowed_actions:
+                _writes.append((action, arg1, arg2))
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA and arg1 and arg2 is not None:
+                _writes.append((action, arg1, arg2))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        ro_store._conn.set_authorizer(_authorizer)  # noqa: SLF001
+        ro_store._conn.set_trace_callback(traced_sql.append)  # noqa: SLF001
+        try:
+            with TestClient(build_fn(ro_store)) as client:
+                assert client.get("/api/health").status_code == 200
+                assert client.get("/api/projects").status_code == 200
+                assert client.get("/api/overview").status_code == 200
+                assert client.get("/api/specs").status_code == 200
+                assert client.get("/api/specs/SPIKE-077").status_code == 200
+                assert client.get("/api/specs/SPIKE-077/research").status_code == 200
+                runs = client.get("/api/runs").json()
+                assert runs, label
+                assert client.get(f"/api/runs/{runs[0]['id']}").status_code == 200
+                assert client.get("/api/harness").status_code == 200
+                assert (
+                    client.get("/api/events", params={"since_id": 0, "max_events": 1}).status_code
+                    == 200
+                )
+                assert client.get("/api").status_code == 404
+                assert client.get("/api/").status_code == 404
+        finally:
+            ro_store._conn.set_authorizer(None)  # noqa: SLF001
+            ro_store._conn.set_trace_callback(None)  # noqa: SLF001
+            ro_store.close()
+
+        assert write_attempts == [], f"{label}: unexpected SQLite write attempts: {write_attempts}"
+        assert traced_sql, f"{label}: expected read SQL queries to execute"

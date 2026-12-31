@@ -2150,3 +2150,168 @@ def test_research_decision_required_gate_maps_to_warning_severity() -> None:
     assert notif is not None
     assert notif.gate == "research_decision_required"
     assert notif.severity == "warning"
+
+
+def test_les_012_spec_owner_redacted_before_truncation_end_to_end(tmp_path: Path) -> None:
+    """LES-012: mapper defers spec_owner truncation/normalization until destination redaction."""
+    from forgecruise.models import RuntimeEvent
+    from forgecruise.notifications import MAX_SPEC_OWNER_CHARS, map_runtime_event_to_notification
+
+    secret_single = "CFG_OWNER_SECRET_MARKER_987654321"
+    secret_multiline = "CFG_MULTI_SECRET_LINE1\nCFG_MULTI_SECRET_LINE2"
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+    pem_secret = f"{pem_begin}\n{pem_body}\n{pem_end}"
+
+    # 1. Synthetic 109-char prefix + configured secret marker straddling the 128-char cut.
+    prefix_109 = "o" * 109
+    raw_owner_cut = f"{prefix_109}{secret_single}"
+    assert len(raw_owner_cut) > MAX_SPEC_OWNER_CHARS
+
+    # 2. Synthetic multiline configured secret marker (would break if normalized before redaction).
+    raw_owner_multiline = f"benign-owner-team\n{secret_multiline}"
+
+    # 3. Synthetic 109-char prefix + multiline PEM secret straddling the 128-char cut.
+    raw_owner_pem = f"{prefix_109}\n{pem_secret}"
+
+    ev_cut = map_runtime_event_to_notification(
+        "proj-a",
+        RuntimeEvent(
+            id=1,
+            event_type="run.needs_human",
+            spec_id="FIX-043",
+            run_id="run-cut",
+            message="Benign summary for cut test.",
+            payload={"gate": "circuit_breaker_tripped"},
+        ),
+        spec_owner=raw_owner_cut,
+    )
+    ev_multi = map_runtime_event_to_notification(
+        "proj-a",
+        RuntimeEvent(
+            id=2,
+            event_type="run.merged",
+            spec_id="FIX-043",
+            run_id="run-multi",
+            message="Benign summary for multiline test.",
+        ),
+        spec_owner=raw_owner_multiline,
+    )
+    ev_pem = map_runtime_event_to_notification(
+        "proj-a",
+        RuntimeEvent(
+            id=3,
+            event_type="run.aborted",
+            spec_id="FIX-043",
+            run_id="run-pem",
+            message="Benign summary for PEM test.",
+        ),
+        spec_owner=raw_owner_pem,
+    )
+    assert ev_cut is not None and ev_multi is not None and ev_pem is not None
+    # Mapper preserves raw spec_owner intact so destination redaction sees complete sentinels.
+    assert ev_cut.spec_owner == raw_owner_cut
+    assert ev_multi.spec_owner == raw_owner_multiline
+    assert ev_pem.spec_owner == raw_owner_pem
+
+    # Deliver end-to-end through CompositeEventNotifier -> RecordingSink, WebhookSink, CommandSink.
+    delivered_mem: list[NotificationEvent] = []
+    delivered_http: list[dict[str, Any]] = []
+
+    class _MemSink:
+        name = "mem"
+
+        def deliver(self, event: NotificationEvent) -> None:
+            delivered_mem.append(event)
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            delivered_http.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    cmd_log = tmp_path / "cmd_delivered.jsonl"
+    cmd_script = tmp_path / "capture_jsonl.py"
+    cmd_script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    cmd_script.chmod(0o755)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HookHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    srv_thread.start()
+    try:
+        wh_sink = WebhookSink(WebhookSinkConfig(url=f"http://127.0.0.1:{port}/hook"), env={})
+        cmd_sink = CommandSink(
+            CommandSinkConfig(argv=[str(cmd_script)], timeout_sec=5.0),
+            cwd=tmp_path,
+        )
+        notifier = CompositeEventNotifier(
+            [
+                SinkRegistration(sink=_MemSink(), dedupe_window_sec=0),
+                SinkRegistration(sink=wh_sink, dedupe_window_sec=0),
+                SinkRegistration(sink=cmd_sink, dedupe_window_sec=0),
+            ],
+            secret_values=(secret_single, secret_multiline),
+        )
+        notifier.notify(ev_cut)
+        notifier.notify(ev_multi)
+        notifier.notify(ev_pem)
+        notifier.close(timeout_sec=5.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=5.0)
+
+    cmd_events = [
+        json.loads(line)
+        for line in cmd_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(delivered_mem) == 3
+    assert len(delivered_http) == 3
+    assert len(cmd_events) == 3
+
+    leaked_fragments = (
+        secret_single,
+        "CFG_OWNER_SECRET",
+        "MARKER_987654321",
+        "CFG_MULTI_SECRET",
+        "LINE1",
+        "LINE2",
+        "BEGIN PRIVATE KEY",
+        "END PRIVATE KEY",
+        pem_body[:16],
+        pem_body[-16:],
+    )
+
+    for sink_payloads in (
+        [e.to_dict() for e in delivered_mem],
+        delivered_http,
+        cmd_events,
+    ):
+        owners = [item["spec_owner"] for item in sink_payloads]
+        for owner in owners:
+            assert isinstance(owner, str)
+            assert len(owner) <= MAX_SPEC_OWNER_CHARS
+            assert "[REDACTED]" in owner
+            for frag in leaked_fragments:
+                assert frag not in owner
+        # Preserved benign text across all three cases
+        assert owners[0] == f"{prefix_109}[REDACTED]"
+        assert owners[1] == "benign-owner-team [REDACTED]"
+        assert owners[2] == f"{prefix_109} [REDACTED]"

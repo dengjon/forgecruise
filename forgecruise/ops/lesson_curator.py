@@ -49,6 +49,7 @@ from forgecruise.models import (
     utc_now_iso,
     validate_relative_repo_path,
 )
+from forgecruise.ops.evaluator import _format_safe_validation_error
 from forgecruise.ops.harness_brief import (
     DEFAULT_MAX_BRIEF_BYTES,
     DEFAULT_MAX_EXCERPT_CHARS,
@@ -984,6 +985,8 @@ class SubprocessLessonCurator:
             openai_strict=(self.runner_kind == "codex"),
         )
 
+        runner_error: RunnerExecutionError | None = None
+        parsed: Any = None
         with tempfile.TemporaryDirectory(prefix="fc-lesson-garden-") as raw_tmp:
             tmp_root = Path(raw_tmp)
             ro_cwd = tmp_root / "ro_cwd"
@@ -1047,18 +1050,23 @@ class SubprocessLessonCurator:
                             error_label="valid LessonMaintenanceDecision JSON",
                         )
             except RunnerExecutionError as exc:
-                raise _redact_runner_error(exc) from None
+                runner_error = _redact_runner_error(exc)
             finally:
                 with suppress(OSError):
                     os.chmod(ro_cwd, 0o700)
 
+        if runner_error is not None:
+            raise runner_error
+
+        validation_detail: str | None = None
         try:
             return LessonMaintenanceDecision.model_validate(parsed)
         except ValidationError as exc:
-            raise RunnerExecutionError(
-                f"Curator output failed LessonMaintenanceDecision schema validation: "
-                f"{redact_text(str(exc))}"
-            ) from None
+            validation_detail = _format_safe_validation_error(exc, LessonMaintenanceDecision)
+        raise RunnerExecutionError(
+            "Curator output failed LessonMaintenanceDecision schema validation: "
+            f"{validation_detail}"
+        )
 
 
 def _collect_forbidden_lesson_snippets(lessons: Sequence[Lesson]) -> list[str]:

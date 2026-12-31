@@ -2238,3 +2238,99 @@ def test_fix_042_garden_lock_coordination_between_cli_and_self_evolve_loop(
     _ = json.loads(capsys.readouterr().out)
     assert nested_cli_exit == [1]
     assert len(cli_curator.calls) == cli_calls_before
+
+
+@pytest.mark.parametrize("runner_kind", ["codex", "antigravity"])
+def test_les_012_curator_malformed_response_validation_diagnostics_zero_secret_leak(
+    runner_kind: str,
+) -> None:
+    """LES-012: SubprocessLessonCurator emits input-free validation diagnostics with zero leaks."""
+    from typing import Literal, cast
+
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+    pem_secret = f"{pem_begin}\n{pem_body}\n{pem_end}"
+    secret_tok = "ghp_" + "CuratorSecretSentinel987654321"
+    extra_secret_key = f"extra_{secret_tok}_{pem_secret}"
+    nested_extra_key = f"nested_{pem_secret}"
+
+    malformed_payload = {
+        # Non-string summary with long prefix + multiline PEM to trigger Pydantic abbreviation.
+        "summary": [f"{'s' * 80}{pem_secret}", secret_tok],
+        # Untrusted top-level extra key embedding secrets.
+        extra_secret_key: secret_tok,
+        "edit_proposals": [
+            {
+                # Custom validator ValueError embeds raw invalid lesson ID in Pydantic msg.
+                "target_lesson_id": f"BAD-{secret_tok}",
+                "title": "Refine lesson",
+                "applies_to_kinds": ["fix"],
+                # Custom validator ValueError embeds raw invalid path in Pydantic msg.
+                "path_globs": [f"../{pem_secret}"],
+                "cue": "cue",
+                "guidance": "guidance",
+                # Untrusted nested extra key embedding multiline PEM.
+                nested_extra_key: "forbidden",
+            }
+        ],
+    }
+
+    def _fake_runner(
+        argv: list[str],
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        if runner_kind == "codex":
+            ndjson = "\n".join(
+                [
+                    json.dumps(
+                        {"type": "item.completed", "item": {"text": json.dumps(malformed_payload)}}
+                    ),
+                    json.dumps({"type": "turn.completed"}),
+                ]
+            )
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=ndjson, stderr="")
+        envelope = {"structured_output": malformed_payload}
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=json.dumps(envelope), stderr=""
+        )
+
+    caps = RunnerCapabilities(
+        runner=runner_kind,
+        available=True,
+        supports_readonly_review=True,
+        review_flags=["--sandbox", "read-only"] if runner_kind == "codex" else ["--sandbox"],
+    )
+    curator = SubprocessLessonCurator(
+        runner_kind=cast(Literal["codex", "antigravity"], runner_kind),
+        binary="codex" if runner_kind == "codex" else "agy",
+        runner_fn=_fake_runner,
+        capabilities=caps,
+    )
+    with pytest.raises(RunnerExecutionError) as exc_info:
+        curator.curate(LessonGardenBrief(project_id="demo"))
+
+    err = exc_info.value
+    msg = str(err)
+    # Suppress raw ValidationError exception chain (both __cause__ and __context__).
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    # Safe schema locations and error types are preserved.
+    assert "LessonMaintenanceDecision schema validation" in msg
+    assert "summary (string_type)" in msg
+    assert "edit_proposals.0.target_lesson_id (value_error)" in msg
+    assert "edit_proposals.0.path_globs (value_error)" in msg
+    assert "edit_proposals.0.<extra> (extra_forbidden)" in msg
+    assert "<extra> (extra_forbidden)" in msg
+    # Zero secret fragments or input_value slices leaked anywhere.
+    assert "input_value=" not in msg
+    for frag in (
+        "BEGIN PRIVATE KEY",
+        "END PRIVATE KEY",
+        pem_body[:16],
+        secret_tok,
+        "CuratorSecretSentinel",
+        "BAD-",
+        "../",
+    ):
+        assert frag not in msg
