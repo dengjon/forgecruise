@@ -1742,7 +1742,7 @@ def test_docs_root_ancestor_symlinks_secondary_checkout_and_wheel_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """f5: Ancestor symlinks & secondary tool subdirs rejected; .venv wheel installs succeed."""
-    import forgecruise.config as config_mod
+    import forgecruise.config.loader as config_loader_mod
 
     user_repo = tmp_path / "user-app"
     user_repo.mkdir()
@@ -1788,14 +1788,32 @@ def test_docs_root_ancestor_symlinks_secondary_checkout_and_wheel_install(
 
     # 3. Simulated non-editable wheel install inside <user_repo>/.venv/.../site-packages succeeds
     fake_site_pkg = (
-        user_repo / ".venv" / "lib" / "python3.12" / "site-packages" / "forgecruise" / "config.py"
+        user_repo
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "forgecruise"
+        / "config"
+        / "loader.py"
     )
     fake_site_pkg.parent.mkdir(parents=True)
     fake_site_pkg.write_text("", encoding="utf-8")
-    monkeypatch.setattr(config_mod, "__file__", str(fake_site_pkg))
+    monkeypatch.setattr(config_loader_mod, "__file__", str(fake_site_pkg))
     resolved = resolve_research_docs_paths(ctx)
     assert resolved.root == user_repo.resolve()
     assert resolved.experiments_dir == (user_repo / "docs" / "experiments").resolve()
+
+    # 4. Verify monkeypatched loader.__file__ inside a nested tool checkout fails closed
+    nested_tool = user_repo / "embedded-fc"
+    nested_loader = nested_tool / "forgecruise" / "config" / "loader.py"
+    nested_loader.parent.mkdir(parents=True)
+    (nested_tool / "forgecruise" / "models.py").write_text("", encoding="utf-8")
+    (nested_tool / "pyproject.toml").write_text('name = "forgecruise"\n', encoding="utf-8")
+    nested_loader.write_text("", encoding="utf-8")
+    monkeypatch.setattr(config_loader_mod, "__file__", str(nested_loader))
+    with pytest.raises(ConfigError, match="ForgeCruise tool repository"):
+        resolve_research_docs_paths(ctx)
 
 
 def test_backend_cannot_inherit_cleared_workspace_credential(
