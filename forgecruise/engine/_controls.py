@@ -93,7 +93,7 @@ from forgecruise.projections import (
     redact_text,
 )
 from forgecruise.research.models import ResearchContract, ResearchSeedBinding
-from forgecruise.research.seed import is_seeded_spec_admissible
+from forgecruise.research.seed import consume_verified_research_seed, is_seeded_spec_admissible
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
@@ -307,10 +307,6 @@ def run_handoff_worktree(
         raise ValueError(
             f"Spec {spec.id} is research-managed and cannot use ordinary coding handoff."
         )
-    if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
-        spec, runtime.store, project_id=runtime.project_id
-    ):
-        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding handoff.")
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if base_sha:
@@ -318,6 +314,18 @@ def run_handoff_worktree(
         base = resolve_oid(worktree_path, base_sha) if callable(resolve_oid) else base_sha
     else:
         base = runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    if isinstance(spec.seed_binding, ResearchSeedBinding):
+        consume_verified_research_seed(
+            spec=spec,
+            store=runtime.store,
+            spec_store=runtime.spec_store,
+            sandbox=runtime.sandbox,
+            worktree_path=worktree_path,
+            base_sha=base,
+            project_id=runtime.project_id,
+            state_dir=runtime.store.db_path.parent,
+            require_existing=True,
+        )
     resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
     if grant is not None:
         latest_run = runtime.store.get_latest_run_for_spec(spec.id)
@@ -706,10 +714,6 @@ def _validate_boundary_resume_context(
         raise ValueError(
             f"Spec {spec.id} is research-managed and cannot use ordinary boundary approval."
         )
-    if isinstance(spec.seed_binding, ResearchSeedBinding) and not is_seeded_spec_admissible(
-        spec, runtime.store, project_id=runtime.project_id
-    ):
-        raise ValueError(f"Seeded Spec {spec.id} is not admissible for ordinary coding handoff.")
     if policy_err := runtime.branch_policy_error(spec):
         raise ValueError(policy_err)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:

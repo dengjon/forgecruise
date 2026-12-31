@@ -356,6 +356,8 @@ def clamp_research_budget(
     for dim in BUDGET_DIMENSIONS:
         requested = int(getattr(contract_budget, dim))
         ceiling = int(getattr(max_budget, dim))
+        if dim == "trials" and not requested:
+            requested = ceiling
         if requested > 0 and dim not in meterable:
             raise UnmeterableBudgetError(
                 f"Research budget dimension {dim!r} requested ({requested}) is not meterable "

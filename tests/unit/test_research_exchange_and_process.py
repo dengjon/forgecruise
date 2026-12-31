@@ -95,6 +95,7 @@ def _make_request(
     *,
     attempt_id: str = "att-run-001-e1",
     epoch: int = 1,
+    trials: int = 0,
     wall_seconds: int = 60,
     output_bytes: int = 1024 * 1024,
     mode: str = "B",
@@ -115,7 +116,7 @@ def _make_request(
             min_effect=0.05,
             evaluation_plan_sha=DIGEST_A,
         )
-    budget = ResearchBudget(wall_seconds=wall_seconds, output_bytes=output_bytes)
+    budget = ResearchBudget(wall_seconds=wall_seconds, output_bytes=output_bytes, trials=trials)
     contract = ResearchContract(
         question="Improve accuracy cleanly",
         backend="sandbox-runner",
@@ -745,6 +746,7 @@ from pathlib import Path
 Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
 gc = subprocess.Popen(
     [sys.executable, "-c", "import time; time.sleep(60)"],
+    env={{}},  # No job handle. Only the Linux subreaper can track this process.
     start_new_session=True,
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
@@ -1894,3 +1896,157 @@ def test_container_restart_recovers_cli_before_confirming_absence(
             proc.kill()
         proc.wait()
         cleanup_staged_exchange(staged.root)
+
+
+def test_transport_counts_all_trials_before_cursor_and_sealing(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    req = _make_request(_init_repo(repo), trials=1, output_bytes=4096)
+    staged = stage_research_exchange(
+        tmp_path / "exchange", request=req, repo_root=repo, program_md="test", public_plan={}
+    )
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable="/bin/true"
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": binding},
+    )
+    adapter = LocalProcessResearchAdapter(
+        backend_name="sandbox-runner", binding=binding, policy=policy, state_root=tmp_path / "state"
+    )
+    handle = "local:budget"
+    record = adapter._persist_launch_intent(
+        request=req, request_sha=staged.request_sha, job_handle=handle, staged=staged
+    )
+    record["state"] = "succeeded"
+    adapter._write_record(record)
+    staged.events_path.write_bytes(b" " * 4097)
+    with pytest.raises(ExchangeQuotaExceededError):
+        adapter.events(handle)
+    trials = [ExperimentTrial(trial_id=f"t{i}", seq=i, state="completed") for i in (1, 2)]
+    _write_valid_out_dir(staged.out_dir, request_sha=staged.request_sha, trials=trials)
+    with pytest.raises(ExchangeValidationError, match="hard trial cap"):
+        adapter.events(handle, after_seq=1)
+    with pytest.raises(ExchangeValidationError, match="hard trial cap"):
+        adapter.collect_sealed(handle)
+    assert not (Path(record["controller_store_dir"]) / "seal_manifest.json").exists()
+
+    record["isolation_mode"] = "isolated_container"
+    adapter._write_record(record)
+    with pytest.raises(ResearchLookupUncertainError, match="isolation_mode"):
+        adapter.status(handle)
+    with pytest.raises(ResearchLookupUncertainError, match="isolation_mode"):
+        adapter.cancel(handle)
+
+
+@pytest.mark.parametrize("container", [False, True])
+def test_unconfirmed_timeout_survives_restart_until_explicit_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container: bool
+) -> None:
+    from forgecruise.research import process
+
+    repo = tmp_path / "repo"
+    req = _make_request(_init_repo(repo))
+    staged = stage_research_exchange(
+        tmp_path / "exchange", request=req, repo_root=repo, program_md="test", public_plan={}
+    )
+    binding = (
+        ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER, image_digest=PINNED_IMAGE
+        )
+        if container
+        else ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable="/bin/true"
+        )
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["sandbox-runner"],
+        require_isolated_for_untrusted=False,
+        backend_bindings={"sandbox-runner": binding},
+    )
+
+    def reopen() -> LocalProcessResearchAdapter | ContainerResearchAdapter:
+        return create_research_adapter(
+            backend_name="sandbox-runner", policy=policy, state_root=tmp_path / "state"
+        )
+
+    adapter = reopen()
+    handle = "test:timeout"
+    record = adapter._persist_launch_intent(
+        request=req,
+        request_sha=staged.request_sha,
+        job_handle=handle,
+        staged=staged,
+        extra={"container_name": "test-timeout", "pid": 99999999},
+    )
+    record["state"] = "running"
+    adapter._write_record(record)
+
+    attempts = []
+
+    def fail(job_handle: str, *, reason: str) -> None:
+        attempts.append(job_handle)
+        assert reopen().status(job_handle).state == "running"
+        raise ResearchCancelError("cannot confirm")
+
+    monkeypatch.setattr(adapter, "cancel", fail)
+    adapter._cancel_on_timeout(handle)
+    assert attempts == [handle] * 3
+    recovered = reopen()
+    assert recovered.status(handle).state == "running"
+    assert recovered.status(handle).finished_at is None
+    with pytest.raises(ResearchBackendError, match="cancellation was unconfirmed"):
+        recovered.collect_sealed(handle)
+    monkeypatch.setattr(process, "_scan_proc_for_handle", lambda _: ([], True))
+    if isinstance(recovered, ContainerResearchAdapter):
+        monkeypatch.setattr(process, "resolve_docker_bin", lambda _: "/usr/bin/docker")
+        monkeypatch.setattr(
+            process,
+            "run_subprocess_bounded",
+            lambda *a, **kw: BoundedSubprocessResult(0, "", "", 1),
+        )
+        monkeypatch.setattr(recovered, "_inspect_container_raw", lambda *a: ("absent", None, ""))
+    assert recovered.cancel(handle).state == "cancelled"
+    assert reopen().status(handle).state == "cancelled"
+
+
+def test_nonlinux_cancellation_requires_group_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    from forgecruise.research import process
+
+    signals = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        assert pgid == 12345
+        signals.append(sig)
+
+    monkeypatch.setattr(process.sys, "platform", "darwin")
+    monkeypatch.setattr(process.os, "killpg", killpg)
+    with pytest.raises(ResearchCancelError, match="Failed to confirm"):
+        process._stop_host_processes({"pid": 12345, "job_handle": "test:group"}, 0)
+    assert signals == [0, signal.SIGTERM, 0, signal.SIGKILL, 0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+def test_slow_subreaper_is_never_killed_to_claim_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    from forgecruise.research import process
+
+    signals = []
+    monkeypatch.setattr(process, "_scan_proc_for_handle", lambda _: ([12345, 12346], True))
+    monkeypatch.setattr(process, "_is_pid_matching_alive", lambda *args: True)
+    monkeypatch.setattr(process.os, "pidfd_open", lambda pid: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(process.signal, "pidfd_send_signal", lambda fd, sig: signals.append(sig))
+    ticks = iter([0, 10])
+    monkeypatch.setattr(process.time, "monotonic", lambda: next(ticks))
+    record = {"pid": 12345, "job_handle": "local:slow", "isolation_mode": "trusted_local"}
+    with pytest.raises(ResearchCancelError, match="Failed to confirm"):
+        process._stop_host_processes(record, 0)
+    assert signals == [signal.SIGTERM]

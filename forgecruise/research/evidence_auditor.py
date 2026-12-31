@@ -124,7 +124,7 @@ class EvidenceAuditReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["complete", "incomplete"] = "complete"
+    status: Literal["complete", "incomplete"]
     verdict: FindingLiteral
     reusable_patch_recommended: bool = False
     summary: str = Field(min_length=1, max_length=2000)
@@ -157,8 +157,8 @@ class EvidenceSkepticReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["complete", "incomplete"] = "complete"
-    agrees_with_verdict: bool = True
+    status: Literal["complete", "incomplete"]
+    agrees_with_verdict: bool = Field(strict=True)
     recommended_downgrade: Literal["none", "inconclusive", "falsified", "invalid"] = "none"
     summary: str = Field(min_length=1, max_length=2000)
     challenges: list[EvidenceSkepticChallenge] = Field(default_factory=list)
@@ -661,7 +661,6 @@ class HeadlessEvidenceSchemaAdapter:
         from forgecruise.ade.orca import OrcaAgentRunner
         from forgecruise.runners.antigravity import AntigravityRunner
         from forgecruise.runners.codex import CodexRunner
-        from forgecruise.runners.mock import MockRunner
 
         if isinstance(runner, OrcaAgentRunner) or (
             getattr(runner, "runner_kind", None) == RunnerKind.ORCA
@@ -696,11 +695,9 @@ class HeadlessEvidenceSchemaAdapter:
                 subprocess_fn=runner._runner_fn,
                 stop_event=runner._stop_event,
             )
-        if isinstance(runner, MockRunner):
-            return MockEvidenceSchemaAdapter()
         raise EvidenceAuditConfigError(
             f"Unsupported runner {type(runner).__name__!r} for 0-Lessons evidence audit; "
-            "expected CodexRunner, AntigravityRunner, MockRunner, or EvidenceSchemaRunner."
+            "expected CodexRunner, AntigravityRunner, or EvidenceSchemaRunner."
         )
 
     def _probe_capabilities(self) -> RunnerCapabilities:
@@ -1233,6 +1230,18 @@ def run_evidence_audit_and_skeptic(
             "OrcaAgentRunner cannot be used as the 0-Lessons Evidence Skeptic."
         )
 
+    deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
+
+    def remaining() -> float | None:
+        if stop_event is not None and stop_event.is_set():
+            raise RunnerExecutionError("Evidence review cancelled")
+        if deadline is None:
+            return None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Evidence review deadline expired")
+        return left
+
     packet = compile_sealed_evidence_packet(
         request=request,
         spec=spec,
@@ -1257,9 +1266,10 @@ def run_evidence_audit_and_skeptic(
             json_schema=EVIDENCE_AUDIT_JSON_SCHEMA,
             openai_strict_schema=CODEX_EVIDENCE_AUDIT_JSON_SCHEMA,
             role_label="evidence_auditor",
-            timeout_sec=timeout_sec,
+            timeout_sec=remaining(),
             stop_event=stop_event,
         )
+        remaining()
         parsed_auditor = _redact_auditor_report(EvidenceAuditReport.model_validate(raw_auditor))
         auditor_report = parsed_auditor
         if parsed_auditor.status == "complete":
@@ -1295,9 +1305,10 @@ def run_evidence_audit_and_skeptic(
                 json_schema=EVIDENCE_SKEPTIC_JSON_SCHEMA,
                 openai_strict_schema=CODEX_EVIDENCE_SKEPTIC_JSON_SCHEMA,
                 role_label="evidence_skeptic",
-                timeout_sec=timeout_sec,
+                timeout_sec=remaining(),
                 stop_event=stop_event,
             )
+            remaining()
             parsed_skeptic = _redact_skeptic_report(
                 EvidenceSkepticReport.model_validate(raw_skeptic)
             )
@@ -1395,6 +1406,7 @@ def run_evidence_audit_and_skeptic(
         and effective_finding == "supported"
         and evidence_audit_complete
         and auditor_report is not None
+        and auditor_report.verdict == "supported"
         and auditor_report.reusable_patch_recommended
         and skeptic_report is not None
         and skeptic_report.agrees_with_verdict

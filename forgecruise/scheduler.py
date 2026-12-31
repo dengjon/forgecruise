@@ -1515,6 +1515,11 @@ class ConcurrentScheduler:
                 return entry
         return None
 
+    def _free_research_slots(self) -> int:
+        return self.global_max_concurrent_runs - sum(
+            entry.run.phase == RunPhase.RESEARCHING for entry in self._in_flight.values()
+        )
+
     def _count_live_slots_by_project(self) -> tuple[dict[str, int], int]:
         """Count live slots per project strictly without double-counting in-flight runs."""
         counts: dict[str, int] = {}
@@ -1530,7 +1535,10 @@ class ConcurrentScheduler:
                     if active_run.stage == RunStage.DISPATCH and active_run.finished_at is not None:
                         continue
                     external_active += 1
-            proj_live = len(in_flight_entries) + external_active
+            proj_live = (
+                sum(entry.run.phase != RunPhase.RESEARCHING for entry in in_flight_entries)
+                + external_active
+            )
             counts[proj.project_id] = proj_live
             total += proj_live
         return counts, total
@@ -2508,6 +2516,12 @@ class ConcurrentScheduler:
                 and active_att.epoch == epoch
             ):
                 in_flight_entry.abort_event.set()
+                if (
+                    active_att.substate in {"collecting", "auditing"}
+                    and not in_flight_entry.future.done()
+                ):
+                    # Keep the intent pending until the controller worker has stopped.
+                    return
         try:
             proj.engine.research_lane.cancel_research_spec(
                 spec_id,
@@ -2979,31 +2993,29 @@ class ConcurrentScheduler:
                     )
                 )
                 needs_reconcile = False
-                if proj.engine.config.research_policy.enabled:
-                    for att in proj.engine.store.list_active_research_attempts(
-                        project_id=proj.project_id
+                for att in proj.engine.store.list_active_research_attempts(
+                    project_id=proj.project_id
+                ):
+                    if att.run_id in in_flight_run_ids or att.substate == "awaiting_decision":
+                        continue
+                    exp = parse_iso_utc(att.lease_until) if att.lease_until else None
+                    ddl = parse_iso_utc(att.deadline_at) if att.deadline_at else None
+                    if (
+                        att.lookup_uncertain
+                        or exp is None
+                        or exp <= now_dt
+                        or (ddl is not None and ddl <= now_dt)
                     ):
-                        if att.run_id in in_flight_run_ids or att.substate == "awaiting_decision":
-                            continue
-                        exp = parse_iso_utc(att.lease_until) if att.lease_until else None
-                        ddl = parse_iso_utc(att.deadline_at) if att.deadline_at else None
-                        if (
-                            att.lookup_uncertain
-                            or exp is None
-                            or exp <= now_dt
-                            or (ddl is not None and ddl <= now_dt)
-                        ):
-                            needs_reconcile = True
-                            break
+                        needs_reconcile = True
+                        break
                 if has_outbox or needs_reconcile:
                     proj.engine.research_lane.reconcile_research_state(
-                        exclude_run_ids=in_flight_run_ids
+                        exclude_run_ids=in_flight_run_ids, defer_audits=True
                     )
 
                 if (
                     executor is not None
                     and notify_done is not None
-                    and proj.engine.config.research_policy.enabled
                     and not self._is_stop_requested()
                     and not self._is_drain_requested()
                 ):
@@ -3015,7 +3027,9 @@ class ConcurrentScheduler:
                     ):
                         if att.run_id in in_flight_run_ids:
                             continue
-                        if att.substate not in {"launching", "executing"}:
+                        if self._free_research_slots() <= 0:
+                            break
+                        if att.substate not in {"launching", "executing", "collecting", "auditing"}:
                             continue
                         run = proj.engine.store.get_run(att.run_id)
                         if run is None or run.phase != RunPhase.RESEARCHING:
@@ -3095,9 +3109,13 @@ class ConcurrentScheduler:
                     proj.owner_filter if proj.owner_filter is not None else self._owner_filter
                 )
                 in_flight_specs = [
-                    entry.spec for entry in self._in_flight_for_project(proj.project_id)
+                    entry.spec
+                    for entry in self._in_flight_for_project(proj.project_id)
+                    if entry.run.phase != RunPhase.RESEARCHING
                 ]
-                in_flight_spec_ids = {s.id for s in in_flight_specs}
+                in_flight_spec_ids = {
+                    e.spec.id for e in self._in_flight_for_project(proj.project_id)
+                }
                 # Request 1 slot per round-robin turn in multi-project mode, or all free slots
                 # in single-project mode so deferred/exclusivity checks inspect full batch.
                 slot_request = 1 if len(ordered_projects) > 1 else min(free_proj, free_global)
@@ -3149,7 +3167,10 @@ class ConcurrentScheduler:
                             continue
                         if (
                             isinstance(candidate.research, ResearchContract)
-                            and not proj.engine.config.research_policy.enabled
+                            and (
+                                not proj.engine.config.research_policy.enabled
+                                or self._free_research_slots() <= 0
+                            )
                         ) or (
                             isinstance(candidate.seed_binding, ResearchSeedBinding)
                             and not is_seeded_spec_admissible(
@@ -3237,11 +3258,14 @@ class ConcurrentScheduler:
                         fut.add_done_callback(notify_done)
                         self._write_heartbeat()
                         in_flight_spec_ids.add(candidate.id)
-                        live_by_project[proj.project_id] = (
-                            live_by_project.get(proj.project_id, 0) + 1
-                        )
-                        free_global -= 1
+                        if run_record.phase != RunPhase.RESEARCHING:
+                            live_by_project[proj.project_id] = (
+                                live_by_project.get(proj.project_id, 0) + 1
+                            )
+                            free_global -= 1
                         dispatched += 1
+                        if remaining_budget is not None:
+                            free_global = min(free_global, remaining_budget - dispatched)
                         dispatched_this_pass += 1
                         claimed_any = True
                         if proj.spec_id is not None:
@@ -3309,7 +3333,8 @@ class ConcurrentScheduler:
 
         # Reserve +1 worker thread for async approve_pr control intents so MergeQueue.land()
         # never starves behind full spec slots or stalls sibling lease renewals.
-        pool_size = max(1, self.global_max_concurrent_runs) + 1
+        # Research has its own bounded allotment, including recovered monitors.
+        pool_size = 2 * max(1, self.global_max_concurrent_runs) + 1
         executor = ThreadPoolExecutor(
             max_workers=pool_size,
             thread_name_prefix="fc-worker",

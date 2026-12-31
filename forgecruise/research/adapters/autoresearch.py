@@ -352,6 +352,11 @@ def parse_autoresearch_results_tsv(
                 parent_trial_id=parent_id,
                 seq=row_idx,
                 candidate_sha=candidate_sha,
+                # Git object names (including abbreviations) are distinct from the
+                # optional candidate digest. Bind both to the journal sequence.
+                evidence_digests=(hashlib.sha256(raw_commit.encode()).hexdigest(),)
+                if raw_commit
+                else (),
                 seed=seed,
                 scenario_ids=scenario_ids,
                 claimed_score=score,

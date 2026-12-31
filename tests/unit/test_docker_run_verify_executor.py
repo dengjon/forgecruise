@@ -1790,3 +1790,36 @@ def test_per_slot_lock_covers_inspection_through_abnormal_client_cleanup(
     retry = executor.execute(request)
     assert retry.returncode == exit_code and retry.stderr == "client failed"
     assert not list(state.rglob("*.quarantined.json"))
+
+
+def test_docker_replay_deadline_spent_during_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    (tmp_path / ".git").mkdir()
+
+    def inspect(cmd: list[str], **kwargs: Any) -> BoundedSubprocessResult:
+        assert cmd[1:3] == ["image", "inspect"]
+        assert kwargs["timeout_sec"] == pytest.approx(0.2)
+        now[0] += 0.4
+        return BoundedSubprocessResult(0, f"{IMAGE_ID_V1}\n", "", 400)
+
+    monkeypatch.setattr("forgecruise.verify_executors.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "forgecruise.verify_executors.resolve_docker_bin", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("forgecruise.workspace.run_subprocess_bounded", inspect)
+    executor = DockerRunVerifyExecutor(
+        VerifyExecutorConfig(mode=VerifyExecutorMode.DOCKER_RUN, image=PINNED_IMAGE),
+        prepend_worktree_pythonpath=False,
+    )
+    with pytest.raises(WorkspaceError, match="deadline expired"):
+        executor.execute(
+            VerifyExecutionRequest(
+                checkout_path=tmp_path,
+                verify_cmd="true",
+                env={},
+                timeout_sec=0.2,
+                deadline_monotonic=0.2,
+            )
+        )

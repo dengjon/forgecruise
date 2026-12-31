@@ -1037,6 +1037,7 @@ def apply_reserved_spec_proposal(
     expected_provenance_from: str | None = None,
     expected_seed_binding: ResearchSeedBinding | None = None,
     lock_mode: str = "research_proposal",
+    validate_source: Callable[[], None] | None = None,
 ) -> tuple[Path, bool]:
     """Create-only locked materializer adopting exact digest matches and halting on conflicts."""
     actual_digest = hashlib.sha256(rendered_bytes).hexdigest()
@@ -1047,6 +1048,8 @@ def apply_reserved_spec_proposal(
         )
 
     with ProcessFileLock(state_dir / "specs.lock", mode=lock_mode), spec_store.locked():
+        if validate_source is not None:
+            validate_source()
         _assert_no_symlink_ancestors(spec_store.specs_root, label="specs root")
         _assert_no_symlink_ancestors(dest_file, label="spec destination")
         validated_dest = _validate_state_file_target(dest_file, state_dir=spec_store.specs_root)

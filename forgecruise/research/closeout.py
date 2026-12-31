@@ -21,12 +21,13 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     SpecKind,
+    SpecStatus,
     compute_spec_sha,
     is_anchored_non_global_glob,
     validate_relative_repo_path,
 )
 from forgecruise.ports import WorkspaceSandbox
-from forgecruise.projections import redact_text
+from forgecruise.projections import redact_research_text, redact_text
 from forgecruise.research.budget import ResearchBudgetAllocator
 from forgecruise.research.exchange import cleanup_staged_exchange
 from forgecruise.research.models import (
@@ -821,6 +822,16 @@ def show_research_status(
     }
 
 
+def _verify_attempt_spec(spec: SpecContract, attempt: ResearchAttemptRecord) -> str:
+    spec_sha = compute_spec_sha(spec)
+    if spec_sha != attempt.spec_sha:
+        raise ResearchDecisionConflictError(
+            f"Spec {spec.id} changed since research attempt {attempt.attempt_id} "
+            "was approved (spec_sha mismatch)."
+        )
+    return spec_sha
+
+
 def preview_research_decision(
     *,
     store: RuntimeStore,
@@ -850,6 +861,7 @@ def preview_research_decision(
     attempt = store.get_latest_research_attempt(norm_id, project_id=project_id)
     if attempt is None:
         raise ResearchCloseoutError(f"Spec {norm_id} has no research attempt to decide.")
+    spec_sha = _verify_attempt_spec(spec, attempt)
     run = store.get_run(attempt.run_id)
     outcome_tag, admissible = _classify_attempt_outcome(attempt, run)
     if clean_action not in admissible:
@@ -891,7 +903,7 @@ def preview_research_decision(
             f"--to is only valid for action 'promote' or 'rewrite', not {clean_action.lower()!r}."
         )
 
-    clean_reason = redact_text(reason.strip())
+    clean_reason = redact_research_text(reason.strip())
     verdict_meta = _parse_verdict_meta(attempt)
     verdict_json = attempt.verdict_json or json.dumps(
         {"outcome": outcome_tag}, sort_keys=True, ensure_ascii=False
@@ -906,7 +918,6 @@ def preview_research_decision(
     else:
         pinned_date = (now_utc or datetime.now(UTC)).strftime("%Y-%m")
 
-    spec_sha = compute_spec_sha(spec)
     safe_spec_slug = (
         slugify(spec.slug) if spec.slug and spec.slug.strip() else spec.id.lower()
     ) or spec.id.lower()
@@ -1412,6 +1423,7 @@ def finalize_terminal_research_close(
     from forgecruise.scheduler import ProcessFileLock
 
     with ProcessFileLock(state_dir / "specs.lock", mode="research_archive"):
+        _verify_outbox_source(spec_store, attempt)
         spec_store.archive_closed_spec(attempt.spec_id)
     store.sync_specs(spec_store.list_specs(include_archived=True))
 
@@ -1433,6 +1445,14 @@ def finalize_terminal_research_close(
     )
 
 
+def _verify_outbox_source(spec_store: FilesystemSpecStore, attempt: ResearchAttemptRecord) -> None:
+    spec = spec_store.get_spec(attempt.spec_id)
+    if spec.archived and spec.status == SpecStatus.CLOSED:
+        # A crash after archival can leave the SQLite decision pending.
+        spec = spec.model_copy(update={"archived": False, "status": SpecStatus.READY})
+    _verify_attempt_spec(spec, attempt)
+
+
 def apply_research_outbox_for_decision(
     *,
     store: RuntimeStore,
@@ -1449,6 +1469,7 @@ def apply_research_outbox_for_decision(
     if action == "DEFER":
         raise ResearchCloseoutError("DEFER has no outbox effects.")
 
+    _verify_outbox_source(spec_store, attempt)
     rows = store.list_research_outbox(decision_sha=decision_sha)
     # Strict deterministic ordering: companion docs (`01_*`, `02_*`, `03_*`, `05_*`) before
     # `99_spec_proposal`.
@@ -1535,6 +1556,7 @@ def apply_research_outbox_for_decision(
                     expected_provenance_from=str(provenance_from) if provenance_from else None,
                     expected_seed_binding=expected_seed_binding,
                     lock_mode="research_outbox_spec",
+                    validate_source=lambda: _verify_outbox_source(spec_store, attempt),
                 )
             except SpecProposalConflictError as exc:
                 raise ResearchDecisionConflictError(str(exc)) from exc
@@ -1682,7 +1704,7 @@ def decide_research_spec(
         raise ResearchCloseoutError(
             f"Invalid pinned_date {pinned_date_override!r}: expected YYYY-MM."
         )
-    clean_reason = redact_text(reason.strip())
+    clean_reason = redact_research_text(reason.strip())
 
     # Check if this exact `decision_sha` was already committed (crash-idempotent replay).
     existing_decisions = store.list_research_decisions()
@@ -1796,6 +1818,7 @@ def decide_research_spec(
         check_no_live_job(attempt)
 
     spec = spec_store.get_spec(norm_id)
+    _verify_attempt_spec(spec, attempt)
     try:
         dec_row, _outbox_rows, _created = store.commit_research_decision(
             attempt_id=preview.attempt_id,

@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -33,6 +34,7 @@ from forgecruise.config import (
 from forgecruise.models import utc_now_iso
 from forgecruise.ports import ResearchLookupUncertainError
 from forgecruise.research.exchange import (
+    DEFAULT_MAX_EVENTS_BYTES,
     SealedArtifactBundle,
     StagedExchangePaths,
     read_events_jsonl,
@@ -41,6 +43,7 @@ from forgecruise.research.exchange import (
 from forgecruise.research.models import (
     DIGEST_RE,
     KEY_RE,
+    MAX_BUNDLE_TRIALS,
     ExperimentTrial,
     ResearchArtifactBundle,
     ResearchJob,
@@ -194,7 +197,9 @@ def _is_pid_matching_alive(pid: int, start_marker: str | None) -> bool:
             return False
         return observed_start == start_marker
     try:
-        os.kill(pid, 0)
+        # Non-Linux launches use a dedicated process group. A dead leader does
+        # not prove its children have stopped writing.
+        os.killpg(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -311,14 +316,21 @@ def _stop_host_processes(
     handle = record["job_handle"]
 
     def live_targets() -> set[int]:
-        if sys.platform != "linux" and proc is not None:
-            # kill(pid, 0) also succeeds for zombies. Reap our child during each grace loop.
-            return {proc.pid} if proc.poll() is None else set()
+        if sys.platform != "linux":
+            # Every worker starts a session. The group can outlive its leader.
+            if proc is not None:
+                proc.poll()  # Reap our child before testing group existence.
+                pgid = proc.pid
+            else:
+                pgid = pid
+            if not isinstance(pgid, int) or pgid <= 1:
+                raise ResearchCancelError(f"Cannot confirm process group for {handle!r}")
+            return {pgid} if _is_pid_matching_alive(pgid, None) else set()
         matches, ok = _scan_proc_for_handle(record)
         targets = set(matches)
         if isinstance(pid, int) and pid > 1 and _is_pid_matching_alive(pid, marker):
             targets.add(pid)
-        elif not ok and (sys.platform == "linux" or not isinstance(pid, int) or pid <= 1):
+        elif not ok:
             # Still signal a pinned live worker, but never confirm cleanup without a scan.
             raise ResearchCancelError(f"Cannot cancel {handle!r}: /proc handle scan unavailable")
         return targets
@@ -328,13 +340,20 @@ def _stop_host_processes(
             targets = live_targets()
             if not targets:
                 return
+            supervised = (
+                sys.platform == "linux"
+                and record.get("isolation_mode") == ResearchIsolationMode.TRUSTED_LOCAL.value
+            )
+            if supervised:
+                # _supervise.py owns detached children, including those with a clean
+                # environment. Never SIGKILL it before it has reaped every child.
+                if sig == signal.SIGKILL:
+                    break
+                targets = {pid if pid in targets else _select_root_handle_pid(tuple(targets))}
             for target in targets:
-                with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
+                with suppress(ProcessLookupError, FileNotFoundError):
                     if sys.platform != "linux":
-                        if proc is not None:
-                            proc.send_signal(sig)
-                        else:
-                            os.kill(target, sig)
+                        os.killpg(target, sig)
                         continue
                     # Pin before rechecking identity so PID recycling cannot redirect the signal.
                     fd = os.pidfd_open(target)
@@ -345,7 +364,9 @@ def _stop_host_processes(
                             signal.pidfd_send_signal(fd, sig)
                     finally:
                         os.close(fd)
-            deadline = time.monotonic() + grace
+            deadline = time.monotonic() + (
+                max(grace, DEFAULT_CANCEL_GRACE_SEC) if supervised else grace
+            )
             while time.monotonic() < deadline:
                 # A dying process can briefly deny environ reads before becoming a zombie.
                 time.sleep(0.02)
@@ -525,7 +546,18 @@ class _BaseFileExchangeResearchAdapter:
                         f"but local job metadata {path} is missing; absence unconfirmed."
                     )
             return None
-        return _parse_job_record(parsed, attempt_id=attempt_id)
+        record = _parse_job_record(parsed, attempt_id=attempt_id)
+        if (
+            record.get("isolation_mode") != self.isolation_capability.value
+            or record["backend"] != self._backend_name
+        ):
+            raise ResearchLookupUncertainError(
+                f"Persisted backend or isolation_mode mismatch for {attempt_id!r}"
+            )
+        # Older timeout watchers reported terminal failure before cleanup was confirmed.
+        if record.get("cancel_unconfirmed") and not record.get("cancellation_confirmed"):
+            record.update(state="running", substate="executing", finished_at=None)
+        return record
 
     def _resolve_attempt_id_for_handle(self, job_handle: str) -> str:
         path = self._handle_index_path(job_handle)
@@ -565,6 +597,7 @@ class _BaseFileExchangeResearchAdapter:
         now = utc_now_iso()
         deadline_epoch_s = time.time() + float(request.effective_budget.wall_seconds)
         store_dir = self._store_blobs_root / _safe_file_stem(request.attempt_id, label="attempt_id")
+        policy_trials = self._policy.max_budget.trials if self._policy.max_budget else 0
         record: dict[str, Any] = {
             "attempt_id": request.attempt_id,
             "epoch": request.epoch,
@@ -581,6 +614,11 @@ class _BaseFileExchangeResearchAdapter:
             "cancellation_confirmed": False,
             "deadline_epoch_s": deadline_epoch_s,
             "max_output_bytes": request.effective_budget.output_bytes,
+            "max_trials": min(
+                request.effective_budget.trials or MAX_BUNDLE_TRIALS,
+                policy_trials or MAX_BUNDLE_TRIALS,
+                MAX_BUNDLE_TRIALS,
+            ),
             "task_mode": request.contract.task.mode,
             "exchange_root": str(staged.root),
             "in_dir": str(staged.in_dir),
@@ -608,6 +646,13 @@ class _BaseFileExchangeResearchAdapter:
                     f"Store CAS finalize_research_prelaunch rejected {request.attempt_id!r} "
                     f"(epoch={request.epoch}); refusing to spawn duplicate or stale attempt."
                 )
+            if updated.deadline_at:
+                record["deadline_epoch_s"] = min(
+                    deadline_epoch_s,
+                    datetime.fromisoformat(updated.deadline_at).timestamp(),
+                    datetime.fromisoformat(updated.created_at).timestamp()
+                    + request.effective_budget.wall_seconds,
+                )
         self._write_record(record)
         if self._on_launch_intent_persisted is not None:
             self._on_launch_intent_persisted(_record_to_research_job(record))
@@ -628,6 +673,8 @@ class _BaseFileExchangeResearchAdapter:
             res = read_events_jsonl(
                 events_path,
                 after_seq=after_seq,
+                max_trials=record.get("max_trials", MAX_BUNDLE_TRIALS),
+                max_bytes=min(DEFAULT_MAX_EVENTS_BYTES, int(record["max_output_bytes"])),
                 prior_seq_hashes=priors,
                 require_complete=False,
                 require_no_gaps=False,
@@ -640,17 +687,17 @@ class _BaseFileExchangeResearchAdapter:
     def collect_sealed(self, job_handle: str) -> SealedArtifactBundle:
         """Seal `out/` into immutable controller storage strictly after writer termination."""
         current = self.status(job_handle)
-        if current.state not in _TERMINAL_JOB_STATES:
-            raise ResearchBackendError(
-                f"Cannot collect artifacts for {job_handle!r} while job is still "
-                f"{current.state!r}; wait for writer termination or cancel first."
-            )
         with self._lock:
             record = self._read_record_by_handle(job_handle)
             if record.get("cancel_unconfirmed"):
                 raise ResearchBackendError(
                     f"Cannot collect artifacts for {job_handle!r}: wall-clock cancellation "
                     "was unconfirmed and the writer may still be mutating out/."
+                )
+            if current.state not in _TERMINAL_JOB_STATES:
+                raise ResearchBackendError(
+                    f"Cannot collect artifacts for {job_handle!r} while job is still "
+                    f"{current.state!r}; wait for writer termination or cancel first."
                 )
             out_dir = Path(str(record["out_dir"]))
             store_dir = Path(str(record["controller_store_dir"]))
@@ -662,6 +709,7 @@ class _BaseFileExchangeResearchAdapter:
                 store_dir,
                 expected_request_sha=str(record["request_sha"]),
                 max_output_bytes=int(record["max_output_bytes"]),
+                max_trials=record.get("max_trials", MAX_BUNDLE_TRIALS),
                 prior_seq_hashes=priors,
                 task_mode=task_mode,
             )
@@ -674,6 +722,34 @@ class _BaseFileExchangeResearchAdapter:
     def collect(self, job_handle: str) -> ResearchArtifactBundle:
         """Collect and return the immutable `ResearchArtifactBundle` for `job_handle`."""
         return self.collect_sealed(job_handle).bundle
+
+    def _cancel_on_timeout(self, job_handle: str) -> None:
+        # Publish the uncertainty before stopping the client. Concurrent polls must
+        # not interpret its exit as confirmation that all writers are gone.
+        with self._lock:
+            record = self._read_record_by_handle(job_handle)
+            if record["state"] in _TERMINAL_JOB_STATES:
+                return
+            record.update(
+                cancel_unconfirmed=True,
+                cancellation_confirmed=False,
+                detail="wall_seconds budget exceeded; cancel unconfirmed",
+            )
+            self._write_record(record)
+        for attempt in range(3):
+            try:
+                self.cancel(job_handle, reason="wall_seconds budget exceeded")
+                return
+            except (ResearchBackendError, ResearchLookupUncertainError, OSError) as exc:
+                logger.warning(
+                    "Timeout cancel attempt %d/3 failed for %s: %s", attempt + 1, job_handle, exc
+                )
+                if attempt < 2:
+                    time.sleep(0.1)
+        # Keep the Popen handle and nonterminal record for explicit cancellation.
+
+    def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:  # pragma: no cover
+        raise NotImplementedError
 
     def status(self, job_handle: str) -> ResearchJob:  # pragma: no cover - overridden
         raise NotImplementedError
@@ -835,29 +911,16 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
         err_t.start()
 
         timed_out = False
-        cancel_err: str | None = None
         while True:
             rc = proc.poll()
-            if rc is not None:
+            if rc is not None and (
+                sys.platform == "linux" or not _is_pid_matching_alive(proc.pid, None)
+            ):
                 break
             remaining = deadline_monotonic - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                for attempt in range(3):
-                    try:
-                        self.cancel(job_handle, reason="wall_seconds budget exceeded")
-                        cancel_err = None
-                        break
-                    except ResearchBackendError as exc:
-                        cancel_err = str(exc)
-                        logger.warning(
-                            "Timeout cancel attempt %d/3 failed for %s: %s",
-                            attempt + 1,
-                            job_handle,
-                            exc,
-                        )
-                        if attempt < 2:
-                            time.sleep(0.1)
+                self._cancel_on_timeout(job_handle)
                 break
             time.sleep(min(0.05, remaining))
 
@@ -865,25 +928,6 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
         err_t.join(timeout=2.0)
 
         if timed_out:
-            if cancel_err is not None:
-                logger.error(
-                    "Wall-clock timeout cancel unconfirmed for %s after retries: %s",
-                    job_handle,
-                    cancel_err,
-                )
-                with self._lock:
-                    self._procs.pop(attempt_id, None)
-                    rec = self._read_record_by_attempt(attempt_id)
-                    if rec is not None and rec["state"] not in _TERMINAL_JOB_STATES:
-                        rec["state"] = "failed"
-                        rec["substate"] = "failed"
-                        rec["finished_at"] = utc_now_iso()
-                        rec["cancellation_confirmed"] = False
-                        rec["cancel_unconfirmed"] = True
-                        rec["detail"] = (
-                            f"wall_seconds budget exceeded; cancel unconfirmed: {cancel_err}"
-                        )
-                        self._write_record(rec)
             return
 
         exit_code = proc.returncode if proc.returncode is not None else 1
@@ -948,6 +992,10 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
             )
 
             try:
+                remaining = record["deadline_epoch_s"] - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("Research deadline expired before spawn")
+                deadline_mono = time.monotonic() + remaining
                 proc = subprocess.Popen(
                     argv,
                     cwd=staged.scratch_dir,
@@ -969,7 +1017,6 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
             self._write_record(record)
 
             self._procs[request.attempt_id] = proc
-            deadline_mono = time.monotonic() + float(request.effective_budget.wall_seconds)
             watcher = threading.Thread(
                 target=self._watch_process,
                 kwargs={
@@ -1007,14 +1054,16 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
                     f"{record['epoch']} != requested {epoch}"
                 )
 
-            if record["state"] in _TERMINAL_JOB_STATES:
+            if record.get("cancel_unconfirmed") or record["state"] in _TERMINAL_JOB_STATES:
                 return _record_to_research_job(record)
 
             # Check in-process Popen handle first to avoid racing with _watch_process.
             proc = self._procs.get(attempt_id)
             if proc is not None:
                 rc = proc.poll()
-                if rc is None:
+                if rc is None or (
+                    sys.platform != "linux" and _is_pid_matching_alive(proc.pid, None)
+                ):
                     return _record_to_research_job(record)
                 self._procs.pop(attempt_id, None)
                 record["exit_code"] = int(rc)
@@ -1055,7 +1104,7 @@ class LocalProcessResearchAdapter(_BaseFileExchangeResearchAdapter):
             return job
 
     def cancel(self, job_handle: str, *, reason: str = "") -> ResearchJob:
-        """Repeatable `TERM -> grace -> KILL` cancellation confirming descendant reaping."""
+        """Wait for the Linux subreaper or confirm the entire process group exited."""
         with self._lock:
             record = self._read_record_by_handle(job_handle)
             if record["state"] == "cancelled" and record.get("cancellation_confirmed"):
@@ -1251,6 +1300,19 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                         f"read_only_mounts host path {real_host} overlaps forbidden host "
                         f"control root {forbidden}"
                     )
+            if real_host.is_dir():
+
+                def reject_unreadable(exc: OSError) -> None:
+                    raise ResearchIsolationViolationError(
+                        f"Cannot inspect read_only_mounts host directory: {exc}"
+                    ) from exc
+
+                # Both repositories and linked worktrees expose Git metadata.
+                for _, dirs, files in os.walk(real_host, onerror=reject_unreadable):
+                    if any(name.casefold() == ".git" for name in (*dirs, *files)):
+                        raise ResearchIsolationViolationError(
+                            f"read_only_mounts cannot expose nested .git: {canonical_host}"
+                        )
             validated.append((real_host, canonical_dest))
         return validated
 
@@ -1443,7 +1505,6 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
         err_t.start()
 
         timed_out = False
-        cancel_err: str | None = None
         try:
             while True:
                 rc = proc.poll()
@@ -1452,21 +1513,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 remaining = deadline_monotonic - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
-                    for attempt in range(3):
-                        try:
-                            self.cancel(job_handle, reason="wall_seconds budget exceeded")
-                            cancel_err = None
-                            break
-                        except ResearchBackendError as exc:
-                            cancel_err = str(exc)
-                            logger.warning(
-                                "Timeout container cancel attempt %d/3 failed for %s: %s",
-                                attempt + 1,
-                                job_handle,
-                                exc,
-                            )
-                            if attempt < 2:
-                                time.sleep(0.1)
+                    self._cancel_on_timeout(job_handle)
                     break
                 time.sleep(min(0.05, remaining))
         finally:
@@ -1477,25 +1524,6 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                     env_file.unlink()
 
         if timed_out:
-            if cancel_err is not None:
-                logger.error(
-                    "Wall-clock timeout container cancel unconfirmed for %s after retries: %s",
-                    job_handle,
-                    cancel_err,
-                )
-                with self._lock:
-                    self._procs.pop(attempt_id, None)
-                    rec = self._read_record_by_attempt(attempt_id)
-                    if rec is not None and rec["state"] not in _TERMINAL_JOB_STATES:
-                        rec["state"] = "failed"
-                        rec["substate"] = "failed"
-                        rec["finished_at"] = utc_now_iso()
-                        rec["cancellation_confirmed"] = False
-                        rec["cancel_unconfirmed"] = True
-                        rec["detail"] = (
-                            f"wall_seconds budget exceeded; cancel unconfirmed: {cancel_err}"
-                        )
-                        self._write_record(rec)
             return
 
         # Use the same CLI and daemon checks as a concurrent status poll.
@@ -1575,6 +1603,10 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                 raise
 
             try:
+                remaining = record["deadline_epoch_s"] - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("Research deadline expired before spawn")
+                deadline_mono = time.monotonic() + remaining
                 proc = subprocess.Popen(
                     argv,
                     cwd=staged.scratch_dir,
@@ -1598,7 +1630,6 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
             self._write_record(record)
 
             self._procs[request.attempt_id] = proc
-            deadline_mono = time.monotonic() + float(request.effective_budget.wall_seconds)
             watcher = threading.Thread(
                 target=self._watch_container,
                 kwargs={
@@ -1666,7 +1697,7 @@ class ContainerResearchAdapter(_BaseFileExchangeResearchAdapter):
                     f"Research attempt {attempt_id!r} persisted epoch "
                     f"{record['epoch']} != requested {epoch}"
                 )
-            if record["state"] in _TERMINAL_JOB_STATES:
+            if record.get("cancel_unconfirmed") or record["state"] in _TERMINAL_JOB_STATES:
                 return _record_to_research_job(record)
 
             # Check in-process `docker run --rm` handle first to avoid startup and --rm races.
@@ -1861,6 +1892,7 @@ def create_research_adapter(
     store: RuntimeStore | None = None,
     exchange_paths: Mapping[str, StagedExchangePaths] | None = None,
     exchange_resolver: Callable[[ResearchRequest], StagedExchangePaths] | None = None,
+    forbidden_host_roots: Sequence[Path] = (),
     docker_bin: str | None = None,
     executes_untrusted_code: bool = True,
 ) -> LocalProcessResearchAdapter | ContainerResearchAdapter:
@@ -1884,6 +1916,7 @@ def create_research_adapter(
             store=store,
             exchange_paths=exchange_paths,
             exchange_resolver=exchange_resolver,
+            forbidden_host_roots=forbidden_host_roots,
             docker_bin=docker_bin,
             executes_untrusted_code=executes_untrusted_code,
         )

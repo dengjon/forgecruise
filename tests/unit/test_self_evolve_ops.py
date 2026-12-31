@@ -5474,3 +5474,69 @@ def test_feat_085_proposal_writer_reserved_id_create_only_and_digest_adoption(
             expected_digest=hashlib.sha256(content).hexdigest(),
         )
     assert not (outside / "experiments").exists()
+
+
+def test_brief_excludes_research_attempts_in_every_phase(tmp_path: Path) -> None:
+    from forgecruise.research.models import ResearchBudget
+
+    branch = "main"
+    engine_repo, _, _ = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    project = ctx.config.project_name
+    with RuntimeStore(ctx.runtime_db) as store:
+        _insert_run(store, run_id="delivery", spec_id="FIX-001", phase=RunPhase.MERGED)
+        for sid in ("SPIKE-001", "SPIKE-002", "SPIKE-003"):
+            claimed = store.claim_research_attempt(
+                project_id=project,
+                spec_id=sid,
+                spec_sha="a" * 64,
+                base_oid="b" * 40,
+                policy_sha="c" * 64,
+                backend="sandbox",
+                budget=ResearchBudget(wall_seconds=60),
+                branch_name=f"fc/{sid}",
+                target_branch=branch,
+            )
+            assert claimed is not None
+            run, attempt = claimed
+            if sid == "SPIKE-001":
+                store.cancel_research_attempt_in_store(
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    project_id=project,
+                    spec_id=sid,
+                    owner=None,
+                    actor="alice",
+                    reason="Cancelled",
+                )
+            elif sid == "SPIKE-002":
+                store.record_research_infra_pause(
+                    attempt_id=attempt.attempt_id,
+                    epoch=attempt.epoch,
+                    run_id=run.id,
+                    spec_id=sid,
+                    reason="Backend unavailable",
+                    suggested_cli="",
+                )
+                store.add_findings(
+                    [
+                        ReviewFinding(
+                            id="research-only",
+                            run_id=run.id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            category="research",
+                            title="Research only",
+                            file_path="report.md",
+                            detail="Not a delivery failure",
+                        )
+                    ]
+                )
+
+    brief = build_harness_evaluation_brief(ctx, engine_repo=engine_repo, watch_branch=branch)
+    assert brief.latest_run_id == "delivery"
+    assert brief.merged_runs_count == 1
+    assert not brief.active_runs
+    assert not brief.transient_interruptions
+    assert not brief.convergence_failures
+    assert not brief.finding_groups

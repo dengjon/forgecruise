@@ -1454,6 +1454,7 @@ def _build_unified_app(
                         proj_runs = proj_runs[:limit]
                 else:
                     proj_runs = store_res.store.list_runs(phases=parsed_phases, limit=limit)
+                research_ids = store_res.store.list_research_run_ids(spec_id=target_spec)
             except Exception as exc:
                 logger.warning(
                     "Isolated runtime DB read error for %s in list_runs: %s",
@@ -1462,13 +1463,18 @@ def _build_unified_app(
                 )
                 continue
 
+            roots = (ctx.workspace_root, ctx.control_root, ctx.target_repo, ctx.state_dir)
             for run in proj_runs:
                 tagged = (
                     run.model_copy(update={"project_id": ctx.project_id})
                     if ctx.project_id is not None
                     else run
                 )
-                collected.append(redact_run_record(tagged))
+                collected.append(
+                    redact_run_record(
+                        tagged, research_roots=roots if run.id in research_ids else None
+                    )
+                )
 
         collected.sort(key=_run_sort_key, reverse=True)
         if limit is not None:
@@ -1486,6 +1492,9 @@ def _build_unified_app(
                 continue
             try:
                 detail = store_res.store.get_run_detail(run_id)
+                if detail is None:
+                    continue
+                research_ids = store_res.store.list_research_run_ids(spec_id=detail.spec_id)
             except Exception as exc:
                 logger.warning(
                     "Isolated runtime DB read error for %s in get_run: %s",
@@ -1493,13 +1502,15 @@ def _build_unified_app(
                     exc,
                 )
                 continue
-            if detail is not None:
-                tagged = (
-                    detail.model_copy(update={"project_id": ctx.project_id})
-                    if ctx.project_id is not None
-                    else detail
-                )
-                return redact_run_detail(tagged)
+            tagged = (
+                detail.model_copy(update={"project_id": ctx.project_id})
+                if ctx.project_id is not None
+                else detail
+            )
+            roots = (ctx.workspace_root, ctx.control_root, ctx.target_repo, ctx.state_dir)
+            return redact_run_detail(
+                tagged, research_roots=roots if run_id in research_ids else None
+            )
         raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
 
     @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")

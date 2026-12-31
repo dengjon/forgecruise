@@ -52,7 +52,13 @@ from forgecruise.models import (
     TimelineStep,
     utc_now_iso,
 )
-from forgecruise.projections import parse_iso_utc, redact_payload, redact_text
+from forgecruise.projections import (
+    bound_redacted_research_text,
+    parse_iso_utc,
+    redact_payload,
+    redact_research_text,
+    redact_text,
+)
 from forgecruise.research.models import (
     DIGEST_RE,
     GIT_OID_RE,
@@ -4175,6 +4181,21 @@ class RuntimeStore:
                 raise
         return self._row_to_research_attempt(row) if row is not None else None
 
+    def list_research_run_ids(self, *, spec_id: str | None = None) -> set[str]:
+        """Identify research runs across all phases within this project's runtime DB."""
+        sql = "SELECT run_id FROM research_attempts"
+        params: tuple[str, ...] = ()
+        if spec_id is not None:
+            sql += " WHERE spec_id = ?"
+            params = (spec_id.strip().upper(),)
+        with self._lock:
+            try:
+                return {str(row["run_id"]) for row in self._conn.execute(sql, params)}
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return set()
+                raise
+
     def list_research_attempts(
         self, *, project_id: str | None = None, spec_id: str | None = None
     ) -> list[ResearchAttemptRecord]:
@@ -4591,6 +4612,21 @@ class RuntimeStore:
                         f"Conflicting replay for trial {trial.trial_id!r} on {attempt_id!r}"
                     )
                 return False
+            limit = self._conn.execute(
+                """SELECT trials FROM research_budget_ledger
+                   WHERE attempt_id = ? AND entry_kind = 'reserve'
+                     AND phase IN ('search', 'staging')""",
+                (attempt_id,),
+            ).fetchone()
+            if (
+                limit
+                and limit[0]
+                and self._conn.execute(
+                    "SELECT COUNT(*) FROM research_trials WHERE attempt_id = ?", (attempt_id,)
+                ).fetchone()[0]
+                >= limit[0]
+            ):
+                raise ValueError("Search trial reservation exceeded")
             self._conn.execute(
                 """
                 INSERT INTO research_trials (
@@ -4683,10 +4719,11 @@ class RuntimeStore:
         suggested_cli: str,
         finding: str,
         admissible_actions: Sequence[str],
+        settle_replay: Callable[[], bool] | None = None,
     ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
         """Atomically persist audit verdict, pause at Gate #5, and emit redacted events."""
         now = utc_now_iso()
-        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        redacted_reason = bound_redacted_research_text(reason, max_chars=1200)
         redacted_verdict_json = json.dumps(
             redact_payload(dict(verdict_payload)), sort_keys=True, ensure_ascii=False
         )
@@ -4733,13 +4770,15 @@ class RuntimeStore:
             )
             if cur.rowcount != 1:
                 return None
+            if settle_replay is not None:
+                settle_replay()
             paused_run = self.update_run(
                 run.model_copy(
                     update={
                         "phase": RunPhase.NEEDS_HUMAN,
                         "needs_human_gate": NeedsHumanGate.RESEARCH_DECISION_REQUIRED,
                         "status_reason": redacted_reason,
-                        "suggested_cli": redact_text(suggested_cli),
+                        "suggested_cli": redact_research_text(suggested_cli),
                         "had_human_intervention": True,
                         "pause_revision": run.pause_revision + 1,
                         "lease_expires_at": None,
@@ -4809,12 +4848,20 @@ class RuntimeStore:
         suggested_cli: str,
         outcome: str = "infra_aborted",
         new_substate: str | None = "failed",
+        request_unrecoverable: bool = False,
     ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
         """Pause a research run at `CIRCUIT_BREAKER_TRIPPED` with tagged `outcome`."""
         now = utc_now_iso()
-        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        redacted_reason = bound_redacted_research_text(reason, max_chars=1200)
         meta_json = json.dumps(
-            redact_payload({"outcome": outcome, "reason": redacted_reason, "recorded_at": now}),
+            redact_payload(
+                {
+                    "outcome": outcome,
+                    "reason": redacted_reason,
+                    "recorded_at": now,
+                    "request_unrecoverable": request_unrecoverable,
+                }
+            ),
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -4861,7 +4908,7 @@ class RuntimeStore:
                         "phase": RunPhase.NEEDS_HUMAN,
                         "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                         "status_reason": redacted_reason,
-                        "suggested_cli": redact_text(suggested_cli),
+                        "suggested_cli": redact_research_text(suggested_cli),
                         "had_human_intervention": True,
                         "pause_revision": run.pause_revision + 1,
                         "lease_expires_at": None,
@@ -4920,7 +4967,8 @@ class RuntimeStore:
         """
         now = utc_now_iso()
         clean_action = action.strip().upper()
-        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        # Replay compares the full redacted rationale bound into decision_sha.
+        redacted_reason = redact_research_text(reason)
         redacted_actor = redact_text(actor) if actor else None
         try:
             parsed_verdict = json.loads(verdict_json)
@@ -5385,7 +5433,7 @@ class RuntimeStore:
     ) -> tuple[RunRecord, ResearchAttemptRecord]:
         """Idempotently close attempt/decision as RESEARCH_CLOSED and emit one event."""
         now = utc_now_iso()
-        redacted_reason = _bound_redacted_excerpt(reason, 1200)
+        redacted_reason = bound_redacted_research_text(reason, max_chars=1200)
         event_to_broadcast: RuntimeEvent | None = None
         subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
 
@@ -5520,7 +5568,7 @@ class RuntimeStore:
                         "phase": RunPhase.ABORTED,
                         "needs_human_gate": None,
                         "suggested_cli": None,
-                        "status_reason": reason,
+                        "status_reason": bound_redacted_research_text(reason, max_chars=1200),
                         "lease_expires_at": None,
                         "lease_owner_pid": None,
                         "finished_at": utc_now_iso(),
@@ -5545,7 +5593,9 @@ class RuntimeStore:
     ) -> tuple[RunRecord, ResearchAttemptRecord] | None:
         """Atomically transition a confirmed-cancelled attempt to `cancelled` + `ABORTED`."""
         now = utc_now_iso()
-        redacted_reason = _bound_redacted_excerpt(reason or "Cancelled by operator.", 1200)
+        redacted_reason = bound_redacted_research_text(
+            reason or "Cancelled by operator.", max_chars=1200
+        )
         event_to_broadcast: RuntimeEvent | None = None
         subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
 

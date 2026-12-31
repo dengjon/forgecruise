@@ -233,6 +233,9 @@ def test_clean_seed_promote_verified_import_and_tamper_rejection(
         assert ready_seeded.spec_approved is True
         assert is_seeded_spec_admissible(ready_seeded, store, project_id="demo") is True
 
+        with pytest.raises(ResearchSeedError, match="Missing verified seed commit"):
+            engine.handoff_worktree(ready_seeded, temp_repo, base_sha=original_base_oid)
+
         # 7. Checkout-time tamper rejections BEFORE first coding turn:
         coding_calls: list[str] = []
         review_requests: list[ReviewRequest] = []
@@ -315,6 +318,34 @@ def test_clean_seed_promote_verified_import_and_tamper_rejection(
                 project_id="demo",
                 state_dir=paths.state_dir,
             )
+
+        def consume_drift_checkout() -> None:
+            consume_verified_research_seed(
+                spec=ready_seeded,
+                store=store,
+                spec_store=spec_store,
+                sandbox=engine.sandbox,
+                worktree_path=wt_drift,
+                base_sha=original_base_oid,
+                project_id="demo",
+                state_dir=paths.state_dir,
+            )
+
+        extra = wt_drift / "unrelated.txt"
+        extra.write_text("preserve this", encoding="utf-8")
+        for staged in (False, True):
+            if staged:
+                _git(wt_drift, "add", extra.name)
+            with pytest.raises(ResearchSeedError, match="clean worktree"):
+                consume_drift_checkout()
+            assert extra.read_text(encoding="utf-8") == "preserve this"
+            assert _git(wt_drift, "rev-parse", "HEAD") == original_base_oid
+        _git(wt_drift, "restore", "--staged", extra.name)
+        extra.unlink()
+        _git(wt_drift, "checkout", "--detach", "HEAD^")
+        assert not _git(wt_drift, "rev-list", f"{original_base_oid}..HEAD")
+        with pytest.raises(ResearchSeedError, match="checkout HEAD"):
+            consume_drift_checkout()
         engine.sandbox.cleanup_worktree(wt_drift)
 
         # 8. Normal scheduled execution (`WorkPlanner` -> `claim` -> `prepare_coding_execution`)
@@ -424,6 +455,56 @@ def test_clean_seed_promote_verified_import_and_tamper_rejection(
         assert len(seed_events) == 1
     finally:
         store.close()
+
+
+def test_research_decision_replay_binds_full_reason_and_rejects_spec_drift(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    from tests.unit.test_research_lane_and_closeout import _setup_research_env
+
+    engine, spec_store, store, paths, _plan, spike = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        engine.tick(spec_id=spike.id)
+        lane = engine.research_lane
+        reason = "r" * 1200 + " additional evidence required /tmp/private/report"
+        preview = lane.preview(spike.id, action="defer", reason=reason)
+        assert "/tmp/private" not in preview.reason
+        assert (
+            preview.decision_sha
+            != lane.preview(spike.id, action="defer", reason=reason + " changed").decision_sha
+        )
+
+        def defer(note: str) -> str:
+            return lane.decide(
+                spike.id,
+                action="defer",
+                reason=note,
+                expected_revision=preview.active_revision,
+                expected_decision_sha=preview.decision_sha,
+                actor="alice",
+            ).decision_sha
+
+        assert defer(reason) == defer(reason) == preview.decision_sha
+        with pytest.raises(ResearchCloseoutError, match="reason"):
+            defer(reason + " changed")
+        assert len(store.list_research_decisions()) == 1
+
+        promote = lane.preview(spike.id, action="promote", target_kind=SpecKind.FEAT)
+        spec_store.save_spec(spike.model_copy(update={"allowed_paths": ["app/"]}))
+        with pytest.raises(ResearchCloseoutError, match="spec_sha mismatch"):
+            lane.preview(spike.id, action="promote", target_kind=SpecKind.FEAT)
+        with pytest.raises(ResearchCloseoutError, match="spec_sha mismatch"):
+            lane.decide(
+                spike.id,
+                action="promote",
+                target_kind=SpecKind.FEAT,
+                expected_revision=promote.active_revision,
+                expected_decision_sha=promote.decision_sha,
+                actor="alice",
+            )
+        assert len(store.list_research_decisions()) == 1
+        assert not store.list_research_outbox()
+        assert not list(paths.experiments_docs_dir.iterdir())
 
 
 def test_promote_blocked_on_incomplete_audit_and_stage_two(tmp_path: Path, temp_repo: Path) -> None:

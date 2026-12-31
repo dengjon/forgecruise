@@ -165,6 +165,11 @@ def hash_opaque_checkpoint_file(
     Performs descriptor-relative step-by-step traversal from `root_dir` using `O_NOFOLLOW`
     at every path component so concurrent directory swaps cannot escape `root_dir`.
     """
+    return _hash_checkpoint(checkpoint_path, root_dir=root_dir, max_bytes=max_bytes)[0]
+
+
+def _hash_checkpoint(checkpoint_path: Path, *, root_dir: Path, max_bytes: int) -> tuple[str, int]:
+    """Return the hash and byte count from the same descriptor."""
     _assert_no_symlink_ancestors(root_dir, label="checkpoint root_dir")
     try:
         rel_path = checkpoint_path.relative_to(root_dir)
@@ -226,7 +231,7 @@ def hash_opaque_checkpoint_file(
         hasher = hashlib.sha256()
         total = 0
         while True:
-            chunk = os.read(file_fd, DEFAULT_STREAM_CHUNK_BYTES)
+            chunk = os.read(file_fd, min(DEFAULT_STREAM_CHUNK_BYTES, max_bytes - total + 1))
             if not chunk:
                 break
             total += len(chunk)
@@ -235,7 +240,7 @@ def hash_opaque_checkpoint_file(
                     f"Checkpoint exceeded streaming cap max_bytes={max_bytes}"
                 )
             hasher.update(chunk)
-        return hasher.hexdigest()
+        return hasher.hexdigest(), total
     finally:
         if file_fd >= 0:
             with suppress(OSError):
@@ -276,6 +281,13 @@ def validate_evolve_binding(
     adapter_kind: str,
 ) -> tuple[str, str, int | None]:
     """Validate pinned reviewed preset, zero overrides, and zero unmanaged child schedulers."""
+    preset, digest, workers, _ = _validated_evolve_inputs(binding, adapter_kind=adapter_kind)
+    return preset, digest, workers
+
+
+def _validated_evolve_inputs(
+    binding: ResearchBackendBinding, *, adapter_kind: str
+) -> tuple[str, str, int | None, bytes | None]:
     argv = list(binding.fixed_argv)
     for idx, token in enumerate(argv):
         stripped = token.strip()
@@ -346,9 +358,8 @@ def validate_evolve_binding(
             f"{adapter_kind} under trusted_local requires an absolute host path for "
             f"resource_limits.preset so its SHA-256 can be verified, got {preset!r}."
         )
-    if preset_path.is_absolute() and (
-        binding.isolation_mode == ResearchIsolationMode.TRUSTED_LOCAL or preset_path.exists()
-    ):
+    actual_bytes = None
+    if preset_path.is_absolute():
         if preset_path.is_symlink() or not preset_path.is_file():
             raise ResearchLaunchError(
                 f"{adapter_kind} preset file missing or symlinked: {preset_path}"
@@ -370,7 +381,7 @@ def validate_evolve_binding(
             )
 
     configured_workers = _extract_configured_workers(binding)
-    return preset, preset_sha, configured_workers
+    return preset, preset_sha, configured_workers, actual_bytes
 
 
 def _validate_lineage_graph(
@@ -647,7 +658,9 @@ def parse_evolve_lineage_entries(
         )
 
     _validate_lineage_graph(candidates, require_parents_present=require_complete)
-    observed_peak = max(reported_peak_workers, len(distinct_workers), 1 if candidates else 0)
+    # Worker identities can rotate between generations. They are only a
+    # conservative fallback for tools that omit concurrency telemetry.
+    observed_peak = reported_peak_workers or max(len(distinct_workers), 1 if candidates else 0)
     return candidates, observed_peak
 
 
@@ -701,9 +714,22 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
     ) -> None:
         task = request.contract.task
         assert isinstance(task, OptimizationTask)
-        preset, preset_sha, configured_workers = validate_evolve_binding(
+        preset, preset_sha, configured_workers, preset_bytes = _validated_evolve_inputs(
             self._binding, adapter_kind=self.adapter_kind
         )
+        if (
+            self.isolation_capability == ResearchIsolationMode.ISOLATED_CONTAINER
+            and preset_bytes is not None
+        ):
+            # Stage exactly the verified bytes without exposing the host directory.
+            name = "reviewed-preset" + Path(preset).suffix
+            atomic_write_bytes_nofollow(
+                staged.scratch_dir / name,
+                preset_bytes,
+                state_dir=staged.scratch_dir,
+                file_mode=0o444,
+            )
+            preset = f"/research/scratch/{name}"
         effective_workers = (
             min(configured_workers, int(request.effective_budget.parallelism))
             if configured_workers is not None
@@ -768,6 +794,23 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
                     return raw_w
             return 1
 
+    def _record_worker_peak(
+        self, record: dict[str, Any], meta: Mapping[str, Any], peak: int
+    ) -> int:
+        previous = int(record.get("observed_parallelism") or 0)
+        if peak > previous:
+            self._update_transport_record_fields(
+                str(record["attempt_id"]), {"observed_parallelism": peak}
+            )
+        observed = max(peak, previous)
+        cap = self._effective_worker_cap(meta)
+        if observed > cap:
+            raise ExchangeValidationError(
+                f"{self.adapter_kind} peak concurrent workers ({observed}) exceeded "
+                f"worker parallelism cap ({cap})."
+            )
+        return observed
+
     def _translate_events(
         self,
         record: dict[str, Any],
@@ -793,12 +836,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             require_complete=False,
             max_rows=max_trials,
         )
-        cap = self._effective_worker_cap(meta)
-        if peak_workers > cap:
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} observed {peak_workers} concurrent workers, "
-                f"exceeding worker parallelism cap ({cap})."
-            )
+        self._record_worker_peak(record, meta, peak_workers)
         raw_priors = record.get("prior_seq_hashes") or {}
         priors = {int(k): str(v) for k, v in raw_priors.items()}
         observed: dict[int, str] = {}
@@ -819,28 +857,34 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             raise ExchangeSeqConflictError(
                 f"{self.adapter_kind} lineage historical truncation at seq(s): {missing_priors}"
             )
-        updates: dict[str, Any] = {}
         if observed != priors:
-            updates["prior_seq_hashes"] = {str(k): v for k, v in sorted(observed.items())}
-        if peak_workers > int(record.get("observed_parallelism") or 0):
-            updates["observed_parallelism"] = peak_workers
-        if updates:
-            self._update_transport_record_fields(str(record["attempt_id"]), updates)
+            self._update_transport_record_fields(
+                str(record["attempt_id"]),
+                {"prior_seq_hashes": {str(k): v for k, v in sorted(observed.items())}},
+            )
         return tuple(out_events)
 
     def _collect_opaque_checkpoint_hashes(
         self,
         scratch_dir: Path,
         candidates: Sequence[ParsedEvolveCandidate],
+        *,
+        max_bytes: int,
     ) -> dict[str, str]:
-        """Hash checkpoint files post-exit strictly as opaque raw bytes (never deserialized)."""
+        """Hash checkpoint files post-exit under a single count and byte budget."""
         hashes: dict[str, str] = {}
         declared = {c.checkpoint_relpath for c in candidates if c.checkpoint_relpath}
+        declared.update(
+            rel for rel in self.checkpoint_filenames if os.path.lexists(scratch_dir / rel)
+        )
+        if len(declared) > MAX_EVIDENCE_DIGESTS:
+            raise ExchangeQuotaExceededError(f"Checkpoint count exceeds {MAX_EVIDENCE_DIGESTS}")
+        remaining = min(max_bytes, DEFAULT_MAX_CHECKPOINT_HASH_BYTES)
         for rel in sorted(declared):
-            hashes[rel] = hash_opaque_checkpoint_file(scratch_dir / rel, root_dir=scratch_dir)
-        for rel in self.checkpoint_filenames:
-            if rel not in declared and os.path.lexists(scratch_dir / rel):
-                hashes[rel] = hash_opaque_checkpoint_file(scratch_dir / rel, root_dir=scratch_dir)
+            hashes[rel], consumed = _hash_checkpoint(
+                scratch_dir / rel, root_dir=scratch_dir, max_bytes=remaining
+            )
+            remaining -= consumed
         return hashes
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
@@ -871,18 +915,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
         if not candidates:
             raise ExchangeValidationError(f"{self.adapter_kind} lineage log contains zero trials.")
 
-        cap = self._effective_worker_cap(meta)
-        if peak_workers > cap:
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} peak concurrent workers ({peak_workers}) exceeded "
-                f"worker parallelism cap ({cap})."
-            )
-
-        effective_observed = max(peak_workers, int(record.get("observed_parallelism") or 1))
-        self._update_transport_record_fields(
-            str(record["attempt_id"]),
-            {"observed_parallelism": effective_observed},
-        )
+        effective_observed = self._record_worker_peak(record, meta, peak_workers)
 
         trials = tuple(c.trial for c in candidates)
         events_bytes = b"".join(canonical_json_bytes(t) + b"\n" for t in trials)
@@ -922,7 +955,9 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             )
 
         # Hash checkpoints strictly POST-EXIT via dir_fd O_NOFOLLOW (never deserialized).
-        opaque_checkpoints = self._collect_opaque_checkpoint_hashes(scratch_dir, candidates)
+        opaque_checkpoints = self._collect_opaque_checkpoint_hashes(
+            scratch_dir, candidates, max_bytes=int(record["max_output_bytes"])
+        )
 
         completed_cands = [
             c
@@ -943,7 +978,8 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             "",
             f"- **Reviewed Preset**: `{meta['preset']}` (sha256=`{meta['preset_sha256']}`)",
             f"- **Metric**: `{meta['metric_name']}` ({direction}, unit=`{meta['unit']}`)",
-            f"- **Concurrent Workers**: peak={effective_observed} / cap={cap}",
+            f"- **Concurrent Workers**: peak={effective_observed} / "
+            f"cap={self._effective_worker_cap(meta)}",
             f"- **Trials**: total={len(trials)}, completed={len(completed_cands)}",
             f"- **Best Candidate**: "
             f"{best_cand.trial.trial_id if best_cand else 'none'} "

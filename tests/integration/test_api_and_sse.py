@@ -37,7 +37,7 @@ from forgecruise.models import (
     compute_spec_sha,
 )
 from forgecruise.specs import FilesystemSpecStore
-from forgecruise.store import RuntimeStore
+from forgecruise.store import ResearchAttemptRecord, RuntimeStore
 
 
 def test_openapi_schema_registers_zero_mutation_routes(tmp_path: Path) -> None:
@@ -3956,7 +3956,7 @@ def test_research_redaction_across_list_detail_sse_and_markdown(
         claimed = store.claim_research_attempt(
             project_id="research-redact",
             spec_id="SPIKE-088",
-            spec_sha="1" * 64,
+            spec_sha=compute_spec_sha(spec_store.get_spec("SPIKE-088")),
             base_oid="2" * 40,
             policy_sha="a" * 64,
             backend="sandbox-local",
@@ -4016,6 +4016,7 @@ def test_research_redaction_across_list_detail_sse_and_markdown(
             admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
         )
         assert paused is not None
+        assert sentinel_host_path not in paused[0].status_reason
         store.commit_research_decision(
             attempt_id=att.attempt_id,
             epoch=att.epoch,
@@ -4211,7 +4212,7 @@ def test_research_detail_attempt_scoping_multiproject_and_v8_ro_fallback(
             c2 = store.claim_research_attempt(
                 project_id=proj_id,
                 spec_id="SPIKE-001",
-                spec_sha="1" * 64,
+                spec_sha=compute_spec_sha(spec_store.get_spec("SPIKE-001")),
                 base_oid="2" * 40,
                 policy_sha="a" * 64,
                 backend=f"backend-{proj_id}",
@@ -4307,6 +4308,10 @@ def test_research_detail_attempt_scoping_multiproject_and_v8_ro_fallback(
         assert hist["attempt_id"] == a_att1
         assert hist["run_id"] == a_r1
         assert hist["substate"] == "cancelled"
+        # The historical attempt predates this spec revision. Its framing is unknown.
+        assert hist["title"] == "SPIKE-001"
+        assert hist["contract_summary"] is None
+        assert hist["observed_replay_summary"] is None
         assert hist["trials"][0]["trial_id"] == "t1-old"
         assert hist["decision_history"] == []
 
@@ -4867,7 +4872,7 @@ def test_research_sealed_report_loading_and_colon_prefixed_host_path_redaction(
         claimed = store.claim_research_attempt(
             project_id="sealed-report-check",
             spec_id="SPIKE-089",
-            spec_sha="1" * 64,
+            spec_sha=compute_spec_sha(spec_store.get_spec("SPIKE-089")),
             base_oid="2" * 40,
             policy_sha="a" * 64,
             backend="sandbox-local",
@@ -5035,3 +5040,126 @@ def test_research_infra_pause_sse_redacts_paths_and_bounds_payload(
     cli = event["payload"]["suggested_cli"]
     assert cli.startswith("inspect [REDACTED_PATH]")
     assert len(cli) <= MAX_RESEARCH_SSE_STRING_CHARS
+
+
+def _claim_api_research_run(
+    store: RuntimeStore, sid: str
+) -> tuple[RunRecord, ResearchAttemptRecord]:
+    from forgecruise.research.models import ResearchBudget
+
+    claimed = store.claim_research_attempt(
+        project_id="demo-app",
+        spec_id=sid,
+        spec_sha="a" * 64,
+        base_oid="b" * 40,
+        policy_sha="c" * 64,
+        backend="sandbox",
+        budget=ResearchBudget(wall_seconds=60),
+        branch_name=f"fc/{sid}",
+        target_branch="main",
+    )
+    assert claimed is not None
+    return claimed
+
+
+def test_research_reason_redaction_in_store_and_legacy_generic_runs(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from fastapi.testclient import TestClient
+
+    secret = "ghp_" + "OldRunSecretSentinel123456"
+    reason = f"Exchange: /var/tmp/private-bundle {secret} file:///srv/secret-run"
+    for sid in ("SPIKE-101", "SPIKE-102"):
+        run, attempt = _claim_api_research_run(runtime_store, sid)
+        if sid == "SPIKE-101":
+            result = runtime_store.abort_absent_research_attempt(
+                attempt, reason=reason, release=lambda: None
+            )
+            assert result is not None
+        else:
+            paused = runtime_store.record_research_infra_pause(
+                attempt_id=attempt.attempt_id,
+                epoch=attempt.epoch,
+                run_id=run.id,
+                spec_id=sid,
+                reason=reason,
+                suggested_cli="",
+            )
+            assert paused is not None
+        saved = runtime_store.get_run(run.id)
+        assert saved is not None
+        assert saved.status_reason == "Exchange: [REDACTED_PATH] [REDACTED] [REDACTED_PATH]"
+        # Older DBs have unredacted values persisted across both terminal and paused runs.
+        runtime_store.update_run(saved.model_copy(update={"status_reason": reason}))
+
+    with TestClient(create_app(temp_repo, store=runtime_store)) as client:
+        runs = client.get("/api/runs").json()
+        assert len(runs) == 2
+        for item in runs:
+            assert item["status_reason"] == "Exchange: [REDACTED_PATH] [REDACTED] [REDACTED_PATH]"
+            assert (
+                client.get(f"/api/runs/{item['id']}").json()["status_reason"]
+                == item["status_reason"]
+            )
+
+
+def test_research_contract_key_redaction(temp_repo: Path, runtime_store: RuntimeStore) -> None:
+    from fastapi.testclient import TestClient
+    from forgecruise.models import SpecContract
+    from forgecruise.research.models import OptimizationTask, ResearchBudget, ResearchContract
+
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spec_store.save_spec(
+        SpecContract(
+            id="SPIKE-103",
+            kind=SpecKind.SPIKE,
+            slug="key-redaction",
+            title="Redaction",
+            spec_review=True,
+            research=ResearchContract(
+                question="What is the minimum?",
+                backend="ghp_" + "ContractSecret123456",
+                policy_sha="a" * 64,
+                budget=ResearchBudget(wall_seconds=60),
+                task=OptimizationTask(
+                    metric_name="file:///private/metric",
+                    direction="minimize",
+                    unit="ms",
+                    min_effect=1.0,
+                    evaluation_plan_sha="b" * 64,
+                ),
+            ),
+        )
+    )
+    with TestClient(create_app(temp_repo, store=runtime_store)) as client:
+        for view in (client.get("/api/specs").json()[0], client.get("/api/specs/SPIKE-103").json()):
+            assert view["research"]["backend"] == "REDACTED"
+            assert view["research"]["task"]["metric_name"] == "REDACTED"
+
+
+def test_research_projection_chunking(temp_repo: Path, runtime_store: RuntimeStore) -> None:
+    import sqlite3
+
+    from forgecruise.config import resolve_workspace
+    from forgecruise.models import SpecContract
+    from forgecruise.projections import build_spec_views, load_project_harness_data
+    from forgecruise.store import BULK_QUERY_CHUNK_SIZE
+
+    specs = []
+    for i in range(BULK_QUERY_CHUNK_SIZE + 1):
+        sid = f"SPIKE-{i + 1:03d}"
+        specs.append(
+            SpecContract(id=sid, slug=f"attempt-{i}", kind=SpecKind.SPIKE, title=sid, owner="alice")
+        )
+        _claim_api_research_run(runtime_store, sid)
+
+    runtime_store._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, BULK_QUERY_CHUNK_SIZE)
+    views = build_spec_views(runtime_store, specs)
+    assert len(views) == len(specs)
+    assert all(view.research_summary is not None for view in views)
+    data = load_project_harness_data(
+        resolve_workspace(temp_repo), store=runtime_store, specs=specs, owner="alice"
+    )
+    assert data.runtime_status == "ok"
+    assert len(data.research_run_keys) >= len(specs)
+    assert not data.runs

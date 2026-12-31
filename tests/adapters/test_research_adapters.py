@@ -43,6 +43,7 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     SpecStatus,
+    compute_spec_sha,
 )
 from forgecruise.ports import ResearchBackend, ResearchLookupUncertainError
 from forgecruise.research.adapters import (
@@ -73,6 +74,7 @@ from forgecruise.research.exchange import (
     stage_research_exchange,
 )
 from forgecruise.research.models import (
+    MAX_EVIDENCE_DIGESTS,
     DiscoveryTask,
     OptimizationTask,
     ResearchArtifact,
@@ -142,6 +144,19 @@ def _write_exe(path: Path, body: str) -> Path:
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def _discovery_spec(contract: ResearchContract) -> SpecContract:
+    return SpecContract(
+        id="SPIKE-086",
+        slug="discovery-check",
+        title="Discovery framing check",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        spec_review=True,
+        spec_approved=True,
+        research=contract,
+    )
 
 
 def _stage_request(
@@ -245,6 +260,10 @@ def _stage_request(
         program_md=program_md,
         public_plan=public_plan,
     )
+    if mode == "A":
+        tmp_req = tmp_req.model_copy(
+            update={"spec_sha": compute_spec_sha(_discovery_spec(contract))}
+        )
     final_req = tmp_req.model_copy(update={"input_manifest_sha": input_sha})
     staged = stage_research_exchange(
         exchange_root,
@@ -661,16 +680,7 @@ def test_all_four_adapters_pass_unified_conformance_suite(
         assert claim.includes_status_quo is True
         assert len(claim.citations) == 2
         # End-to-end Type A audit verifies citations deterministically!
-        spec = SpecContract(
-            id="SPIKE-086",
-            slug="discovery-check",
-            title="Discovery framing check",
-            kind=SpecKind.SPIKE,
-            status=SpecStatus.READY,
-            spec_review=True,
-            spec_approved=True,
-            research=req.contract,
-        )
+        spec = _discovery_spec(req.contract)
         sandbox = GitWorktreeSandbox(
             repo,
             protected_paths=[],
@@ -971,6 +981,13 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
         _wait_terminal(adapter, job.job_handle)
         with pytest.raises(ExchangeValidationError, match=err_match):
             adapter.collect(job.job_handle)
+        if mode == "worker_overflow":
+            assert isinstance(adapter, OpenEvolveAdapter)
+            assert adapter.observed_parallelism(job.job_handle) == 9
+            lineage = staged.scratch_dir / "openevolve_lineage.jsonl"
+            lineage.write_text('{"trial_id":"e1","score":0.9,"active_workers":1}\n')
+            with pytest.raises(ExchangeValidationError, match=err_match):
+                adapter.collect(job.job_handle)
 
 
 def test_discovery_enforces_isolated_container_default_denied_egress_zero_patch_and_citations(
@@ -2119,3 +2136,121 @@ def test_discovery_bounds_input_citations_and_normalized_evidence(tmp_path: Path
         with pytest.raises(ExchangeQuotaExceededError, match=error):
             adapter.collect(job.job_handle)
         assert not list(staged.blobs_dir.iterdir())
+
+
+@pytest.mark.parametrize("length", [7, 40])
+def test_git_commit_is_bound_to_trial_even_with_candidate_digest(length: int) -> None:
+    def seq_hash(commit: str) -> str:
+        raw = f"commit\tcandidate_sha\tval_bpb\tstatus\n{commit}\t{DIGEST_A}\t1.0\tkeep\n"
+        rows = parse_autoresearch_results_tsv(raw.encode(), metric_name="val_bpb")
+        assert rows[0].trial.candidate_sha == DIGEST_A
+        return compute_event_seq_hash(rows[0].trial)
+
+    assert seq_hash("a" * length) != seq_hash("b" * length)
+
+
+def test_isolated_evolve_stages_verified_preset_and_bounds_worker_and_checkpoint_costs(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    preset, digest = _write_preset(tmp_path / "approved.yaml")
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+        image_digest=PINNED_IMAGE,
+        resource_limits={"preset": str(preset), "preset_sha256": digest},
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True, allowed_backends=["openevolve"], backend_bindings={"openevolve": binding}
+    )
+    req, staged = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "ex",
+        base_oid=_git(repo, "rev-parse", "HEAD"),
+        backend="openevolve",
+        policy_sha=compute_research_policy_sha(backend="openevolve", policy=policy),
+    )
+    adapter = create_registered_research_adapter(
+        backend_name="openevolve", policy=policy, state_root=tmp_path / "state"
+    )
+    assert isinstance(adapter, OpenEvolveAdapter)
+    adapter._prepare_scratch(req, staged)
+    config = json.loads((staged.scratch_dir / adapter.config_filename).read_text())
+    rel = Path(config["preset"]).relative_to("/research/scratch")
+    assert (staged.scratch_dir / rel).read_bytes() == preset.read_bytes()
+    assert config["preset_sha256"] == digest
+
+    def rows(count: int, active: int) -> bytes:
+        return b"".join(
+            json.dumps(
+                {
+                    "trial_id": f"t{i}",
+                    "score": 1.0,
+                    "worker_id": i,
+                    "active_workers": active,
+                    "checkpoint_path": f"c{i}.bin",
+                }
+            ).encode()
+            + b"\n"
+            for i in range(count)
+        )
+
+    candidates, peak = parse_evolve_lineage_entries(
+        rows(2, 1), adapter_prefix="openevolve", metric_name="val_bpb"
+    )
+    assert peak == 1
+    for i in range(2):
+        (staged.scratch_dir / f"c{i}.bin").write_bytes(b"123")
+    with pytest.raises(ExchangeQuotaExceededError, match="Checkpoint size"):
+        adapter._collect_opaque_checkpoint_hashes(staged.scratch_dir, candidates, max_bytes=5)
+    many, _ = parse_evolve_lineage_entries(
+        rows(MAX_EVIDENCE_DIGESTS + 1, 1), adapter_prefix="openevolve", metric_name="val_bpb"
+    )
+    with pytest.raises(ExchangeQuotaExceededError, match="Checkpoint count"):
+        adapter._collect_opaque_checkpoint_hashes(staged.scratch_dir, many, max_bytes=1024)
+
+    adapter.transport._persist_launch_intent(
+        request=req, request_sha=staged.request_sha, job_handle="docker:peak", staged=staged
+    )
+    lineage = staged.scratch_dir / adapter.lineage_filenames[0]
+    lineage.write_bytes(rows(2, 1))
+    assert len(adapter.events("docker:peak")) == 2
+    lineage.write_bytes(rows(2, 4))
+    with pytest.raises(ExchangeValidationError, match="worker parallelism cap"):
+        adapter.events("docker:peak", after_seq=2)
+    assert adapter.observed_parallelism("docker:peak") == 4
+
+
+@pytest.mark.parametrize("name", ["container", "autoresearch", "discovery"])
+def test_registered_mounts_refuse_control_roots_and_nested_worktrees(
+    tmp_path: Path, name: str
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    binding = ResearchBackendBinding(
+        isolation_mode=ResearchIsolationMode.ISOLATED_CONTAINER,
+        image_digest=PINNED_IMAGE,
+        read_only_mounts=[f"{data}:/data:ro"],
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True, allowed_backends=[name], backend_bindings={name: binding}
+    )
+
+    def transport(roots: tuple[Path, ...]) -> ContainerResearchAdapter:
+        adapter = create_registered_research_adapter(
+            backend_name=name,
+            policy=policy,
+            state_root=tmp_path / "state",
+            forbidden_host_roots=roots,
+        )
+        if isinstance(adapter, (AutoresearchAdapter, DiscoveryAdapter)):
+            adapter = adapter.transport
+        assert isinstance(adapter, ContainerResearchAdapter)
+        return adapter
+
+    with pytest.raises(ResearchIsolationViolationError, match="forbidden host"):
+        transport((data / "control",))._validate_ro_mounts()
+    checkout = data / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /missing")
+    with pytest.raises(ResearchIsolationViolationError, match=r"\.git"):
+        transport(())._validate_ro_mounts()

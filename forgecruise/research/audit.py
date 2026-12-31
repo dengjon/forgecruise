@@ -7,6 +7,7 @@ import math
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,7 @@ from forgecruise.models import (
     PathBoundaryCheck,
     SpecContract,
     TestIntegrityMode,
+    compute_spec_sha,
 )
 from forgecruise.research.exchange import (
     ExchangeError,
@@ -809,6 +811,7 @@ def audit_research_bundle(
     scorer: ReplayScorer | None = None,
     discovery_claim: DiscoveryClaim | None = None,
     source_snapshot_dir: Path | None = None,
+    stop_event: threading.Event | None = None,
 ) -> ResearchAuditResult:
     """Deterministically audit a sealed research bundle with zero-reuse paired replays.
 
@@ -857,6 +860,8 @@ def audit_research_bundle(
 
     # Step 1: Request, policy, journal, and seal integrity checks.
     integrity_errors: list[str] = []
+    if compute_spec_sha(spec) != request.spec_sha:
+        integrity_errors.append("Spec boundary changed since approval (spec_sha mismatch)")
     expected_req_sha = compute_research_request_sha(request)
     if bundle.request_sha != expected_req_sha:
         integrity_errors.append(
@@ -982,6 +987,20 @@ def audit_research_bundle(
             promote_blocked_by_stage_two=promote_blocked_by_stage_two,
         )
     actual_plan_sha = evaluation_plan.compute_seal_sha()
+    if isinstance(task, OptimizationTask) and (task.metric_name, task.unit, task.direction) != (
+        evaluation_plan.metric_name,
+        evaluation_plan.unit,
+        evaluation_plan.direction,
+    ):
+        return _build_audit_result(
+            finding="invalid",
+            reusable_patch=False,
+            replay_qualification=replay_qualification,
+            promote_blocked_by_stage_two=promote_blocked_by_stage_two,
+            bundle_sha=bundle_sha,
+            rationale="Replay plan metric, unit or direction contradicts the approved task.",
+            integrity_errors=("Optimization metric mismatch",),
+        )
     if actual_plan_sha != task.evaluation_plan_sha:
         return _build_audit_result(
             bundle_sha=bundle_sha,
@@ -1121,6 +1140,8 @@ def audit_research_bundle(
         apply_patch: bytes | None,
     ) -> ScenarioScore:
         nonlocal baseline_invocations, candidate_invocations
+        if stop_event is not None and stop_event.is_set():
+            raise ResearchAuditInfraError("Research replay cancelled")
         cmd = (
             (scenario.candidate_command or scenario.command)
             if role == "candidate"
@@ -1165,7 +1186,7 @@ def audit_research_bundle(
                     verify_cmd=cmd,
                     env=clean_env,
                     timeout_sec=scenario.timeout_sec,
-                    stop_event=None,
+                    stop_event=stop_event,
                     verify_context=None,
                     cache_dir=None,
                     isolated_home=home_path,

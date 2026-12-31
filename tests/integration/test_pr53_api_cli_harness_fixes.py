@@ -557,7 +557,7 @@ def test_research_api_ro_authorizer_and_owner_filtered_sse(ctx: WorkspaceContext
     import sqlite3
 
     from fastapi.testclient import TestClient
-    from forgecruise.models import SpecContract, SpecKind, SpecStatus
+    from forgecruise.models import SpecContract, SpecKind, SpecStatus, compute_spec_sha
     from forgecruise.research.models import (
         DiscoveryTask,
         ExperimentTrial,
@@ -599,7 +599,7 @@ def test_research_api_ro_authorizer_and_owner_filtered_sse(ctx: WorkspaceContext
         claimed = writer.claim_research_attempt(
             project_id=ctx.config.project_name,
             spec_id="SPIKE-053",
-            spec_sha="1" * 64,
+            spec_sha=compute_spec_sha(spec_store.get_spec("SPIKE-053")),
             base_oid="2" * 40,
             policy_sha="a" * 64,
             backend="discovery-local",

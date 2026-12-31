@@ -53,7 +53,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_text
-from forgecruise.research.seed import is_seeded_spec_admissible
+from forgecruise.research.seed import consume_verified_research_seed, is_seeded_spec_admissible
 from forgecruise.review import build_issue_ledger
 from forgecruise.workspace import WorkspaceError
 
@@ -1100,6 +1100,19 @@ def _finalize_dispatch_handoff(
     )
     sync_t0 = time.monotonic()
     try:
+        if spec.seed_binding is not None:
+            consume_verified_research_seed(
+                spec=spec,
+                store=runtime.store,
+                spec_store=runtime.spec_store,
+                sandbox=runtime.sandbox,
+                worktree_path=wt,
+                base_sha=out.base_sha,
+                project_id=runtime.project_id,
+                state_dir=runtime.store.db_path.parent,
+                require_existing=True,
+                handoff_head=head_sha,
+            )
         envelope, pr_info = open_pr_and_build_handoff(
             runtime,
             spec=spec,

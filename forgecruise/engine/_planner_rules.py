@@ -175,7 +175,11 @@ def has_branch_promotion_conflict(
     candidate: SpecContract, running_specs: Sequence[SpecContract]
 ) -> bool:
     for active in running_specs:
-        if active.id == candidate.id:
+        if (
+            active.id == candidate.id
+            or active.research is not None
+            or candidate.research is not None
+        ):
             continue
         if (
             candidate.is_promotion
@@ -211,7 +215,12 @@ def find_path_overlap_conflict(
     if runtime.config.path_overlap_policy != PathOverlapPolicy.DEFER or candidate.is_promotion:
         return None
     for active in running_specs:
-        if active.id == candidate.id or active.is_promotion:
+        if (
+            active.id == candidate.id
+            or active.is_promotion
+            or active.research is not None
+            or candidate.research is not None
+        ):
             continue
         if active.target_branch == candidate.target_branch and paths_may_overlap(
             candidate.allowed_paths,

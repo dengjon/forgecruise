@@ -4476,6 +4476,7 @@ def test_feat_085_workflow_research_type_c_lifecycle_and_no_reaudit_recovery(
     )
     from forgecruise.engine.research_lane import ResearchPathsContext
     from forgecruise.research.audit import ReplayEvaluationPlan, ScenarioFixture
+    from forgecruise.research.evidence_auditor import MockEvidenceSchemaAdapter
     from forgecruise.research.models import (
         FeasibilityTask,
         ResearchBudget,
@@ -4639,6 +4640,7 @@ def test_feat_085_workflow_research_type_c_lifecycle_and_no_reaudit_recovery(
             adr_docs_dir=adr_dir,
         ),
         evaluation_plans={spike.id: plan},
+        evidence_auditor_adapter=MockEvidenceSchemaAdapter(),
         verify_executor=verify_exec,
     )
 

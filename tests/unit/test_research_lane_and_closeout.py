@@ -48,6 +48,7 @@ from forgecruise.research.closeout import (
     ResearchDecisionConflictError,
     recover_pending_research_outbox,
 )
+from forgecruise.research.evidence_auditor import MockEvidenceSchemaAdapter
 from forgecruise.research.models import (
     ExperimentTrial,
     FeasibilityTask,
@@ -306,6 +307,7 @@ def _setup_research_env(
         store=store,
         sandbox=sandbox,
         runner=MockRunner(),
+        evidence_auditor_adapter=MockEvidenceSchemaAdapter(),
         host=host,
         handoff_channel=handoff_channel,
         project_id="demo",
@@ -1071,7 +1073,14 @@ def test_round1_depends_on_branch_policy_adapter_store_and_cold_no_live_job(
         # f2: build_research_backend_factory(ctx, store=store) wires SQLite cross-check
         from types import SimpleNamespace
 
-        ctx_like = SimpleNamespace(config=engine.config, state_dir=paths.state_dir)
+        ctx_like = SimpleNamespace(
+            config=engine.config,
+            state_dir=paths.state_dir,
+            workspace_root=temp_repo,
+            control_root=temp_repo,
+            target_repo=temp_repo,
+            worktrees_dir=paths.state_dir / "worktrees",
+        )
         bf = build_research_backend_factory(ctx_like, store=store)  # type: ignore[arg-type]
         adapter = bf("local-sim")
         assert getattr(adapter, "_store", None) is store
@@ -1727,6 +1736,10 @@ def test_round2_spawn_failure_lookup_uncertain_recovery_resume_and_missing_spec_
         assert (
             len(allocator.summarize_attempt_budget(att_live.attempt_id)["unknown_allocations"]) == 2
         )
+        assert engine.research_lane.reconcile_research_state() == []
+        assert store.get_run(run_live.id).phase == RunPhase.NEEDS_HUMAN
+        assert len(store.list_events_by_types(["run.needs_human"], run_ids=[run_live.id])) == 1
+        engine.config.research_policy.enabled = False
         # When deadline later expires, reconcile STILL revisits and cancels the live job!
         with store._write_tx():  # noqa: SLF001
             store._conn.execute(  # noqa: SLF001
@@ -1738,6 +1751,7 @@ def test_round2_spawn_failure_lookup_uncertain_recovery_resume_and_missing_spec_
         assert f"job-{att_live.attempt_id}" in stub.cancelled_handles
         assert allocator.outstanding_usage()["wall_seconds"] == 0
 
+        engine.config.research_policy.enabled = True
         # r1-f3: cancel_research_spec rejects cross-project attempt_id AND succeeds when spec.md
         # is deleted/missing while backend job is live!
         spike_del = spec_store.save_spec(
@@ -2010,3 +2024,161 @@ def test_closeout_rejects_symlinks_and_respects_safe_cleanup_refusal(
             lane.reconcile_research_state()
         assert len(store.list_events_by_types(["research.outbox_conflict"], run_ids=[run.id])) == 1
         assert store.get_run(run.id).phase == RunPhase.NEEDS_HUMAN
+
+
+def test_controller_plan_lookup_pins_seal_and_rejects_symlink(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    from dataclasses import asdict
+
+    from forgecruise.factory import load_research_plan
+
+    _, _, store, paths, plan, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        path = paths.state_dir / "research" / "plans" / f"{plan.compute_seal_sha()}.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(asdict(plan)))
+        assert load_research_plan(paths.state_dir, spec) == plan
+        original = path.rename(path.with_suffix(".saved"))
+        path.write_text(json.dumps({**asdict(plan), "direction": "minimize"}))
+        assert load_research_plan(paths.state_dir, spec) is None
+        path.unlink()
+        path.symlink_to(original)
+        assert load_research_plan(paths.state_dir, spec) is None
+
+
+def test_cancel_waits_for_controller_replay_before_releasing_reservation(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    lane = engine.research_lane
+    started, stopping, release = threading.Event(), threading.Event(), threading.Event()
+
+    def replay(request):
+        from forgecruise.workspace import BoundedSubprocessResult
+
+        started.set()
+        assert request.stop_event.wait(10)
+        stopping.set()
+        assert release.wait(10)
+        return BoundedSubprocessResult(143, "", "", 1, cancelled=True)
+
+    monkeypatch.setattr(lane._verify_executor, "execute", replay)
+    with store, ThreadPoolExecutor(max_workers=2) as pool:
+        worker = pool.submit(lane.execute_research_spec, spec)
+        assert started.wait(10)
+        cancel = pool.submit(lane.cancel_research_spec, spec.id)
+        try:
+            assert stopping.wait(10)
+            assert not cancel.done()
+            assert store.get_outstanding_research_budget()["wall_seconds"] > 0
+        finally:
+            release.set()
+        assert cancel.result(timeout=10).substate == "cancelled"
+        worker.result(timeout=10)
+        assert not any(store.get_outstanding_research_budget().values())
+
+
+def test_scheduler_recovered_audit_uses_research_slot_off_main_thread(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from forgecruise.scheduler import ConcurrentScheduler
+
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+
+        def crash(**kwargs):
+            raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr("forgecruise.engine.research_lane.audit_research_bundle", crash)
+            with pytest.raises(InterruptedError):
+                lane.execute_research_spec(spec)
+
+        att = store.get_active_research_attempt("demo", spec.id)
+        store.update_research_attempt(att.attempt_id, att.epoch, lease_until="2020-01-01T00:00:00Z")
+        scheduler = ConcurrentScheduler(engine, global_max_concurrent_runs=1)
+        main = threading.get_ident()
+        threads = []
+        original = lane._collect_and_audit
+
+        def collect(**kwargs):
+            threads.append(threading.get_ident())
+            return original(**kwargs)
+
+        monkeypatch.setattr(lane, "_collect_and_audit", collect)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            scheduler._revisit_expired_research(
+                scheduler._projects, executor=pool, notify_done=lambda _: None
+            )
+            assert scheduler._count_live_slots_by_project() == ({"demo": 0}, 0)
+            assert scheduler._free_research_slots() == 0
+            (entry,) = scheduler._in_flight.values()
+            assert (
+                entry.future.result(timeout=10).needs_human_gate
+                == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+            )
+        assert len(threads) == 1 and main not in threads
+
+
+def test_replay_settlement_rolls_back_with_interrupted_verdict(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        update = store.update_run
+
+        def interrupt(run, **kwargs):
+            if run.needs_human_gate == NeedsHumanGate.RESEARCH_DECISION_REQUIRED:
+                raise InterruptedError
+            return update(run, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "update_run", interrupt)
+            with pytest.raises(InterruptedError):
+                engine.research_lane.execute_research_spec(spec)
+        assert store.get_outstanding_research_budget()["wall_seconds"] > 0
+        engine.reconcile_interrupted_runs()
+        assert (
+            store.get_latest_run_for_spec(spec.id).needs_human_gate
+            == NeedsHumanGate.RESEARCH_DECISION_REQUIRED
+        )
+        assert not any(store.get_outstanding_research_budget().values())
+
+
+def test_changed_spec_blocks_pending_outbox_recovery(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, specs, store, paths, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+        lane.execute_research_spec(spec)
+        preview = lane.preview(spec.id, action="drop", reason="closed")
+
+        def interrupt(**kwargs):
+            raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "forgecruise.research.closeout.apply_research_outbox_for_decision", interrupt
+            )
+            with pytest.raises(InterruptedError):
+                lane.decide(
+                    spec.id,
+                    action="drop",
+                    reason="closed",
+                    expected_revision=preview.active_revision,
+                    expected_decision_sha=preview.decision_sha,
+                )
+        specs.save_spec(spec.model_copy(update={"allowed_paths": ["other/"]}))
+        lane.reconcile_research_state()
+        assert not specs.get_spec(spec.id).archived
+        assert not list(paths.experiments_docs_dir.iterdir())
+        assert store.list_research_decisions()[0]["status"] != "applied"

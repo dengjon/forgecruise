@@ -1771,7 +1771,7 @@ def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_
         ResearchPolicyConfig,
     )
     from forgecruise.engine.research_lane import ResearchPathsContext
-    from forgecruise.models import SpecContract
+    from forgecruise.models import SpecContract, compute_spec_sha
     from forgecruise.research.models import (
         FeasibilityTask,
         ResearchBudget,
@@ -1843,7 +1843,7 @@ def test_feat_085_scheduler_drains_research_cancel_before_decide_with_actor_and_
     claimed = runtime_store.claim_research_attempt(
         project_id="demo",
         spec_id=spike.id,
-        spec_sha="a" * 64,
+        spec_sha=compute_spec_sha(spec_store.get_spec(spike.id)),
         base_oid="1" * 40,
         policy_sha=policy_sha,
         backend="local-sim",

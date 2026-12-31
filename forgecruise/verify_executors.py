@@ -17,6 +17,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1633,6 +1634,17 @@ class VerifyExecutionRequest:
     verify_scratch_root: Path | None = None
     idle_timeout_sec: float | None = None
     verify_slot_id: int | None = None
+    deadline_monotonic: float | None = None
+
+    def remaining_timeout(self) -> float:
+        if self.deadline_monotonic is None:
+            return self.timeout_sec
+        remaining = self.deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            from forgecruise.workspace import WorkspaceError
+
+            raise WorkspaceError("Absolute replay deadline expired during Docker setup")
+        return min(self.timeout_sec, remaining)
 
 
 @runtime_checkable
@@ -2103,7 +2115,7 @@ class DockerRunVerifyExecutor:
         container_env = self._build_container_env(request)
 
         # Pre-launch quarantine check for per_slot cache mounts (before image inspect / docker run)
-        inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        inspect_timeout = min(self._inspect_timeout_sec, request.remaining_timeout())
         if per_slot_mounts:
             assert verified_slot_id is not None
             # Lock the stable directory inode, not the marker replaced at each launch.
@@ -2181,7 +2193,7 @@ class DockerRunVerifyExecutor:
         image_id, inspect_err, inspect_cancelled = inspect_docker_image_id(
             docker_bin,
             self._config.image,
-            timeout_sec=inspect_timeout,
+            timeout_sec=min(inspect_timeout, request.remaining_timeout()),
             stop_event=request.stop_event,
         )
         if inspect_cancelled:
@@ -2361,12 +2373,17 @@ class DockerRunVerifyExecutor:
 
             container_launched = False
             try:
+                try:
+                    run_timeout = request.remaining_timeout()
+                except WorkspaceError:
+                    _clear_provisional_markers()
+                    raise
                 container_launched = True
                 res = _workspace_mod.run_subprocess_bounded(
                     cmd,
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
-                    timeout_sec=request.timeout_sec,
+                    timeout_sec=run_timeout,
                     idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,
@@ -3027,11 +3044,11 @@ class DockerExecVerifyExecutor:
             )
 
         assert self._config.container is not None
-        inspect_timeout = min(self._inspect_timeout_sec, max(1.0, float(request.timeout_sec)))
+        inspect_timeout = min(self._inspect_timeout_sec, request.remaining_timeout())
         container_info, inspect_err, inspect_cancelled = inspect_docker_container(
             docker_bin,
             self._config.container,
-            timeout_sec=inspect_timeout,
+            timeout_sec=min(inspect_timeout, request.remaining_timeout()),
             stop_event=request.stop_event,
         )
         if inspect_cancelled:
@@ -3237,12 +3254,13 @@ class DockerExecVerifyExecutor:
             ]
 
             try:
+                run_timeout = request.remaining_timeout()
                 exec_launched = True
                 exec_res = _workspace_mod.run_subprocess_bounded(
                     cmd,
                     cwd=checkout_real,
                     env=build_docker_cli_env(),
-                    timeout_sec=request.timeout_sec,
+                    timeout_sec=run_timeout,
                     idle_timeout_sec=request.idle_timeout_sec,
                     stop_event=request.stop_event,
                     supervise=False,

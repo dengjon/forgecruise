@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from forgecruise.ade.orca import (
     OrcaAgentRunner,
@@ -48,7 +48,7 @@ from forgecruise.hosts.bitbucket import BitbucketAdapter
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubCLIAdapter
 from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import ReasoningEffort
+from forgecruise.models import ReasoningEffort, SpecContract
 from forgecruise.notifications import (
     CommandSink,
     CompositeEventNotifier,
@@ -69,6 +69,14 @@ from forgecruise.research.adapters import (
     REGISTERED_ADAPTER_KINDS,
     create_registered_research_adapter,
 )
+from forgecruise.research.audit import ReplayEvaluationPlan
+from forgecruise.research.exchange import (
+    DEFAULT_MAX_JSON_BYTES,
+    ExchangeError,
+    _open_regular_file_nofollow_bounded,
+    parse_untrusted_json_bytes,
+)
+from forgecruise.research.models import DiscoveryTask
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
@@ -453,6 +461,23 @@ def build_research_paths(ctx: WorkspaceContext) -> ResearchPathsContext | None:
 REGISTERED_RESEARCH_BACKENDS: tuple[str, ...] = REGISTERED_ADAPTER_KINDS
 
 
+def load_research_plan(state_dir: Path, spec: SpecContract) -> ReplayEvaluationPlan | None:
+    """Resolve only controller-owned, content-addressed plans, never a worker path."""
+    if spec.research is None or isinstance(spec.research.task, DiscoveryTask):
+        return None
+    digest = spec.research.task.evaluation_plan_sha
+    path = state_dir / "research" / "plans" / f"{digest}.json"
+    try:
+        raw = _open_regular_file_nofollow_bounded(path, max_bytes=DEFAULT_MAX_JSON_BYTES)
+        parse_untrusted_json_bytes(raw)
+        plan = TypeAdapter(ReplayEvaluationPlan).validate_json(raw, strict=True)
+        if plan.scenarios and plan.compute_seal_sha() == digest:
+            return plan
+    except (OSError, ExchangeError, ValueError):
+        pass
+    return None
+
+
 def build_research_backend_factory(
     ctx: WorkspaceContext,
     *,
@@ -480,6 +505,13 @@ def build_research_backend_factory(
             backend_name=backend_name,
             policy=policy,
             state_root=state_root,
+            forbidden_host_roots=(
+                ctx.control_root,
+                ctx.workspace_root,
+                ctx.target_repo,
+                ctx.state_dir,
+                ctx.worktrees_dir,
+            ),
             store=store,
             verify_executor=resolved_verify_executor,
             docker_bin=ctx.config.verify_executor.docker_bin,
@@ -667,6 +699,7 @@ def build_engine(
         worktree_observer=worktree_observer,
         research_paths=research_paths,
         backend_factory=research_backend_factory,
+        evaluation_plan_resolver=lambda spec: load_research_plan(ctx.state_dir, spec),
     )
 
 

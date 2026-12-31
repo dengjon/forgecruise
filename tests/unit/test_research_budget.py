@@ -616,3 +616,11 @@ def test_absolute_research_deadline_strictly_dominates_promote_018_idle_timeouts
     assert res.timed_out is True
     assert res.timeout_reason == "ceiling"
     assert "heartbeat" in res.stdout
+
+
+def test_omitted_trials_use_policy_ceiling_before_paired_split() -> None:
+    budget = ResearchBudget(wall_seconds=60)
+    effective = clamp_research_budget(budget, _policy(budget.model_copy(update={"trials": 10})))
+    split = split_search_and_replay_budget(effective, replay_pairs=2)
+    assert split.search_budget.trials == 6
+    assert split.replay_budget.trials == 4

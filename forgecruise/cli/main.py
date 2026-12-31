@@ -177,6 +177,7 @@ from forgecruise.projections import (
     redact_path_boundary_check,
     redact_payload,
     redact_repo_url,
+    redact_research_text,
     redact_review_finding,
     redact_run_record,
     redact_text,
@@ -7180,8 +7181,8 @@ def _replay_research_intent(
     if request_id is None:
         return False
     try:
-        with RuntimeStore(ctx.runtime_db) as store:
-            prior = store.find_intent_by_request_id_immediate(kind, spec_id, request_id)
+        with RuntimeStore.for_inspection(ctx.runtime_db) as store:
+            prior = store.get_intent_by_request_id(kind, spec_id, request_id)
             if prior is None:
                 return False
             if wait and prior.status == ControlIntentStatus.PENDING:
@@ -7214,6 +7215,55 @@ def _replay_research_intent(
     if failed:
         raise typer.Exit(code=1)
     return True
+
+
+@contextmanager
+def _direct_research_request(
+    ctx: WorkspaceContext,
+    store: RuntimeStore,
+    *,
+    kind: ControlIntentKind,
+    spec_id: str,
+    payload: dict[str, Any],
+    actor: str | None,
+    request_id: str | None,
+    json_mode: bool,
+) -> Iterator[None]:
+    """Persist the pinned request before effects, leaving interrupted requests pending."""
+    from forgecruise.research.closeout import ResearchCloseoutError
+
+    if request_id is None:
+        yield
+        return
+    with _resource_lock(
+        ctx.state_dir / "intents.lock", mode="control", scope="intents", json_mode=json_mode
+    ):
+        # A late daemon client could have enqueued between lookup and acquiring intents.lock.
+        if _replay_research_intent(ctx, kind, spec_id, request_id, 0, json_mode):
+            raise typer.Exit()
+        intent = store.enqueue_intent(
+            kind=kind,
+            spec_id=spec_id,
+            project_id=ctx.project_id or ctx.config.project_name,
+            payload=payload,
+            actor=actor,
+            request_id=request_id,
+        )
+    try:
+        yield
+    except (
+        ResearchCloseoutError,
+        SpecNotFoundError,
+        SpecValidationError,
+        ValueError,
+        ConfigError,
+    ) as exc:
+        store.complete_intent(
+            intent.id, status=ControlIntentStatus.FAILED, error=redact_research_text(str(exc))
+        )
+        raise
+    else:
+        store.complete_intent(intent.id, status=ControlIntentStatus.APPLIED)
 
 
 @research_app.command("cancel")
@@ -7267,6 +7317,15 @@ def cmd_research_cancel(
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if lock.skipped and not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"research cancel {norm_id}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
         if _replay_research_intent(
             ctx,
             ControlIntentKind.RESEARCH_CANCEL,
@@ -7280,27 +7339,36 @@ def cmd_research_cancel(
             try:
                 with RuntimeStore(ctx.runtime_db) as store:
                     engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                    result = engine.research_lane.cancel_research_spec(
-                        norm_id,
-                        attempt_id=attempt,
-                        epoch=epoch,
-                        actor=authorized_actor,
-                        reason=reason,
-                    )
                     if request_id is not None:
-                        recorded = store.enqueue_intent(
-                            kind=ControlIntentKind.RESEARCH_CANCEL,
-                            spec_id=norm_id,
-                            project_id=proj_id,
-                            payload={
-                                "attempt_id": result.attempt_id,
-                                "epoch": result.epoch,
-                                "reason": reason,
-                            },
+                        current = store.get_latest_research_attempt(norm_id, project_id=proj_id)
+                        if current is None:
+                            raise ResearchCloseoutError(
+                                f"Spec {norm_id} has no research attempt to cancel."
+                            )
+                        attempt = attempt.strip() if attempt is not None else current.attempt_id
+                        epoch = epoch if epoch is not None else current.epoch
+                        if (attempt, epoch) != (current.attempt_id, current.epoch):
+                            raise ResearchCloseoutError(
+                                f"Stale research cancel targeting ({attempt}, epoch={epoch}); "
+                                f"current attempt is ({current.attempt_id}, epoch={current.epoch})."
+                            )
+                    with _direct_research_request(
+                        ctx,
+                        store,
+                        kind=ControlIntentKind.RESEARCH_CANCEL,
+                        spec_id=norm_id,
+                        payload={"attempt_id": attempt, "epoch": epoch, "reason": reason},
+                        actor=authorized_actor,
+                        request_id=request_id,
+                        json_mode=json_mode,
+                    ):
+                        result = engine.research_lane.cancel_research_spec(
+                            norm_id,
+                            attempt_id=attempt,
+                            epoch=epoch,
                             actor=authorized_actor,
-                            request_id=request_id,
+                            reason=reason,
                         )
-                        store.complete_intent(recorded.id, status=ControlIntentStatus.APPLIED)
             except (
                 ResearchCloseoutError,
                 SpecNotFoundError,
@@ -7320,15 +7388,6 @@ def cmd_research_cancel(
                     f"({rich_escape(result.attempt_id)}, epoch={result.epoch}, "
                     f"phase={rich_escape(result.run_phase)})."
                 )
-            return
-
-        if not _require_daemon_lock_holder(
-            lock_path,
-            lock,
-            action_label=f"research cancel {norm_id}",
-            scope=scope,
-            json_mode=json_mode,
-        ):
             return
 
         # Capture current `(attempt_id, epoch)` at enqueue so stale cancels never hit replacements!
@@ -7559,6 +7618,15 @@ def cmd_research_decide(
     lock_path = ctx.state_dir / "orchestrator.lock"
     scope = f"project:{proj_id}"
     with ProcessFileLock(lock_path, mode="control", skip_if_locked=True, scope=scope) as lock:
+        if lock.skipped and not _require_daemon_lock_holder(
+            lock_path,
+            lock,
+            action_label=f"research decide {norm_id}",
+            scope=scope,
+            json_mode=json_mode,
+        ):
+            return
+
         if _replay_research_intent(
             ctx,
             ControlIntentKind.RESEARCH_DECIDE,
@@ -7574,33 +7642,36 @@ def cmd_research_decide(
                     engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
                     if engine.research_lane.paths is None:
                         engine.research_lane.paths = _resolve_cli_research_docs(ctx)
-                    res = engine.research_lane.decide(
-                        norm_id,
-                        action=clean_action,
-                        expected_revision=revision,
-                        expected_decision_sha=decision_sha,
-                        target_kind=to,
-                        reason=reason,
+                    pinned_month = datetime.now(UTC).strftime("%Y-%m")
+                    with _direct_research_request(
+                        ctx,
+                        store,
+                        kind=ControlIntentKind.RESEARCH_DECIDE,
+                        spec_id=norm_id,
+                        payload={
+                            "action": clean_action,
+                            "revision": revision,
+                            "decision_sha": decision_sha.strip().lower(),
+                            "target_kind": to.value if to else None,
+                            "reason": redact_research_text(reason.strip()),
+                            "include_adr": adr,
+                            "pinned_date": pinned_month,
+                        },
                         actor=authorized_actor,
-                        include_adr=adr,
-                    )
-                    if request_id is not None:
-                        recorded = store.enqueue_intent(
-                            kind=ControlIntentKind.RESEARCH_DECIDE,
-                            spec_id=norm_id,
-                            project_id=proj_id,
-                            payload={
-                                "action": clean_action,
-                                "revision": revision,
-                                "decision_sha": decision_sha,
-                                "target_kind": to.value if to else None,
-                                "reason": reason,
-                                "include_adr": adr,
-                            },
+                        request_id=request_id,
+                        json_mode=json_mode,
+                    ):
+                        res = engine.research_lane.decide(
+                            norm_id,
+                            action=clean_action,
+                            expected_revision=revision,
+                            expected_decision_sha=decision_sha,
+                            target_kind=to,
+                            reason=reason,
                             actor=authorized_actor,
-                            request_id=request_id,
+                            include_adr=adr,
+                            pinned_date_override=pinned_month,
                         )
-                        store.complete_intent(recorded.id, status=ControlIntentStatus.APPLIED)
             except (
                 ResearchCloseoutError,
                 SpecNotFoundError,
@@ -7621,15 +7692,6 @@ def cmd_research_decide(
                     f"[bold]{rich_escape(res.spec_id)}[/bold] (rev={res.revision}, "
                     f"phase={rich_escape(str(res.run_phase or '-'))}){rich_escape(extra)}."
                 )
-            return
-
-        if not _require_daemon_lock_holder(
-            lock_path,
-            lock,
-            action_label=f"research decide {norm_id}",
-            scope=scope,
-            json_mode=json_mode,
-        ):
             return
 
         clean_sha = decision_sha.strip().lower()
@@ -7696,7 +7758,7 @@ def cmd_research_decide(
                     "revision": revision,
                     "decision_sha": clean_sha,
                     "target_kind": to.value if to else None,
-                    "reason": reason,
+                    "reason": redact_research_text(reason.strip()),
                     "include_adr": adr,
                 }
                 if pinned_date is not None:

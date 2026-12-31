@@ -23,6 +23,7 @@ from forgecruise.harness.diagnostics import (
 )
 from forgecruise.harness.lesson_health import _validate_audit_ref, resolve_lesson_audit_ref
 from forgecruise.harness.lessons import FilesystemLessonStore
+from forgecruise.harness.telemetry import filter_delivery_runs
 from forgecruise.models import (
     FailureCluster,
     FindingDisposition,
@@ -1009,10 +1010,14 @@ def build_harness_evaluation_brief(
     store = store_res.store
     try:
         try:
-            runs = store.list_runs()
-            steps = store.list_all_steps()
-            findings = store.list_all_findings()
+            # This store is project-local and RunRecords are untagged until aggregation.
+            runs = filter_delivery_runs(
+                store.list_runs(),
+                research_run_keys={("", rid) for rid in store.list_research_run_ids()},
+            )
             scoped_run_ids = [run.id for run in runs]
+            steps = store.list_steps_for_runs(scoped_run_ids, include_excerpts=True)
+            findings = store.list_findings_for_runs(scoped_run_ids, include_details=True)
             needs_human_events = (
                 store.list_events_by_types(["run.needs_human"], run_ids=scoped_run_ids)
                 if scoped_run_ids

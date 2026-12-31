@@ -872,3 +872,63 @@ def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_less
         assert len(auditor_spy.calls) == 0
     finally:
         store.close()
+
+
+def test_skeptic_requires_explicit_decision_and_shares_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, spec, sealed, audit, plan = _make_sample_context(tmp_path)
+    runner = MockEvidenceSchemaAdapter(skeptic_override={"summary": "Looks good"})
+
+    def review():
+        return run_evidence_audit_and_skeptic(
+            request=request,
+            spec=spec,
+            sealed_bundle=sealed,
+            deterministic_audit=audit,
+            evaluation_plan=plan,
+            auditor_adapter=runner,
+            timeout_sec=10,
+        )
+
+    result = review()
+    assert not result.evidence_audit_complete
+    assert "PROMOTE" not in result.admissible_actions
+
+    from forgecruise.runners.mock import MockRunner
+
+    with pytest.raises(EvidenceAuditConfigError):
+        HeadlessEvidenceSchemaAdapter.from_agent_runner(MockRunner())
+    runner = MockEvidenceSchemaAdapter(
+        auditor_override={
+            "summary": "Looks good",
+            "verdict": "supported",
+            "reusable_patch_recommended": True,
+        }
+    )
+    assert "PROMOTE" not in review().admissible_actions
+    runner = MockEvidenceSchemaAdapter(
+        auditor_override={
+            "status": "complete",
+            "summary": "Framing only",
+            "verdict": "framed",
+            "reusable_patch_recommended": True,
+        }
+    )
+    assert "PROMOTE" not in review().admissible_actions
+    runner = MockEvidenceSchemaAdapter()
+    clock = [0.0]
+    timeouts = []
+    original = runner.run_schema_pass
+
+    def delayed(**kwargs):
+        timeouts.append(kwargs["timeout_sec"])
+        clock[0] += 7
+        return original(**kwargs)
+
+    monkeypatch.setattr("forgecruise.research.evidence_auditor.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner, "run_schema_pass", delayed)
+    late = review()
+    assert timeouts == [10, 3]
+    assert not late.evidence_audit_complete
+    assert "PROMOTE" not in late.admissible_actions

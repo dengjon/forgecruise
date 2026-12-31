@@ -156,13 +156,19 @@ def _verify_parsed_depth(value: Any, *, max_depth: int, current: int = 0) -> Non
         raise ExchangeValidationError(
             f"Untrusted JSON exceeds maximum nesting depth of {max_depth}"
         )
-    if isinstance(value, dict):
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ExchangeValidationError("Unpaired Unicode surrogate in JSON") from exc
+    elif isinstance(value, dict):
         next_depth = current + 1
         if next_depth > max_depth:
             raise ExchangeValidationError(
                 f"Untrusted JSON exceeds maximum nesting depth of {max_depth}"
             )
-        for v in value.values():
+        for key, v in value.items():
+            _verify_parsed_depth(key, max_depth=max_depth, current=next_depth)
             _verify_parsed_depth(v, max_depth=max_depth, current=next_depth)
     elif isinstance(value, list):
         next_depth = current + 1
@@ -798,6 +804,7 @@ def _validate_events_bytes(
     max_depth: int,
     require_complete: bool,
     require_no_gaps: bool,
+    max_trials: int,
 ) -> EventsReadResult:
     if after_seq < 0:
         raise ValueError("after_seq must be non-negative")
@@ -858,6 +865,11 @@ def _validate_events_bytes(
             if event.trial_id in trial_ids:
                 raise ExchangeValidationError(f"Duplicate journal trial_id: {event.trial_id!r}")
             trial_ids.add(event.trial_id)
+            trials = len(trial_ids)
+        else:
+            trials = event.completed_trials
+        if trials > max_trials:
+            raise ExchangeValidationError(f"Research journal exceeds hard trial cap ({max_trials})")
         observed_hashes[seq] = seq_hash
         if seq > after_seq:
             events_by_seq[seq] = event
@@ -903,6 +915,7 @@ def read_events_jsonl(
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     require_complete: bool = False,
     require_no_gaps: bool = False,
+    max_trials: int = MAX_BUNDLE_TRIALS,
 ) -> EventsReadResult:
     """Read complete newline-terminated lines from `events.jsonl` with per-seq hash checks.
 
@@ -938,6 +951,7 @@ def read_events_jsonl(
         max_depth=max_depth,
         require_complete=require_complete,
         require_no_gaps=require_no_gaps,
+        max_trials=max_trials,
     )
 
 
@@ -1049,6 +1063,7 @@ def seal_artifact_bundle(
     *,
     expected_request_sha: str,
     max_output_bytes: int,
+    max_trials: int = MAX_BUNDLE_TRIALS,
     prior_seq_hashes: Mapping[int, str] | None = None,
     task_mode: Literal["A", "B", "C"] | None = None,
     max_json_bytes: int = DEFAULT_MAX_JSON_BYTES,
@@ -1305,6 +1320,7 @@ def seal_artifact_bundle(
             max_depth=max_json_depth,
             require_complete=True,
             require_no_gaps=True,
+            max_trials=max_trials,
         )
         if events_result.highest_seq != bundle.final_seq:
             raise ExchangeValidationError(
@@ -1312,6 +1328,8 @@ def seal_artifact_bundle(
                 f"highest_seq ({events_result.highest_seq})"
             )
 
+        if len(bundle.trials) > max_trials:
+            raise ExchangeValidationError(f"Research bundle exceeds hard trial cap ({max_trials})")
         trials_by_id = _validate_trial_lineage(bundle.trials)
         # Bidirectional cross-check: bundle.trials must match logged journal trials exactly.
         journal_trials: dict[str, ExperimentTrial] = {}

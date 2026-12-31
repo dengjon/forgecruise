@@ -12,6 +12,8 @@ import stat
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -57,6 +59,7 @@ from forgecruise.models import (
     StepStatus,
     TimelineStep,
     compute_boundary_pause_digest,
+    compute_spec_sha,
 )
 from forgecruise.research.models import (
     DIGEST_RE,
@@ -1091,6 +1094,13 @@ def redact_research_contract(
     extra_roots: Sequence[Path | str] = (),
 ) -> ResearchContract:
     """Return a copy of `contract` with secrets & host paths redacted across free-form fields."""
+
+    def redact_key(value: str) -> str:
+        # Bracketed redaction markers are invalid wire keys.
+        return (
+            value if redact_research_text(value, extra_roots=extra_roots) == value else "REDACTED"
+        )
+
     task = contract.task
     if isinstance(task, DiscoveryTask):
         redacted_task: DiscoveryTask | OptimizationTask | FeasibilityTask = task.model_copy(
@@ -1112,11 +1122,15 @@ def redact_research_contract(
         )
     else:
         redacted_task = task.model_copy(
-            update={"unit": redact_research_text(task.unit, extra_roots=extra_roots)}
+            update={
+                "metric_name": redact_key(task.metric_name),
+                "unit": redact_research_text(task.unit, extra_roots=extra_roots),
+            }
         )
     return contract.model_copy(
         update={
             "question": redact_research_text(contract.question, extra_roots=extra_roots),
+            "backend": redact_key(contract.backend),
             "task": redacted_task,
         }
     )
@@ -1315,11 +1329,22 @@ def redact_spec_view(
     )
 
 
-def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
+def _redacted_run_fields(
+    run: RunRecord, research_roots: Sequence[Path | str] | None
+) -> dict[str, Any]:
     grant = run.boundary_approval
+    clean = (
+        partial(redact_research_text, extra_roots=research_roots)
+        if research_roots is not None
+        else redact_text
+    )
     return {
-        "executor_host": redact_optional_text(run.executor_host),
-        "changed_files": [redact_text(path) for path in run.changed_files],
+        "status_reason": clean(run.status_reason),
+        "suggested_cli": clean(run.suggested_cli) if run.suggested_cli else run.suggested_cli,
+        "executor_host": clean(run.executor_host) if run.executor_host else run.executor_host,
+        "worktree_path": clean(run.worktree_path) if run.worktree_path else run.worktree_path,
+        "pr_url": clean(run.pr_url) if run.pr_url else run.pr_url,
+        "changed_files": [clean(path) for path in run.changed_files],
         "boundary_approval": grant.model_copy(
             update={
                 "approved_entries": [
@@ -1336,15 +1361,11 @@ def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
     }
 
 
-def redact_run_record(run: RunRecord) -> RunRecord:
-    """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
-    return run.model_copy(
-        update={
-            "status_reason": redact_text(run.status_reason),
-            "pr_url": redact_optional_text(run.pr_url),
-            **_redacted_run_fields(run),
-        }
-    )
+def redact_run_record(
+    run: RunRecord, *, research_roots: Sequence[Path | str] | None = None
+) -> RunRecord:
+    """Redact secrets and, for research attempts, raw host paths."""
+    return run.model_copy(update=_redacted_run_fields(run, research_roots))
 
 
 def redact_code_anchor(anchor: CodeAnchor) -> CodeAnchor:
@@ -1385,14 +1406,21 @@ def redact_ledger_resolution(resolution: LedgerResolutionVerdict) -> LedgerResol
     )
 
 
-def redact_run_detail(detail: RunDetail) -> RunDetail:
+def redact_run_detail(
+    detail: RunDetail, *, research_roots: Sequence[Path | str] | None = None
+) -> RunDetail:
     """Return a copy of `detail` with secrets redacted from steps, findings, and reasons."""
+    clean = (
+        partial(redact_research_text, extra_roots=research_roots)
+        if research_roots is not None
+        else redact_text
+    )
     steps = [
         step.model_copy(
             update={
-                "summary": redact_text(step.summary),
-                "output_excerpt": redact_text(step.output_excerpt),
-                "diff_excerpt": redact_text(step.diff_excerpt),
+                "summary": clean(step.summary),
+                "output_excerpt": clean(step.output_excerpt),
+                "diff_excerpt": clean(step.diff_excerpt),
             }
         )
         for step in detail.steps
@@ -1400,9 +1428,7 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
     findings = [redact_review_finding(finding) for finding in detail.findings]
     return detail.model_copy(
         update={
-            "status_reason": redact_text(detail.status_reason),
-            "pr_url": redact_optional_text(detail.pr_url),
-            **_redacted_run_fields(detail),
+            **_redacted_run_fields(detail, research_roots),
             "steps": steps,
             "findings": findings,
         }
@@ -1954,7 +1980,9 @@ def _fetch_research_summaries_readonly(
     latest_runs_by_spec: Mapping[str, RunRecord],
     cli_project_flag: str = "",
 ) -> dict[str, ResearchDecisionSummary]:
-    """Batch-load bounded `ResearchDecisionSummary` per Spec in O(1) SQL queries (`mode=ro`)."""
+    """Load research summaries in bounded batches (`mode=ro`)."""
+    from forgecruise.store import BULK_QUERY_CHUNK_SIZE
+
     conn = getattr(store, "_conn", None)
     lock = getattr(store, "_lock", None)
     if conn is None or lock is None:
@@ -1985,46 +2013,47 @@ def _fetch_research_summaries_readonly(
             return {}
 
         attempt_ids = [str(row["attempt_id"]) for row in latest_by_spec.values()]
-        placeholders = ",".join("?" for _ in attempt_ids)
-
         trial_counts: dict[str, tuple[int, int]] = {}
-        try:
-            trial_rows = conn.execute(
-                f"""
-                SELECT
-                    attempt_id,
-                    COUNT(*) AS total_count,
-                    SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS kept_count
-                FROM research_trials
-                WHERE attempt_id IN ({placeholders})
-                GROUP BY attempt_id
-                """,
-                attempt_ids,
-            ).fetchall()
-            for trow in trial_rows:
-                trial_counts[str(trow["attempt_id"])] = (
-                    int(trow["total_count"] or 0),
-                    int(trow["kept_count"] or 0),
-                )
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc).lower():
-                raise
-
         budget_by_attempt: dict[str, list[dict[str, Any]]] = {}
-        try:
-            budget_rows = conn.execute(
-                f"""
-                SELECT *
-                FROM research_budget_ledger
-                WHERE attempt_id IN ({placeholders})
-                """,
-                attempt_ids,
-            ).fetchall()
-            for brow in budget_rows:
-                budget_by_attempt.setdefault(str(brow["attempt_id"]), []).append(dict(brow))
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc).lower():
-                raise
+        for chunk in batched(attempt_ids, BULK_QUERY_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+
+            try:
+                trial_rows = conn.execute(
+                    f"""
+                    SELECT
+                        attempt_id,
+                        COUNT(*) AS total_count,
+                        SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS kept_count
+                    FROM research_trials
+                    WHERE attempt_id IN ({placeholders})
+                    GROUP BY attempt_id
+                    """,
+                    chunk,
+                ).fetchall()
+                for trow in trial_rows:
+                    trial_counts[str(trow["attempt_id"])] = (
+                        int(trow["total_count"] or 0),
+                        int(trow["kept_count"] or 0),
+                    )
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
+
+            try:
+                budget_rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM research_budget_ledger
+                    WHERE attempt_id IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for brow in budget_rows:
+                    budget_by_attempt.setdefault(str(brow["attempt_id"]), []).append(dict(brow))
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
 
     summaries: dict[str, ResearchDecisionSummary] = {}
     for spec_key, row in latest_by_spec.items():
@@ -2036,7 +2065,11 @@ def _fetch_research_summaries_readonly(
         verdict_meta = _parse_research_verdict_json(row["verdict_json"])
 
         mode: Literal["A", "B", "C"] | None = None
-        if spec is not None and spec.research is not None:
+        if (
+            spec is not None
+            and spec.research is not None
+            and compute_spec_sha(spec) == row["spec_sha"]
+        ):
             mode = spec.research.task.mode
 
         trials_count, kept_count = trial_counts.get(att_id, (0, 0))
@@ -2291,6 +2324,9 @@ def query_spec_research_detail(
     try:
         spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
         spec = spec_store.get_spec(norm_spec_id)
+        if compute_spec_sha(spec) != selected.spec_sha:
+            # Never describe an earlier attempt with a newer contract or optimization goal.
+            spec = None
     except (SpecNotFoundError, OSError, ValueError):
         spec = None
 
@@ -2366,11 +2402,12 @@ def query_spec_research_detail(
         direction_hint = None
         if isinstance(verdict_meta.get("metric_summary"), Mapping):
             direction_hint = str(verdict_meta["metric_summary"].get("direction") or "").lower()
-        elif contract_summary is not None and contract_summary.direction is not None:
+        if not direction_hint and contract_summary is not None:
             direction_hint = contract_summary.direction
-        best_claimed_score = (
-            min(completed_scores) if direction_hint == "minimize" else max(completed_scores)
-        )
+        if direction_hint == "minimize":
+            best_claimed_score = min(completed_scores)
+        elif direction_hint == "maximize":
+            best_claimed_score = max(completed_scores)
 
     observed_replay_summary: ResearchReplaySummary | None = None
     raw_ms = verdict_meta.get("metric_summary")
@@ -2729,6 +2766,7 @@ def load_project_harness_data(
     """Fetch scoped delivery runs, findings/steps/events, and research portfolio (`mode=ro`)."""
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.harness.telemetry import filter_delivery_runs
+    from forgecruise.store import BULK_QUERY_CHUNK_SIZE
 
     effective_project_id = (
         project_id_override if project_id_override is not None else ctx.project_id
@@ -2795,7 +2833,10 @@ def load_project_harness_data(
                 else:
                     matching_ids = None
 
-                if matching_ids is not None and not matching_ids:
+                if matching_ids is not None and len(matching_ids) > BULK_QUERY_CHUNK_SIZE:
+                    # Store merges chunks in global rowid order.
+                    raw_runs = store.list_runs(spec_ids=matching_ids)
+                elif matching_ids is not None and not matching_ids:
                     raw_runs = []
                 else:
                     where_sql = ""

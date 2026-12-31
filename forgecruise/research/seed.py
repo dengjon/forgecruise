@@ -522,6 +522,8 @@ def consume_verified_research_seed(
     base_sha: str,
     project_id: str,
     state_dir: Path,
+    require_existing: bool = False,
+    handoff_head: str | None = None,
 ) -> SeedConsumeResult:
     """Verify and apply an approved research seed patch EXACTLY ONCE onto a fresh checkout.
 
@@ -568,7 +570,7 @@ def consume_verified_research_seed(
     # 5. Inspect commits on the delivery branch since `base_sha` (hooks disabled).
     try:
         rev_proc = _run_git_hardened(
-            ["rev-list", "--reverse", f"{base_sha}..HEAD"],
+            ["rev-list", "--reverse", f"{base_sha}..{handoff_head or 'HEAD'}"],
             cwd=worktree_path,
             git_bin=git_bin,
             check=True,
@@ -622,6 +624,39 @@ def consume_verified_research_seed(
             seed_commit_sha=first_commit,
             base_oid=base_sha,
         )
+
+    if require_existing or handoff_head is not None:
+        raise ResearchSeedError(f"Missing verified seed commit for {spec.id} handoff.")
+
+    # An empty base..HEAD also includes older ancestors. Never apply or roll back
+    # over a different checkout or pre-existing changes.
+    try:
+        head = _run_git_hardened(
+            ["rev-parse", "--verify", "HEAD"],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            check=True,
+        ).stdout.strip()
+        if head.lower() != base_sha.lower():
+            raise ResearchSeedError(
+                f"Base drift for {spec.id}: checkout HEAD {head} differs from {base_sha}."
+            )
+        status = _run_git_hardened(
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            check=True,
+        )
+        if status.stdout:
+            raise ResearchSeedError(f"Seed import for {spec.id} requires a clean worktree.")
+    except WorkspaceError as exc:
+        raise ResearchSeedError(f"Unable to verify fresh checkout for {spec.id}: {exc}") from exc
 
     # 6. Apply cleanly with hooks disabled, verify boundaries, and commit before coding.
     apply_err = _apply_patch_hardened(worktree_path, patch_bytes, git_bin=git_bin)

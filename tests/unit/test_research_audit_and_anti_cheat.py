@@ -24,6 +24,7 @@ from forgecruise.models import (
     NeedsHumanGate,
     SpecContract,
     SpecKind,
+    compute_spec_sha,
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
 from forgecruise.research.audit import (
@@ -63,7 +64,6 @@ from forgecruise.verify_executors import (
 )
 from forgecruise.workspace import BoundedSubprocessResult, GitWorktreeSandbox, WorkspaceError
 
-DIGEST_SPEC = "a" * 64
 DIGEST_INPUT = "b" * 64
 DIGEST_RUBRIC = "c" * 64
 PINNED_IMAGE = f"ghcr.io/example/replay-eval@sha256:{'e' * 64}"
@@ -346,7 +346,7 @@ def test_dishonest_win_omitting_failed_scenario_rejected_invalid(tmp_path: Path)
         run_id="run-010",
         attempt_id="att-run-010-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -574,7 +574,7 @@ def test_reproducible_type_c_negative_classified_falsified(tmp_path: Path) -> No
         run_id="run-011",
         attempt_id="att-run-011-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -741,7 +741,7 @@ def test_noisy_paired_deltas_spanning_below_min_effect_classified_inconclusive(
         run_id="run-012",
         attempt_id="att-run-012-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -813,7 +813,7 @@ def test_isolated_search_refuses_ineligible_replay_executors_before_invocation(
         run_id="run-013",
         attempt_id="att-run-013-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -979,7 +979,7 @@ def test_empty_allowed_paths_finalist_rejected_fail_closed(tmp_path: Path) -> No
         run_id="run-014",
         attempt_id="att-run-014-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(empty_allowed_spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -1049,7 +1049,7 @@ def test_type_a_citation_verification_framed_and_bogus_citation_invalid(
         run_id="run-015",
         attempt_id="att-run-015-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -1237,7 +1237,7 @@ def test_supported_stage_two_blocking_zero_reuse_invocation_counts_and_infra_fai
         run_id="run-016",
         attempt_id="att-run-016-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -1258,6 +1258,47 @@ def test_supported_stage_two_blocking_zero_reuse_invocation_counts_and_infra_fai
             )
         ],
     )
+
+    guarded = _CountingQualifiedDockerReplayExecutor()
+    changed = audit_research_bundle(
+        request=req,
+        spec=spec.model_copy(update={"allowed_paths": ["src/", "other/"]}),
+        sealed_bundle=sealed,
+        policy=policy,
+        sandbox=sandbox,
+        verify_executor=guarded,
+        evaluation_plan=plan,
+        backend_binding=binding,
+    )
+    assert changed.verdict.finding == "invalid"
+    assert "spec_sha" in str(changed.integrity_errors)
+    contradictory = req.model_copy(
+        update={
+            "contract": base_contract.model_copy(
+                update={"task": base_contract.task.model_copy(update={"direction": "minimize"})}
+            )
+        }
+    )
+    contradictory_bundle = _seal_bundle_fixture(
+        tmp_path,
+        tag="wrong-direction",
+        request=contradictory,
+        patch_text=good_patch,
+        trials=list(sealed.bundle.trials),
+    )
+    invalid = audit_research_bundle(
+        request=contradictory,
+        spec=spec,
+        sealed_bundle=contradictory_bundle,
+        policy=policy,
+        sandbox=sandbox,
+        verify_executor=guarded,
+        evaluation_plan=plan,
+        backend_binding=binding,
+    )
+    assert invalid.verdict.finding == "invalid"
+    assert "metric mismatch" in str(invalid.integrity_errors)
+    assert not guarded.calls
 
     # Run audit TWICE with the same executor to verify ZERO verification cache reuse!
     executor = _CountingQualifiedDockerReplayExecutor()
@@ -1396,7 +1437,7 @@ def test_controller_holdout_prediction_scoring_and_strict_invalid_over_falsified
         run_id="run-017",
         attempt_id="att-run-017-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -1534,7 +1575,7 @@ def test_audit_policy_sha_enforced_without_binding_arg_and_no_silent_host_downgr
         run_id="run-018",
         attempt_id="att-run-018-e1",
         epoch=1,
-        spec_sha=DIGEST_SPEC,
+        spec_sha=compute_spec_sha(spec),
         base_oid=base_oid,
         input_manifest_sha=DIGEST_INPUT,
         effective_budget=budget,
@@ -1627,7 +1668,7 @@ def test_audit_handles_untrusted_numeric_overflow_and_nul_bytes_without_crashing
             run_id="run-019",
             attempt_id=f"att-{tag}-e1",
             epoch=1,
-            spec_sha=DIGEST_SPEC,
+            spec_sha=compute_spec_sha(spec),
             base_oid=base_oid,
             input_manifest_sha=DIGEST_INPUT,
             effective_budget=budget,
@@ -1756,3 +1797,10 @@ def test_boundary_checkout_io_error_is_infrastructure(
         _evaluate_finalist_hard_boundary(
             _make_sandbox(repo, tmp_path), base_oid=oid, spec=_make_spec(), patch_bytes=b"patch"
         )
+
+
+def test_unpaired_surrogate_replay_rejected_before_hashing() -> None:
+    from forgecruise.research.exchange import ExchangeValidationError, parse_untrusted_json_bytes
+
+    with pytest.raises(ExchangeValidationError, match="surrogate"):
+        parse_untrusted_json_bytes(b'{"falsifier_reason":"\\ud800"}')

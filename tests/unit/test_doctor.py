@@ -952,6 +952,29 @@ def test_doctor_research_enabled_healthy_and_fail_closed_checks(
     assert ar_drift["policy_digest_ok"] is False
     assert any("SPIKE-777" in err for err in ar_drift["errors"])
 
+    # A locally bound backend is still unavailable when excluded by the tracked allowlist.
+    restricted = tracked.research_policy.model_copy(update={"allowed_backends": ["discovery"]})
+    save_config(repo, tracked.model_copy(update={"research_policy": restricted}))
+    disallowed = run_doctor(repo)
+    assert disallowed.exit_code == 1
+    assert any(
+        "SPIKE-777" in err and "allowed_backends" in err
+        for err in disallowed.report["research"]["errors"]
+    )
+
+    # Also check an active backend absent from both configuration sources.
+    current = spec_store.get_spec("SPIKE-777")
+    assert current.research is not None
+    missing = current.research.model_copy(update={"backend": "unavailable"})
+    spec_store.save_spec(current.model_copy(update={"research": missing}))
+    unconfigured = run_doctor(repo)
+    assert unconfigured.exit_code == 1
+    assert unconfigured.report["research_ok"] is False
+    unbound = next(
+        b for b in unconfigured.report["research"]["backends"] if b["name"] == "unavailable"
+    )
+    assert not unbound["bound"] and not unbound["allowed"] and not unbound["ok"]
+
     # Remove spec for remaining failure-mode checks
     (repo / "specs" / "active" / "SPIKE-777-stale-policy-sha" / "spec.md").unlink()
 

@@ -140,6 +140,7 @@ class ExternalResearchAdapterBase:
         store: RuntimeStore | None = None,
         exchange_paths: Mapping[str, StagedExchangePaths] | None = None,
         exchange_resolver: Callable[[ResearchRequest], StagedExchangePaths] | None = None,
+        forbidden_host_roots: Sequence[Path] = (),
         docker_bin: str | None = None,
         executes_untrusted_code: bool = True,
         on_launch_intent_persisted: Callable[[ResearchJob], None] | None = None,
@@ -164,6 +165,7 @@ class ExternalResearchAdapterBase:
                 store=store,
                 exchange_paths=self._exchange_paths,
                 exchange_resolver=exchange_resolver,
+                forbidden_host_roots=forbidden_host_roots,
                 docker_bin=docker_bin,
                 executes_untrusted_code=self._executes_untrusted_code,
                 on_launch_intent_persisted=on_launch_intent_persisted,
@@ -356,17 +358,17 @@ class ExternalResearchAdapterBase:
     def collect_sealed(self, job_handle: str) -> SealedArtifactBundle:
         """Translate native outputs post-exit and seal `out/` into immutable controller storage."""
         current = self.status(job_handle)
-        if current.state not in _TERMINAL_STATES:
-            raise ResearchBackendError(
-                f"Cannot collect artifacts for {job_handle!r} while job is still "
-                f"{current.state!r}; wait for writer termination or cancel first."
-            )
         with self._lock:
             record = self._transport._read_record_by_handle(job_handle)
             if record.get("cancel_unconfirmed"):
                 raise ResearchBackendError(
                     f"Cannot collect artifacts for {job_handle!r}: wall-clock cancellation "
                     "was unconfirmed and the writer may still be mutating out/."
+                )
+            if current.state not in _TERMINAL_STATES:
+                raise ResearchBackendError(
+                    f"Cannot collect artifacts for {job_handle!r} while job is still "
+                    f"{current.state!r}; wait for writer termination or cancel first."
                 )
             try:
                 self._materialize_out_bundle(record)
@@ -531,6 +533,7 @@ def create_registered_research_adapter(
     expected_policy_sha: str | None = None,
     exchange_paths: Mapping[str, StagedExchangePaths] | None = None,
     exchange_resolver: Callable[[ResearchRequest], StagedExchangePaths] | None = None,
+    forbidden_host_roots: Sequence[Path] = (),
     docker_bin: str | None = None,
     allow_discovery_egress: bool = False,
 ) -> ResearchBackend:
@@ -554,6 +557,7 @@ def create_registered_research_adapter(
             store=store,
             exchange_paths=exchange_paths,
             exchange_resolver=exchange_resolver,
+            forbidden_host_roots=forbidden_host_roots,
             docker_bin=docker_bin,
         )
     if adapter_kind == "openevolve":
@@ -567,6 +571,7 @@ def create_registered_research_adapter(
             store=store,
             exchange_paths=exchange_paths,
             exchange_resolver=exchange_resolver,
+            forbidden_host_roots=forbidden_host_roots,
             docker_bin=docker_bin,
         )
     if adapter_kind == "shinkaevolve":
@@ -580,6 +585,7 @@ def create_registered_research_adapter(
             store=store,
             exchange_paths=exchange_paths,
             exchange_resolver=exchange_resolver,
+            forbidden_host_roots=forbidden_host_roots,
             docker_bin=docker_bin,
         )
     if adapter_kind == "discovery":
@@ -593,6 +599,7 @@ def create_registered_research_adapter(
             store=store,
             exchange_paths=exchange_paths,
             exchange_resolver=exchange_resolver,
+            forbidden_host_roots=forbidden_host_roots,
             docker_bin=docker_bin,
             allow_egress=allow_discovery_egress,
         )
@@ -603,6 +610,7 @@ def create_registered_research_adapter(
         store=store,
         exchange_paths=exchange_paths,
         exchange_resolver=exchange_resolver,
+        forbidden_host_roots=forbidden_host_roots,
         docker_bin=docker_bin,
         executes_untrusted_code=True,
     )

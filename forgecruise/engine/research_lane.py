@@ -69,6 +69,8 @@ from forgecruise.research.evidence_auditor import (
 from forgecruise.research.exchange import (
     DEFAULT_MAX_JSON_BYTES,
     ExchangeError,
+    ExchangeQuotaExceededError,
+    ExchangeValidationError,
     SealedArtifactBundle,
     SealedFileRecord,
     StagedExchangePaths,
@@ -312,6 +314,7 @@ class _DeadlineBoundedReplayExecutor:
         bounded_req = replace(
             request,
             timeout_sec=bounded.timeout_sec,
+            deadline_monotonic=time.monotonic() + bounded.timeout_sec,
             idle_timeout_sec=bounded.idle_timeout_sec,
         )
         return self._inner.execute(bounded_req)
@@ -355,6 +358,7 @@ class ResearchLaneCoordinator:
         self._poll_interval_sec = max(0.01, float(poll_interval_sec))
         # Serialize launch intent through spawn with operator cancellation.
         self._launch_lock = threading.Lock()
+        self._active_audits: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._requests_by_attempt: dict[str, ResearchRequest] = {}
         self._exchanges_by_attempt: dict[str, StagedExchangePaths] = {}
 
@@ -711,10 +715,7 @@ class ResearchLaneCoordinator:
     ) -> RunRecord | None:
         try:
             self._drain_backend_events(backend, spec, attempt, job.job_handle)
-        except (ExchangeError, ResearchBackendError):
-            # The final sealed journal is authoritative for transient stream errors.
-            return None
-        except ValueError as exc:
+        except (ValueError, ExchangeValidationError, ExchangeQuotaExceededError) as exc:
             allocator = self._allocator(attempt)
             if job.state in {"running", "launching"}:
                 try:
@@ -748,6 +749,9 @@ class ResearchLaneCoordinator:
                 attempt=attempt,
                 reason=f"Research trial integrity conflict for {spec.id}: {exc}",
             )
+        except (ExchangeError, ResearchBackendError):
+            # Only transient transport errors can defer to final sealing.
+            return None
         return None
 
     def _collect_and_audit(
@@ -760,6 +764,33 @@ class ResearchLaneCoordinator:
         request: ResearchRequest,
         staged: StagedExchangePaths | None,
         allow_reaudit_pending: bool = False,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        stop = stop_event or threading.Event()
+        done = threading.Event()
+        with self._launch_lock:
+            if attempt.attempt_id in self._active_audits:
+                raise ResearchAuditInfraError("Attempt already being audited")
+            self._active_audits[attempt.attempt_id] = (stop, done)
+        try:
+            return self._audit_accounted(
+                spec, attempt, backend, job_handle, request, staged, allow_reaudit_pending, stop
+            )
+        finally:
+            done.set()
+            with self._launch_lock:
+                self._active_audits.pop(attempt.attempt_id, None)
+
+    def _audit_accounted(
+        self,
+        spec: SpecContract,
+        attempt: ResearchAttemptRecord,
+        backend: ResearchBackend,
+        job_handle: str,
+        request: ResearchRequest,
+        staged: StagedExchangePaths | None,
+        allow_reaudit_pending: bool,
+        stop_event: threading.Event,
     ) -> RunRecord:
         # Fence against concurrent cancellation before collection/audit.
         live_att = self.runtime.store.get_research_attempt(attempt.attempt_id)
@@ -791,8 +822,18 @@ class ResearchLaneCoordinator:
         attempt = collecting_att
         allocator = self._allocator(attempt)
         t_audit_start = time.monotonic()
+        if not allow_reaudit_pending and any(
+            row["phase"] == "replay" and row["entry_kind"] in {"settle", "release"}
+            for row in self.runtime.store.list_research_budget_entries(attempt.attempt_id)
+        ):
+            # Recovery after a crash between failed replay settlement and its pause.
+            return self._pause_infra_aborted(
+                spec=spec, attempt=attempt, reason="Replay reservation already closed."
+            )
 
         try:
+            if request.spec_sha != attempt.spec_sha or compute_spec_sha(spec) != attempt.spec_sha:
+                raise ValueError("Research Spec changed since approval")
             collect_sealed_fn = getattr(backend, "collect_sealed", None)
             if callable(collect_sealed_fn):
                 sealed = collect_sealed_fn(job_handle)
@@ -863,6 +904,11 @@ class ResearchLaneCoordinator:
 
         # Persist any trials present in bundle that were not yet streamed; fail closed on tampering.
         try:
+            if (
+                request.effective_budget.trials
+                and len(sealed.bundle.trials) > request.effective_budget.trials
+            ):
+                raise ValueError("Search trial reservation exceeded")
             for trial in sealed.bundle.trials:
                 self.runtime.store.record_research_trial(
                     lease_generation=attempt.lease_generation,
@@ -1025,6 +1071,7 @@ class ResearchLaneCoordinator:
                 verify_executor=effective_verify_executor,
                 evaluation_plan=eval_plan,
                 scorer=self._replay_scorer,
+                stop_event=stop_event,
                 discovery_claim=discovery_claim,
                 source_snapshot_dir=staged.snapshot_dir if staged is not None else None,
             )
@@ -1092,7 +1139,7 @@ class ResearchLaneCoordinator:
         audit_timeout_sec: float = float(self.runtime.config.review_timeout_sec)
         if attempt.deadline_at:
             rem_wall = allocator.remaining_wall_seconds(attempt)
-            audit_timeout_sec = 1.0 if rem_wall <= 0 else min(audit_timeout_sec, float(rem_wall))
+            audit_timeout_sec = min(audit_timeout_sec, float(rem_wall))
 
         combined_audit = run_evidence_audit_and_skeptic(
             request=request,
@@ -1104,6 +1151,7 @@ class ResearchLaneCoordinator:
             evaluation_plan=eval_plan,
             discovery_claim=discovery_claim,
             timeout_sec=audit_timeout_sec,
+            stop_event=stop_event,
         )
 
         replay_elapsed = max(0, int(time.monotonic() - t_audit_start))
@@ -1115,7 +1163,9 @@ class ResearchLaneCoordinator:
             if audit_res.metric_summary is not None
             else 0
         )
-        allocator.settle(
+        # Publish completion and close the replay reservation in the same transaction.
+        settle_replay = partial(
+            allocator.settle,
             attempt.attempt_id,
             allocation_id=replay_allocation_id_for(attempt.attempt_id),
             settlement_id="settle:replay",
@@ -1139,6 +1189,13 @@ class ResearchLaneCoordinator:
             assert cancelled_run is not None
             return cancelled_run
 
+        if stop_event.is_set() or (
+            attempt.deadline_at and allocator.remaining_wall_seconds(attempt) <= 0
+        ):
+            settle_replay()
+            return self._pause_infra_aborted(
+                spec=spec, attempt=attempt, reason="Research audit cancelled or deadline expired."
+            )
         det_payload = _serialize_audit_verdict_payload(audit_res)
         verdict_payload = combined_audit.to_verdict_payload(
             metric_summary_dict=det_payload.get("metric_summary"),
@@ -1164,6 +1221,7 @@ class ResearchLaneCoordinator:
             suggested_cli=suggested_cli,
             finding=combined_audit.verdict.finding,
             admissible_actions=combined_audit.admissible_actions,
+            settle_replay=settle_replay,
         )
         if paused is None:
             latest = self.runtime.store.get_run(attempt.run_id)
@@ -1179,6 +1237,7 @@ class ResearchLaneCoordinator:
         reason: str,
         outcome: str = "infra_aborted",
         new_substate: str | None = "failed",
+        request_unrecoverable: bool = False,
     ) -> RunRecord:
         target_spec_id = spec.id if spec is not None else attempt.spec_id
         suggested_cli = (
@@ -1199,6 +1258,7 @@ class ResearchLaneCoordinator:
             suggested_cli=suggested_cli,
             outcome=outcome,
             new_substate=new_substate,
+            request_unrecoverable=request_unrecoverable,
         )
         if paused is None:
             latest = self.runtime.store.get_run(attempt.run_id)
@@ -1253,12 +1313,21 @@ class ResearchLaneCoordinator:
             raise ValueError(f"Research attempt {attempt.attempt_id} is no longer staging.")
         allocator = self._allocator(attempt)
 
+        if compute_spec_sha(spec) != attempt.spec_sha:
+            allocator.release_all_for_attempt(attempt.attempt_id, settlement_suffix="changed_spec")
+            return self._pause_infra_aborted(
+                spec=spec, attempt=attempt, reason="Research Spec changed since approval"
+            )
+
         def stop_before_launch(attempt: ResearchAttemptRecord) -> RunRecord | None:
-            if not ((stop_event is not None and stop_event.is_set()) or held()):
+            expired = attempt.deadline_at and allocator.remaining_wall_seconds(attempt) <= 0
+            if not (expired or (stop_event is not None and stop_event.is_set()) or held()):
                 return None
             aborted = self.runtime.store.abort_absent_research_attempt(
                 attempt,
-                reason="Stopped or held before research launch.",
+                reason="Deadline expired before launch."
+                if expired
+                else "Stopped or held before research launch.",
                 release=lambda: allocator.release_all_for_attempt(
                     attempt.attempt_id, settlement_suffix="held_before_launch"
                 ),
@@ -1303,6 +1372,12 @@ class ResearchLaneCoordinator:
 
         eval_plan = self._resolve_evaluation_plan(spec)
         try:
+            if (
+                self._evaluation_plan_resolver is not None
+                and not isinstance(contract.task, DiscoveryTask)
+                and eval_plan is None
+            ):
+                raise ResearchBudgetError("Missing or invalid controller-owned evaluation plan")
             split = allocator.plan_budget(
                 contract.budget,
                 replay_pairs=self._replay_pairs_for(spec, eval_plan),
@@ -1577,7 +1652,7 @@ class ResearchLaneCoordinator:
             time.sleep(self._poll_interval_sec)
             try:
                 job = backend.status(job.job_handle)
-            except ResearchLookupUncertainError as exc:
+            except (ResearchLookupUncertainError, ResearchBackendError) as exc:
                 allocator.retain_unknown(attempt.attempt_id, settlement_id="unknown:status")
                 return self._pause_infra_aborted(
                     spec=spec,
@@ -1585,21 +1660,6 @@ class ResearchLaneCoordinator:
                     reason=f"Research job status uncertain for {spec.id}: {exc}",
                     outcome="lookup_uncertain",
                     new_substate=None,
-                )
-            except ResearchBackendError as exc:
-                allocator.settle_all_for_attempt(
-                    attempt.attempt_id,
-                    search_usage=BudgetUsage(
-                        wall_seconds=allocator.elapsed_wall_seconds(attempt),
-                        parallelism=request.effective_budget.parallelism,
-                        source="supervisor",
-                    ),
-                    settlement_suffix="status_failed",
-                )
-                return self._pause_infra_aborted(
-                    spec=spec,
-                    attempt=attempt,
-                    reason=f"Research backend status error for {spec.id}: {exc}",
                 )
 
         # Drain any trailing events after exit.
@@ -1670,6 +1730,7 @@ class ResearchLaneCoordinator:
             job_handle=job.job_handle,
             request=request,
             staged=staged,
+            stop_event=stop_event,
         )
 
     def resume_recovered_research_attempt(
@@ -1758,6 +1819,7 @@ class ResearchLaneCoordinator:
                             f"{attempt.attempt_id} (job={job.job_handle!r}); keeping attempt "
                             "active with retained budget until cancelled or terminated."
                         ),
+                        request_unrecoverable=True,
                         outcome="lookup_uncertain",
                         new_substate=None,
                     )
@@ -1824,6 +1886,7 @@ class ResearchLaneCoordinator:
         self,
         *,
         exclude_run_ids: Collection[str] = (),
+        defer_audits: bool = False,
     ) -> list[RunRecord]:
         """Run pending-outbox recovery AND active `research_attempts` recovery FIRST on startup."""
         recovered: list[RunRecord] = []
@@ -1844,9 +1907,6 @@ class ResearchLaneCoordinator:
                 run = self.runtime.store.get_run(res.run_id)
                 if run is not None:
                     recovered.append(run)
-
-        if not self.policy.enabled:
-            return recovered
 
         # 2. Inspect ALL active `research_attempts` regardless of lease expiry.
         now_dt = datetime.now(UTC)
@@ -1893,6 +1953,9 @@ class ResearchLaneCoordinator:
                     continue
 
                 if is_legacy_pre_087:
+                    if defer_audits:
+                        # Startup reconciliation owns legacy upgrades.
+                        continue
                     deadline_live = (
                         not attempt.deadline_at or allocator.remaining_wall_seconds(attempt) > 0
                     )
@@ -2138,6 +2201,13 @@ class ResearchLaneCoordinator:
                         recovered.append(paused_run)
                         continue
                 else:
+                    if (
+                        attempt.lookup_uncertain
+                        and json.loads(attempt.verdict_json or "{}").get("request_unrecoverable")
+                        and (spec is None or self._load_request_for_recovery(attempt, spec) is None)
+                    ):
+                        # Keep the existing pause and reservation until exit or deadline.
+                        continue
                     lease_valid = _has_active_attempt_lease(attempt, now_dt=now_dt)
                     ttl_sec: float = float(DEFAULT_RUN_LEASE_TTL_SEC)
                     if attempt.deadline_at:
@@ -2251,6 +2321,14 @@ class ResearchLaneCoordinator:
                         ),
                     )
                 )
+            elif defer_audits:
+                # Periodic scans leave successful jobs to bounded monitor workers.
+                self.runtime.store.renew_research_attempt_lease(
+                    attempt.attempt_id,
+                    attempt.epoch,
+                    lease_generation=attempt.lease_generation,
+                    recovered_handle=job.job_handle,
+                )
             else:
                 staged = self._exchanges_by_attempt.get(attempt.attempt_id)
                 recovered.append(
@@ -2270,6 +2348,8 @@ class ResearchLaneCoordinator:
         attempt: ResearchAttemptRecord,
         spec: SpecContract,
     ) -> ResearchRequest | None:
+        if compute_spec_sha(spec) != attempt.spec_sha:
+            return None
         if attempt.attempt_id in self._requests_by_attempt:
             return self._requests_by_attempt[attempt.attempt_id]
         exchange_root = self._state_dir() / "research" / "exchanges" / attempt.attempt_id
@@ -2282,6 +2362,8 @@ class ResearchLaneCoordinator:
             _assert_no_symlink_ancestors(req_path, label="recovery request")
             raw = parse_untrusted_json_file(req_path, max_bytes=DEFAULT_MAX_JSON_BYTES)
             req = ResearchRequest.model_validate(raw)
+            if req.spec_sha != attempt.spec_sha:
+                return None
             computed_req_sha = compute_research_request_sha(req)
             if attempt.request_sha is not None and computed_req_sha != attempt.request_sha:
                 return None
@@ -2458,6 +2540,12 @@ class ResearchLaneCoordinator:
                 raise ResearchCloseoutError(
                     f"Cannot confirm cancellation of {norm_id} ({target_att.attempt_id}): {exc}"
                 ) from exc
+
+        active_audit = self._active_audits.get(target_att.attempt_id)
+        if active_audit is not None:
+            stop, done = active_audit
+            stop.set()
+            done.wait()
 
         def settle_cancel() -> None:
             if never_launched:

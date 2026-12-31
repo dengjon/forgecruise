@@ -1172,13 +1172,15 @@ def _evaluate_research_readiness(
     # Collect active research specs once (read-only) for policy_sha drift checks.
     active_spec_policy_shas: dict[str, list[tuple[str, str]]] = {}
     if ctx is not None and (ctx.specs_root / "active").is_dir():
-        with contextlib.suppress(Exception):
+        try:
             spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
             for spec in spec_store.list_specs(include_archived=False):
                 if isinstance(spec.research, ResearchContract):
                     active_spec_policy_shas.setdefault(spec.research.backend, []).append(
                         (spec.id, spec.research.policy_sha)
                     )
+        except (OSError, ValueError) as exc:
+            errors.append(f"Cannot validate active research Specs: {redact_text(str(exc))}")
 
     # Construct verify_executor once for paired replay isolation checks (fail closed on error).
     verify_exec = None
@@ -1214,7 +1216,9 @@ def _evaluate_research_readiness(
             docker_daemon_ok = False
             docker_daemon_err = redact_text(ver_err or "Docker daemon unreachable")
 
-    backend_names = sorted(set(rp.allowed_backends) | set(rp.backend_bindings.keys()))
+    backend_names = sorted(
+        set(rp.allowed_backends) | set(rp.backend_bindings) | set(active_spec_policy_shas)
+    )
     if not backend_names:
         warnings.append(
             "research_policy.enabled is true but no backends are listed in allowed_backends."
@@ -1235,13 +1239,19 @@ def _evaluate_research_readiness(
         policy_digest_ok = False
         replay_isolation_ok = True
 
-        if not allowed:
+        required_by = active_spec_policy_shas.get(name, [])
+        if required_by and not allowed:
+            for spec_id, _ in required_by:
+                b_errors.append(
+                    f"Active Spec {spec_id} requires backend {name!r} absent from allowed_backends."
+                )
+        elif not allowed:
             b_warnings.append(
                 f"Backend {name!r} has a local.yaml binding but is not in allowed_backends."
             )
         if binding is None:
             b_errors.append(
-                f"Allowed research backend {name!r} has no machine-local binding in "
+                f"Research backend {name!r} has no machine-local binding in "
                 "local.yaml research_policy.backend_bindings."
             )
         else:
@@ -1356,8 +1366,8 @@ def _evaluate_research_readiness(
                             permissions_ok = False
                             b_errors.append(redact_text(ro_perm_err))
 
-        entry_ok = (not b_errors) if allowed else True
-        if allowed and b_errors:
+        entry_ok = not b_errors or not (allowed or required_by)
+        if not entry_ok:
             errors.extend(b_errors)
         warnings.extend(b_warnings)
         backend_checks.append(

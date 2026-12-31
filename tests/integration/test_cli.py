@@ -5863,8 +5863,95 @@ def test_solo_do_optional_timeout_flag_defaults_and_heartbeat_formatting(
     assert SoloStore(repo).get_task(bounded_data["task_id"]) is not None
 
 
+@pytest.mark.parametrize("command", ["cancel", "decide"])
+def test_research_request_rejects_busy_non_daemon_before_db_access(
+    temp_repo: Path, command: str
+) -> None:
+    from forgecruise.scheduler import ProcessFileLock
+
+    state = temp_repo / ".forgecruise" / "state"
+    args = [
+        "research",
+        command,
+        "SPIKE-001",
+        "--path",
+        str(temp_repo),
+        "--json",
+        "--request-id",
+        "busy-request",
+    ]
+    if command == "decide":
+        args += ["--action", "defer", "--revision", "0", "--decision-sha", "a" * 64]
+    with ProcessFileLock(state / "orchestrator.lock", mode="control"):
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1
+        assert "non-daemon" in json.loads(result.stdout)["error"]
+        assert not (state / "runtime.db").exists()
+
+
+def test_direct_research_cancel_interruption_never_retargets_replacement(
+    temp_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus
+    from forgecruise.research.models import ResearchBudget
+    from forgecruise.store import RuntimeStore
+
+    db = temp_repo / ".forgecruise" / "state" / "runtime.db"
+    spec_id = "SPIKE-001"
+    args = [
+        "research",
+        "cancel",
+        spec_id,
+        "--path",
+        str(temp_repo),
+        "--json",
+        "--request-id",
+        "cancel-once",
+    ]
+    with RuntimeStore(db) as store:
+
+        def claim(digest: str) -> Any:
+            claimed = store.claim_research_attempt(
+                project_id=load_config(temp_repo).project_name,
+                spec_id=spec_id,
+                spec_sha=digest,
+                base_oid="1" * 40,
+                policy_sha="2" * 64,
+                backend="local-sim",
+                budget=ResearchBudget(wall_seconds=60, trials=1, parallelism=1),
+                branch_name="fc/research-SPIKE-001",
+                target_branch="main",
+            )
+            assert claimed is not None
+            return claimed[1]
+
+        original = claim("a" * 64)
+        cancel = RuntimeStore.cancel_research_attempt_in_store
+
+        def interrupt_after_cancel(self: RuntimeStore, **kwargs: Any) -> None:
+            cancel(self, **kwargs)
+            raise OSError("interrupted after cancel")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RuntimeStore, "cancel_research_attempt_in_store", interrupt_after_cancel)
+            interrupted = CliRunner().invoke(app, args)
+            assert interrupted.exit_code == 1
+            assert "interrupted after cancel" in json.loads(interrupted.stdout)["error"]
+        intent = store.get_intent_by_request_id(
+            ControlIntentKind.RESEARCH_CANCEL, spec_id, "cancel-once"
+        )
+        assert intent is not None and intent.status == ControlIntentStatus.PENDING
+        assert intent.payload["attempt_id"] == original.attempt_id
+        assert intent.payload["epoch"] == original.epoch
+        replacement = claim("b" * 64)
+        replay = CliRunner().invoke(app, args)
+        assert replay.exit_code == 0
+        assert json.loads(replay.stdout)["intent_id"] == intent.id
+        assert store.get_research_attempt(replacement.attempt_id).substate == "staging"
+
+
 def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
-    temp_repo: Path, tmp_path: Path
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CLI `research policy-sha|show|preview|decide|cancel` & alternate-path status guards."""
     import yaml
@@ -6068,6 +6155,17 @@ def test_feat_085_cli_research_policy_sha_show_preview_decide_cancel_and_guards(
         ],
     )
     assert bad_actor.exit_code == 1
+    commit = RuntimeStore.commit_research_decision
+
+    def check_pinned_before_commit(self: RuntimeStore, **kwargs: Any) -> Any:
+        with RuntimeStore(self.db_path, read_only=True) as reader:
+            pending = reader.list_pending_intents()
+            assert len(pending) == 1 and pending[0].request_id == "req-defer-1"
+            assert pending[0].payload["decision_sha"] == prev_data["decision_sha"]
+            assert pending[0].payload["revision"] == 0
+        return commit(self, **kwargs)
+
+    monkeypatch.setattr(RuntimeStore, "commit_research_decision", check_pinned_before_commit)
     ok_defer = cli_runner.invoke(
         app,
         [
