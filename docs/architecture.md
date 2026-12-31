@@ -21,7 +21,7 @@ flowchart TD
     Engine --> SpecStore["forgecruise/specs.py (Locked FilesystemSpecStore)"]
     Engine --> Store
     Engine --> Handoff
-    Engine --> Sandbox["forgecruise/workspace.py (Hardened GitWorktreeSandbox)"]
+    Engine --> Sandbox["forgecruise/workspace/ (Hardened GitWorktreeSandbox package)"]
     Sandbox --> VerifyExec["forgecruise/verify_executors.py (Host / DockerRun / DockerExec)"]
     Sandbox --> OrcaSandbox["forgecruise/ade/orca.py (OrcaWorktreeSandbox + OrcaWorktreeObserver)"]
     Engine --> ReviewOrch["forgecruise/review.py (ReviewOrchestrator + Council)"]
@@ -111,7 +111,7 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 
 ## Hardened Worktree Sandbox Hygiene
 
-`GitWorktreeSandbox` (`forgecruise/workspace.py`) enforces deterministic runtime isolation:
+`GitWorktreeSandbox` (`forgecruise/workspace/sandbox.py`, delegating to plain helper modules `processes.py`, `boundaries.py`, `submodules.py`, `conflict_merge.py`, and `verify.py` behind the `forgecruise/workspace/__init__.py` facade) enforces deterministic runtime isolation:
 
 1. **Git Hook Disabling**: Every `git` subprocess passes `-c core.hooksPath=/dev/null` so untrusted repository hooks inside a worktree cannot execute arbitrary host scripts.
 2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd` or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
@@ -170,7 +170,8 @@ CI verifies every `` `path::Symbol` `` (via `ast.parse`) and test path in this t
 | Merge queue, trial-merge verify, PR guards & conflict probes | `forgecruise/engine/merge_queue.py::MergeQueue.land`, `forgecruise/engine/_merge_trial.py::run_trial_merge_verify`, `forgecruise/engine/_pr_guard.py::validate_pr_branch_identity`, `forgecruise/engine/_drift.py::land_or_gate_with_drift_autofix`, `forgecruise/engine/_conflict_resolve.py::probe_pinned_conflict` | `tests/unit/test_retry_pr_guard.py`, `tests/unit/test_verify_profile_escalation.py` |
 | Integration-branch Promotion & startup crash recovery | `forgecruise/engine/promotion.py::PromotionCoordinator.execute_promotion`, `forgecruise/engine/reconciler.py::RunReconciler.reconcile_interrupted_runs` | `tests/integration/test_integration_branch_promotion.py`, `tests/integration/test_workflow_lifecycle.py` |
 | Unified discovery review, Skeptic Verifier & blind Council | `forgecruise/review.py::ReviewOrchestrator.execute_review`, `forgecruise/review.py::enforce_frozen_delta_scope`, `forgecruise/council.py::execute_council_seats` | `tests/unit/test_council_review.py`, `tests/unit/test_feat_060_council_judge_and_frozen_delta.py` |
-| Hardened worktree sandbox, path guards & verify executors | `forgecruise/workspace.py::GitWorktreeSandbox.run_verify`, `forgecruise/workspace.py::evaluate_path_boundaries`, `forgecruise/verify_executors.py::DockerRunVerifyExecutor.execute`, `forgecruise/verify_executors.py::DockerExecVerifyExecutor.execute` | `tests/unit/test_path_guards.py`, `tests/unit/test_docker_run_verify_executor.py`, `tests/unit/test_docker_exec_verify_executor.py` |
+| Workspace sandbox, processes, boundaries, submodules & conflict merges | `forgecruise/workspace/sandbox.py::GitWorktreeSandbox.run_verify`, `forgecruise/workspace/processes.py::run_subprocess_bounded`, `forgecruise/workspace/boundaries.py::evaluate_path_boundaries`, `forgecruise/workspace/boundaries.py::analyze_review_boundary_anchor_conflicts`, `forgecruise/workspace/submodules.py::_extract_submodule_tar_safely`, `forgecruise/workspace/conflict_merge.py::begin_conflict_merge` | `tests/unit/test_path_guards.py`, `tests/unit/test_hard_boundary_reachability.py`, `tests/unit/test_submodules.py`, `tests/unit/test_concurrency_primitives.py` |
+| Verification checkout snapshots, diff manifests & verify executors | `forgecruise/workspace/verify.py::_CheckoutGitSnapshot`, `forgecruise/workspace/verify.py::run_verify`, `forgecruise/verify_executors.py::DockerRunVerifyExecutor.execute`, `forgecruise/verify_executors.py::DockerExecVerifyExecutor.execute` | `tests/unit/test_verify_common_git_config.py`, `tests/unit/test_verify_context_and_profiles.py`, `tests/unit/test_docker_run_verify_executor.py`, `tests/unit/test_docker_exec_verify_executor.py` |
 | L0 Zero-Config Solo runner, lander & capability detection | `forgecruise/solo.py::SoloTaskRunner.run`, `forgecruise/solo.py::SoloLander.merge`, `forgecruise/detect.py::probe_runner_capabilities` | `tests/unit/test_solo_loop_and_lander.py`, `tests/integration/test_solo_cli.py`, `tests/unit/test_detect.py` |
 | Scheduler, process locks, `fc/state` handoff & workspace daemon | `forgecruise/scheduler.py::ConcurrentScheduler`, `forgecruise/handoff.py::GitStateChannel`, `forgecruise/workspace_daemon.py::WorkspaceDaemon.tick` | `tests/integration/test_concurrent_scheduler.py`, `tests/unit/test_handoff_channel.py`, `tests/integration/test_multi_project_workspace.py` |
 | Webhook wakeup hints & owner-aware notifications | `forgecruise/webhook.py::WebhookWakeupServer`, `forgecruise/webhook.py::extract_webhook_wakeup_hint`, `forgecruise/notifications.py::CompositeEventNotifier.notify` | `tests/unit/test_notifications_and_webhook.py` |

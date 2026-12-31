@@ -1387,7 +1387,7 @@ def test_create_new_worktree_safe_cleanup_and_delete_local_branch(
     def _forbid_rmtree(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("safe_cleanup_worktree must never fall back to shutil.rmtree")
 
-    monkeypatch.setattr("forgecruise.workspace.shutil.rmtree", _forbid_rmtree)
+    monkeypatch.setattr("forgecruise.workspace.sandbox.shutil.rmtree", _forbid_rmtree)
 
     # Out-of-root directory refused
     outside_dir = tmp_path / "outside"
