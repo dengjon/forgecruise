@@ -4121,7 +4121,7 @@ def test_idle_config_git_probes_invalidate_on_index_change(temp_repo: Path) -> N
 
     local = temp_repo / ".forgecruise/local.yaml"
     local.write_text("{}\n")
-    with patch("forgecruise.config.subprocess.run", wraps=subprocess.run) as probe:
+    with patch("forgecruise.config.loader.subprocess.run", wraps=subprocess.run) as probe:
         for _ in range(3):
             load_local_overrides(temp_repo)
             _resolve_git_common_dir(temp_repo)
@@ -4747,3 +4747,78 @@ def test_spec_id_scope_local_only_env_and_fail_closed_resolution(
             spec_id="PROMOTE-DS-009",
             spec_scope="ds",
         )
+
+
+def test_config_package_acyclic_dag_ownership_and_tool_checkout_detection() -> None:
+    """Verify strict acyclic DAG (`enums` -> `{policies, verify}` -> `loader` -> `__init__`)."""
+    import ast
+    import importlib
+
+    import forgecruise.config as config_pkg
+    from forgecruise.config import enums, loader, policies, verify
+
+    assert config_pkg.ResearchPolicyConfig is policies.ResearchPolicyConfig
+    assert config_pkg.VerifyExecutorConfig is verify.VerifyExecutorConfig
+    assert config_pkg.resolve_research_docs_paths is loader.resolve_research_docs_paths
+    assert config_pkg._collect_local_only_violations is loader._collect_local_only_violations
+    assert config_pkg._read_yaml_mapping is enums._read_yaml_mapping
+
+    expected_allowed_config_imports: dict[str, set[str]] = {
+        "enums": set(),
+        "policies": {"forgecruise.config.enums"},
+        "verify": {"forgecruise.config.enums"},
+        "loader": {
+            "forgecruise.config.enums",
+            "forgecruise.config.policies",
+            "forgecruise.config.verify",
+        },
+    }
+    for mod_name, allowed in expected_allowed_config_imports.items():
+        mod = importlib.import_module(f"forgecruise.config.{mod_name}")
+        mod_path = Path(str(mod.__file__))
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        found_imports: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "forgecruise.config" or node.module.startswith(
+                    "forgecruise.config."
+                ):
+                    found_imports.add(node.module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "forgecruise.config" or alias.name.startswith(
+                        "forgecruise.config."
+                    ):
+                        found_imports.add(alias.name)
+        assert found_imports <= allowed, (
+            f"forgecruise.config.{mod_name} violated acyclic DAG imports: "
+            f"{sorted(found_imports - allowed)}"
+        )
+
+    # `verify.py` must never import or reference `ProjectConfig` or `loader` in code.
+    verify_tree = ast.parse(Path(str(verify.__file__)).read_text(encoding="utf-8"))
+    verify_names = {node.id for node in ast.walk(verify_tree) if isinstance(node, ast.Name)} | {
+        alias.name
+        for node in ast.walk(verify_tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assert "ProjectConfig" not in verify_names
+    assert "loader" not in verify_names
+
+    # Default `tool_repo_root` detection from `forgecruise/config/loader.py` resolves repo root.
+    repo_root = Path(__file__).resolve().parents[2]
+    tool_ctx = loader.WorkspaceContext(
+        mode=enums.WorkspaceMode.SINGLE_REPO,
+        workspace_root=repo_root,
+        control_root=repo_root,
+        config=ProjectConfig(),
+        specs_root=repo_root / "specs",
+        lessons_dir=repo_root / "specs" / "lessons",
+        state_dir=repo_root / ".forgecruise" / "state",
+        runtime_db=repo_root / ".forgecruise" / "state" / "runtime.db",
+        worktrees_dir=repo_root / ".forgecruise" / "state" / "worktrees",
+        target_repo=repo_root,
+    )
+    with pytest.raises(ConfigError, match="ForgeCruise tool repository"):
+        loader.resolve_research_docs_paths(tool_ctx)
