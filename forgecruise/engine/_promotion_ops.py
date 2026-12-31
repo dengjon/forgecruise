@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
     is_conflict_auto_resolve_eligible,
     is_promotion_conflict_auto_resolve_enabled,
     probe_pinned_conflict,
@@ -473,6 +474,8 @@ def converge_and_land_promotion(
     initial_round: int = 0,
     initial_prev_head_sha: str | None = None,
     initial_frozen_ledger: list[ReviewFinding] | None = None,
+    sync_pr_after_local_checks: bool = False,
+    conflict_reentry_full_and_delta: bool = False,
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Shared Promotion convergence, Gate #4 check, final-audit guard, and `MergeQueue.land()`."""
@@ -534,7 +537,7 @@ def converge_and_land_promotion(
         run=run,
         worktree_path=wt_path,
         base_sha=cur_audit_base_sha,
-        cfg=_build_conv_cfg(sync_after_local=False),
+        cfg=_build_conv_cfg(sync_after_local=sync_pr_after_local_checks),
         active_lessons=lessons,
         immutability_guard=guard,
         boundary_spec=live_envelope_spec,
@@ -547,6 +550,7 @@ def converge_and_land_promotion(
         initial_round=initial_round,
         initial_prev_head_sha=initial_prev_head_sha,
         initial_frozen_ledger=initial_frozen_ledger,
+        conflict_reentry_full_and_delta=conflict_reentry_full_and_delta,
         pre_commit_hook=pre_commit_hook,
         stop_event=stop_event,
     )
@@ -849,6 +853,9 @@ def resume_promotion_after_boundary_approval(
         handoff_stage=HandoffStage.CONVERGE,
         resolve_promo_envelope=_resolve_promo_envelope,
     )
+    post_conflict = has_committed_conflict_resolution(
+        runtime, spec_id=spec.id, branch_name=run.branch_name
+    )
     return converge_and_land_promotion(
         coordinator,
         runtime=runtime,
@@ -870,5 +877,7 @@ def resume_promotion_after_boundary_approval(
         initial_round=run.autofix_round,
         initial_prev_head_sha=initial_prev_head_sha,
         initial_frozen_ledger=frozen_ledger,
+        sync_pr_after_local_checks=post_conflict,
+        conflict_reentry_full_and_delta=post_conflict,
         stop_event=stop_event,
     )

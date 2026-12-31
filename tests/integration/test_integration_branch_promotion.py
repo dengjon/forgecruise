@@ -3054,3 +3054,337 @@ def test_promotion_awaiting_approval_conflict_defers_in_approve_and_poll_to_plan
     merged = engine.approve_pr(promo.id, approver="bob")
     assert merged.phase == RunPhase.MERGED
     assert "deferred-ok" in _git(temp_repo, "show", "main:app/service.py")
+
+
+def test_promotion_conflict_under_git_state_syncs_local_target_ref_before_audit(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`git_state` + `LocalGitAdapter` syncs local target ref after conflict fetch before Step 5."""
+    from forgecruise.models import CodingRequest, CodingResult
+
+    bare_origin = tmp_path / "bare-origin-gs-conflict.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    _git(temp_repo, "push", "-u", "origin", "main")
+
+    # Seed integration branch with a merged member spec
+    _git(temp_repo, "branch", "feat/promo-gs", "main")
+    _git(temp_repo, "push", "-u", "origin", "feat/promo-gs")
+
+    pushed_remote_drift = False
+
+    def _push_remote_main_conflict() -> str:
+        """Simulate an external push to origin/main via an isolated clone (LES-023)."""
+        ext_clone = tmp_path / "ext-clone-gs"
+        _git(tmp_path, "clone", str(bare_origin), str(ext_clone))
+        _git(ext_clone, "config", "user.name", "External")
+        _git(ext_clone, "config", "user.email", "ext@example.com")
+        _git(ext_clone, "checkout", "main")
+        (ext_clone / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return f"remote-main {name}"\n',
+            encoding="utf-8",
+        )
+        _git(ext_clone, "add", "app/service.py")
+        _git(ext_clone, "commit", "-m", "feat: external remote main conflict")
+        _git(ext_clone, "push", "origin", "main")
+        return _git(ext_clone, "rev-parse", "HEAD")
+
+    remote_target_sha_holder: list[str] = []
+
+    class _RemoteDriftHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal pushed_remote_drift
+            pr = super().ensure_pull_request(**kwargs)
+            if (
+                not pushed_remote_drift
+                and kwargs.get("branch_name") == "feat/promo-gs"
+                and kwargs.get("refresh_number") is None
+            ):
+                pushed_remote_drift = True
+                # External push advances origin/main while local refs/heads/main stays stale!
+                remote_sha = _push_remote_main_conflict()
+                remote_target_sha_holder.append(remote_sha)
+                return pr.model_copy(update={"mergeable": False})
+            return pr
+
+    class _ResolveRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"gs-resolved {name}"\n',
+                    encoding="utf-8",
+                )
+                return CodingResult(summary="Resolved git_state conflict", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "handoff_mode": HandoffMode.GIT_STATE,
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "promotion_autofix": True,
+            "protected_branches": [],
+            "default_verify_cmd": "true",
+        }
+    )
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RemoteDriftHost(temp_repo, runtime_store)
+    runner = _ResolveRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"gs-src {name}"\n'
+                    )
+                }
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        handoff_channel=channel,
+    )
+
+    # First merge member FIX-001 into feat/promo-gs (disable git_state briefly or run directly)
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="gs-member",
+        target_branch="feat/promo-gs",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick(spec_id=sub.id)[0].phase == RunPhase.MERGED
+    _git(temp_repo, "push", "origin", "feat/promo-gs")
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-gs-sync",
+        target_branch="main",
+        promote_from="feat/promo-gs",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Keep local HEAD on a neutral branch? No, main is checked out cleanly in temp_repo,
+    # so sync_local_target_branch_from_origin fast-forwards main cleanly after conflict fetch.
+    runs = engine.tick(spec_id=promo.id)
+    assert len(runs) == 1
+    assert pushed_remote_drift is True
+    assert len(remote_target_sha_holder) == 1
+    # Step 5 audit_promotion must NOT trip false target-rollback; Promotion lands cleanly!
+    assert runs[0].phase == RunPhase.MERGED, runs[0].status_reason
+    assert "gs-resolved" in _git(temp_repo, "show", "main:app/service.py")
+    assert _git(temp_repo, "merge-base", "--is-ancestor", remote_target_sha_holder[0], "main") == ""
+
+
+def test_promotion_boundary_resume_after_conflict_delays_push_until_local_checks_pass(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Resuming Gate #2 after an unpushed Promotion conflict merge delays push until checks pass."""
+    from forgecruise.models import (
+        CodingRequest,
+        CodingResult,
+        FindingSeverity,
+        ReviewFinding,
+        ReviewRequest,
+        ReviewResult,
+    )
+
+    timeline: list[str] = []
+    push_events: list[tuple[str, bool]] = []
+    review_count = 0
+
+    class _ConflictThenGate2Runner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object = None,
+        ) -> CodingResult:
+            _ = stop_event
+            if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                timeline.append("conflict_resolve")
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"resolved-v1 {name}"\n',
+                    encoding="utf-8",
+                )
+                return CodingResult(summary="Resolved conflict", duration_ms=10)
+            if request.is_autofix:
+                timeline.append("autofix_gate2")
+                # Fix finding AND touch protected path -> triggers waivable Gate #2 pause
+                # BEFORE the conflict merge commit M is pushed!
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"resolved-v2 {name}"\n',
+                    encoding="utf-8",
+                )
+                wf_path = request.worktree_path / ".github" / "workflows" / "promo_check.yml"
+                wf_path.parent.mkdir(parents=True, exist_ok=True)
+                wf_path.write_text("name: Promo Check\n", encoding="utf-8")
+                return CodingResult(summary="Auto-fix with protected workflow", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, *, stop_event: object = None) -> ReviewResult:
+            nonlocal review_count
+            _ = stop_event
+            review_count += 1
+            timeline.append(f"review:{request.review_mode.value}")
+            # First Holistic Review (on unpushed M) emits 1 blocker so Auto-Fix triggers Gate #2
+            if review_count == 1 and request.spec.is_promotion:
+                return ReviewResult(
+                    summary="Needs v2 greeting",
+                    findings=[
+                        ReviewFinding(
+                            id=f"{request.run_id}-r{request.round_num}-f1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Update greeting to v2",
+                            detail="Use resolved-v2 greeting string.",
+                            file_path="app/service.py",
+                            line=2,
+                        )
+                    ],
+                    duration_ms=10,
+                )
+            return super().run_review(request)
+
+    class _TrackingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("refresh_number") is None:
+                head_arg = str(kwargs.get("head_sha") or "")
+                force_arg = bool(kwargs.get("force_push", True))
+                push_events.append((head_arg, force_arg))
+                timeline.append(f"push:{head_arg[:8]}:force={force_arg}")
+            return super().ensure_pull_request(**kwargs)
+
+    class _OrderedSandbox(GitWorktreeSandbox):
+        def run_verify(self, worktree_path: Path, verify_cmd: str, **kwargs: object):  # type: ignore[no-untyped-def]
+            timeline.append("verify")
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)  # type: ignore[arg-type]
+
+        def run_verify_with_trial_merge(
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **kwargs: object
+        ):  # type: ignore[no-untyped-def]
+            timeline.append("verify")
+            return super().run_verify_with_trial_merge(
+                worktree_path,
+                target_branch,
+                verify_cmd,
+                **kwargs,  # type: ignore[arg-type]
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "promotion_autofix": True,
+            "protected_branches": ["main"],
+            "default_verify_cmd": "true",
+        }
+    )
+    runner = _ConflictThenGate2Runner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"src-v1 {name}"\n'
+                    )
+                }
+            )
+        }
+    )
+    host = _TrackingHost(temp_repo, runtime_store)
+    sandbox = _OrderedSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bresume-member",
+        target_branch="feat/promo-bresume",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick(spec_id=sub.id)[0].phase == RunPhase.MERGED
+    old_head = _git(temp_repo, "rev-parse", "refs/heads/feat/promo-bresume")
+
+    _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"main-v1 {name}"\n'},
+        "feat: conflicting main edit before promotion",
+    )
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-bresume-conflict",
+        target_branch="main",
+        promote_from="feat/promo-bresume",
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo.id)
+    timeline.clear()
+    push_events.clear()
+    review_count = 0
+
+    # Tick 1: resolves conflict locally -> Review #1 blocks -> Auto-Fix pauses at Gate #2
+    # WITHOUT pushing M or M2!
+    runs1 = engine.tick(spec_id=promo.id)
+    assert len(runs1) == 1
+    paused_g2 = runs1[0]
+    assert paused_g2.phase == RunPhase.NEEDS_HUMAN
+    assert paused_g2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_g2.head_sha is not None and paused_g2.head_sha != old_head
+    # Only the pre-conflict PR head H was synced before Gate #2 pause; M/M2 were never pushed!
+    assert all(sha == old_head for sha, _force in push_events)
+
+    # Approve Gate #2 and resume Promotion!
+    engine.request_boundary_approval(promo.id, run_id=paused_g2.id, expected_sha=paused_g2.head_sha)
+    timeline.clear()
+    push_events.clear()
+
+    runs2 = engine.tick(spec_id=promo.id)
+    assert len(runs2) == 1
+    resumed = runs2[0]
+    assert resumed.id == paused_g2.id
+    assert resumed.phase == RunPhase.NEEDS_HUMAN
+    assert resumed.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert resumed.head_sha == paused_g2.head_sha
+
+    # On Gate #2 resume, M2 MUST be pushed with force_push=False ONLY AFTER Review AND Verify!
+    push_tag = f"push:{paused_g2.head_sha[:8]}:force=False"
+    assert push_tag in timeline
+    assert push_events == [(paused_g2.head_sha, False)]
+    push_idx = timeline.index(push_tag)
+    assert "verify" in timeline and timeline.index("verify") < push_idx
+    assert any(timeline.index(ev) < push_idx for ev in timeline if ev.startswith("review:"))
+
+    merged = engine.approve_pr(promo.id, approver="lead")
+    assert merged.phase == RunPhase.MERGED
+    assert "resolved-v2" in _git(temp_repo, "show", "main:app/service.py")

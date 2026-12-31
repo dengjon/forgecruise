@@ -2150,8 +2150,40 @@ def handle_convergence_conflict(
             reason=msg,
         )
 
+    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+        try:
+            runtime.sync_local_target_branch_from_origin(spec.target_branch)
+        except WorkspaceError as exc:
+            paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=run.base_sha or "",
+                head_sha=head_sha,
+                reason=str(exc),
+            )
+
     live_eval_spec = eval_spec
-    if boundary_spec_resolver is not None:
+    if spec.is_promotion and probe.target_sha:
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        try:
+            _, live_eval_spec, _ = PromotionEnvelope(runtime).compute_promotion_envelope_and_digest(
+                spec,
+                source_sha=head_sha,
+                target_sha=probe.target_sha,
+                audit_base_sha=base_sha or run.base_sha or "",
+            )
+        except WorkspaceError as exc:
+            paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=run.base_sha or "",
+                head_sha=head_sha,
+                reason=str(exc),
+            )
+    elif boundary_spec_resolver is not None:
         try:
             live_eval_spec, _ = boundary_spec_resolver(base_sha or run.base_sha or "", head_sha)
         except WorkspaceError as exc:
@@ -2163,16 +2195,18 @@ def handle_convergence_conflict(
                 head_sha=head_sha,
                 reason=str(exc),
             )
-        if not is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=live_eval_spec):
-            msg = f"{pr_label} has a Git merge conflict with {spec.target_branch}."
-            paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
-            return ConflictResolutionOutcome(
-                resolved=False,
-                run=paused,
-                base_sha=run.base_sha or "",
-                head_sha=head_sha,
-                reason=msg,
-            )
+    if (spec.is_promotion or boundary_spec_resolver is not None) and (
+        not is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=live_eval_spec)
+    ):
+        msg = f"{pr_label} has a Git merge conflict with {spec.target_branch}."
+        paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+        return ConflictResolutionOutcome(
+            resolved=False,
+            run=paused,
+            base_sha=run.base_sha or "",
+            head_sha=head_sha,
+            reason=msg,
+        )
 
     return resolve_merge_conflict(
         runtime,
