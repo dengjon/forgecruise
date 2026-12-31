@@ -1271,6 +1271,9 @@ def apply_reserved_candidate_lesson(
             f"expected {expected_digest}, got {actual_digest}."
         )
 
+    # Writer setup creates directories and recovers journals before yielding.
+    _assert_no_symlink_ancestors(lessons_dir, label="lessons directory")
+    _assert_no_symlink_ancestors(dest_file, label="lesson destination")
     lesson_store = FilesystemLessonStore(lessons_dir, tx_dir=state_dir)
     with (
         ProcessFileLock(state_dir / "lessons.lock", mode=lock_mode),

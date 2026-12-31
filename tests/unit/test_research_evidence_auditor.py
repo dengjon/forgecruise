@@ -31,6 +31,7 @@ from forgecruise.research.audit import (
     ScenarioFixture,
 )
 from forgecruise.research.evidence_auditor import (
+    MAX_EVIDENCE_DIFF_EXCERPT_CHARS,
     MAX_EVIDENCE_REPORT_EXCERPT_CHARS,
     EvidenceAuditConfigError,
     HeadlessEvidenceSchemaAdapter,
@@ -225,6 +226,29 @@ def _make_sample_context(
         ),
     )
     return request, spec, sealed, det_audit, plan
+
+
+def test_large_sealed_blobs_are_redacted_then_bounded(tmp_path: Path) -> None:
+    # The PEM footer lies beyond the old 512 KiB read limit.
+    label = "RSA PRIVATE KEY"
+    secret = f"-----BEGIN {label}-----\n" + "secret\n" * 80000
+    payload = secret + f"-----END {label}-----\n" + "observed\n" * 2000
+    request, spec, sealed, audit, _ = _make_sample_context(
+        tmp_path, report_text="Report\n" + payload, diff_text="+++ b/algo.py\n" + payload
+    )
+    packet = compile_sealed_evidence_packet(
+        request=request, spec=spec, sealed_bundle=sealed, deterministic_audit=audit
+    )
+    assert packet.bounded_report_excerpt.startswith("Report\n[REDACTED]")
+    assert packet.candidate_diff_excerpt.startswith("+++ b/algo.py\n[REDACTED]")
+    for excerpt, limit in (
+        (packet.bounded_report_excerpt, MAX_EVIDENCE_REPORT_EXCERPT_CHARS),
+        (packet.candidate_diff_excerpt, MAX_EVIDENCE_DIFF_EXCERPT_CHARS),
+    ):
+        assert "secret" not in excerpt
+        assert "observed" in excerpt
+        assert "[truncated]" in excerpt
+        assert len(excerpt) <= limit
 
 
 def test_zero_lessons_epistemic_isolation_and_secret_redaction_before_truncation(
@@ -632,6 +656,58 @@ def test_skeptic_downgrade_and_incomplete_timeout_block_promote_fail_closed(
     assert "PROMOTE" not in timed_out.admissible_actions
     assert timeout_pat not in timed_out.verdict.rationale
     assert timed_out.incomplete_reasons
+
+
+@pytest.mark.parametrize("stage", ["collecting", "auditing"])
+def test_legacy_live_reaudit_failure_preserves_closeout(
+    tmp_path: Path, temp_repo: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from tests.unit.test_research_lane_and_closeout import _setup_research_env
+
+    engine, _, store, _, _, spec = _setup_research_env(tmp_path, temp_repo)
+    with store:
+        lane = engine.research_lane
+        run = lane.execute_research_spec(spec)
+        att = store.get_active_research_attempt("demo", spec.id)
+        assert att is not None and att.audit_sha
+        legacy = {
+            "finding": "supported",
+            "reusable_patch": True,
+            "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        }
+        store._conn.execute(
+            "UPDATE research_attempts SET verdict_json = ? WHERE attempt_id = ?",
+            (json.dumps(legacy), att.attempt_id),
+        )
+        store._conn.commit()
+        failures = []
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            failures.append(store.get_research_attempt(att.attempt_id).substate)
+            if stage == "collecting":
+                raise OSError("collection unavailable")
+            raise EvidenceAuditConfigError("auditor unavailable")
+
+        if stage == "collecting":
+            monkeypatch.setattr(lane._resolve_backend(att.backend), "collect_sealed", fail)
+        else:
+            monkeypatch.setattr(
+                "forgecruise.engine.research_lane.resolve_evidence_audit_adapters", fail
+            )
+
+        engine.reconcile_interrupted_runs()
+        assert failures == [stage]
+        recovered = store.get_research_attempt(att.attempt_id)
+        assert recovered is not None and recovered.substate == "awaiting_decision"
+        assert recovered.audit_sha == att.audit_sha
+        assert recovered.auditor_report_sha is None and recovered.skeptic_report_sha is None
+        verdict = json.loads(recovered.verdict_json or "{}")
+        assert verdict["evidence_audit_complete"] is False
+        assert verdict["reusable_patch"] is False
+        assert verdict["admissible_actions"] == ["REWRITE", "DROP", "DEFER"]
+        assert lane.preview(spec.id, action="drop").action == "DROP"
+        assert all(r.id != run.id for r in engine.reconcile_interrupted_runs())
+        assert failures == [stage]
 
 
 def test_reconciler_recovered_exit_and_pre_feat_087_pending_route_through_0_lessons_audit(

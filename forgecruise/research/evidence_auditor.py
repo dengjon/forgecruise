@@ -297,6 +297,7 @@ def _read_sealed_blob_text(
     digest: str | None,
     *,
     max_chars: int,
+    max_bytes: int = MAX_EVIDENCE_BLOB_READ_BYTES,
 ) -> str:
     """Safely read and redact a sealed controller blob without following symlinks."""
     if not digest:
@@ -307,7 +308,7 @@ def _read_sealed_blob_text(
     try:
         raw_bytes = _open_regular_file_nofollow_bounded(
             blob_path,
-            max_bytes=MAX_EVIDENCE_BLOB_READ_BYTES,
+            max_bytes=max_bytes,
             reject_hardlinks=False,
         )
     except (ExchangeError, OSError):
@@ -432,14 +433,18 @@ def compile_sealed_evidence_packet(
                 }
             )
 
+    # The no-follow reader rejects oversized files outright. Read within the
+    # sealing quota, then redact the entire payload before limiting prompt text.
     report_excerpt = _read_sealed_blob_text(
         sealed_bundle,
         sealed_bundle.bundle.report_sha,
+        max_bytes=request.effective_budget.output_bytes,
         max_chars=MAX_EVIDENCE_REPORT_EXCERPT_CHARS,
     )
     diff_excerpt = _read_sealed_blob_text(
         sealed_bundle,
         sealed_bundle.bundle.finalist_patch_sha,
+        max_bytes=request.effective_budget.output_bytes,
         max_chars=MAX_EVIDENCE_DIFF_EXCERPT_CHARS,
     )
 

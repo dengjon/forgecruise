@@ -1919,10 +1919,24 @@ class ResearchLaneCoordinator:
                                         staged=self._exchanges_by_attempt.get(attempt.attempt_id),
                                         allow_reaudit_pending=True,
                                     )
-                                    recovered.append(re_audited)
-                                    continue
+                                    # An infra pause cannot overwrite a sealed audit. If the
+                                    # same legacy verdict is still in flight, finish it via
+                                    # the fail-closed recovery below instead of retrying it.
+                                    current = self.runtime.store.get_research_attempt(
+                                        attempt.attempt_id
+                                    )
+                                    if (
+                                        current is None
+                                        or current.epoch != attempt.epoch
+                                        or current.lease_generation != attempt.lease_generation
+                                        or current.substate not in {"collecting", "auditing"}
+                                        or current.audit_sha != attempt.audit_sha
+                                        or current.verdict_json != attempt.verdict_json
+                                    ):
+                                        recovered.append(re_audited)
+                                        continue
 
-                    # Pre-FEAT-087 attempt without live reconstructable bundle/deadline:
+                    # Pre-FEAT-087 attempt without a successful re-audit:
                     # strip PROMOTE & reusable_patch fail-closed without clobbering REWRITE/DEFER.
                     verdict_meta = dict(verdict_meta)
                     verdict_meta["evidence_audit_complete"] = False

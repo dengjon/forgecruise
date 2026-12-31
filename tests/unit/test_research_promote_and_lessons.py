@@ -747,6 +747,30 @@ def test_falsified_drop_distills_candidate_lesson_idempotently_while_inconclusiv
         store_inc.close()
 
 
+def test_reserved_lesson_rejects_symlink_before_writer_setup(tmp_path: Path) -> None:
+    from forgecruise.ops.proposal_writer import (
+        SpecProposalConflictError,
+        apply_reserved_candidate_lesson,
+    )
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(outside, target_is_directory=True)
+    lessons_dir = link / "specs" / "lessons"
+    rendered = b"id: LES-001\n"
+    with pytest.raises(SpecProposalConflictError, match="symlink"):
+        apply_reserved_candidate_lesson(
+            lessons_dir,
+            state_dir=tmp_path / "state",
+            reserved_lesson_id="LES-001",
+            dest_file=lessons_dir / "LES-001.yaml",
+            rendered_bytes=rendered,
+            expected_digest=hashlib.sha256(rendered).hexdigest(),
+        )
+    assert not list(outside.iterdir())
+
+
 def test_apply_reserved_candidate_lesson_acquires_lessons_dir_flock(tmp_path: Path) -> None:
     """`apply_reserved_candidate_lesson` synchronizes on `flock(lessons_dir)` as well as lock."""
     import fcntl
