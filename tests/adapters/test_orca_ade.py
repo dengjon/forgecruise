@@ -3749,3 +3749,1160 @@ def test_orca_worktree_sandbox_assembles_pinned_submodules_across_all_three_chec
         )
     finally:
         sb_reuse.cleanup_worktree(wt_reuse)
+
+
+def _setup_orca_remote_and_client(
+    temp_repo: Path, tmp_path: Path
+) -> tuple[Path, Path, dict[str, Path], list[str], OrcaCLIClient]:
+    """Attach a local bare `origin` remote to `temp_repo` and build a fake Orca client."""
+    bare_origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    _git(temp_repo, "push", "-u", "origin", "main")
+
+    orca_wt_root = tmp_path / "orca-ff-wts"
+    orca_wt_root.mkdir()
+    created_wts: dict[str, Path] = {}
+    rm_calls: list[str] = []
+
+    class _FastForwardOrcaClient(OrcaCLIClient):
+        def __init__(self) -> None:
+            self.environment = "local"
+
+        def repo_list(self) -> list[dict[str, Any]]:
+            return [{"id": "repo_ff", "path": str(temp_repo.resolve())}]
+
+        def worktree_list_payload(
+            self, *, repo_selector: str | None = None, limit: int | None = None
+        ) -> dict[str, Any]:
+            _ = repo_selector, limit
+            items = []
+            for wt_id, wt_path in created_wts.items():
+                if wt_path.is_dir():
+                    br_proc = subprocess.run(
+                        [
+                            "/usr/bin/git",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "symbolic-ref",
+                            "--short",
+                            "-q",
+                            "HEAD",
+                        ],
+                        cwd=wt_path,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    br = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
+                    items.append(
+                        {
+                            "id": wt_id,
+                            "repoId": "repo_ff",
+                            "path": str(wt_path),
+                            "branch": br,
+                        }
+                    )
+            return {"ok": True, "result": {"worktrees": items}}
+
+        def worktree_create(
+            self,
+            *,
+            repo_selector: str,
+            name: str,
+            base_branch: str | None = None,
+            branch: str | None = None,
+            setup_policy: str | None = None,
+        ) -> dict[str, Any]:
+            _ = repo_selector, setup_policy
+            wt_path = orca_wt_root / name
+            if branch:
+                _git(
+                    temp_repo, "worktree", "add", "-b", branch, str(wt_path), base_branch or "HEAD"
+                )
+            else:
+                _git(temp_repo, "worktree", "add", "--detach", str(wt_path), base_branch or "HEAD")
+            wt_id = f"repo_ff::{wt_path}"
+            created_wts[wt_id] = wt_path
+            return {
+                "ok": True,
+                "result": {"worktree": {"id": wt_id, "repoId": "repo_ff", "path": str(wt_path)}},
+            }
+
+        def worktree_rm(self, selector: str, *, force: bool = False) -> dict[str, Any]:
+            _ = force
+            rm_calls.append(selector)
+            wt_id = selector.removeprefix("id:")
+            wt_path = created_wts.pop(wt_id, None)
+            if wt_path and wt_path.exists():
+                subprocess.run(
+                    [
+                        "/usr/bin/git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--force",
+                        str(wt_path),
+                    ],
+                    cwd=temp_repo,
+                    check=False,
+                    capture_output=True,
+                )
+            return {"ok": True}
+
+    return bare_origin, orca_wt_root, created_wts, rm_calls, _FastForwardOrcaClient()
+
+
+def _clone_pusher(bare_origin: Path, dest: Path) -> Path:
+    _git(bare_origin.parent, "clone", str(bare_origin), str(dest))
+    _git(dest, "config", "user.name", "Remote User")
+    _git(dest, "config", "user.email", "remote@example.com")
+    return dest
+
+
+def test_orca_retained_worktree_fast_forwards_on_remote_advancement_and_promotion(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-048: Clean retained Orca worktrees fast-forward over linear & merge commits."""
+    import forgecruise.ade.orca as orca_mod
+
+    bare_origin, orca_wt_root, _created_wts, _rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+    )
+
+    branch = "fc/FIX-048-demo"
+    wt, base_sha = sb.prepare_worktree("FIX-048", branch, "main")
+    try:
+        (wt / "app" / "step1.py").write_text("STEP = 1\n", encoding="utf-8")
+        sha1 = sb.commit_all(wt, "feat: step 1")
+        _git(wt, "push", "-u", "origin", branch)
+
+        # Remote advances linearly via another checkout / manual push
+        pusher = _clone_pusher(bare_origin, tmp_path / "pusher")
+        _git(pusher, "checkout", "-b", branch, f"origin/{branch}")
+        (pusher / "app" / "step2.py").write_text("STEP = 2\n", encoding="utf-8")
+        _git(pusher, "add", "app/step2.py")
+        _git(pusher, "commit", "-m", "feat: manual push step 2")
+        sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        recorded_git: list[list[str]] = []
+        writable_calls: list[Path] = []
+        orig_run_git = sb._run_git
+        orig_writable = orca_mod._make_scratch_tree_writable
+
+        def spy_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            recorded_git.append(list(args))
+            return orig_run_git(args, **kwargs)
+
+        def spy_writable(root: Path) -> None:
+            writable_calls.append(root)
+            orig_writable(root)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "_run_git", spy_run_git)
+            patch.setattr(orca_mod, "_make_scratch_tree_writable", spy_writable)
+            reused, mb = sb.checkout_existing_branch("FIX-048", branch, "main")
+
+        assert reused.resolve() == wt.resolve()
+        assert mb == base_sha
+        assert sb.get_head_sha(reused) == sha2
+        assert (reused / "app" / "step2.py").read_text(encoding="utf-8") == "STEP = 2\n"
+        assert [
+            "-c",
+            "submodule.recurse=false",
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            sha2,
+        ] in recorded_git
+        assert not any(cmd[:2] == ["reset", "--hard"] for cmd in recorded_git)
+        assert not writable_calls
+
+        # Remote advances over a 2-parent merge commit (main merged into branch)
+        _git(pusher, "checkout", "main")
+        (pusher / "app" / "main_update.py").write_text("MAIN = True\n", encoding="utf-8")
+        _git(pusher, "add", "app/main_update.py")
+        _git(pusher, "commit", "-m", "chore: main update")
+        main_sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", "main")
+
+        _git(pusher, "checkout", branch)
+        _git(pusher, "merge", "--no-ff", "main", "-m", "merge main into branch")
+        merge_sha = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        reused2, mb2 = sb.checkout_existing_branch("FIX-048", branch, "main")
+        assert reused2.resolve() == wt.resolve()
+        assert mb2 == main_sha2
+        assert sb.get_head_sha(reused2) == merge_sha
+        assert (reused2 / "app" / "main_update.py").read_text(encoding="utf-8") == "MAIN = True\n"
+
+        # prepare_promotion_worktree also reuses and fast-forwards retained worktree
+        (pusher / "app" / "promo_step.py").write_text("PROMO = 1\n", encoding="utf-8")
+        _git(pusher, "add", "app/promo_step.py")
+        _git(pusher, "commit", "-m", "feat: promo step")
+        sha3 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        promo_wt, promo_mb, promo_head = sb.prepare_promotion_worktree("PROMO-048", branch, "main")
+        assert promo_wt.resolve() == wt.resolve()
+        assert promo_mb == main_sha2
+        assert promo_head == sha3
+        assert sb.get_head_sha(promo_wt) == sha3
+
+        # Post-merge HEAD mismatch verification fails closed
+        (pusher / "app" / "step4.py").write_text("STEP = 4\n", encoding="utf-8")
+        _git(pusher, "add", "app/step4.py")
+        _git(pusher, "commit", "-m", "feat: step 4")
+        sha4 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        real_get_head = sb.get_head_sha
+        head_calls = 0
+
+        def bad_post_merge_head(path: Path) -> str:
+            nonlocal head_calls
+            head_calls += 1
+            actual = real_get_head(path)
+            if actual == sha4:
+                return sha1
+            return actual
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "get_head_sha", bad_post_merge_head)
+            with pytest.raises(WorkspaceError, match="Orca fast-forward left HEAD at"):
+                sb.checkout_existing_branch("FIX-048", branch, "main")
+        assert head_calls >= 1
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_orca_retained_worktree_fails_closed_on_divergence_dirt_ignore_collision_and_wrong_head(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-048: Retained worktree fails closed on divergence, dirt, ignores, and wrong HEAD."""
+    bare_origin, orca_wt_root, created_wts, rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+    )
+    branch = "fc/FIX-048-guards"
+    wt, _ = sb.prepare_worktree("FIX-048-G", branch, "main")
+    try:
+        (wt / ".gitignore").write_text("ignored_output.txt\n", encoding="utf-8")
+        (wt / "app" / "base.py").write_text("BASE = 1\n", encoding="utf-8")
+        sha1 = sb.commit_all(wt, "feat: base")
+        _git(wt, "push", "-u", "origin", branch)
+
+        # 1. Ahead local commit rejected without mutating or removing worktree
+        (wt / "app" / "local_ahead.py").write_text("AHEAD = 1\n", encoding="utf-8")
+        ahead_sha = sb.commit_all(wt, "feat: unpushed local")
+        with pytest.raises(WorkspaceError, match="Orca checkout differs from resolved branch SHA"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == ahead_sha
+        assert not rm_calls
+
+        # 2. Diverged history rejected
+        pusher = _clone_pusher(bare_origin, tmp_path / "pusher-guard")
+        _git(pusher, "checkout", "-b", branch, f"origin/{branch}")
+        (pusher / "app" / "remote_div.py").write_text("REMOTE = 1\n", encoding="utf-8")
+        _git(pusher, "add", "app/remote_div.py")
+        _git(pusher, "commit", "-m", "feat: remote diverge")
+        sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        with pytest.raises(WorkspaceError, match="Orca checkout differs from resolved branch SHA"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == ahead_sha
+
+        # Reset wt back to sha1 cleanly for remaining checks (sha1 is strict ancestor of sha2)
+        _git(wt, "reset", "--hard", sha1)
+
+        # 3. `merge-base --is-ancestor` Git error fails closed
+        orig_run_git = sb._run_git
+
+        def fail_merge_base(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal: bad object")
+            return orig_run_git(args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "_run_git", fail_merge_base)
+            with pytest.raises(
+                WorkspaceError, match="Orca checkout differs from resolved branch SHA"
+            ):
+                sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+
+        # 4. Staged dirt rejected
+        (wt / "app" / "staged.py").write_text("STAGED = 1\n", encoding="utf-8")
+        _git(wt, "add", "app/staged.py")
+        with pytest.raises(WorkspaceError, match="Refusing dirty Orca worktree"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+        _git(wt, "rm", "-f", "app/staged.py")
+
+        # 5. Unstaged dirt rejected
+        (wt / "app" / "base.py").write_text("BASE = 999\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="Refusing dirty Orca worktree"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+        _git(wt, "checkout", "--", "app/base.py")
+
+        # 6. Untracked file rejected
+        untracked = wt / "app" / "untracked.py"
+        untracked.write_text("UNTRACKED = 1\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="Refusing dirty Orca worktree"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+        untracked.unlink()
+
+        # 7. Ignored-file overwrite collision rejected by `--no-overwrite-ignore`
+        (pusher / "ignored_output.txt").write_text("REMOTE_TRACKED\n", encoding="utf-8")
+        _git(pusher, "add", "-f", "ignored_output.txt")
+        _git(pusher, "commit", "-m", "feat: track previously ignored file")
+        sha3 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        ignored_local = wt / "ignored_output.txt"
+        ignored_local.write_text("KEEP_LOCAL_IGNORED\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="Git command failed"):
+            sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+        assert ignored_local.read_text(encoding="utf-8") == "KEEP_LOCAL_IGNORED\n"
+        ignored_local.unlink()
+
+        # 8. Detached HEAD on retained worktree fails closed (never falls through to checkout -B)
+        _git(wt, "checkout", "--detach", sha1)
+        with pytest.raises(WorkspaceError, match="detached HEAD"):
+            sb._align_worktree_checkout(
+                wt,
+                branch,
+                sha3,
+                spec_id="FIX-048-G",
+                verified_owned=True,
+                reset_if_on_branch=False,
+                newly_created=False,
+            )
+        assert _git(wt, "rev-parse", "HEAD") == sha1
+
+        # 9. Wrong checked-out branch on retained worktree fails closed without detaching holder
+        holder_wt = orca_wt_root / "FIX-048-G-HOLDER"
+        _git(temp_repo, "worktree", "add", str(holder_wt), branch)
+        try:
+            _git(wt, "checkout", "-b", "fc/FIX-048-wrong", sha1)
+            with pytest.raises(WorkspaceError, match="on branch 'fc/FIX-048-wrong'"):
+                sb._align_worktree_checkout(
+                    wt,
+                    branch,
+                    sha3,
+                    spec_id="FIX-048-G",
+                    verified_owned=True,
+                    reset_if_on_branch=False,
+                    newly_created=False,
+                )
+            assert _git(holder_wt, "symbolic-ref", "--short", "HEAD") == branch
+            assert _git(wt, "symbolic-ref", "--short", "HEAD") == "fc/FIX-048-wrong"
+        finally:
+            _git(temp_repo, "worktree", "remove", "--force", str(holder_wt))
+
+        # Restore wt to branch and verify fast-forward to sha3 now succeeds cleanly
+        _git(wt, "checkout", branch)
+        reused, _ = sb.checkout_existing_branch("FIX-048-G", branch, "main")
+        assert reused.resolve() == wt.resolve()
+        assert sb.get_head_sha(reused) == sha3
+        assert sha2 != sha3
+        assert wt in created_wts.values()
+        assert not rm_calls
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_orca_fresh_checkout_existing_and_promotion_protect_local_tips_and_holders(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FIX-048: Fresh checkout_existing_branch & promotion guard local tips and branch holders."""
+    bare_origin, orca_wt_root, created_wts, _rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+    )
+    pusher = _clone_pusher(bare_origin, tmp_path / "pusher-fresh")
+
+    # 1. Local branch ahead of origin -> fresh checkout_existing_branch & promotion fail closed
+    branch_ahead = "fc/FIX-048-ahead"
+    _git(pusher, "checkout", "-b", branch_ahead, "origin/main")
+    (pusher / "app" / "remote1.py").write_text("R = 1\n", encoding="utf-8")
+    _git(pusher, "add", "app/remote1.py")
+    _git(pusher, "commit", "-m", "remote base")
+    remote_sha = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", branch_ahead)
+    _git(temp_repo, "fetch", "origin")
+
+    tmp_wt = tmp_path / "tmp-ahead"
+    _git(temp_repo, "worktree", "add", "-b", branch_ahead, str(tmp_wt), remote_sha)
+    (tmp_wt / "app" / "local_only.py").write_text("LOCAL = 1\n", encoding="utf-8")
+    _git(tmp_wt, "add", "app/local_only.py")
+    _git(tmp_wt, "commit", "-m", "local unpushed")
+    local_ahead_sha = _git(tmp_wt, "rev-parse", "HEAD")
+    _git(temp_repo, "worktree", "remove", "--force", str(tmp_wt))
+
+    with pytest.raises(WorkspaceError, match="ahead of or diverged"):
+        sb.checkout_existing_branch("FIX-048-A", branch_ahead, "main")
+    with pytest.raises(WorkspaceError, match="ahead of or diverged"):
+        sb.prepare_promotion_worktree("PROMO-048-A", branch_ahead, "main")
+    assert _git(temp_repo, "rev-parse", f"refs/heads/{branch_ahead}") == local_ahead_sha
+    assert not created_wts
+
+    # 2. Local branch diverged from origin -> fails closed
+    (pusher / "app" / "remote2.py").write_text("R = 2\n", encoding="utf-8")
+    _git(pusher, "add", "app/remote2.py")
+    _git(pusher, "commit", "-m", "remote diverge")
+    _git(pusher, "push", "origin", branch_ahead)
+    _git(temp_repo, "fetch", "origin")
+
+    with pytest.raises(WorkspaceError, match="ahead of or diverged"):
+        sb.checkout_existing_branch("FIX-048-A", branch_ahead, "main")
+    assert _git(temp_repo, "rev-parse", f"refs/heads/{branch_ahead}") == local_ahead_sha
+    assert not created_wts
+
+    # 3. Local branch is a strict ancestor of origin (no holder) -> fresh checkout succeeds
+    branch_ff = "fc/FIX-048-fresh-ff"
+    _git(pusher, "checkout", "-b", branch_ff, "origin/main")
+    (pusher / "app" / "ff1.py").write_text("FF = 1\n", encoding="utf-8")
+    _git(pusher, "add", "app/ff1.py")
+    _git(pusher, "commit", "-m", "ff 1")
+    ff1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", branch_ff)
+    _git(temp_repo, "fetch", "origin")
+    _git(temp_repo, "branch", branch_ff, ff1)
+
+    (pusher / "app" / "ff2.py").write_text("FF = 2\n", encoding="utf-8")
+    _git(pusher, "add", "app/ff2.py")
+    _git(pusher, "commit", "-m", "ff 2")
+    ff2 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", branch_ff)
+    _git(temp_repo, "fetch", "origin")
+
+    wt_ff, _ = sb.checkout_existing_branch("FIX-048-FF", branch_ff, "main")
+    try:
+        assert sb.get_head_sha(wt_ff) == ff2
+        assert _git(temp_repo, "rev-parse", f"refs/heads/{branch_ff}") == ff2
+    finally:
+        sb.cleanup_worktree(wt_ff)
+
+    # 4. Another verified-owned worktree holding branch (unlisted by Orca) is NEVER detached
+    owned_holder = orca_wt_root / "FIX-048-OWNED-HOLDER"
+    _git(temp_repo, "worktree", "add", str(owned_holder), branch_ff)
+    try:
+        with pytest.raises(WorkspaceError, match="already checked out in worktree"):
+            sb.checkout_existing_branch("FIX-048-NEW", branch_ff, "main")
+        with pytest.raises(WorkspaceError, match="already checked out in worktree"):
+            sb.prepare_promotion_worktree("PROMO-048-NEW", branch_ff, "main")
+        assert _git(owned_holder, "symbolic-ref", "--short", "HEAD") == branch_ff
+        assert not created_wts
+
+        # 5. Contrast: prepare_worktree (reset_if_on_branch=True) keeps existing detach behavior
+        wt_prep, _ = sb.prepare_worktree("FIX-048-PREP", branch_ff, "main")
+        try:
+            assert _git(wt_prep, "symbolic-ref", "--short", "HEAD") == branch_ff
+            # Owned holder was detached by prepare_worktree as before
+            proc = subprocess.run(
+                [
+                    "/usr/bin/git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "symbolic-ref",
+                    "--short",
+                    "-q",
+                    "HEAD",
+                ],
+                cwd=owned_holder,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0
+        finally:
+            sb.cleanup_worktree(wt_prep)
+    finally:
+        _git(temp_repo, "worktree", "remove", "--force", str(owned_holder))
+
+    # 6. Unverified non-Orca worktree holding branch is rejected without detaching
+    unverified_holder = tmp_path / "dev-unverified-holder"
+    _git(temp_repo, "worktree", "add", str(unverified_holder), branch_ff)
+    try:
+        with pytest.raises(WorkspaceError, match="unverified worktree"):
+            sb.checkout_existing_branch("FIX-048-UNV", branch_ff, "main")
+        with pytest.raises(WorkspaceError, match="unverified worktree"):
+            sb.prepare_promotion_worktree("PROMO-048-UNV", branch_ff, "main")
+        assert _git(unverified_holder, "symbolic-ref", "--short", "HEAD") == branch_ff
+        assert not created_wts
+    finally:
+        _git(temp_repo, "worktree", "remove", "--force", str(unverified_holder))
+
+    # 7. Primary checkout holding branch fails closed on fresh checkout_existing_branch
+    with pytest.raises(WorkspaceError, match="primary checkout"):
+        sb.checkout_existing_branch("FIX-048-MAIN", "main", "main")
+    assert not created_wts
+
+
+def test_orca_retained_fast_forward_submodule_preflight_transitions_and_partial_failure(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-048: Submodule preflight, transitions, missing mirrors, and partial-failure safety."""
+    from forgecruise.config import SubmoduleMode
+
+    def _init_sub(name: str, content: str) -> tuple[Path, str]:
+        p = tmp_path / name
+        p.mkdir()
+        _git(p, "init", "-b", "main")
+        _git(p, "config", "user.name", "Test")
+        _git(p, "config", "user.email", "test@example.com")
+        (p / "lib.txt").write_text(content, encoding="utf-8")
+        (p / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+        _git(p, "add", "lib.txt", ".gitignore")
+        _git(p, "commit", "-m", "v1")
+        return p, _git(p, "rev-parse", "HEAD")
+
+    sub_a, oid_a1 = _init_sub("sub-a", "a-v1\n")
+    (sub_a / "lib.txt").write_text("a-v2\n", encoding="utf-8")
+    _git(sub_a, "add", "lib.txt")
+    _git(sub_a, "commit", "-m", "v2")
+    oid_a2 = _git(sub_a, "rev-parse", "HEAD")
+
+    sub_b, oid_b1 = _init_sub("sub-b", "b-v1\n")
+
+    bare_origin, orca_wt_root, created_wts, rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    pusher = _clone_pusher(bare_origin, tmp_path / "pusher-sub")
+    branch = "fc/FIX-048-sub"
+
+    # Initial branch commit pins vendor/libA @ oid_a1 and ignores collision probes
+    _git(pusher, "checkout", "-b", branch, "origin/main")
+    (pusher / ".gitignore").write_text(
+        "vendor/libB\nvendor/libB/\nconflict_ignored.txt\n", encoding="utf-8"
+    )
+    _git(pusher, "add", ".gitignore")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_a1},vendor/libA")
+    _git(pusher, "commit", "-m", "pin libA v1")
+    sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={"vendor/libA": str(sub_a), "vendor/libB": str(sub_b)},
+    )
+
+    wt, _ = sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+    try:
+        assert sb.get_head_sha(wt) == sha1
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a1
+
+        # 1. No-op reuse (current_head == align_sha) skips unnecessary destructive re-assembly
+        with monkeypatch.context() as patch:
+
+            def should_not_assemble(*_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("_assemble_submodules_for_worktree should be skipped")
+
+            patch.setattr(sb, "_assemble_submodules_for_worktree", should_not_assemble)
+            reused_noop, _ = sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+            assert reused_noop.resolve() == wt.resolve()
+
+        # 2. Bump vendor/libA oid_a1 -> oid_a2 succeeds (not falsely rejected by target plan!)
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_a2},vendor/libA")
+        _git(pusher, "commit", "-m", "bump libA v2")
+        sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Missing mirror in current_head plan fails closed BEFORE advancing HEAD
+        sb_missing_mirror = OrcaWorktreeSandbox(
+            temp_repo,
+            protected_paths=[],
+            client=client,
+            worktrees_root=orca_wt_root,
+            submodules=SubmoduleMode.INIT,
+            submodule_mirrors={"vendor/libB": str(sub_b)},
+        )
+        with pytest.raises(WorkspaceError, match="Missing trusted local mirror"):
+            sb_missing_mirror.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+
+        reused_bump, _ = sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert reused_bump.resolve() == wt.resolve()
+        assert sb.get_head_sha(wt) == sha2
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a2
+        assert (wt / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "a-v2\n"
+
+        # 3. Add vendor/libB: preflight catches collisions before advancing HEAD
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_b1},vendor/libB")
+        _git(pusher, "commit", "-m", "add libB")
+        sha3 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # 3a0. Missing mirror in align_sha's plan fails closed before advancing HEAD
+        sb_missing_target_mirror = OrcaWorktreeSandbox(
+            temp_repo,
+            protected_paths=[],
+            client=client,
+            worktrees_root=orca_wt_root,
+            submodules=SubmoduleMode.INIT,
+            submodule_mirrors={"vendor/libA": str(sub_a)},
+        )
+        with pytest.raises(WorkspaceError, match="Missing trusted local mirror"):
+            sb_missing_target_mirror.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+
+        # 3a1. Wrong HEAD OID and missing .git in existing submodule fail before advancing HEAD
+        _git(
+            wt / "vendor/libA",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "--",
+            str(sub_a),
+            oid_a1,
+        )
+        _git(wt / "vendor/libA", "checkout", "--detach", oid_a1)
+        with pytest.raises(WorkspaceError, match="HEAD differs from pinned"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+        _git(wt / "vendor/libA", "checkout", "--detach", oid_a2)
+
+        (wt / "vendor/libA/.git").rename(wt / "vendor/libA/.git-bak")
+        try:
+            with pytest.raises(WorkspaceError, match="missing \\.git"):
+                sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+            assert sb.get_head_sha(wt) == sha2
+        finally:
+            (wt / "vendor/libA/.git-bak").rename(wt / "vendor/libA/.git")
+
+        # 3a. Regular file collision (ignored) at newly added path
+        (wt / "vendor/libB").write_text("file collision\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="regular file exists"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+        (wt / "vendor/libB").unlink()
+
+        # 3b. Unexpected non-empty directory (ignored) at newly added path
+        (wt / "vendor/libB").mkdir()
+        (wt / "vendor/libB/keep.txt").write_text("nonempty\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="unexpected non-empty directory"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+        (wt / "vendor/libB/keep.txt").unlink()
+        (wt / "vendor/libB").rmdir()
+
+        # 3c. Symlink at newly added path
+        (wt / "vendor/libB").symlink_to(tmp_path)
+        with pytest.raises(WorkspaceError, match="Refusing symlinked submodule"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+        (wt / "vendor/libB").unlink()
+
+        # 3d. Symlink at intermediate path component (`vendor`)
+        (wt / "vendor").rename(wt / "real-vendor")
+        (wt / "vendor").symlink_to("real-vendor", target_is_directory=True)
+        with pytest.raises(WorkspaceError, match="Refusing symlinked submodule"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha2
+        (wt / "vendor").unlink()
+        (wt / "real-vendor").rename(wt / "vendor")
+
+        # Clean add succeeds
+        reused_add, _ = sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert reused_add.resolve() == wt.resolve()
+        assert sb.get_head_sha(wt) == sha3
+        assert _git(wt / "vendor/libB", "rev-parse", "HEAD") == oid_b1
+
+        # 4. Drop vendor/libA: missing current_head mirror & ignored file caught before advancing
+        _git(pusher, "rm", "--cached", "vendor/libA")
+        _git(pusher, "commit", "-m", "drop libA")
+        sha4 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Missing mirror in current_head's plan ONLY (align_sha only needs vendor/libB)
+        sb_missing_current_mirror = OrcaWorktreeSandbox(
+            temp_repo,
+            protected_paths=[],
+            client=client,
+            worktrees_root=orca_wt_root,
+            submodules=SubmoduleMode.INIT,
+            submodule_mirrors={"vendor/libB": str(sub_b)},
+        )
+        with pytest.raises(WorkspaceError, match="Missing trusted local mirror"):
+            sb_missing_current_mirror.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha3
+
+        ignored_in_dropped = wt / "vendor/libA/local.ignored"
+        ignored_in_dropped.write_text("KEEP\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="Refusing dirty Orca worktree submodule"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha3
+        assert ignored_in_dropped.read_text(encoding="utf-8") == "KEEP\n"
+        ignored_in_dropped.unlink()
+
+        # Clean drop removes vendor/libA
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha4
+        assert not (wt / "vendor/libA").exists()
+        assert _git(wt / "vendor/libB", "rev-parse", "HEAD") == oid_b1
+
+        # 5. Relocation: drop vendor/libB and add vendor/libA
+        _git(pusher, "rm", "--cached", "vendor/libB")
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_a2},vendor/libA")
+        _git(pusher, "commit", "-m", "relocate libB -> libA")
+        sha5 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha5
+        assert not (wt / "vendor/libB").exists()
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a2
+
+        # 6. Replacement (submodule -> tracked regular file)
+        _git(pusher, "rm", "--cached", "vendor/libA")
+        (pusher / "vendor").mkdir(exist_ok=True)
+        (pusher / "vendor/libA").write_text("regular file now\n", encoding="utf-8")
+        _git(pusher, "add", "vendor/libA")
+        _git(pusher, "commit", "-m", "replace submodule with regular file")
+        sha6 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha6
+        assert (wt / "vendor/libA").is_file()
+        assert (wt / "vendor/libA").read_text(encoding="utf-8") == "regular file now\n"
+
+        # 7. Replacement (tracked regular file -> submodule)
+        _git(pusher, "rm", "vendor/libA")
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_a1},vendor/libA")
+        _git(pusher, "commit", "-m", "replace regular file with submodule")
+        sha7 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha7
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a1
+
+        # 8. Replacement (submodule -> tracked directory + rollback on unrelated merge failure)
+        _git(pusher, "rm", "--cached", "vendor/libA")
+        (pusher / "vendor/libA").mkdir(parents=True, exist_ok=True)
+        (pusher / "vendor/libA/lib.txt").write_text("tracked in superrepo\n", encoding="utf-8")
+        (pusher / "conflict_ignored.txt").write_text("from remote\n", encoding="utf-8")
+        _git(pusher, "add", "vendor/libA/lib.txt")
+        _git(pusher, "add", "-f", "conflict_ignored.txt")
+        _git(pusher, "commit", "-m", "replace submodule with tracked dir")
+        sha8 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Unrelated ignored-file collision aborts merge and restores stashed submodule cleanly
+        (wt / "conflict_ignored.txt").write_text("local ignored\n", encoding="utf-8")
+        with pytest.raises(WorkspaceError, match="Git command failed"):
+            sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha7
+        assert _git(wt / "vendor/libA", "rev-parse", "HEAD") == oid_a1
+        (wt / "conflict_ignored.txt").unlink()
+
+        # Once unrelated collision is cleared, submodule -> tracked directory succeeds cleanly
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert sb.get_head_sha(wt) == sha8
+        assert not (wt / "vendor/libA/.git").exists()
+        assert (wt / "vendor/libA/lib.txt").read_text(encoding="utf-8") == "tracked in superrepo\n"
+        assert (
+            _git(
+                wt,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=all",
+            )
+            == ""
+        )
+
+        # 9. Partial assembly failure on retained worktree preserves worktree cleanly
+        _git(pusher, "rm", "-r", "vendor/libA")
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{oid_b1},vendor/libB")
+        _git(pusher, "commit", "-m", "add libB for partial failure test")
+        sha9 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        with monkeypatch.context() as patch:
+
+            def boom_assemble(*_args: Any, **_kwargs: Any) -> None:
+                raise WorkspaceError("simulated mirror I/O error")
+
+            patch.setattr(sb, "_assemble_submodules_for_worktree", boom_assemble)
+            with pytest.raises(
+                WorkspaceError,
+                match=r"partially failed.*preserved without automatic rollback.*manual recovery",
+            ):
+                sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+
+        # Retained worktree preserved at sha9 without cleanup_worktree or reset --hard rollback
+        assert wt.is_dir()
+        assert wt in created_wts.values()
+        assert not rm_calls
+        assert sb.get_head_sha(wt) == sha9
+
+        # 10. Partial pruning failure on retained worktree also preserves worktree with clear error
+        sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+        assert _git(wt / "vendor/libB", "rev-parse", "HEAD") == oid_b1
+        _git(pusher, "rm", "--cached", "vendor/libB")
+        _git(pusher, "commit", "-m", "drop libB for prune failure test")
+        sha10 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        with monkeypatch.context() as patch:
+
+            def boom_prune(*_args: Any, **_kwargs: Any) -> None:
+                raise OSError("simulated prune permission error")
+
+            patch.setattr(sb, "_prune_dropped_submodule_dirs", boom_prune)
+            with pytest.raises(
+                WorkspaceError,
+                match=r"partially failed.*preserved without automatic rollback.*manual recovery",
+            ):
+                sb.checkout_existing_branch("FIX-048-SUB", branch, "main")
+
+        assert wt.is_dir()
+        assert wt in created_wts.values()
+        assert not rm_calls
+        assert sb.get_head_sha(wt) == sha10
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_orca_retained_fast_forward_recursive_submodules_preflight_and_bump(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-048: `SubmoduleMode.RECURSIVE` validates nested gitlinks before advancing HEAD."""
+    from forgecruise.config import SubmoduleMode
+
+    child = tmp_path / "rec-child"
+    child.mkdir()
+    _git(child, "init", "-b", "main")
+    _git(child, "config", "user.name", "Test")
+    _git(child, "config", "user.email", "test@example.com")
+    (child / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    (child / "child.txt").write_text("child-v1\n", encoding="utf-8")
+    _git(child, "add", ".gitignore", "child.txt")
+    _git(child, "commit", "-m", "child v1")
+    child_v1 = _git(child, "rev-parse", "HEAD")
+
+    (child / "child.txt").write_text("child-v2\n", encoding="utf-8")
+    _git(child, "add", "child.txt")
+    _git(child, "commit", "-m", "child v2")
+    child_v2 = _git(child, "rev-parse", "HEAD")
+
+    parent = tmp_path / "rec-parent"
+    parent.mkdir()
+    _git(parent, "init", "-b", "main")
+    _git(parent, "config", "user.name", "Test")
+    _git(parent, "config", "user.email", "test@example.com")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_v1},nested")
+    _git(parent, "commit", "-m", "parent v1")
+    parent_v1 = _git(parent, "rev-parse", "HEAD")
+
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_v2},nested")
+    _git(parent, "commit", "-m", "parent v2")
+    parent_v2 = _git(parent, "rev-parse", "HEAD")
+
+    bare_origin, orca_wt_root, _created_wts, _rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    pusher = _clone_pusher(bare_origin, tmp_path / "pusher-rec")
+    branch = "fc/FIX-048-rec"
+
+    _git(pusher, "checkout", "-b", branch, "origin/main")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v1},vendor/parent")
+    _git(pusher, "commit", "-m", "pin parent v1")
+    sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.RECURSIVE,
+        submodule_mirrors={
+            "vendor/parent": str(parent),
+            "vendor/parent/nested": str(child),
+        },
+    )
+
+    wt, _ = sb.checkout_existing_branch("FIX-048-REC", branch, "main")
+    try:
+        assert _git(wt / "vendor/parent", "rev-parse", "HEAD") == parent_v1
+        assert _git(wt / "vendor/parent/nested", "rev-parse", "HEAD") == child_v1
+
+        # Remote bumps parent_v1 -> parent_v2 (which bumps nested child_v1 -> child_v2)
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v2},vendor/parent")
+        _git(pusher, "commit", "-m", "bump parent v2")
+        sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Ignored file inside nested submodule rejects fast-forward BEFORE advancing HEAD
+        nested_ignored = wt / "vendor/parent/nested/secret.tmp"
+        nested_ignored.write_text("KEEP\n", encoding="utf-8")
+        with pytest.raises(
+            WorkspaceError, match="Refusing dirty Orca worktree submodule 'vendor/parent/nested'"
+        ):
+            sb.checkout_existing_branch("FIX-048-REC", branch, "main")
+        assert sb.get_head_sha(wt) == sha1
+        assert nested_ignored.read_text(encoding="utf-8") == "KEEP\n"
+        nested_ignored.unlink()
+
+        # Clean recursive fast-forward succeeds and updates nested submodule
+        reused, _ = sb.checkout_existing_branch("FIX-048-REC", branch, "main")
+        assert reused.resolve() == wt.resolve()
+        assert sb.get_head_sha(wt) == sha2
+        assert _git(wt / "vendor/parent", "rev-parse", "HEAD") == parent_v2
+        assert _git(wt / "vendor/parent/nested", "rev-parse", "HEAD") == child_v2
+        assert (wt / "vendor/parent/nested/child.txt").read_text(encoding="utf-8") == "child-v2\n"
+
+        # Clean recursive no-op reuse skips unnecessary re-assembly
+        with monkeypatch.context() as patch:
+
+            def should_not_assemble(*_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("recursive no-op should skip re-assembly")
+
+            patch.setattr(sb, "_assemble_submodules_for_worktree", should_not_assemble)
+            reused_again, _ = sb.checkout_existing_branch("FIX-048-REC", branch, "main")
+            assert reused_again.resolve() == wt.resolve()
+    finally:
+        sb.cleanup_worktree(wt)
+
+
+def test_orca_retained_fast_forward_recursive_nested_replacement_and_downward_relocation(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FIX-048 r1: Clean recursive nested replacements and downward relocations succeed."""
+    from forgecruise.config import SubmoduleMode
+
+    child = tmp_path / "r1-child"
+    child.mkdir()
+    _git(child, "init", "-b", "main")
+    _git(child, "config", "user.name", "Test")
+    _git(child, "config", "user.email", "test@example.com")
+    (child / "leaf.txt").write_text("leaf-v1\n", encoding="utf-8")
+    _git(child, "add", "leaf.txt")
+    _git(child, "commit", "-m", "child v1")
+    child_oid = _git(child, "rev-parse", "HEAD")
+
+    parent = tmp_path / "r1-parent"
+    parent.mkdir()
+    _git(parent, "init", "-b", "main")
+    _git(parent, "config", "user.name", "Test")
+    _git(parent, "config", "user.email", "test@example.com")
+    (parent / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    (parent / "nested_file").write_text("regular file\n", encoding="utf-8")
+    (parent / "nested_dir").mkdir()
+    (parent / "nested_dir/item.txt").write_text("dir item\n", encoding="utf-8")
+    (parent / "sub_file").write_text("intermediate regular file\n", encoding="utf-8")
+    _git(parent, "add", ".gitignore", "nested_file", "nested_dir/item.txt", "sub_file")
+    _git(parent, "commit", "-m", "parent v1 with tracked file/dir/intermediate")
+    parent_v1 = _git(parent, "rev-parse", "HEAD")
+
+    _git(parent, "rm", "-r", "nested_file", "nested_dir", "sub_file")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},nested_file")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},nested_dir")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},sub_file/deep")
+    _git(parent, "commit", "-m", "parent v2 replaces tracked paths with nested gitlinks")
+    parent_v2 = _git(parent, "rev-parse", "HEAD")
+
+    bare_origin, orca_wt_root, _created_wts, _rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    pusher = _clone_pusher(bare_origin, tmp_path / "pusher-r1")
+
+    # 1. SubmoduleMode.RECURSIVE: parent_v1 -> parent_v2 replaces tracked file, dir, intermediate
+    rec_branch = "fc/FIX-048-rec-replace"
+    _git(pusher, "checkout", "-b", rec_branch, "origin/main")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v1},vendor/parent")
+    _git(pusher, "commit", "-m", "pin parent v1")
+    rec_sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", rec_branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb_rec = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.RECURSIVE,
+        submodule_mirrors={
+            "vendor/parent": str(parent),
+            "vendor/parent/nested_file": str(child),
+            "vendor/parent/nested_dir": str(child),
+            "vendor/parent/sub_file/deep": str(child),
+        },
+    )
+    wt_rec, _ = sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+    try:
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha1
+        assert (wt_rec / "vendor/parent/nested_file").is_file()
+        assert (wt_rec / "vendor/parent/nested_dir/item.txt").is_file()
+        assert (wt_rec / "vendor/parent/sub_file").is_file()
+
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v2},vendor/parent")
+        _git(pusher, "commit", "-m", "bump parent to v2 with nested gitlinks")
+        rec_sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", rec_branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Ignored file inside parent still fails closed before advancing HEAD
+        ignored = wt_rec / "vendor/parent/nested_dir/local.ignored"
+        ignored.write_text("KEEP\n", encoding="utf-8")
+        with pytest.raises(
+            WorkspaceError, match="Refusing dirty Orca worktree submodule 'vendor/parent'"
+        ):
+            sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha1
+        ignored.unlink()
+
+        reused_rec, _ = sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+        assert reused_rec.resolve() == wt_rec.resolve()
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha2
+        assert _git(wt_rec / "vendor/parent", "rev-parse", "HEAD") == parent_v2
+        for nested_rel in (
+            "vendor/parent/nested_file",
+            "vendor/parent/nested_dir",
+            "vendor/parent/sub_file/deep",
+        ):
+            assert _git(wt_rec / nested_rel, "rev-parse", "HEAD") == child_oid
+            assert (wt_rec / nested_rel / "leaf.txt").read_text(encoding="utf-8") == "leaf-v1\n"
+        assert (
+            _git(
+                wt_rec,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=all",
+            )
+            == ""
+        )
+    finally:
+        sb_rec.cleanup_worktree(wt_rec)
+
+    # 2. SubmoduleMode.INIT: drop vendor/parent and relocate downward to vendor/parent/*
+    down_branch = "fc/FIX-048-downward-reloc"
+    _git(pusher, "checkout", "-b", down_branch, "origin/main")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v1},vendor/parent")
+    _git(pusher, "commit", "-m", "pin top-level vendor/parent")
+    down_sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", down_branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb_init = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={
+            "vendor/parent": str(parent),
+            "vendor/parent/nested_file": str(child),
+            "vendor/parent/nested_dir": str(child),
+            "vendor/parent/sub_file/deep": str(child),
+        },
+    )
+    wt_down, _ = sb_init.checkout_existing_branch("FIX-048-R1-DOWN", down_branch, "main")
+    try:
+        assert sb_init.get_head_sha(wt_down) == down_sha1
+        assert _git(wt_down / "vendor/parent", "rev-parse", "HEAD") == parent_v1
+
+        _git(pusher, "rm", "--cached", "vendor/parent")
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/nested_file",
+        )
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/nested_dir",
+        )
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/sub_file/deep",
+        )
+        _git(pusher, "commit", "-m", "relocate vendor/parent downward")
+        down_sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", down_branch)
+        _git(temp_repo, "fetch", "origin")
+
+        reused_down, _ = sb_init.checkout_existing_branch("FIX-048-R1-DOWN", down_branch, "main")
+        assert reused_down.resolve() == wt_down.resolve()
+        assert sb_init.get_head_sha(wt_down) == down_sha2
+        assert not (wt_down / "vendor/parent/.git").exists()
+        for nested_rel in (
+            "vendor/parent/nested_file",
+            "vendor/parent/nested_dir",
+            "vendor/parent/sub_file/deep",
+        ):
+            assert _git(wt_down / nested_rel, "rev-parse", "HEAD") == child_oid
+            assert (wt_down / nested_rel / "leaf.txt").read_text(encoding="utf-8") == "leaf-v1\n"
+        assert (
+            _git(
+                wt_down,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=all",
+            )
+            == ""
+        )
+    finally:
+        sb_init.cleanup_worktree(wt_down)

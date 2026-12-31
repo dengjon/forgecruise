@@ -10,9 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -44,6 +45,7 @@ from forgecruise.workspace import (
     GitWorktreeSandbox,
     WorkspaceError,
     _make_scratch_tree_writable,
+    _PlannedSubmodule,
     build_sanitized_env,
 )
 
@@ -1853,9 +1855,25 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         spec_id: str | None = None,
         exclude_path: Path | None = None,
         detach_verified: bool = False,
+        reject_verified: bool = False,
     ) -> None:
-        """Fail closed on unverified holder of `branch_name`; optionally detach owned."""
-        holder_wt = self._find_git_worktree_for_branch(branch_name)
+        """Fail closed on unverified (or any, when `reject_verified`) holder of `branch_name`."""
+        normalized_branch = _normalize_branch_name(branch_name)
+        if not normalized_branch:
+            return
+        if reject_verified:
+            main_proc = self._run_git(
+                ["symbolic-ref", "--short", "-q", "HEAD"], cwd=self.repo_root, check=False
+            )
+            if (
+                main_proc.returncode == 0
+                and _normalize_branch_name(main_proc.stdout) == normalized_branch
+            ):
+                raise WorkspaceError(
+                    f"Branch {normalized_branch!r} is checked out in primary checkout "
+                    f"{self.repo_root.expanduser().resolve()}; refusing to detach or reset."
+                )
+        holder_wt = self._find_git_worktree_for_branch(normalized_branch)
         if holder_wt is None:
             return
         try:
@@ -1867,15 +1885,25 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 if holder_resolved == exclude_path.expanduser().resolve():
                     return
         if not holder_wt.is_dir():
+            if reject_verified:
+                raise WorkspaceError(
+                    f"Branch {normalized_branch!r} is registered to missing worktree "
+                    f"{holder_resolved}; refusing to detach or reset."
+                )
             if detach_verified:
                 self._run_git(["worktree", "prune"], check=False)
             return
         if not self._is_verified_owned_worktree(
-            holder_resolved, spec_id=spec_id, branch_name=branch_name
+            holder_resolved, spec_id=spec_id, branch_name=normalized_branch
         ):
             raise WorkspaceError(
-                f"Branch {branch_name!r} is checked out in unverified worktree {holder_resolved}; "
-                "refusing to detach or reset."
+                f"Branch {normalized_branch!r} is checked out in unverified worktree "
+                f"{holder_resolved}; refusing to detach or reset."
+            )
+        if reject_verified:
+            raise WorkspaceError(
+                f"Branch {normalized_branch!r} is already checked out in worktree "
+                f"{holder_resolved}; refusing to detach or reset."
             )
         if detach_verified:
             self._run_git(["checkout", "--detach"], cwd=holder_wt, check=True)
@@ -1955,18 +1983,49 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             meta["ade_workspace_ref"] = ref
         return meta
 
-    def _align_worktree_checkout(
+    def _is_strict_ancestor(self, ancestor_sha: str, descendant_sha: str, *, cwd: Path) -> bool:
+        clean_anc = ancestor_sha.strip()
+        clean_desc = descendant_sha.strip()
+        if (
+            not clean_anc
+            or not clean_desc
+            or clean_anc.startswith("-")
+            or clean_desc.startswith("-")
+        ):
+            return False
+        proc = self._run_git(
+            ["merge-base", "--is-ancestor", clean_anc, clean_desc],
+            cwd=cwd,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def _verify_local_branch_can_advance(
+        self, normalized_branch: str, commit_sha: str, *, cwd: Path
+    ) -> str | None:
+        local_proc = self._run_git(
+            ["rev-parse", "--verify", f"refs/heads/{normalized_branch}"],
+            cwd=cwd,
+            check=False,
+        )
+        if local_proc.returncode != 0:
+            return None
+        local_sha = local_proc.stdout.strip()
+        if local_sha != commit_sha and not self._is_strict_ancestor(local_sha, commit_sha, cwd=cwd):
+            raise WorkspaceError(
+                f"Local branch {normalized_branch!r} ({local_sha[:12]}) is ahead of or "
+                f"diverged from resolved SHA {commit_sha[:12]}; refusing to overwrite."
+            )
+        return local_sha
+
+    def _validate_worktree_identity(
         self,
         worktree_path: Path,
-        branch_name: str,
-        commit_sha: str,
+        normalized_branch: str,
         *,
         spec_id: str | None = None,
         verified_owned: bool = False,
-        reset_if_on_branch: bool = True,
-        clean_untracked: bool = False,
-    ) -> None:
-        normalized_branch = _normalize_branch_name(branch_name)
+    ) -> Path:
         if not worktree_path.is_dir():
             raise WorkspaceError(f"Orca worktree directory does not exist: {worktree_path}")
         resolved = worktree_path.expanduser().resolve()
@@ -1985,31 +2044,461 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 f"Refusing to mutate unverified Orca worktree {resolved} for branch "
                 f"{normalized_branch!r}."
             )
-        if (
-            not reset_if_on_branch
-            and self._run_git(
-                ["status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all"],
-                cwd=worktree_path,
-            ).stdout
-        ):
-            raise WorkspaceError("Refusing dirty Orca worktree")
+        return resolved
 
+    def _read_current_branch(self, worktree_path: Path) -> str:
         current_proc = self._run_git(
             ["symbolic-ref", "--short", "-q", "HEAD"], cwd=worktree_path, check=False
         )
-        current_branch = (
-            _normalize_branch_name(current_proc.stdout) if current_proc.returncode == 0 else ""
+        return _normalize_branch_name(current_proc.stdout) if current_proc.returncode == 0 else ""
+
+    def _ensure_clean_worktree(self, worktree_path: Path) -> None:
+        if self._run_git(
+            ["status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all"],
+            cwd=worktree_path,
+        ).stdout:
+            raise WorkspaceError("Refusing dirty Orca worktree")
+
+    def _fast_forward_branch_head(self, worktree_path: Path, commit_sha: str) -> None:
+        current_head = self.get_head_sha(worktree_path)
+        if current_head == commit_sha:
+            return
+        if not self._is_strict_ancestor(current_head, commit_sha, cwd=worktree_path):
+            raise WorkspaceError("Orca checkout differs from resolved branch SHA")
+        self._run_git(
+            [
+                "-c",
+                "submodule.recurse=false",
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                commit_sha,
+            ],
+            cwd=worktree_path,
+            check=True,
         )
+        updated_head = self.get_head_sha(worktree_path)
+        if updated_head != commit_sha:
+            raise WorkspaceError(
+                f"Orca fast-forward left HEAD at {updated_head}, expected {commit_sha}."
+            )
+
+    def _tree_entry_mode(self, rev: str, rel_path: str, *, cwd: Path) -> str | None:
+        proc = self._run_git(
+            ["ls-tree", "-z", rev, "--", rel_path],
+            cwd=cwd,
+            check=False,
+            literal_pathspecs=True,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        for entry in proc.stdout.split("\x00"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, raw_path = entry.split("\t", 1)
+            if raw_path != rel_path:
+                continue
+            fields = meta.split()
+            if len(fields) == 3:
+                return fields[0]
+        return None
+
+    @staticmethod
+    def _dir_contains_symlink(root_dir: Path) -> bool:
+        stack: list[Path] = [root_dir]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                return True
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                        except OSError:
+                            return True
+            except OSError:
+                return True
+        return False
+
+    def _preflight_retained_submodules(
+        self,
+        wt_path: Path,
+        *,
+        current_head: str,
+        align_sha: str,
+        target_plan: Sequence[_PlannedSubmodule],
+    ) -> tuple[list[_PlannedSubmodule], bool, list[str]]:
+        """Validate current and newly introduced submodule paths before advancing `HEAD`."""
+        if self.submodules == SubmoduleMode.NONE:
+            return [], True, []
+        resolved_wt = wt_path.resolve(strict=True)
+        current_plan = self._plan_submodules(current_head, cwd=wt_path)
+        current_by_path = {entry.rel_path: entry for entry in current_plan}
+        already_assembled: set[str] = set()
+
+        for entry in current_plan:
+            parts = entry.rel_path.split("/")
+            cur = resolved_wt
+            for seg in parts[:-1]:
+                cur = cur / seg
+                try:
+                    if cur.is_symlink():
+                        raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                    if cur.exists() and not cur.is_dir():
+                        raise WorkspaceError(
+                            f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: "
+                            f"intermediate path {cur} is not a directory"
+                        )
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Unable to inspect submodule path {entry.rel_path!r} ({cur}): {exc}"
+                    ) from exc
+
+            target = cur / parts[-1]
+            try:
+                if target.is_symlink():
+                    raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                if not target.exists():
+                    continue
+                if not target.is_dir():
+                    raise WorkspaceError(
+                        f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: "
+                        f"expected directory at {target}"
+                    )
+                resolved_target = target.resolve(strict=True)
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to inspect submodule path {entry.rel_path!r} ({target}): {exc}"
+                ) from exc
+
+            if (
+                resolved_target != target
+                or resolved_target == resolved_wt
+                or not resolved_target.is_relative_to(resolved_wt)
+            ):
+                raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+
+            try:
+                has_entries = any(target.iterdir())
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to inspect submodule directory {entry.rel_path!r}: {exc}"
+                ) from exc
+            if not has_entries:
+                continue
+
+            git_marker = target / ".git"
+            if git_marker.is_symlink() or not git_marker.exists():
+                raise WorkspaceError(
+                    f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: missing .git"
+                )
+            top_proc = self._run_git(["rev-parse", "--show-toplevel"], cwd=target, check=False)
+            if top_proc.returncode != 0 or not top_proc.stdout.strip():
+                raise WorkspaceError(
+                    f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: "
+                    "invalid Git repository"
+                )
+            try:
+                if Path(top_proc.stdout.strip()).resolve(strict=True) != resolved_target:
+                    raise WorkspaceError(
+                        f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: "
+                        "nested .git does not match submodule root"
+                    )
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: {exc}"
+                ) from exc
+
+            status_proc = self._run_git(
+                [
+                    "status",
+                    "--porcelain",
+                    "--ignore-submodules=none",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+                cwd=target,
+                check=False,
+            )
+            if status_proc.returncode != 0 or status_proc.stdout:
+                raise WorkspaceError(f"Refusing dirty Orca worktree submodule {entry.rel_path!r}")
+            head_proc = self._run_git(["rev-parse", "--verify", "HEAD"], cwd=target, check=False)
+            if head_proc.returncode != 0 or head_proc.stdout.strip().lower() != entry.oid.lower():
+                raise WorkspaceError(
+                    f"Refusing dirty Orca worktree submodule {entry.rel_path!r}: "
+                    f"HEAD differs from pinned {entry.oid}"
+                )
+            already_assembled.add(entry.rel_path)
+
+        def _owning_validated_repo(rel_path: str) -> tuple[Path, str, str, bool] | None:
+            path_parts = rel_path.split("/")
+            for cut in range(len(path_parts) - 1, 0, -1):
+                candidate = "/".join(path_parts[:cut])
+                if candidate in current_by_path:
+                    anc = current_by_path[candidate]
+                    if anc.rel_path not in already_assembled:
+                        return None
+                    return (
+                        resolved_wt / anc.rel_path,
+                        anc.oid,
+                        rel_path.removeprefix(f"{anc.rel_path}/"),
+                        True,
+                    )
+            return wt_path, current_head, rel_path, False
+
+        for entry in target_plan:
+            if entry.rel_path in current_by_path:
+                continue
+            parts = entry.rel_path.split("/")
+            cur = resolved_wt
+            intermediate_is_tracked_file = False
+            for idx, seg in enumerate(parts[:-1]):
+                cur = cur / seg
+                try:
+                    if cur.is_symlink():
+                        raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                    if cur.exists() and not cur.is_dir():
+                        prefix_rel = "/".join(parts[: idx + 1])
+                        owner = _owning_validated_repo(prefix_rel)
+                        mode = (
+                            self._tree_entry_mode(owner[1], owner[2], cwd=owner[0])
+                            if owner is not None
+                            else None
+                        )
+                        if mode in {"100644", "100755"}:
+                            intermediate_is_tracked_file = True
+                            break
+                        raise WorkspaceError(
+                            f"Refusing newly added submodule path {entry.rel_path!r}: "
+                            f"intermediate path {cur} is not a directory"
+                        )
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Unable to inspect newly added submodule path {entry.rel_path!r} "
+                        f"({cur}): {exc}"
+                    ) from exc
+            if intermediate_is_tracked_file:
+                continue
+
+            target = resolved_wt / entry.rel_path
+            try:
+                if target.is_symlink():
+                    raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+                if not target.exists():
+                    continue
+                if not target.is_dir():
+                    owner = _owning_validated_repo(entry.rel_path)
+                    mode = (
+                        self._tree_entry_mode(owner[1], owner[2], cwd=owner[0])
+                        if owner is not None
+                        else None
+                    )
+                    if mode in {"100644", "100755"}:
+                        continue
+                    raise WorkspaceError(
+                        f"Refusing newly added submodule path {entry.rel_path!r}: "
+                        f"regular file exists at {target}"
+                    )
+                resolved_target = target.resolve(strict=True)
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to inspect newly added submodule path {entry.rel_path!r} "
+                    f"({target}): {exc}"
+                ) from exc
+
+            if (
+                resolved_target != target
+                or resolved_target == resolved_wt
+                or not resolved_target.is_relative_to(resolved_wt)
+            ):
+                raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
+
+            try:
+                has_entries = any(target.iterdir())
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Unable to inspect newly added submodule directory {entry.rel_path!r}: {exc}"
+                ) from exc
+            if has_entries:
+                owner = _owning_validated_repo(entry.rel_path)
+                if (
+                    owner is not None
+                    and self._tree_entry_mode(owner[1], owner[2], cwd=owner[0]) == "040000"
+                ):
+                    owner_clean = owner[3]
+                    if not owner_clean:
+                        dir_status = self._run_git(
+                            [
+                                "status",
+                                "--porcelain",
+                                "--ignore-submodules=none",
+                                "--untracked-files=all",
+                                "--ignored",
+                                "--",
+                                owner[2],
+                            ],
+                            cwd=owner[0],
+                            check=False,
+                            literal_pathspecs=True,
+                        )
+                        owner_clean = dir_status.returncode == 0 and not dir_status.stdout
+                    if owner_clean and not self._dir_contains_symlink(target):
+                        continue
+                raise WorkspaceError(
+                    f"Refusing newly added submodule path {entry.rel_path!r}: "
+                    f"unexpected non-empty directory at {target}"
+                )
+
+        all_target_already_assembled = current_head == align_sha and all(
+            entry.rel_path in already_assembled for entry in target_plan
+        )
+
+        dropped_replaced_by_tree: list[str] = []
+        if current_head != align_sha:
+            current_top = {entry.rel_path for entry in current_plan if entry.depth == 1}
+            target_top = {entry.rel_path for entry in target_plan if entry.depth == 1}
+            for rel_path in sorted(current_top - target_top):
+                disk_path = resolved_wt / rel_path
+                if (
+                    disk_path.is_dir()
+                    and self._tree_entry_mode(align_sha, rel_path, cwd=wt_path) == "040000"
+                ):
+                    dropped_replaced_by_tree.append(rel_path)
+
+        return current_plan, all_target_already_assembled, dropped_replaced_by_tree
+
+    @contextlib.contextmanager
+    def _stash_replaced_submodule_dirs(
+        self, wt_path: Path, rel_paths: Sequence[str]
+    ) -> Iterator[None]:
+        """Temporarily stash verified dropped submodules replaced by tracked trees during merge."""
+        if not rel_paths:
+            yield
+            return
+        resolved_wt = wt_path.resolve(strict=True)
+        try:
+            stash_root = Path(tempfile.mkdtemp(prefix=".fc-submod-stash-", dir=resolved_wt.parent))
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Failed to prepare temporary stash for replaced submodules in {wt_path}: {exc}"
+            ) from exc
+        moved: list[tuple[Path, Path]] = []
+        succeeded = False
+        try:
+            for idx, rel_path in enumerate(rel_paths):
+                src = resolved_wt / rel_path
+                if not src.is_dir():
+                    continue
+                dst = stash_root / str(idx)
+                os.rename(src, dst)
+                src.mkdir()
+                moved.append((src, dst))
+            yield
+            succeeded = True
+        except Exception:
+            for src, dst in reversed(moved):
+                if dst.exists():
+                    with contextlib.suppress(OSError):
+                        if src.is_dir() and not any(src.iterdir()):
+                            src.rmdir()
+                    if not src.exists():
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        os.rename(dst, src)
+            raise
+        finally:
+            if succeeded:
+                for _src, dst in moved:
+                    if dst.exists():
+                        _make_scratch_tree_writable(dst)
+                        shutil.rmtree(dst, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stash_root)
+
+    def _align_worktree_checkout(
+        self,
+        worktree_path: Path,
+        branch_name: str,
+        commit_sha: str,
+        *,
+        spec_id: str | None = None,
+        verified_owned: bool = False,
+        reset_if_on_branch: bool = True,
+        newly_created: bool = False,
+        clean_untracked: bool = False,
+    ) -> None:
+        normalized_branch = _normalize_branch_name(branch_name)
+        resolved = self._validate_worktree_identity(
+            worktree_path,
+            normalized_branch,
+            spec_id=spec_id,
+            verified_owned=verified_owned,
+        )
+        if not reset_if_on_branch:
+            self._ensure_clean_worktree(worktree_path)
+
+        current_branch = self._read_current_branch(worktree_path)
+        if not reset_if_on_branch:
+            if not newly_created:
+                if current_branch != normalized_branch:
+                    if not current_branch:
+                        raise WorkspaceError(
+                            f"Refusing retained Orca worktree {resolved} with detached HEAD; "
+                            f"expected branch {normalized_branch!r}."
+                        )
+                    raise WorkspaceError(
+                        f"Refusing retained Orca worktree {resolved} on branch "
+                        f"{current_branch!r}; expected {normalized_branch!r}."
+                    )
+                self._guard_other_branch_holder(
+                    normalized_branch,
+                    spec_id=spec_id,
+                    exclude_path=resolved,
+                    detach_verified=False,
+                    reject_verified=True,
+                )
+                self._fast_forward_branch_head(worktree_path, commit_sha)
+                return
+
+            self._guard_other_branch_holder(
+                normalized_branch,
+                spec_id=spec_id,
+                exclude_path=resolved,
+                detach_verified=False,
+                reject_verified=True,
+            )
+            if current_branch == normalized_branch:
+                self._fast_forward_branch_head(worktree_path, commit_sha)
+                return
+
+            local_sha = self._verify_local_branch_can_advance(
+                normalized_branch, commit_sha, cwd=worktree_path
+            )
+            if local_sha == commit_sha:
+                checkout_args = ["checkout", normalized_branch]
+            elif local_sha is not None:
+                checkout_args = ["checkout", "-B", normalized_branch, commit_sha]
+            else:
+                checkout_args = ["checkout", "-b", normalized_branch, commit_sha]
+            if self.submodules != SubmoduleMode.NONE:
+                _make_scratch_tree_writable(worktree_path)
+            self._run_git(checkout_args, cwd=worktree_path, check=True)
+            updated_head = self.get_head_sha(worktree_path)
+            if updated_head != commit_sha:
+                raise WorkspaceError(
+                    f"Orca checkout left HEAD at {updated_head}, expected {commit_sha}."
+                )
+            return
+
         if current_branch == normalized_branch:
-            if not reset_if_on_branch and self.get_head_sha(worktree_path) != commit_sha:
-                raise WorkspaceError("Orca checkout differs from resolved branch SHA")
-            if reset_if_on_branch:
-                if self.submodules != SubmoduleMode.NONE:
-                    _make_scratch_tree_writable(worktree_path)
-                self._run_git(["reset", "--hard", commit_sha], cwd=worktree_path, check=True)
-                if clean_untracked:
-                    clean_flags = "-ffd" if self.submodules != SubmoduleMode.NONE else "-fd"
-                    self._run_git(["clean", clean_flags], cwd=worktree_path, check=False)
+            if self.submodules != SubmoduleMode.NONE:
+                _make_scratch_tree_writable(worktree_path)
+            self._run_git(["reset", "--hard", commit_sha], cwd=worktree_path, check=True)
+            if clean_untracked:
+                clean_flags = "-ffd" if self.submodules != SubmoduleMode.NONE else "-fd"
+                self._run_git(["clean", clean_flags], cwd=worktree_path, check=False)
             return
 
         self._guard_other_branch_holder(
@@ -2055,7 +2544,16 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         if existing is not None and not newly_created:
             wt_ref, wt_path = existing
         else:
-            self._guard_other_branch_holder(normalized_branch, spec_id=clean_name)
+            self._guard_other_branch_holder(
+                normalized_branch,
+                spec_id=clean_name,
+                detach_verified=False,
+                reject_verified=not reset_if_on_branch,
+            )
+            if not reset_if_on_branch:
+                self._verify_local_branch_can_advance(
+                    normalized_branch, align_sha, cwd=self.repo_root
+                )
             create_branch: str | None = None
             if pass_branch_if_new:
                 local_ref = self._run_git(
@@ -2080,54 +2578,94 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
         try:
             prior_submodule_paths: set[str] = set()
-            if self.submodules != SubmoduleMode.NONE and not newly_created:
+            submodules_already_aligned = False
+            replaced_by_tree_paths: list[str] = []
+
+            if not newly_created and not reset_if_on_branch:
+                resolved_wt = self._validate_worktree_identity(
+                    wt_path,
+                    normalized_branch,
+                    spec_id=clean_name,
+                    verified_owned=True,
+                )
+                current_branch = self._read_current_branch(wt_path)
+                if current_branch != normalized_branch:
+                    if not current_branch:
+                        raise WorkspaceError(
+                            f"Refusing retained Orca worktree {resolved_wt} with detached HEAD; "
+                            f"expected branch {normalized_branch!r}."
+                        )
+                    raise WorkspaceError(
+                        f"Refusing retained Orca worktree {resolved_wt} on branch "
+                        f"{current_branch!r}; expected {normalized_branch!r}."
+                    )
+                self._guard_other_branch_holder(
+                    normalized_branch,
+                    spec_id=clean_name,
+                    exclude_path=resolved_wt,
+                    detach_verified=False,
+                    reject_verified=True,
+                )
+                current_head = self.get_head_sha(wt_path)
+                if current_head != align_sha and not self._is_strict_ancestor(
+                    current_head, align_sha, cwd=wt_path
+                ):
+                    raise WorkspaceError("Orca checkout differs from resolved branch SHA")
+
+                if self.submodules != SubmoduleMode.NONE:
+                    (
+                        current_plan,
+                        submodules_already_aligned,
+                        replaced_by_tree_paths,
+                    ) = self._preflight_retained_submodules(
+                        wt_path,
+                        current_head=current_head,
+                        align_sha=align_sha,
+                        target_plan=submodule_plan,
+                    )
+                    prior_submodule_paths = {
+                        entry.rel_path for entry in current_plan if entry.depth == 1
+                    }
+
+                self._ensure_clean_worktree(wt_path)
+            elif self.submodules != SubmoduleMode.NONE and not newly_created:
                 with contextlib.suppress(WorkspaceError):
                     prior_submodule_paths = self._top_level_gitlink_paths(
                         self.get_head_sha(wt_path), cwd=wt_path
                     )
 
-            if not newly_created and not reset_if_on_branch:
-                for entry in submodule_plan:
-                    nested = wt_path / entry.rel_path
-                    if nested.resolve() != nested:
-                        raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
-                    if not nested.is_dir() or not any(nested.iterdir()):
-                        continue
-                    if (
-                        not (nested / ".git").exists()
-                        or self._run_git(
-                            [
-                                "status",
-                                "--porcelain",
-                                "--ignore-submodules=none",
-                                "--untracked-files=all",
-                                "--ignored",
-                            ],
-                            cwd=nested,
-                        ).stdout
-                        or self.get_head_sha(nested) != entry.oid
-                    ):
-                        raise WorkspaceError(
-                            f"Refusing dirty Orca worktree submodule {entry.rel_path!r}"
-                        )
-
-            self._align_worktree_checkout(
-                wt_path,
-                normalized_branch,
-                align_sha,
-                spec_id=clean_name,
-                verified_owned=True,
-                reset_if_on_branch=reset_if_on_branch,
-                clean_untracked=clean_untracked,
-            )
-            if self.submodules != SubmoduleMode.NONE:
-                self._prune_dropped_submodule_dirs(
+            with self._stash_replaced_submodule_dirs(wt_path, replaced_by_tree_paths):
+                self._align_worktree_checkout(
                     wt_path,
-                    prior_paths=prior_submodule_paths,
-                    keep_paths={entry.rel_path for entry in submodule_plan},
+                    normalized_branch,
+                    align_sha,
+                    spec_id=clean_name,
+                    verified_owned=True,
+                    reset_if_on_branch=reset_if_on_branch,
+                    newly_created=newly_created,
+                    clean_untracked=clean_untracked,
                 )
-            if submodule_plan:
-                self._assemble_submodules_for_worktree(wt_path, align_sha, plan=submodule_plan)
+
+            if self.submodules != SubmoduleMode.NONE:
+                try:
+                    self._prune_dropped_submodule_dirs(
+                        wt_path,
+                        prior_paths=prior_submodule_paths,
+                        keep_paths={entry.rel_path for entry in submodule_plan},
+                    )
+                    if submodule_plan and not submodules_already_aligned:
+                        self._assemble_submodules_for_worktree(
+                            wt_path, align_sha, plan=submodule_plan
+                        )
+                except Exception as exc:
+                    if not newly_created:
+                        raise WorkspaceError(
+                            f"Submodule synchronization partially failed in retained Orca "
+                            f"worktree {wt_path} after aligning checkout to {align_sha[:12]}; "
+                            f"retained worktree was preserved without automatic rollback and "
+                            f"requires manual recovery: {exc}"
+                        ) from exc
+                    raise
         except Exception:
             if newly_created:
                 self.cleanup_worktree(wt_path)
