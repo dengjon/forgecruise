@@ -1470,7 +1470,8 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
         seen_run_forever_role.append(kwargs.get("worker_role"))
         return orig_run_forever(self, **kwargs)
 
-    orig_build_engine = sys.modules["forgecruise.cli.main"].build_engine
+    cli_run = sys.modules["forgecruise.cli.run"]
+    orig_build_engine = cli_run.build_engine
 
     def _spy_build_engine(
         ctx: Any,
@@ -1490,7 +1491,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
         return engine
 
     monkeypatch.setattr(WorkspaceDaemon, "run_forever", _spy_run_forever)
-    monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "build_engine", _spy_build_engine)
+    monkeypatch.setattr(cli_run, "build_engine", _spy_build_engine)
     monkeypatch.delenv(ENV_WORKER_ROLE, raising=False)
 
     # 1. Without --role: local.yaml global (dispatch) and per-project (beta=converge) are preserved
@@ -3036,7 +3037,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     secret_tok = "ghp_SecretToken1234567890abcdef"
     wt_dir = tmp_path / "fake-wt"
     wt_dir.mkdir()
-    cli_mod = sys.modules["forgecruise.cli.main"]
+    cli_spec_mod = sys.modules["forgecruise.cli.spec"]
 
     class _FakeSandbox:
         def resolve_base_sha(self, _wt: Path, _ref: str) -> str:
@@ -3106,8 +3107,8 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                 ],
             )
 
-    monkeypatch.setattr(cli_mod, "build_sandbox", lambda _ctx: _FakeSandbox())
-    monkeypatch.setattr(cli_mod, "ReviewOrchestrator", _FakeReviewOrchestrator)
+    monkeypatch.setattr(cli_spec_mod, "build_sandbox", lambda _ctx: _FakeSandbox())
+    monkeypatch.setattr(cli_spec_mod, "ReviewOrchestrator", _FakeReviewOrchestrator)
 
     rev_json = cli_runner.invoke(
         app,
@@ -3167,7 +3168,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                 error_excerpt=f"Excerpt {secret_tok}",
             )
 
-    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("ok"))
+    monkeypatch.setattr(cli_spec_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("ok"))
     ho_ok = cli_runner.invoke(
         app,
         ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
@@ -3176,7 +3177,9 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     assert secret_tok not in ho_ok.stdout
     assert "[REDACTED]" in ho_ok.stdout
 
-    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("boundary"))
+    monkeypatch.setattr(
+        cli_spec_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("boundary")
+    )
     ho_err = cli_runner.invoke(
         app,
         ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
@@ -5096,7 +5099,7 @@ def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_stor
     """`spec retarget` must contend cleanly on `orchestrator.lock` before `_spec_lock`/DB."""
     import importlib
 
-    cli_main = importlib.import_module("forgecruise.cli.main")
+    cli_spec = importlib.import_module("forgecruise.cli.spec")
     from forgecruise.config import state_dir_path
     from forgecruise.scheduler import ProcessFileLock
 
@@ -5120,8 +5123,8 @@ def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_stor
 
     # Track lock acquisition order and verify RuntimeStore is not opened while contended
     acquired_order: list[str] = []
-    orig_resource_lock = cli_main._resource_lock
-    orig_runtime_store = cli_main.RuntimeStore
+    orig_resource_lock = cli_spec._resource_lock
+    orig_runtime_store = cli_spec.RuntimeStore
     store_opened = False
 
     def spy_resource_lock(lock_path: Path, **kwargs: Any) -> Any:
@@ -5133,8 +5136,8 @@ def test_cli_spec_retarget_acquires_orchestrator_lock_before_specs_lock_and_stor
         store_opened = True
         return orig_runtime_store(*args, **kwargs)
 
-    monkeypatch.setattr(cli_main, "_resource_lock", spy_resource_lock)
-    monkeypatch.setattr(cli_main, "RuntimeStore", spy_runtime_store)
+    monkeypatch.setattr(cli_spec, "_resource_lock", spy_resource_lock)
+    monkeypatch.setattr(cli_spec, "RuntimeStore", spy_runtime_store)
 
     orch_lock_path = state_dir_path(temp_repo) / "orchestrator.lock"
     with ProcessFileLock(orch_lock_path, mode="daemon"):
@@ -6845,3 +6848,414 @@ def test_cli_spec_scope_flag_local_config_env_owner_isolation_and_fail_closed(
     bad_env_res = cli_runner.invoke(app, ["spec", "new", "fix", "bad-env", *p_scoped, "--json"])
     assert bad_env_res.exit_code == 2
     assert ENV_SPEC_SCOPE in json.loads(bad_env_res.stdout)["error"]
+
+
+def test_cli_domain_registration_order_help_panels_and_isolation() -> None:
+    """Decomposed CLI preserves exact registration order, help panels, and module isolation."""
+    import importlib
+
+    from forgecruise.cli import _common, harness, research, run, spec
+    from forgecruise.cli.solo import PANEL_CORE_SOLO
+
+    cli_main = importlib.import_module("forgecruise.cli.main")
+
+    # 1. Domain modules share `_resource_lock` via `_common` and never import `main`.
+    for mod in (_common, spec, run, harness, research):
+        mod_file = Path(str(mod.__file__))
+        source = mod_file.read_text(encoding="utf-8")
+        assert "forgecruise.cli.main" not in source, f"{mod.__name__} must not import cli.main"
+    assert research._resource_lock is _common._resource_lock
+
+    # 2. Exact top-level command & group registration order and help panels.
+    assert [(cmd.name, cmd.rich_help_panel) for cmd in cli_main.app.registered_commands] == [
+        ("do", PANEL_CORE_SOLO),
+        ("tasks", PANEL_CORE_SOLO),
+        ("diff", PANEL_CORE_SOLO),
+        ("merge", PANEL_CORE_SOLO),
+        ("drop", PANEL_CORE_SOLO),
+        ("init", _common.PANEL_SPEC_QUALITY),
+        ("doctor", _common.PANEL_SPEC_QUALITY),
+        ("serve", _common.PANEL_MULTI_TEAM),
+        ("verify", _common.PANEL_SPEC_QUALITY),
+        ("review", _common.PANEL_SPEC_QUALITY),
+    ]
+    assert [(grp.name, grp.rich_help_panel) for grp in cli_main.app.registered_groups] == [
+        ("spec", _common.PANEL_SPEC_QUALITY),
+        ("check", _common.PANEL_SPEC_QUALITY),
+        ("run", _common.PANEL_SPEC_QUALITY),
+        ("pr", _common.PANEL_SPEC_QUALITY),
+        ("research", _common.PANEL_SPEC_QUALITY),
+        ("workspace", _common.PANEL_MULTI_TEAM),
+        ("project", _common.PANEL_MULTI_TEAM),
+        ("harness", _common.PANEL_MULTI_TEAM),
+        ("lesson", _common.PANEL_MULTI_TEAM),
+        ("bot", _common.PANEL_MULTI_TEAM),
+        ("db", _common.PANEL_MULTI_TEAM),
+    ]
+    assert [cmd.name for cmd in cli_main.research_app.registered_commands] == [
+        "policy-sha",
+        "show",
+        "preview",
+        "cancel",
+        "decide",
+    ]
+
+    # 3. `--help` renders all three progressive help panels and `research` subcommands.
+    root_help = cli_runner.invoke(app, ["--help"])
+    assert root_help.exit_code == 0
+    for panel in (PANEL_CORE_SOLO, _common.PANEL_SPEC_QUALITY, _common.PANEL_MULTI_TEAM):
+        assert panel in root_help.stdout
+    research_help = cli_runner.invoke(app, ["research", "--help"])
+    assert research_help.exit_code == 0
+    for sub in ("policy-sha", "show", "preview", "cancel", "decide"):
+        assert sub in research_help.stdout
+
+
+def test_cli_research_queued_vs_direct_control_actor_auth_and_replay(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Verify research CLI evidence output, actor auth, request replay, and queued vs direct."""
+    import yaml
+    from forgecruise.config import ControlPolicyConfig, ResearchPolicyConfig
+    from forgecruise.models import (
+        ControlIntentKind,
+        ControlIntentStatus,
+        SpecContract,
+        SpecKind,
+        SpecStatus,
+        compute_spec_sha,
+    )
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchBudget,
+        ResearchContract,
+        compute_research_policy_sha,
+    )
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    ext_docs = tmp_path / "ext-research-queued-docs"
+    ext_docs.mkdir()
+    fake_bin = tmp_path / "fake_backend.sh"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "control_policy": ControlPolicyConfig(
+                research_deciders=["alice"],
+                research_operators=["bob"],
+                require_actor=True,
+            ),
+            "research_policy": ResearchPolicyConfig(
+                enabled=True,
+                allowed_backends=["local-sim"],
+                max_budget=ResearchBudget(wall_seconds=120, trials=8, parallelism=1),
+                require_isolated_for_untrusted=False,
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    local_overrides_path(temp_repo).write_text(
+        yaml.safe_dump(
+            {
+                "research_policy": {
+                    "experiments_docs_root": str(ext_docs),
+                    "backend_bindings": {
+                        "local-sim": {
+                            "isolation_mode": "trusted_local",
+                            "executable": str(fake_bin),
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded_cfg = load_config(temp_repo)
+    policy_sha = compute_research_policy_sha(backend="local-sim", policy=loaded_cfg.research_policy)
+    spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+    spike = SpecContract(
+        id="SPIKE-091",
+        slug="cli-queued-vs-direct",
+        title="Queued vs direct research control",
+        kind=SpecKind.SPIKE,
+        status=SpecStatus.READY,
+        target_branch="main",
+        spec_review=True,
+        spec_approved=True,
+        allowed_paths=["app/service.py"],
+        research=ResearchContract(
+            version=1,
+            question="Does queued control match direct control semantics?",
+            backend="local-sim",
+            policy_sha=policy_sha,
+            budget=ResearchBudget(wall_seconds=60, trials=4, parallelism=1),
+            task=FeasibilityTask(
+                mode="C",
+                baseline_h0="Baseline",
+                intervention_h1="Intervention",
+                falsifier="No measurable improvement",
+                evaluation_plan_sha="a" * 64,
+            ),
+        ),
+        body_markdown="## Goal\nVerify queued vs direct research CLI.\n",
+    )
+    spec_store.save_spec(spike)
+
+    state_dir = temp_repo / ".forgecruise" / "state"
+    with RuntimeStore(state_dir / "runtime.db") as store:
+        claimed = store.claim_research_attempt(
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            spec_sha=compute_spec_sha(spike),
+            base_oid="1" * 40,
+            policy_sha=policy_sha,
+            backend="local-sim",
+            budget=ResearchBudget(wall_seconds=60, trials=4, parallelism=1),
+            branch_name=f"fc/research-{spike.id}",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+        store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id=loaded_cfg.project_name,
+            spec_id=spike.id,
+            owner=None,
+            bundle_sha="b" * 64,
+            audit_sha="c" * 64,
+            auditor_report_sha="d" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": "Audited evidence",
+                "admissible_actions": ["DROP", "DEFER"],
+            },
+            reason="Audited evidence",
+            suggested_cli=f"forgecruise research preview {spike.id} --action defer",
+            finding="supported",
+            admissible_actions=["DROP", "DEFER"],
+        )
+
+    p_args = ["--path", str(temp_repo)]
+
+    # 1. Unchanged evidence output via `show` and non-mutating `preview`
+    show_res = cli_runner.invoke(app, ["research", "show", spike.id, *p_args, "--json"])
+    assert show_res.exit_code == 0, show_res.stdout
+    show_data = json.loads(show_res.stdout)
+    assert show_data["spec_id"] == spike.id
+    assert show_data["attempt"]["attempt_id"] == att.attempt_id
+    assert show_data["attempt"]["substate"] == "awaiting_decision"
+    assert show_data["attempt"]["admissible_actions"] == ["DROP", "DEFER"]
+
+    prev_res = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "preview",
+            spike.id,
+            "--action",
+            "defer",
+            "--reason",
+            "Hold for review",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert prev_res.exit_code == 0, prev_res.stdout
+    prev_data = json.loads(prev_res.stdout)
+    assert prev_data["active_revision"] == 0
+    decision_sha = prev_data["decision_sha"]
+
+    # 2. Queued daemon control: actor auth enforced, intents enqueued & replayed without mutating
+    with ProcessFileLock(state_dir / "orchestrator.lock", mode="daemon"):
+        unauth_decide = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "decide",
+                spike.id,
+                "--action",
+                "defer",
+                "--revision",
+                "0",
+                "--decision-sha",
+                decision_sha,
+                "--reason",
+                "Hold for review",
+                "--actor",
+                "bob",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert unauth_decide.exit_code == 1
+
+        q_decide = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "decide",
+                spike.id,
+                "--action",
+                "defer",
+                "--revision",
+                "0",
+                "--decision-sha",
+                decision_sha,
+                "--reason",
+                "Hold for review",
+                "--actor",
+                "alice",
+                "--request-id",
+                "req-q-decide-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert q_decide.exit_code == 0, q_decide.stdout
+        q_decide_data = json.loads(q_decide.stdout)
+        assert q_decide_data["ok"] is True
+        assert q_decide_data["accepted"] is True
+        assert q_decide_data["status"] == ControlIntentStatus.PENDING.value
+        assert q_decide_data["decision_sha"] == decision_sha
+
+        q_decide_replay = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "decide",
+                spike.id,
+                "--action",
+                "defer",
+                "--revision",
+                "0",
+                "--decision-sha",
+                decision_sha,
+                "--reason",
+                "Hold for review",
+                "--actor",
+                "alice",
+                "--request-id",
+                "req-q-decide-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert q_decide_replay.exit_code == 0, q_decide_replay.stdout
+        q_decide_replay_data = json.loads(q_decide_replay.stdout)
+        assert q_decide_replay_data["replayed"] is True
+        assert q_decide_replay_data["intent_id"] == q_decide_data["intent_id"]
+
+        unauth_cancel = cli_runner.invoke(
+            app, ["research", "cancel", spike.id, "--actor", "alice", *p_args, "--json"]
+        )
+        assert unauth_cancel.exit_code == 1
+
+        q_cancel = cli_runner.invoke(
+            app,
+            [
+                "research",
+                "cancel",
+                spike.id,
+                "--actor",
+                "bob",
+                "--reason",
+                "Queued operator stop",
+                "--request-id",
+                "req-q-cancel-1",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert q_cancel.exit_code == 0, q_cancel.stdout
+        q_cancel_data = json.loads(q_cancel.stdout)
+        assert q_cancel_data["ok"] is True
+        assert q_cancel_data["accepted"] is True
+        assert q_cancel_data["status"] == ControlIntentStatus.PENDING.value
+        assert q_cancel_data["attempt_id"] == att.attempt_id
+        assert q_cancel_data["epoch"] == att.epoch
+
+    with RuntimeStore(state_dir / "runtime.db") as store:
+        pending = store.list_pending_intents()
+        assert {item.kind for item in pending} == {
+            ControlIntentKind.RESEARCH_DECIDE,
+            ControlIntentKind.RESEARCH_CANCEL,
+        }
+        assert store.get_research_attempt(att.attempt_id).substate == "awaiting_decision"
+        for item in pending:
+            store.complete_intent(item.id, status=ControlIntentStatus.APPLIED)
+
+    # 3. Direct control (unlocked): applies immediately and replays cleanly on same request-id
+    direct_decide = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "defer",
+            "--revision",
+            "0",
+            "--decision-sha",
+            decision_sha,
+            "--reason",
+            "Hold for review",
+            "--actor",
+            "alice",
+            "--request-id",
+            "req-direct-decide-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert direct_decide.exit_code == 0, direct_decide.stdout
+    assert json.loads(direct_decide.stdout)["revision"] == 1
+
+    direct_replay = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "decide",
+            spike.id,
+            "--action",
+            "defer",
+            "--revision",
+            "0",
+            "--decision-sha",
+            decision_sha,
+            "--reason",
+            "Hold for review",
+            "--actor",
+            "alice",
+            "--request-id",
+            "req-direct-decide-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert direct_replay.exit_code == 0, direct_replay.stdout
+    assert json.loads(direct_replay.stdout)["replayed"] is True
+
+    direct_cancel = cli_runner.invoke(
+        app,
+        [
+            "research",
+            "cancel",
+            spike.id,
+            "--actor",
+            "bob",
+            "--reason",
+            "Direct stop",
+            "--request-id",
+            "req-direct-cancel-1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert direct_cancel.exit_code == 0, direct_cancel.stdout
+    assert json.loads(direct_cancel.stdout)["substate"] == "cancelled"

@@ -1633,7 +1633,7 @@ def test_spec_convert_multi_project_holds_scheduler_lock_across_conversion(
     """Multi-project `spec convert` uses `.forgecruise/state/scheduler.lock` and holds all locks."""
     import importlib
 
-    cli_main = importlib.import_module("forgecruise.cli.main")
+    cli_spec = importlib.import_module("forgecruise.cli.spec")
 
     ws_root = tmp_path / "mp-ws"
     (ws_root / ".forgecruise").mkdir(parents=True)
@@ -1684,7 +1684,7 @@ def test_spec_convert_multi_project_holds_scheduler_lock_across_conversion(
     assert not (ws_root / ".forgecruise" / "state" / "workspace-daemon.lock").exists()
 
     # 2. Holds scheduler.lock, orchestrator.lock, AND specs.lock across `run_convert_spec(...)`
-    orig_convert = cli_main.run_convert_spec
+    orig_convert = cli_spec.run_convert_spec
     observed_locks: dict[str, bool] = {}
 
     def _spy_convert(**kwargs: Any) -> Any:
@@ -1697,7 +1697,7 @@ def test_spec_convert_multi_project_holds_scheduler_lock_across_conversion(
                 observed_locks[name] = probe.skipped
         return orig_convert(**kwargs)
 
-    monkeypatch.setattr(cli_main, "run_convert_spec", _spy_convert)
+    monkeypatch.setattr(cli_spec, "run_convert_spec", _spy_convert)
     ok_res = cli.invoke(
         cli_app,
         [

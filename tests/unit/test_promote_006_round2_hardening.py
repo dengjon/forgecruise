@@ -1078,8 +1078,8 @@ def test_round3_review_cli_orca_redaction_cas_gate_and_resume_guards(
 
     import sys
 
-    cli_main_mod = sys.modules["forgecruise.cli.main"]
-    monkeypatch.setattr(cli_main_mod, "build_runner", lambda *_a, **_kw: _StubReviewRunner())
+    cli_spec_mod = sys.modules["forgecruise.cli.spec"]
+    monkeypatch.setattr(cli_spec_mod, "build_runner", lambda *_a, **_kw: _StubReviewRunner())
     res = CliRunner().invoke(
         cli_app,
         [

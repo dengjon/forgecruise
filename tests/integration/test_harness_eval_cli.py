@@ -320,8 +320,8 @@ def test_harness_eval_cli_blinding_clean_fp_outcome_separation_and_baseline_regr
             }
         )
 
-    cli_main_mod = sys.modules["forgecruise.cli.main"]
-    monkeypatch.setattr(cli_main_mod, "build_runner", _recording_baseline_runner)
+    cli_harness_mod = sys.modules["forgecruise.cli.harness"]
+    monkeypatch.setattr(cli_harness_mod, "build_runner", _recording_baseline_runner)
     baseline_json = tmp_path / "baseline_cli_output.json"
     base_res = cli_runner.invoke(
         app,
@@ -384,7 +384,7 @@ def test_harness_eval_cli_blinding_clean_fp_outcome_separation_and_baseline_regr
             }
         )
 
-    monkeypatch.setattr(cli_main_mod, "build_runner", _candidate_runner)
+    monkeypatch.setattr(cli_harness_mod, "build_runner", _candidate_runner)
     cand_res = cli_runner.invoke(
         app,
         [

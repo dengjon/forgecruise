@@ -74,9 +74,7 @@ def test_approval_pins_both_paths(ctx: WorkspaceContext, monkeypatch: pytest.Mon
     run = seed_run(ctx)
     engine = Mock()
     engine.approve_pr.return_value = run
-    monkeypatch.setattr(
-        sys.modules["forgecruise.cli.main"], "build_engine", lambda *a, **kw: engine
-    )
+    monkeypatch.setattr(sys.modules["forgecruise.cli.run"], "build_engine", lambda *a, **kw: engine)
     args = [
         "pr",
         "approve",
