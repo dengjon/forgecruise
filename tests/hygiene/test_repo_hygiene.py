@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 HTML_ASSET_RE = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
-FENCED_YAML_RE = re.compile(r"```(?:ya?ml)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`~]*)[^`]*$")
 BACKTICK_CODE_RE = re.compile(r"`([^`]+)`")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -341,23 +341,34 @@ def _find_active_deprecated_review_policy_hits(content: str) -> list[str]:
     hits: list[str] = []
     deprecated_keys = sorted(DEPRECATED_REVIEW_POLICY_KEYS)
 
-    for yaml_match in FENCED_YAML_RE.finditer(content):
-        block = yaml_match.group(1)
-        for line in block.splitlines():
-            stripped = line.lstrip()
-            if not stripped or stripped.startswith("#"):
+    fence_delim: str | None = None
+    fence_lang = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if fence_delim is None:
+            open_match = FENCE_OPEN_RE.match(line)
+            if open_match:
+                fence_delim = open_match.group(1)
+                fence_lang = open_match.group(2).lower()
                 continue
-            if DEPRECATION_NOTE_RE.search(line):
+        else:
+            if stripped and set(stripped) == {fence_delim[0]} and len(stripped) >= len(fence_delim):
+                fence_delim = None
+                fence_lang = ""
                 continue
-            for key in deprecated_keys:
-                if re.match(rf"^(?:-\s+)?{re.escape(key)}\s*:", stripped):
-                    hits.append(f"yaml:{key}")
+            if fence_lang in {"", "yaml", "yml"}:
+                lstripped = line.lstrip()
+                if not lstripped or lstripped.startswith("#"):
+                    continue
+                if DEPRECATION_NOTE_RE.search(line):
+                    continue
+                for key in deprecated_keys:
+                    if re.match(rf"^(?:-\s+)?{re.escape(key)}\s*:", lstripped):
+                        hits.append(f"yaml:{key}")
+            continue
 
-    stripped_docs = FENCED_CODE_RE.sub("", content)
-    for line in stripped_docs.splitlines():
         if DEPRECATION_NOTE_RE.search(line):
             continue
-        stripped = line.strip()
         if stripped.startswith("|") and stripped.endswith("|"):
             for key in deprecated_keys:
                 if re.search(rf"\b{re.escape(key)}\b", stripped):
@@ -447,14 +458,26 @@ def test_docs_have_no_retired_ghost_symbols_or_active_deprecated_review_policy_k
             f"Active deprecated review_policy key(s) {deprecated_hits} found in {rel}"
         )
 
-    # Sanity-check detectors so deprecation notes do not false-positive while active usage fails.
+    # Sanity-check detectors so deprecation notes do not false-positive while active usage fails,
+    # including multi-fence documents where non-YAML blocks precede YAML/untagged blocks.
     assert not _find_active_deprecated_review_policy_hits(
         "Deprecated key `shard_large_diffs` is ignored for backward compatibility.\n"
         "| `shard_large_diffs` | retired | Deprecated and ignored. |\n"
     )
     assert _find_active_deprecated_review_policy_hits(
-        "```yaml\nreview_policy:\n  shard_large_diffs: true\n```\n"
-    ) == ["yaml:shard_large_diffs"]
+        "```bash\necho hello\n```\n\n"
+        "```yaml\nreview_policy:\n  shard_large_diffs: true\n```\n\n"
+        "```text\nplain block\n```\n\n"
+        "```\nreview_policy:\n  max_review_shards: 6\n```\n"
+    ) == ["yaml:shard_large_diffs", "yaml:max_review_shards"]
+    cli_doc = (REPO_ROOT / "docs" / "cli-and-config.md").read_text(encoding="utf-8")
+    mutated_cli_doc = cli_doc.replace(
+        "review_policy:\n  scope_policy: frozen_delta",
+        "review_policy:\n  shard_large_diffs: true\n  scope_policy: frozen_delta",
+        1,
+    )
+    assert mutated_cli_doc != cli_doc
+    assert _find_active_deprecated_review_policy_hits(mutated_cli_doc) == ["yaml:shard_large_diffs"]
     assert _find_active_deprecated_review_policy_hits(
         "| `shard_large_diffs` | `true` | Splits large diffs. |\n"
     ) == ["table:shard_large_diffs"]
