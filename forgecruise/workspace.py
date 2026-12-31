@@ -1080,6 +1080,7 @@ def run_subprocess_bounded(
     filesystem_io: bool = False,
     preserve_newlines: bool = False,
     supervise: bool = True,
+    max_output_bytes: int | None = None,
 ) -> BoundedSubprocessResult:
     """Run in a new process group, bounding pipe waits even for detached descendants."""
     if stop_event is not None and stop_event.is_set():
@@ -1168,6 +1169,12 @@ def run_subprocess_bounded(
                         else:
                             chunk = os.read(key.fd, 65536)
                             if chunk:
+                                if max_output_bytes is not None and (
+                                    len(stdout) + len(stderr) + len(chunk) > max_output_bytes
+                                ):
+                                    raise WorkspaceError(
+                                        f"Subprocess output exceeded {max_output_bytes} bytes"
+                                    )
                                 key.data.extend(chunk)
                                 last_activity = time.monotonic()
                                 continue
@@ -1501,6 +1508,7 @@ def _run_git_hardened(
     filesystem_io: bool = False,
     preserve_newlines: bool = False,
     literal_pathspecs: bool = False,
+    max_output_bytes: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     resolved_git = shutil.which(git_bin) or "/usr/bin/git"
     prefix: list[str] = [resolved_git]
@@ -1550,6 +1558,7 @@ def _run_git_hardened(
         stdin_text=stdin_text,
         filesystem_io=filesystem_io or "-z" in args,
         preserve_newlines=preserve_newlines,
+        max_output_bytes=max_output_bytes,
         supervise=False,
     )
     stderr = f"Git command timed out after {timeout_sec}s" if res.timed_out else res.stderr

@@ -782,22 +782,22 @@ class ResearchBudgetAllocator:
                 usage={dim: int(reserve_row[dim]) for dim in BUDGET_DIMENSIONS},
             )
 
+    def _worker_reservation(
+        self, attempt_id: str, allocation_id: str | None = None
+    ) -> tuple[str, int]:
+        reserves = {
+            str(row["allocation_id"]): int(row["parallelism"])
+            for row in self.store.list_research_budget_entries(attempt_id)
+            if row.get("entry_kind") == "reserve"
+        }
+        target = allocation_id or search_allocation_id_for(attempt_id)
+        if allocation_id is None and target not in reserves:
+            target = f"alloc:{attempt_id}"
+        return target, reserves.get(target, 0)
+
     def reserved_parallelism_for(self, attempt_id: str) -> int:
-        """Return the reserved concurrency cap (`parallelism`) for `attempt_id`, or `0`."""
-        entries = self.store.list_research_budget_entries(attempt_id)
-        search_alloc = search_allocation_id_for(attempt_id)
-        legacy_alloc = f"alloc:{attempt_id}"
-        for row in entries:
-            if row.get("entry_kind") == "reserve" and row.get("allocation_id") in {
-                search_alloc,
-                legacy_alloc,
-            }:
-                return int(row["parallelism"])
-        peak = 0
-        for row in entries:
-            if row.get("entry_kind") == "reserve":
-                peak = max(peak, int(row["parallelism"]))
-        return peak
+        """Return the reserved concurrency cap for the search or legacy allocation."""
+        return self._worker_reservation(attempt_id)[1]
 
     def validate_worker_parallelism(
         self,
@@ -840,7 +840,7 @@ class ResearchBudgetAllocator:
         source: Literal["supervisor", "provider"] = "supervisor",
     ) -> bool:
         """Aggregate multi-worker usage, verify parallelism cap, and settle idempotently."""
-        reserved_cap = self.reserved_parallelism_for(attempt_id)
+        target_alloc, reserved_cap = self._worker_reservation(attempt_id, allocation_id)
         if reserved_cap < 1:
             raise ResearchBudgetError(
                 f"No active parallelism reservation found for research attempt {attempt_id!r}."
@@ -857,7 +857,6 @@ class ResearchBudgetAllocator:
             wall_seconds_override=wall_seconds_override,
             source=source,
         )
-        target_alloc = allocation_id or search_allocation_id_for(attempt_id)
         return self.settle(
             attempt_id,
             allocation_id=target_alloc,

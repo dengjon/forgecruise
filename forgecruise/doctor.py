@@ -2064,6 +2064,10 @@ def render_doctor_table(
 
     res_info = rep.get("research")
     if isinstance(res_info, dict) and res_info.get("checked"):
+        research_errors = res_info.get("errors")
+        if isinstance(research_errors, list) and research_errors:
+            detail = "; ".join(str(err) for err in research_errors)
+            table.add_row("Research", rich_escape(f"FAIL ({detail})"))
         docs_info = res_info.get("docs_paths")
         if isinstance(docs_info, dict):
             if docs_info.get("ok"):

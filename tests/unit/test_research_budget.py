@@ -507,6 +507,25 @@ def test_multi_worker_parallelism_caps_and_aggregate_settlement(tmp_path: Path) 
         assert summary["settled"]["cpu_seconds"] == 64
         assert summary["settled"]["trials"] == 9
 
+        before = store.get_outstanding_research_budget(project_id="demo")
+        legacy = store.claim_research_attempt(
+            project_id="demo",
+            spec_id="SPIKE-051",
+            spec_sha=DIGEST_A,
+            base_oid=OID_40,
+            policy_sha=DIGEST_B,
+            backend="openevolve",
+            budget=attempt_budget,
+            branch_name="fc/research-SPIKE-051",
+            target_branch="main",
+        )
+        assert legacy is not None
+        legacy_id = legacy[1].attempt_id
+        assert store.get_outstanding_research_budget(project_id="demo") != before
+        assert allocator.settle_multi_worker(legacy_id, worker_usages=worker_usages)
+        assert not allocator.settle_multi_worker(legacy_id, worker_usages=worker_usages)
+        assert store.get_outstanding_research_budget(project_id="demo") == before
+
 
 def test_absolute_research_deadline_strictly_dominates_promote_018_idle_timeouts(
     tmp_path: Path,

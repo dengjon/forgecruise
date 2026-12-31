@@ -28,6 +28,7 @@ from forgecruise.config import (
 )
 from forgecruise.engine import WorkflowEngine
 from forgecruise.engine.research_lane import (
+    ResearchLaneCoordinator,
     ResearchPathsContext,
     _DeadlineBoundedReplayExecutor,
 )
@@ -55,15 +56,19 @@ from forgecruise.research.adapters import (
     normalize_discovery_report,
     parse_autoresearch_results_tsv,
     parse_evolve_lineage_entries,
+    validate_evolve_binding,
 )
 from forgecruise.research.audit import ResearchAuditInfraError, audit_research_bundle
 from forgecruise.research.budget import ResearchBudgetAllocator
 from forgecruise.research.exchange import (
+    DEFAULT_MAX_JSON_BYTES,
+    ExchangeQuotaExceededError,
     ExchangeSeqConflictError,
     ExchangeValidationError,
     SealedArtifactBundle,
     SealedFileRecord,
     StagedExchangePaths,
+    compute_event_seq_hash,
     compute_input_manifest_sha,
     stage_research_exchange,
 )
@@ -79,6 +84,7 @@ from forgecruise.research.models import (
     compute_research_request_sha,
 )
 from forgecruise.research.process import (
+    ContainerResearchAdapter,
     ResearchIsolationViolationError,
     ResearchLaunchError,
 )
@@ -149,6 +155,7 @@ def _stage_request(
     attempt_id: str = "att-run-001-e1",
     wall_seconds: int = 60,
     trials: int = 10,
+    output_bytes: int = 4 * 1024 * 1024,
     parallelism: int = 1,
     source_set_sha: str | None = None,
 ) -> tuple[ResearchRequest, StagedExchangePaths]:
@@ -185,7 +192,7 @@ def _stage_request(
         wall_seconds=wall_seconds,
         trials=trials,
         parallelism=parallelism,
-        output_bytes=4 * 1024 * 1024,
+        output_bytes=output_bytes,
     )
     contract = ResearchContract(
         question="Improve target metric or frame design decision",
@@ -433,6 +440,11 @@ if mode == "emit_patch":
     (scratch / "illegal.patch").write_text("diff --git a/x b/x\\n", encoding="utf-8")
     sys.exit(0)
 
+if mode in ("nested_patch", "mixed_diff"):
+    nested = Path(os.environ["FORGECRUISE_RESEARCH_OUT_DIR"]) / "nested"
+    nested.mkdir()
+    (nested / ("fix.patch" if mode == "nested_patch" else "fix.DiFF")).write_bytes(b"diff")
+
 if mode == "bad_citation":
     payload = {{
         "hypotheses": ["Status quo (no cache)", "LRU cache"],
@@ -472,6 +484,8 @@ payload = {{
         }},
     ],
 }}
+if mode in ("invalid_passage", "null_passage"):
+    payload["citations"][0]["passage_id"] = "invalid" if mode == "invalid_passage" else None
 (scratch / "discovery_output.json").write_text(json.dumps(payload), encoding="utf-8")
 """
     return _write_exe(script_path, body)
@@ -496,6 +510,7 @@ def _write_preset(path: Path, text: str = "population: 8\nislands: 2\n") -> tupl
 def test_all_four_adapters_pass_unified_conformance_suite(
     tmp_path: Path,
     adapter_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Validate protocol, idempotency, lookup, streaming, collect, and cancel for all 4 adapters."""
     repo = _init_repo(tmp_path / f"repo-{adapter_kind}")
@@ -585,9 +600,33 @@ def test_all_four_adapters_pass_unified_conformance_suite(
         assert len(streamed) >= 3
         assert adapter.events(job1.job_handle, after_seq=streamed[-1].seq) == ()
 
-    # 5. Collect sealed bundle & verify adapter-specific invariants
+    # 5. Reject worker-owned blob redirects, then recover a controller interruption
+    # after publishing the journal but before the manifest reaches disk.
+    blobs_dir = staged.out_dir / "blobs"
+    blobs_dir.rmdir()
+    blobs_dir.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ExchangeValidationError, match="Symlink"):
+        adapter.collect(job1.job_handle)
+    blobs_dir.unlink()
+    assert not (staged.out_dir / "events.jsonl").exists()
+
+    from forgecruise._safe_files import atomic_write_bytes_nofollow
+
+    def interrupt_manifest(path: Path, data: bytes, **kwargs: Any) -> None:
+        if path.name == "bundle.json":
+            raise OSError("interrupted publication")
+        atomic_write_bytes_nofollow(path, data, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr("forgecruise.research.adapters.atomic_write_bytes_nofollow", interrupt_manifest)
+        with pytest.raises(ExchangeValidationError, match="interrupted publication"):
+            adapter.collect(job1.job_handle)
+    journal = (staged.out_dir / "events.jsonl").read_bytes()
+    assert journal
+    # Collect sealed bundle & verify adapter-specific invariants
     sealed = adapter.collect_sealed(job1.job_handle)  # type: ignore[attr-defined]
     bundle = adapter.collect(job1.job_handle)
+    assert bundle.journal_sha == hashlib.sha256(journal).hexdigest()
     assert bundle.request_sha == req_sha
     assert sealed.bundle_sha
 
@@ -846,6 +885,11 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
         ("--eval-script=/tmp/evil.py", "override"),
         ("--slurm", "scheduler"),
         ("--ray-address=auto", "scheduler"),
+        ("--eval_script=other.py", "override"),
+        ("--config_override=lr=1", "override"),
+        ("--ray_address=auto", "scheduler"),
+        ("--distributed_backend=slurm", "scheduler"),
+        ("--remote_hosts=node1", "scheduler"),
     ):
         b = ResearchBackendBinding(
             isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
@@ -865,10 +909,25 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
                 backend_name="shinkaevolve", policy=pol, state_root=tmp_path / "st-f"
             )
 
+    for argv, extra in (
+        (["--num_workers=16"], {}),
+        (["--max_workers", "16"], {}),
+        ([], {"max_workers": 1, "parallelism": 16}),
+    ):
+        binding = ResearchBackendBinding(
+            isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL,
+            executable=sys.executable,
+            fixed_argv=argv,
+            resource_limits={"preset": str(preset_path), "preset_sha256": preset_sha, **extra},
+        )
+        assert validate_evolve_binding(binding, adapter_kind="openevolve")[2] == 16
+
     # 3. Cyclic lineage and worker overflow rejected on collect
     for mode, err_match in (
         ("cycle", "Cyclic parent_trial_id"),
         ("worker_overflow", "exceeded worker parallelism cap"),
+        ("omitted_trials", "hard trial cap"),
+        ("oversized_trials", "hard trial cap"),
         ("malformed", "Non-finite"),
     ):
         exe = _write_evolve_fixture(
@@ -886,7 +945,9 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
         pol = ResearchPolicyConfig(
             enabled=True,
             allowed_backends=["openevolve"],
-            max_budget=ResearchBudget(wall_seconds=60, trials=10, parallelism=2),
+            max_budget=ResearchBudget(
+                wall_seconds=60, trials=2 if mode.endswith("_trials") else 10, parallelism=2
+            ),
             require_isolated_for_untrusted=False,
             backend_bindings={"openevolve": b},
         )
@@ -898,6 +959,7 @@ def test_evolve_rejects_unpinned_presets_overrides_schedulers_cycles_and_worker_
             policy_sha=compute_research_policy_sha(backend="openevolve", policy=pol),
             attempt_id=f"att-run-{mode}-e1",
             parallelism=2,
+            trials=0 if mode == "omitted_trials" else 10,
         )
         adapter = create_registered_research_adapter(
             backend_name="openevolve",
@@ -955,6 +1017,10 @@ def test_discovery_enforces_isolated_container_default_denied_egress_zero_patch_
     # 3. Rejects emitted patch artifacts & hallucinated citations
     for mode, err_match in (
         ("emit_patch", "forbids patch/diff"),
+        ("nested_patch", "forbids patch/diff"),
+        ("mixed_diff", "forbids patch/diff"),
+        ("invalid_passage", "passage_id mismatch"),
+        ("null_passage", "passage_id mismatch"),
         ("bad_citation", "excerpt mismatch"),
         ("malformed", "Malformed untrusted JSON"),
     ):
@@ -1017,7 +1083,12 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
             default_branch="main",
             runner=RunnerKind.MOCK,
             host=HostKind.LOCAL,
-            verify_executor=VerifyExecutorConfig(mode=VerifyExecutorMode.HOST),
+            verify_executor=VerifyExecutorConfig(
+                mode=VerifyExecutorMode.DOCKER_RUN,
+                image=PINNED_IMAGE,
+                network="none",
+                read_only_rootfs=True,
+            ),
             research_policy=ResearchPolicyConfig(
                 enabled=True,
                 allowed_backends=["autoresearch", "openevolve", "shinkaevolve", "discovery"],
@@ -1029,6 +1100,7 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
     local_overrides_path(repo).write_text(
         yaml.safe_dump(
             {
+                "verify_executor": {"docker_bin": str(tmp_path / "docker-custom")},
                 "research_policy": {
                     "experiments_docs_root": str(ext_docs),
                     "backend_bindings": {
@@ -1057,7 +1129,7 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
                             "image_digest": PINNED_IMAGE,
                         },
                     },
-                }
+                },
             },
             sort_keys=False,
         ),
@@ -1078,6 +1150,8 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
     # Discovery (Type A, no code replay) succeeds with isolated_container binding
     disc_adapter = host_factory("discovery")
     assert isinstance(disc_adapter, DiscoveryAdapter)
+    assert isinstance(disc_adapter.transport, ContainerResearchAdapter)
+    assert disc_adapter.transport._docker_bin_override == str(tmp_path / "docker-custom")
 
     # 2. Qualified DockerRunVerifyExecutor unlocks Type B adapters & validates policy_sha
     qualified_replay = DockerRunVerifyExecutor(
@@ -1193,6 +1267,10 @@ def test_factory_registry_and_paired_replay_isolation_fail_closed_before_invocat
             backends={"autoresearch": _SentinelIsolatedBackend()},
             verify_executor=host_exec,
         )
+        lane_backend = engine.research_lane._resolve_backend("discovery")
+        assert isinstance(lane_backend, DiscoveryAdapter)
+        assert isinstance(lane_backend.transport, ContainerResearchAdapter)
+        assert lane_backend.transport._docker_bin_override == str(tmp_path / "docker-custom")
         run = engine.research_lane.execute_research_spec(spec)
         assert run.phase == RunPhase.NEEDS_HUMAN
         assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
@@ -1383,18 +1461,36 @@ subprocess.run(["git", "commit", "-m", "crashed commit"], cwd=repo, check=True)
         ad3.collect(j3.job_handle)
 
     # 4. Scratch .git redirects (commondir, .git symlink, malicious .git/config) fail closed (f2)
-    for attack_name, attack_code in (
+    for attack_name, err_match, attack_code in (
         (
             "commondir",
+            "forbidden redirect entry.*commondir",
             '(repo / ".git" / "commondir").write_text("/tmp\\n", encoding="utf-8")',
         ),
         (
             "git_symlink",
+            "Symlink forbidden.*refs",
             'import shutil; shutil.rmtree(repo / ".git" / "refs"); '
             '(repo / ".git" / "refs").symlink_to("/tmp")',
         ),
         (
+            "git_config_inline",
+            "config changed",
+            'with (repo / ".git/config").open("a") as fh: fh.write("[core] worktree = /tmp\\n")',
+        ),
+        (
+            "git_config_worktree",
+            "forbidden redirect entry.*config.worktree",
+            '(repo / ".git/config.worktree").write_text("[core]\\n")',
+        ),
+        (
+            "git_replace",
+            "forbidden redirect entry.*refs/replace",
+            '(repo / ".git/refs/replace").mkdir()',
+        ),
+        (
             "git_config_diff",
+            "config changed",
             'with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:\n'
             '    fh.write("\\n[diff \\"x\\"]\\n\\tcommand = /bin/true\\n")',
         ),
@@ -1406,9 +1502,11 @@ import os
 from pathlib import Path
 scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
 repo = scratch / "repo"
+import json
+baseline = json.loads((scratch / "autoresearch_config.json").read_text())["baseline_commit"]
 {attack_code}
 (scratch / "results.tsv").write_text(
-    "commit\\tval_bpb\\tstatus\\nabc1234\\t1.0\\tkeep\\n", encoding="utf-8"
+    "commit\\tval_bpb\\tstatus\\n" + baseline + "\\t1.0\\tkeep\\n", encoding="utf-8"
 )
 """,
         )
@@ -1439,7 +1537,7 @@ repo = scratch / "repo"
         )
         j_atk = ad_atk.ensure_started(req_atk)
         assert _wait_terminal(ad_atk, j_atk.job_handle).state == "succeeded"
-        with pytest.raises(ExchangeValidationError):
+        with pytest.raises(ExchangeValidationError, match=err_match):
             ad_atk.collect(j_atk.job_handle)
 
     # 5. Worker pre-creating out/bundle.json is rejected fail-closed (f3)
@@ -1533,6 +1631,16 @@ def test_evolve_and_discovery_hardening_regressions(tmp_path: Path) -> None:
                 backend_name="shinkaevolve", policy=pol, state_root=tmp_path / "st-smug"
             )
 
+    for path in ("/missing/checkpoint", "../missing", "sub/../../missing"):
+        row = {"trial_id": "e1", "score": 1.0, "checkpoint_path": path}
+        with pytest.raises(ExchangeValidationError, match="Unsafe checkpoint"):
+            parse_evolve_lineage_entries(
+                (json.dumps(row) + "\n").encode(),
+                adapter_prefix="openevolve",
+                metric_name="val_bpb",
+                require_complete=True,
+            )
+
     # f13: parse_evolve_lineage_entries rejects self-parent, cycle (even live), and 10**400 overflow
     with pytest.raises(ExchangeValidationError, match="self-parented"):
         parse_evolve_lineage_entries(
@@ -1584,7 +1692,9 @@ row1 = {
     "checkpoint_path": "checkpoint.pkl",
 }
 lp.write_text(json.dumps(row1) + "\\n", encoding="utf-8")
-time.sleep(0.25)
+(scratch / "v1-ready").touch()
+while not (scratch / "v1-consumed").exists():
+    time.sleep(0.01)
 # Overwrite rolling checkpoint in generation 2
 ckpt.write_bytes(b"v2-checkpoint-bytes-updated")
 row2 = {
@@ -1631,13 +1741,25 @@ with lp.open("a", encoding="utf-8") as fh:
         exchange_paths={req_r.attempt_id: staged_r},
     )
     jr = ad_r.ensure_started(req_r)
-    time.sleep(0.1)
-    # Poll live during v1 checkpoint
-    ad_r.events(jr.job_handle, after_seq=0)
+    deadline = time.monotonic() + 10
+    try:
+        while not (staged_r.scratch_dir / "v1-ready").exists():
+            assert time.monotonic() < deadline, "worker did not publish v1"
+            time.sleep(0.01)
+        live = ad_r.events(jr.job_handle, after_seq=0)
+        assert len(live) == 1
+        assert live[0].seq == 1
+        assert isinstance(ad_r, OpenEvolveAdapter)
+        record = ad_r.transport._read_record_by_handle(jr.job_handle)
+        assert record["prior_seq_hashes"] == {"1": compute_event_seq_hash(live[0])}
+        assert (staged_r.scratch_dir / "checkpoint.pkl").read_bytes() == b"v1-checkpoint-bytes"
+    finally:
+        (staged_r.scratch_dir / "v1-consumed").touch()
     assert _wait_terminal(ad_r, jr.job_handle).state == "succeeded"
     # Poll after v2 checkpoint overwrite and collect — zero ExchangeSeqConflictError!
-    sealed_r = ad_r.collect_sealed(jr.job_handle)  # type: ignore[attr-defined]
+    sealed_r = ad_r.collect_sealed(jr.job_handle)
     assert len(sealed_r.bundle.trials) == 2
+    assert live[0] == sealed_r.bundle.trials[0]
     v2_sha = hashlib.sha256(b"v2-checkpoint-bytes-updated").hexdigest()
     assert v2_sha in sealed_r.blob_paths[sealed_r.bundle.report_sha].read_text(encoding="utf-8")
 
@@ -1709,7 +1831,9 @@ with lp.open("a", encoding="utf-8") as fh:
     assert extract_discovery_claim_from_bundle(fake_sealed) is None
 
 
-def test_lane_non_dispatch_cancel_and_dynamic_replay_deadline_bounds(tmp_path: Path) -> None:
+def test_lane_non_dispatch_cancel_and_dynamic_replay_deadline_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Covers f6 (cancel with replay err), f8 (dynamic replay deadline + idle), and f15."""
     repo = _init_repo(tmp_path / "lane-repo")
     ext_docs = tmp_path / "lane-docs"
@@ -1835,13 +1959,15 @@ def test_lane_non_dispatch_cancel_and_dynamic_replay_deadline_bounds(tmp_path: P
             verify_executor=None,
         )
         # f15: Dispatch with verify_executor=None fails closed even when require_isolated=False!
-        dispatched = engine.research_lane.execute_research_spec(spec)
+        # GitWorktreeSandbox defaults None to HostVerifyExecutor. Remove that fallback
+        # and resolve a real adapter without the cancellation-only failing factory.
+        lane = ResearchLaneCoordinator(engine.runtime, paths=engine.research_lane.paths)
+        with monkeypatch.context() as m:
+            m.setattr(sandbox, "verify_executor", None)
+            assert lane._resolve_verify_executor() is None
+            dispatched = lane.execute_research_spec(spec)
         assert dispatched.phase == RunPhase.NEEDS_HUMAN
-        assert (
-            "ReplayIsolationError" in dispatched.status_reason
-            or "VerifyExecutor" in dispatched.status_reason
-            or "unisolated" in dispatched.status_reason
-        )
+        assert "requires an explicit qualified VerifyExecutor" in dispatched.status_reason
 
         # Start a live attempt via direct adapter, then cancel through engine whose factory raises
         # ReplayIsolationError — non-dispatch cancel MUST succeed cleanly!
@@ -1876,3 +2002,120 @@ def test_lane_non_dispatch_cancel_and_dynamic_replay_deadline_bounds(tmp_path: P
         )
         cancel_res = engine.research_lane.cancel_research_spec("SPIKE-067", reason="operator stop")
         assert cancel_res.substate == "cancelled"
+
+
+@pytest.mark.parametrize("mode", ["roundtrip", "oversize", "unborn"])
+def test_autoresearch_winner_from_head(tmp_path: Path, mode: str) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("tracked.dat\n")
+    (repo / "tracked.dat").write_bytes(b"old\xff\r\n")
+    _git(repo, "add", "-f", ".gitignore", "tracked.dat")
+    _git(repo, "commit", "-m", "tracked but ignored")
+    exe = _write_exe(
+        tmp_path / "winner.py",
+        f"""
+import os, subprocess
+from pathlib import Path
+scratch = Path(os.environ["FORGECRUISE_RESEARCH_SCRATCH_DIR"])
+repo = scratch / "repo"
+mode = {mode!r}
+if mode == "unborn":
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/unborn"], cwd=repo, check=True)
+else:
+    (repo / "tracked.dat").write_bytes(b"new\\xfe\\r\\n" * (20000 if mode == "oversize" else 1))
+    subprocess.run(["git", "add", "-f", "tracked.dat"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "winner"], cwd=repo, check=True)
+(scratch / "results.tsv").write_text("val_bpb\\tstatus\\n0.8\\tkeep\\n")
+""",
+    )
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["autoresearch"],
+        require_isolated_for_untrusted=False,
+        max_budget=ResearchBudget(wall_seconds=60, trials=10),
+        backend_bindings={
+            "autoresearch": ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable=str(exe)
+            )
+        },
+    )
+    request, staged = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "exchange",
+        backend="autoresearch",
+        base_oid=_git(repo, "rev-parse", "HEAD"),
+        output_bytes=8192,
+        policy_sha=compute_research_policy_sha(backend="autoresearch", policy=policy),
+    )
+    adapter = AutoresearchAdapter(
+        backend_name="autoresearch",
+        policy=policy,
+        binding=policy.backend_bindings["autoresearch"],
+        state_root=tmp_path / "state",
+        exchange_paths={request.attempt_id: staged},
+    )
+    job = adapter.ensure_started(request)
+    assert _wait_terminal(adapter, job.job_handle).state == "succeeded"
+    if mode != "roundtrip":
+        error = "output exceeded 8192" if mode == "oversize" else "HEAD.*not found"
+        with pytest.raises(ExchangeValidationError, match=error):
+            adapter.collect(job.job_handle)
+        assert not (staged.out_dir / "events.jsonl").exists()
+        assert not list(staged.blobs_dir.iterdir())
+        return
+    sealed = adapter.collect_sealed(job.job_handle)
+    assert sealed.bundle.finalist_patch_sha
+    _git(repo, "apply", str(sealed.blob_paths[sealed.bundle.finalist_patch_sha]))
+    assert (repo / "tracked.dat").read_bytes() == b"new\xfe\r\n"
+
+
+def test_discovery_bounds_input_citations_and_normalized_evidence(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "passages.txt").write_text("x" * 8193 + "\n" + "\x01" * 6500 + "\n")
+    _git(repo, "add", "passages.txt")
+    _git(repo, "commit", "-m", "long source lines")
+    exe = _write_discovery_fixture(tmp_path / "discover.py")
+    policy = ResearchPolicyConfig(
+        enabled=True,
+        allowed_backends=["discovery"],
+        require_isolated_for_untrusted=False,
+        max_budget=ResearchBudget(wall_seconds=60),
+        backend_bindings={
+            "discovery": ResearchBackendBinding(
+                isolation_mode=ResearchIsolationMode.TRUSTED_LOCAL, executable=str(exe)
+            )
+        },
+    )
+    request, staged = _stage_request(
+        repo=repo,
+        exchange_root=tmp_path / "exchange",
+        backend="discovery",
+        mode="A",
+        base_oid=_git(repo, "rev-parse", "HEAD"),
+        output_bytes=64 * 1024 * 1024,
+        policy_sha=compute_research_policy_sha(backend="discovery", policy=policy),
+    )
+    adapter = DiscoveryAdapter(
+        backend_name="discovery",
+        policy=policy,
+        binding=policy.backend_bindings["discovery"],
+        state_root=tmp_path / "state",
+        exchange_paths={request.attempt_id: staged},
+    )
+    job = adapter.ensure_started(request)
+    assert _wait_terminal(adapter, job.job_handle).state == "succeeded"
+    output = staged.scratch_dir / "discovery_output.json"
+    report = json.loads(output.read_bytes())
+    output.write_bytes(output.read_bytes() + b" " * DEFAULT_MAX_JSON_BYTES)
+    with pytest.raises(ExchangeQuotaExceededError):
+        adapter.collect(job.job_handle)
+    for citations, error in (
+        ([{"location": "passages.txt:L1"}], "excerpt exceeds"),
+        ([{"location": "passages.txt:L1-L129"}], "line span"),
+        ([{"location": "passages.txt:L2"}] * 129, "128 citations"),
+        ([{"location": "passages.txt:L2"}] * 128, "Normalized Discovery JSON"),
+    ):
+        output.write_text(json.dumps({**report, "citations": citations}))
+        with pytest.raises(ExchangeQuotaExceededError, match=error):
+            adapter.collect(job.job_handle)
+        assert not list(staged.blobs_dir.iterdir())

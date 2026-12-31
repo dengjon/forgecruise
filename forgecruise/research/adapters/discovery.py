@@ -17,11 +17,12 @@ from forgecruise.config import (
     ResearchPolicyConfig,
     _has_control_chars,
 )
-from forgecruise.models import utc_now_iso
 from forgecruise.research.adapters import ExternalResearchAdapterBase
 from forgecruise.research.audit import DiscoveryCitation, DiscoveryClaim
 from forgecruise.research.exchange import (
     DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_WALK_DEPTH,
+    ExchangeQuotaExceededError,
     ExchangeValidationError,
     SealedArtifactBundle,
     StagedExchangePaths,
@@ -48,6 +49,10 @@ from forgecruise.workspace import _is_unsafe_repo_path
 
 if TYPE_CHECKING:
     from forgecruise.store import RuntimeStore
+
+_MAX_CITATIONS = 128
+_MAX_CITATION_LINES = 128
+_MAX_EXCERPT_BYTES = 8192
 
 _LOCATION_RE = re.compile(r"^(?P<path>.+?):L?(?P<start>\d+)(?:-L?(?P<end>\d+))?$")
 
@@ -187,6 +192,7 @@ def _normalize_citation_entry(
     idx: int,
     snapshot_dir: Path,
     resolved_root: Path,
+    line_cache: dict[Path, list[str]],
 ) -> NormalizedDiscoveryCitation:
     if not isinstance(raw, Mapping):
         raise ExchangeValidationError(f"Discovery citation #{idx} must be a JSON object")
@@ -240,6 +246,9 @@ def _normalize_citation_entry(
     else:
         end_line = raw_end
 
+    if end_line - start_line + 1 > _MAX_CITATION_LINES:
+        raise ExchangeQuotaExceededError(f"Discovery citation #{idx} exceeds line span limit")
+
     cur = snapshot_dir
     for part in parts:
         cur = cur / part
@@ -258,16 +267,21 @@ def _normalize_citation_entry(
             f"Discovery citation #{idx} escapes snapshot or is non-regular: {cleaned_path!r}"
         )
 
-    file_bytes = _open_regular_file_nofollow_bounded(
-        real_target, max_bytes=DEFAULT_MAX_JSON_BYTES, reject_hardlinks=False
-    )
-    try:
-        lines = file_bytes.decode("utf-8", errors="strict").splitlines()
-    except UnicodeDecodeError as exc:
-        raise ExchangeValidationError(
-            f"Discovery citation #{idx} target {cleaned_path!r} is not UTF-8: {exc}"
-        ) from exc
+    # Cache just the most recent source, even for reports citing many large files.
+    if real_target not in line_cache:
+        line_cache.clear()
+        file_bytes = _open_regular_file_nofollow_bounded(
+            real_target, max_bytes=DEFAULT_MAX_JSON_BYTES, reject_hardlinks=False
+        )
+        try:
+            lines = file_bytes.decode("utf-8", errors="strict").splitlines()
+        except UnicodeDecodeError as exc:
+            raise ExchangeValidationError(
+                f"Discovery citation #{idx} target {cleaned_path!r} is not UTF-8: {exc}"
+            ) from exc
 
+        line_cache[real_target] = lines
+    lines = line_cache[real_target]
     if end_line > len(lines):
         raise ExchangeValidationError(
             f"Discovery citation #{idx} line range {start_line}..{end_line} out of bounds "
@@ -293,8 +307,12 @@ def _normalize_citation_entry(
                 f"Discovery citation #{idx} points to an empty passage in {cleaned_path!r}"
             )
 
+    if len(normalized_excerpt.encode("utf-8")) > _MAX_EXCERPT_BYTES:
+        raise ExchangeQuotaExceededError(f"Discovery citation #{idx} excerpt exceeds byte limit")
     passage_hash = hashlib.sha256(passage.encode("utf-8")).hexdigest()[:12]
     passage_id = f"{cleaned_path}:L{start_line}-L{end_line}#{passage_hash}"
+    if "passage_id" in raw and raw["passage_id"] != passage_id:
+        raise ExchangeValidationError(f"Discovery citation #{idx} passage_id mismatch")
     return NormalizedDiscoveryCitation(
         path=cleaned_path,
         start_line=start_line,
@@ -380,6 +398,9 @@ def normalize_discovery_report(
     if not isinstance(raw_citations, list) or not raw_citations:
         raise ExchangeValidationError("Discovery output must include at least one citation")
 
+    if len(raw_citations) > _MAX_CITATIONS:
+        raise ExchangeQuotaExceededError(f"Discovery report exceeds {_MAX_CITATIONS} citations")
+    line_cache: dict[Path, list[str]] = {}
     resolved_root = snapshot_dir.resolve(strict=True)
     normalized_citations = tuple(
         _normalize_citation_entry(
@@ -387,6 +408,7 @@ def normalize_discovery_report(
             idx=idx,
             snapshot_dir=snapshot_dir,
             resolved_root=resolved_root,
+            line_cache=line_cache,
         )
         for idx, entry in enumerate(raw_citations)
     )
@@ -637,14 +659,22 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
         return ()
 
     def _assert_zero_patches(self, scratch_dir: Path, out_dir: Path) -> None:
-        for base in (scratch_dir, out_dir, out_dir / "blobs"):
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for entry in base.iterdir():
-                if entry.name.endswith((".patch", ".diff")):
-                    raise ExchangeValidationError(
-                        f"Type A DiscoveryAdapter forbids patch/diff artifacts: {entry.name!r}"
-                    )
+        def check_dir(base: Path, depth: int) -> None:
+            if depth > DEFAULT_MAX_WALK_DEPTH:
+                raise ExchangeQuotaExceededError("Discovery output directory nesting too deep")
+            if base.is_symlink():
+                raise ExchangeValidationError(f"Symlink forbidden in Discovery output: {base}")
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if entry.name.lower().endswith((".patch", ".diff")):
+                        raise ExchangeValidationError(
+                            f"Type A DiscoveryAdapter forbids patch/diff artifacts: {entry.name!r}"
+                        )
+                    if entry.is_dir(follow_symlinks=False):
+                        check_dir(Path(entry.path), depth + 1)
+
+        check_dir(scratch_dir, 0)
+        check_dir(out_dir, 0)
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
         out_dir = Path(str(record["out_dir"]))
@@ -667,21 +697,13 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
         if meta.get("bundle_materialized") is True:
             return
 
-        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
-            raise ExchangeValidationError(
-                "Type A DiscoveryAdapter worker must not pre-create controller-owned "
-                "out/bundle.json."
-            )
-        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
-            raise ExchangeValidationError(
-                "Type A DiscoveryAdapter worker must not pre-create controller-owned "
-                "out/events.jsonl."
-            )
+        blobs_dir = self._prepare_output(out_dir, meta)
 
         output_path = self._find_discovery_output(record)
         if output_path is None:
             raise ExchangeValidationError("Discovery run did not produce discovery_output.json.")
-        max_bytes = int(record.get("max_output_bytes") or DEFAULT_MAX_JSON_BYTES)
+        output_limit = int(record["max_output_bytes"])
+        max_bytes = min(output_limit, DEFAULT_MAX_JSON_BYTES)
         raw_obj = parse_untrusted_json_file(output_path, max_bytes=max_bytes)
         normalized = normalize_discovery_report(
             raw_obj,
@@ -691,10 +713,13 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
             decision_blocked=str(meta["decision_blocked"]),
         )
 
-        blobs_dir = out_dir / "blobs"
-        blobs_dir.mkdir(parents=True, exist_ok=True)
-
         json_bytes = canonical_json_bytes(normalized.to_json_dict())
+        if len(json_bytes) > max_bytes:
+            raise ExchangeQuotaExceededError("Normalized Discovery JSON exceeds byte limit")
+        report_md = _render_discovery_markdown(normalized, spec_id=str(meta["spec_id"]))
+        report_bytes = report_md.encode("utf-8")
+        if len(report_bytes) + len(json_bytes) > output_limit:
+            raise ExchangeQuotaExceededError("Discovery reports exceed output byte limit")
         json_sha = hashlib.sha256(json_bytes).hexdigest()
         atomic_write_bytes_nofollow(
             blobs_dir / json_sha,
@@ -704,8 +729,6 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
             sync_dir=True,
         )
 
-        report_md = _render_discovery_markdown(normalized, spec_id=str(meta["spec_id"]))
-        report_bytes = report_md.encode("utf-8")
         report_sha = hashlib.sha256(report_bytes).hexdigest()
         atomic_write_bytes_nofollow(
             blobs_dir / report_sha,
@@ -725,17 +748,10 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
                 f"Discovery dossier normalized with {len(normalized.citations)} verified "
                 f"citation(s) and {len(normalized.hypotheses)} competing hypotheses."
             ),
-            recorded_at=utc_now_iso(),
+            recorded_at=record["finished_at"] or record["started_at"],
         )
         events_bytes = canonical_json_bytes(progress_ev) + b"\n"
         journal_sha = hashlib.sha256(events_bytes).hexdigest()
-        atomic_write_bytes_nofollow(
-            out_dir / "events.jsonl",
-            events_bytes,
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
 
         artifacts = (
             ResearchArtifact(
@@ -762,12 +778,4 @@ class DiscoveryAdapter(ExternalResearchAdapterBase):
             report_sha=report_sha,
             finalist_patch_sha=None,
         )
-        atomic_write_bytes_nofollow(
-            out_dir / "bundle.json",
-            canonical_json_bytes(bundle),
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
-        meta["bundle_materialized"] = True
-        self._write_controller_meta(str(record["attempt_id"]), meta)
+        self._publish_bundle(out_dir, meta, events_bytes, bundle)

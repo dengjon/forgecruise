@@ -26,6 +26,7 @@ from forgecruise.research.exchange import (
     DEFAULT_MAX_EVENTS_BYTES,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_STREAM_CHUNK_BYTES,
+    ExchangeError,
     ExchangeQuotaExceededError,
     ExchangeSeqConflictError,
     ExchangeValidationError,
@@ -244,44 +245,29 @@ def hash_opaque_checkpoint_file(
 
 
 def _extract_configured_workers(binding: ResearchBackendBinding) -> int | None:
-    raw_rl = binding.resource_limits.get("max_workers")
-    if raw_rl is None:
-        raw_rl = binding.resource_limits.get("parallelism")
-    configured: int | None = None
-    if raw_rl is not None:
-        if isinstance(raw_rl, bool):
-            raise ResearchLaunchError("resource_limits.max_workers cannot be boolean")
+    def worker_count(value: int | float | str, label: str) -> int:
         try:
-            configured = int(raw_rl)
-        except (TypeError, ValueError) as exc:
-            raise ResearchLaunchError(f"Invalid resource_limits.max_workers: {raw_rl!r}") from exc
-        if configured < 1:
-            raise ResearchLaunchError(f"resource_limits.max_workers must be >= 1, got {configured}")
+            count = int(value)
+        except (OverflowError, ValueError) as exc:
+            raise ResearchLaunchError(f"Invalid worker count in {label}: {value!r}") from exc
+        if count < 1 or isinstance(value, bool) or (isinstance(value, float) and count != value):
+            raise ResearchLaunchError(f"Invalid worker count in {label}: {value!r}")
+        return count
 
-    argv = list(binding.fixed_argv)
-    for idx, tok in enumerate(argv):
-        lowered = tok.strip().lower()
-        val_str: str | None = None
-        for flag in _WORKER_FLAG_NAMES:
-            if lowered.startswith(f"{flag}="):
-                val_str = tok.split("=", 1)[1].strip()
-                break
-            if lowered == flag and idx + 1 < len(argv):
-                val_str = argv[idx + 1].strip()
-                break
-        if val_str is not None:
-            try:
-                argv_workers = int(val_str)
-            except ValueError as exc:
-                raise ResearchLaunchError(
-                    f"Invalid worker count flag in fixed_argv: {tok!r}"
-                ) from exc
-            if argv_workers < 1:
-                raise ResearchLaunchError(
-                    f"Worker count in fixed_argv must be >= 1, got {argv_workers}"
-                )
-            configured = argv_workers if configured is None else max(configured, argv_workers)
-    return configured
+    counts = [
+        worker_count(binding.resource_limits[key], f"resource_limits.{key}")
+        for key in ("max_workers", "parallelism")
+        if key in binding.resource_limits
+    ]
+    argv = binding.fixed_argv
+    for idx, token in enumerate(argv):
+        flag, sep, value = token.strip().partition("=")
+        if flag.lower().replace("_", "-") not in _WORKER_FLAG_NAMES:
+            continue
+        if not sep:
+            value = argv[idx + 1] if idx + 1 < len(argv) else ""
+        counts.append(worker_count(value, f"fixed_argv {flag}"))
+    return max(counts, default=None)
 
 
 def validate_evolve_binding(
@@ -294,7 +280,7 @@ def validate_evolve_binding(
     for idx, token in enumerate(argv):
         stripped = token.strip()
         lowered = stripped.lower()
-        flag_head = lowered.split("=", 1)[0]
+        flag_head = lowered.split("=", 1)[0].replace("_", "-")
         if flag_head in _FORBIDDEN_OVERRIDE_FLAGS or (
             lowered.startswith("-o") and not lowered.startswith("--")
         ):
@@ -368,9 +354,14 @@ def validate_evolve_binding(
                 f"{adapter_kind} preset file missing or symlinked: {preset_path}"
             )
         _check_non_world_writable_file(preset_path, label=f"{adapter_kind} preset")
-        actual_bytes = _open_regular_file_nofollow_bounded(
-            preset_path, max_bytes=DEFAULT_MAX_JSON_BYTES, reject_hardlinks=False
-        )
+        try:
+            actual_bytes = _open_regular_file_nofollow_bounded(
+                preset_path, max_bytes=DEFAULT_MAX_JSON_BYTES, reject_hardlinks=False
+            )
+        except (ExchangeError, OSError) as exc:
+            raise ResearchLaunchError(
+                f"{adapter_kind} cannot read preset {preset_path}: {exc}"
+            ) from exc
         actual_sha = hashlib.sha256(actual_bytes).hexdigest()
         if actual_sha != preset_sha:
             raise ResearchLaunchError(
@@ -573,13 +564,19 @@ def parse_evolve_lineage_entries(
                 evidence_digests.append(d.strip())
 
         ckpt_rel: str | None = None
-        raw_ckpt = obj.get("checkpoint_path") or obj.get("checkpoint_relpath")
+        raw_ckpt = obj.get("checkpoint_path", obj.get("checkpoint_relpath"))
         if raw_ckpt is not None:
             if not isinstance(raw_ckpt, str) or not raw_ckpt.strip():
                 raise ExchangeValidationError(
                     f"Evolutionary lineage line {idx} has invalid checkpoint_path"
                 )
             ckpt_rel = raw_ckpt.strip()
+            if (
+                "\\" in ckpt_rel
+                or "\x00" in ckpt_rel
+                or any(part in {"", ".", ".."} for part in ckpt_rel.split("/"))
+            ):
+                raise ExchangeValidationError(f"Unsafe checkpoint relative path: {ckpt_rel!r}")
 
         raw_ckpt_sha = obj.get("checkpoint_sha256")
         if raw_ckpt_sha is not None:
@@ -712,11 +709,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             if configured_workers is not None
             else int(request.effective_budget.parallelism)
         )
-        max_trials = (
-            min(int(request.effective_budget.trials), MAX_BUNDLE_TRIALS)
-            if request.effective_budget.trials > 0
-            else MAX_BUNDLE_TRIALS
-        )
+        max_trials = self._trial_limit(request)
         config_payload = {
             "adapter": self.adapter_kind,
             "attempt_id": request.attempt_id,
@@ -842,14 +835,12 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
     ) -> dict[str, str]:
         """Hash checkpoint files post-exit strictly as opaque raw bytes (never deserialized)."""
         hashes: dict[str, str] = {}
-        rel_targets: list[str] = list(self.checkpoint_filenames)
-        for cand in candidates:
-            if cand.checkpoint_relpath and cand.checkpoint_relpath not in rel_targets:
-                rel_targets.append(cand.checkpoint_relpath)
-        for rel in rel_targets:
-            p = scratch_dir / rel
-            if p.exists() or p.is_symlink():
-                hashes[rel] = hash_opaque_checkpoint_file(p, root_dir=scratch_dir)
+        declared = {c.checkpoint_relpath for c in candidates if c.checkpoint_relpath}
+        for rel in sorted(declared):
+            hashes[rel] = hash_opaque_checkpoint_file(scratch_dir / rel, root_dir=scratch_dir)
+        for rel in self.checkpoint_filenames:
+            if rel not in declared and os.path.lexists(scratch_dir / rel):
+                hashes[rel] = hash_opaque_checkpoint_file(scratch_dir / rel, root_dir=scratch_dir)
         return hashes
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
@@ -859,14 +850,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
         if meta.get("bundle_materialized") is True:
             return
 
-        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} worker must not pre-create controller-owned out/bundle.json."
-            )
-        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
-            raise ExchangeValidationError(
-                f"{self.adapter_kind} worker must not pre-create controller-owned out/events.jsonl."
-            )
+        blobs_dir = self._prepare_output(out_dir, meta)
 
         lineage_path = self._find_lineage_file(record)
         if lineage_path is None:
@@ -903,16 +887,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
         trials = tuple(c.trial for c in candidates)
         events_bytes = b"".join(canonical_json_bytes(t) + b"\n" for t in trials)
         journal_sha = hashlib.sha256(events_bytes).hexdigest()
-        atomic_write_bytes_nofollow(
-            out_dir / "events.jsonl",
-            events_bytes,
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
 
-        blobs_dir = out_dir / "blobs"
-        blobs_dir.mkdir(parents=True, exist_ok=True)
         artifacts: list[ResearchArtifact] = []
 
         # Export best program diff as content-addressed blob.
@@ -1024,15 +999,7 @@ class _BaseEvolveAdapter(ExternalResearchAdapterBase):
             report_sha=report_sha,
             finalist_patch_sha=finalist_patch_sha,
         )
-        atomic_write_bytes_nofollow(
-            out_dir / "bundle.json",
-            canonical_json_bytes(bundle),
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
-        meta["bundle_materialized"] = True
-        self._write_controller_meta(str(record["attempt_id"]), meta)
+        self._publish_bundle(out_dir, meta, events_bytes, bundle)
 
 
 class OpenEvolveAdapter(_BaseEvolveAdapter):

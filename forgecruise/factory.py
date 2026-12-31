@@ -481,6 +481,7 @@ def build_research_backend_factory(
             state_root=state_root,
             store=store,
             verify_executor=resolved_verify_executor,
+            docker_bin=ctx.config.verify_executor.docker_bin,
             expected_policy_sha=expected_sha,
         )
 

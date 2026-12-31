@@ -406,6 +406,7 @@ class ResearchLaneCoordinator:
                     backend_name=backend_name,
                     policy=self.policy,
                     state_root=self._state_dir() / "research" / "adapters",
+                    docker_bin=self.runtime.config.verify_executor.docker_bin,
                     store=self.runtime.store,
                     verify_executor=None,
                 )
@@ -414,6 +415,7 @@ class ResearchLaneCoordinator:
             backend_name=backend_name,
             policy=self.policy,
             state_root=self._state_dir() / "research" / "adapters",
+            docker_bin=self.runtime.config.verify_executor.docker_bin,
             store=self.runtime.store,
             verify_executor=self._resolve_verify_executor() if for_dispatch else None,
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import threading
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forgecruise._safe_files import (
+    atomic_write_bytes_nofollow,
     atomic_write_json_checked,
     ensure_private_dir,
     read_json_nofollow,
@@ -25,13 +27,17 @@ from forgecruise.research.exchange import (
     ExchangeValidationError,
     SealedArtifactBundle,
     StagedExchangePaths,
+    _assert_no_symlink_ancestors,
+    _open_regular_file_nofollow_bounded,
 )
 from forgecruise.research.models import (
+    MAX_BUNDLE_TRIALS,
     ExperimentTrial,
     ResearchArtifactBundle,
     ResearchJob,
     ResearchProgress,
     ResearchRequest,
+    canonical_json_bytes,
     compute_research_policy_sha,
     compute_research_request_sha,
 )
@@ -242,6 +248,51 @@ class ExternalResearchAdapterBase:
         _ = (record, after_seq)
         return None
 
+    def _trial_limit(self, request: ResearchRequest, *, default: int = MAX_BUNDLE_TRIALS) -> int:
+        policy_limit = self._policy.max_budget.trials if self._policy.max_budget else 0
+        requested = request.effective_budget.trials or policy_limit or default
+        return min(requested, policy_limit or MAX_BUNDLE_TRIALS, MAX_BUNDLE_TRIALS)
+
+    def _prepare_output(self, out_dir: Path, meta: Mapping[str, Any]) -> Path:
+        blobs = out_dir / "blobs"
+        _assert_no_symlink_ancestors(blobs, label="out/blobs")
+        if not meta.get("pending_bundle_sha"):
+            for name in ("bundle.json", "events.jsonl"):
+                path = out_dir / name
+                if path.is_symlink() or path.exists():
+                    raise ExchangeValidationError(
+                        f"{self.adapter_kind} worker must not pre-create out/{name}."
+                    )
+        blobs.mkdir(exist_ok=True)
+        return blobs
+
+    def _publish_bundle(
+        self, out_dir: Path, meta: dict[str, Any], events: bytes, bundle: ResearchArtifactBundle
+    ) -> None:
+        """Pin the exact publication in private state before either journal or manifest appears."""
+        payload = canonical_json_bytes(bundle)
+        digest = hashlib.sha256(payload).hexdigest()
+        attempt_id = str(meta["attempt_id"])
+        if "pending_bundle_sha" not in meta:
+            meta["pending_bundle_sha"] = digest
+            self._write_controller_meta(attempt_id, meta)
+        elif meta["pending_bundle_sha"] != digest:
+            raise ExchangeValidationError("Research output changed during bundle recovery")
+        for name, data in (("events.jsonl", events), ("bundle.json", payload)):
+            path = out_dir / name
+            if path.is_symlink() or path.exists():
+                if _open_regular_file_nofollow_bounded(path, max_bytes=len(data)) != data:
+                    raise ExchangeValidationError(
+                        f"Controller-owned {name} changed during recovery"
+                    )
+                continue
+            atomic_write_bytes_nofollow(
+                path, data, state_dir=out_dir, file_mode=0o600, sync_dir=True
+            )
+        del meta["pending_bundle_sha"]
+        meta["bundle_materialized"] = True
+        self._write_controller_meta(attempt_id, meta)
+
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
         """Optional hook materializing `out/events.jsonl`, blobs, and `out/bundle.json`."""
         _ = record
@@ -317,7 +368,12 @@ class ExternalResearchAdapterBase:
                     f"Cannot collect artifacts for {job_handle!r}: wall-clock cancellation "
                     "was unconfirmed and the writer may still be mutating out/."
                 )
-            self._materialize_out_bundle(record)
+            try:
+                self._materialize_out_bundle(record)
+            except (OSError, ValueError) as exc:
+                raise ExchangeValidationError(
+                    f"Failed to materialize {self.adapter_kind} output: {exc}"
+                ) from exc
         return self._transport.collect_sealed(job_handle)
 
     def collect(self, job_handle: str) -> ResearchArtifactBundle:

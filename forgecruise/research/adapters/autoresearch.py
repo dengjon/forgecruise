@@ -58,19 +58,6 @@ DEFAULT_AUTORESEARCH_MAX_WALL_SECONDS = 24 * 3600
 _SHORT_OR_FULL_OID_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _MAX_GIT_META_ENTRIES = 8192
 
-_FORBIDDEN_GIT_CONFIG_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?im)^\s*\[\s*remote\b"),
-    re.compile(r"(?im)^\s*\[\s*include(?:if)?\b"),
-    re.compile(r"(?im)^\s*\[\s*diff\b"),
-    re.compile(r"(?im)^\s*\[\s*filter\b"),
-    re.compile(r"(?im)^\s*\[\s*credential\b"),
-    re.compile(r"(?im)^\s*\[\s*submodule\b"),
-    re.compile(r"(?im)^\s*\[\s*url\b"),
-    re.compile(
-        r"(?im)^\s*(?:path|worktree|gitdir|hookspath|fsmonitor|sshcommand|external|textconv)\s*="
-    ),
-)
-
 _FORBIDDEN_UNBOUNDED_FLAGS: frozenset[str] = frozenset(
     {
         "--infinite",
@@ -430,9 +417,11 @@ def _walk_git_dir_verify_contained(git_dir: Path) -> None:
             raise ExchangeValidationError(f"Symlinked .git directory forbidden: {git_dir}") from exc
         raise ExchangeValidationError(f"Unable to open scratch .git directory: {exc}") from exc
 
-    forbidden_top_entries = frozenset({"commondir", "gitdir", "worktrees", "modules"})
+    forbidden_top_entries = frozenset(
+        {"commondir", "gitdir", "worktrees", "modules", "config.worktree"}
+    )
     forbidden_rel_entries = frozenset(
-        {"objects/info/alternates", "objects/info/http-alternates", "info/grafts"}
+        {"objects/info/alternates", "objects/info/http-alternates", "info/grafts", "refs/replace"}
     )
     entry_count = 0
 
@@ -488,22 +477,13 @@ def _walk_git_dir_verify_contained(git_dir: Path) -> None:
     finally:
         os.close(root_fd)
 
-    # Validate .git/config strictly BEFORE invoking any host git subprocess on repo_dir.
-    cfg_path = git_dir / "config"
-    if cfg_path.exists() or cfg_path.is_symlink():
-        raw_cfg = _open_regular_file_nofollow_bounded(cfg_path, max_bytes=256 * 1024)
-        try:
-            cfg_text = raw_cfg.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise ExchangeValidationError(f"Scratch .git/config is not valid UTF-8: {exc}") from exc
-        for pattern in _FORBIDDEN_GIT_CONFIG_PATTERNS:
-            if pattern.search(cfg_text):
-                raise ExchangeValidationError(
-                    "Scratch .git/config contains forbidden external/remote/hook/diff directive."
-                )
+
+def _scratch_config_sha(repo_dir: Path) -> str:
+    config = _open_regular_file_nofollow_bounded(repo_dir / ".git/config", max_bytes=256 * 1024)
+    return hashlib.sha256(config).hexdigest()
 
 
-def _assert_scratch_repo_disconnected(repo_dir: Path, *, git_bin: str = "git") -> None:
+def _assert_scratch_repo_disconnected(repo_dir: Path, *, config_sha: str) -> None:
     """Verify scratch Git repo is physically disconnected (no redirects, symlinks, or remotes)."""
     _assert_no_symlink_ancestors(repo_dir, label="autoresearch scratch repo")
     git_dir = repo_dir / ".git"
@@ -512,11 +492,13 @@ def _assert_scratch_repo_disconnected(repo_dir: Path, *, git_bin: str = "git") -
             f"Autoresearch scratch repository missing private .git directory: {repo_dir}"
         )
     _walk_git_dir_verify_contained(git_dir)
+    # Only the exact controller-created config is trusted, regardless of Git syntax.
+    if _scratch_config_sha(repo_dir) != config_sha:
+        raise ExchangeValidationError("Scratch .git/config changed after initialization")
     try:
         remotes = _run_git_hardened(
             ["remote"],
             cwd=repo_dir,
-            git_bin=git_bin,
             check=True,
         ).stdout.strip()
     except WorkspaceError as exc:
@@ -533,13 +515,6 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
     """Thin Type B `karpathy/autoresearch` adapter over isolated file-exchange transport."""
 
     adapter_kind: str = "autoresearch"
-
-    def _resolve_max_trials(self, request: ResearchRequest) -> int:
-        if request.effective_budget.trials > 0:
-            return min(int(request.effective_budget.trials), MAX_BUNDLE_TRIALS)
-        if self._policy.max_budget is not None and self._policy.max_budget.trials > 0:
-            return min(int(self._policy.max_budget.trials), MAX_BUNDLE_TRIALS)
-        return min(DEFAULT_AUTORESEARCH_MAX_TRIALS, MAX_BUNDLE_TRIALS)
 
     def _validate_before_start(
         self,
@@ -566,7 +541,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
     ) -> None:
         task = request.contract.task
         assert isinstance(task, OptimizationTask)
-        max_trials = self._resolve_max_trials(request)
+        max_trials = self._trial_limit(request, default=DEFAULT_AUTORESEARCH_MAX_TRIALS)
 
         repo_dir = staged.scratch_dir / "repo"
         _copy_snapshot_tree_no_symlinks(staged.snapshot_dir, repo_dir)
@@ -580,7 +555,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                 ["config", "user.email", "autoresearch@forgecruise.local"], cwd=repo_dir, check=True
             )
             _run_git_hardened(["config", "commit.gpgsign", "false"], cwd=repo_dir, check=True)
-            _run_git_hardened(["add", "-A"], cwd=repo_dir, check=True)
+            _run_git_hardened(["add", "-f", "-A"], cwd=repo_dir, check=True)
             _run_git_hardened(
                 ["commit", "--allow-empty", "-m", "baseline snapshot"], cwd=repo_dir, check=True
             )
@@ -594,7 +569,8 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
 
         if not GIT_OID_RE.fullmatch(baseline_oid):
             raise ResearchLaunchError(f"Invalid scratch baseline commit OID: {baseline_oid!r}")
-        _assert_scratch_repo_disconnected(repo_dir)
+        config_sha = _scratch_config_sha(repo_dir)
+        _assert_scratch_repo_disconnected(repo_dir, config_sha=config_sha)
 
         base_program = ""
         if staged.program_path.is_file():
@@ -632,7 +608,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         self._write_scratch_json(staged.scratch_dir, "autoresearch_config.json", config_payload)
         self._write_controller_meta(
             request.attempt_id,
-            {**config_payload, "bundle_materialized": False},
+            {**config_payload, "git_config_sha": config_sha, "bundle_materialized": False},
         )
 
     def _find_results_tsv(self, record: Mapping[str, Any]) -> tuple[Path | None, bool]:
@@ -717,27 +693,28 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
             if direction == "minimize"
             else max(kept_rows, key=lambda r: float(r.trial.claimed_score or 0.0))
         )
-        if winner.commit is not None:
-            if not _SHORT_OR_FULL_OID_RE.fullmatch(winner.commit):
-                raise ExchangeValidationError(
-                    f"Winning autoresearch trial {winner.trial.trial_id!r} has invalid commit "
-                    f"reference {winner.commit!r}"
-                )
+        if winner.commit is not None and not _SHORT_OR_FULL_OID_RE.fullmatch(winner.commit):
+            raise ExchangeValidationError(
+                f"Winning autoresearch trial {winner.trial.trial_id!r} has invalid commit "
+                f"reference {winner.commit!r}"
+            )
+        ref = winner.commit or "HEAD"
+        try:
             verify = _run_git_hardened(
-                ["rev-parse", "--verify", "--quiet", f"{winner.commit}^{{commit}}"],
+                ["--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
                 cwd=repo_dir,
                 check=False,
             )
-            resolved_oid = verify.stdout.strip()
-            if verify.returncode != 0 or not GIT_OID_RE.fullmatch(resolved_oid):
-                raise ExchangeValidationError(
-                    f"Winning autoresearch commit {winner.commit!r} not found in scratch repo"
-                )
-            return winner, resolved_oid
-        head_oid = _run_git_hardened(["rev-parse", "HEAD"], cwd=repo_dir, check=True).stdout.strip()
-        if not GIT_OID_RE.fullmatch(head_oid):
-            raise ExchangeValidationError(f"Invalid scratch HEAD OID: {head_oid!r}")
-        return winner, head_oid
+        except WorkspaceError as exc:
+            raise ExchangeValidationError(
+                f"Unable to resolve winning commit {ref!r}: {exc}"
+            ) from exc
+        resolved_oid = verify.stdout.strip()
+        if verify.returncode != 0 or not GIT_OID_RE.fullmatch(resolved_oid):
+            raise ExchangeValidationError(
+                f"Winning autoresearch commit {ref!r} not found in scratch repo"
+            )
+        return winner, resolved_oid
 
     def _materialize_out_bundle(self, record: dict[str, Any]) -> None:
         out_dir = Path(str(record["out_dir"]))
@@ -745,18 +722,11 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         repo_dir = scratch_dir / "repo"
 
         meta = self._load_meta(record)
-        _assert_scratch_repo_disconnected(repo_dir)
+        _assert_scratch_repo_disconnected(repo_dir, config_sha=meta.get("git_config_sha", ""))
         if meta.get("bundle_materialized") is True:
             return
 
-        if (out_dir / "bundle.json").exists() or (out_dir / "bundle.json").is_symlink():
-            raise ExchangeValidationError(
-                "Autoresearch worker must not pre-create controller-owned out/bundle.json."
-            )
-        if (out_dir / "events.jsonl").exists() or (out_dir / "events.jsonl").is_symlink():
-            raise ExchangeValidationError(
-                "Autoresearch worker must not pre-create controller-owned out/events.jsonl."
-            )
+        blobs_dir = self._prepare_output(out_dir, meta)
 
         baseline_commit = str(meta["baseline_commit"])
         if not GIT_OID_RE.fullmatch(baseline_commit):
@@ -785,16 +755,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
         trials = tuple(row.trial for row in parsed_rows)
         events_bytes = b"".join(canonical_json_bytes(t) + b"\n" for t in trials)
         journal_sha = hashlib.sha256(events_bytes).hexdigest()
-        atomic_write_bytes_nofollow(
-            out_dir / "events.jsonl",
-            events_bytes,
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
 
-        blobs_dir = out_dir / "blobs"
-        blobs_dir.mkdir(parents=True, exist_ok=True)
         artifacts: list[ResearchArtifact] = []
 
         if tsv_in_out:
@@ -828,6 +789,7 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
             try:
                 diff_proc = _run_git_hardened(
                     [
+                        "--no-replace-objects",
                         "diff",
                         "--no-ext-diff",
                         "--no-textconv",
@@ -839,8 +801,10 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
                     ],
                     cwd=repo_dir,
                     check=True,
+                    filesystem_io=True,
+                    max_output_bytes=int(record["max_output_bytes"]),
                 )
-                patch_bytes = diff_proc.stdout.encode("utf-8")
+                patch_bytes = os.fsencode(diff_proc.stdout)
             except WorkspaceError as exc:
                 raise ExchangeValidationError(
                     f"Failed to export winning autoresearch diff: {exc}"
@@ -922,12 +886,4 @@ class AutoresearchAdapter(ExternalResearchAdapterBase):
             report_sha=report_sha,
             finalist_patch_sha=finalist_patch_sha,
         )
-        atomic_write_bytes_nofollow(
-            out_dir / "bundle.json",
-            canonical_json_bytes(bundle),
-            state_dir=out_dir,
-            file_mode=0o600,
-            sync_dir=True,
-        )
-        meta["bundle_materialized"] = True
-        self._write_controller_meta(str(record["attempt_id"]), meta)
+        self._publish_bundle(out_dir, meta, events_bytes, bundle)

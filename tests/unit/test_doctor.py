@@ -21,6 +21,7 @@ from forgecruise.config import (
     VerifyCacheMount,
     VerifyExecutorConfig,
     VerifyExecutorMode,
+    load_config,
     local_overrides_path,
     save_config,
 )
@@ -887,6 +888,23 @@ def test_doctor_research_enabled_healthy_and_fail_closed_checks(
     assert "Research Backend (autoresearch)" in rendered_ok
     assert "Research Backend (openevolve)" in rendered_ok
     assert "Research Backend (discovery)" in rendered_ok
+
+    tracked = load_config(repo, apply_overrides=False)
+    missing_budget = tracked.research_policy.model_copy(update={"max_budget": None})
+    save_config(repo, tracked.model_copy(update={"research_policy": missing_budget}))
+    no_budget = run_doctor(repo)
+    assert no_budget.exit_code == 1
+    assert any("max_budget" in err for err in no_budget.report["research"]["errors"])
+    buf = io.StringIO()
+    render_doctor_table(no_budget, Console(file=buf, width=160, force_terminal=False))
+    assert "FAIL (research_policy.max_budget" in buf.getvalue()
+    save_config(repo, tracked)
+
+    preset.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    bad_preset = run_doctor(repo)
+    assert bad_preset.exit_code == 1
+    assert any("cannot read preset" in err for err in bad_preset.report["research"]["errors"])
+    preset.write_bytes(preset_bytes)
 
     # 2. Active research Spec with stale policy_sha fails closed!
     spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
