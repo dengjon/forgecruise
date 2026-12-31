@@ -2051,4 +2051,168 @@ describe("Research lifecycle, StatusBadge, specPartitions, attempt-bound RunsVie
     expect(within(panel).getByText("2 / 1")).toBeInTheDocument();
     expect(panel.textContent?.toLowerCase()).not.toContain("promotion rate");
   });
+
+  it("clears stale SPIKE-A research detail and surfaces HTTP 500 error when navigating to SPIKE-B in SpecDrawer", async () => {
+    const spikeA = makeSpec({
+      id: "SPIKE-A",
+      title: "First research spike",
+      kind: "spike",
+      status: "needs_human",
+      active_gate: "research_decision_required",
+      needs_you: true,
+      dependents: ["SPIKE-B"],
+      research_summary: {
+        attempt_id: "att-a-e1",
+        run_id: "run-a",
+        mode: "C",
+        backend: "sandbox-local",
+        substate: "awaiting_decision",
+        trials_count: 1,
+        kept_count: 1,
+        finding: "supported",
+        reusable_patch: true,
+        active_revision: 1,
+        budget_utilization_ratio: 0.2,
+        has_vetoes: false,
+        admissible_actions: ["PROMOTE", "DROP"],
+        suggested_preview_cli:
+          "forgecruise research preview SPIKE-A --action promote --to feat",
+      },
+    });
+    const spikeB = makeSpec({
+      id: "SPIKE-B",
+      title: "Second research spike",
+      kind: "spike",
+      status: "needs_human",
+      active_gate: "research_decision_required",
+      needs_you: true,
+      depends_on: ["SPIKE-A"],
+      research_summary: {
+        attempt_id: "att-b-e1",
+        run_id: "run-b",
+        mode: "C",
+        backend: "sandbox-local",
+        substate: "awaiting_decision",
+        trials_count: 1,
+        kept_count: 1,
+        finding: "falsified",
+        reusable_patch: false,
+        active_revision: 0,
+        budget_utilization_ratio: 0.4,
+        has_vetoes: false,
+        admissible_actions: ["DROP"],
+        suggested_preview_cli:
+          "forgecruise research preview SPIKE-B --action drop",
+      },
+    });
+
+    let rejectSpikeB: ((resp: Response) => void) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/specs/SPIKE-A") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ...spikeA, body_markdown: "Spec A body" }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-B") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ...spikeB, body_markdown: "Spec B body" }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-A/research") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              spec_id: "SPIKE-A",
+              title: "First research spike",
+              run_id: "run-a",
+              attempt_id: "att-a-e1",
+              epoch: 1,
+              backend: "sandbox-local",
+              substate: "awaiting_decision",
+              active_revision: 1,
+              base_oid: "a".repeat(40),
+              policy_sha: "b".repeat(64),
+              created_at: "2026-12-31T01:00:00Z",
+              updated_at: "2026-12-31T01:05:00Z",
+              trials: [],
+              decision_history: [],
+              report_excerpt: "SPIKE-A report evidence",
+              suggested_decide_cli:
+                "forgecruise research decide SPIKE-A --action promote --to feat --revision 1 --decision-sha <DECISION_SHA>",
+            }),
+          } as Response;
+        }
+        if (url.pathname === "/api/specs/SPIKE-B/research") {
+          return await new Promise<Response>((resolve) => {
+            rejectSpikeB = resolve;
+          });
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }),
+    );
+
+    const { rerender } = render(
+      <SpecDrawer
+        spec={spikeA}
+        runs={[]}
+        allSpecs={[spikeA, spikeB]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-signals-panel")).toHaveAttribute(
+        "data-research-attempt",
+        "att-a-e1",
+      );
+    });
+    expect(
+      screen.getByText(
+        "forgecruise research decide SPIKE-A --action promote --to feat --revision 1 --decision-sha <DECISION_SHA>",
+      ),
+    ).toBeInTheDocument();
+
+    // Navigate directly to SPIKE-B while open -> SPIKE-A evidence/CLI MUST vanish immediately
+    rerender(
+      <SpecDrawer
+        spec={spikeB}
+        runs={[]}
+        allSpecs={[spikeA, spikeB]}
+        onClose={vi.fn()}
+        onSelectSpec={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("research-signals-loading")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/forgecruise research decide SPIKE-A/),
+    ).not.toBeInTheDocument();
+
+    // When SPIKE-B fetch fails with HTTP 500 -> error alert MUST render (never stale SPIKE-A!)
+    rejectSpikeB!({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Internal error" }),
+    } as Response);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-signals-error")).toHaveTextContent(
+        "HTTP 500",
+      );
+    });
+    expect(
+      screen.queryByText(/forgecruise research decide SPIKE-A/),
+    ).not.toBeInTheDocument();
+  });
 });

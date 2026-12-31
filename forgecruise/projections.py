@@ -869,9 +869,9 @@ _SECRET_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s]+)@", re.IGNORECASE)
-_FILE_URI_RE = re.compile(r"file://[^\s\"'<>)\]]+", re.IGNORECASE)
+_FILE_URI_RE = re.compile(r"file:/+[^\s\"'<>)\]]+", re.IGNORECASE)
 _POSIX_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.:/-])/(?:home|Users|root|tmp|var|etc|opt|srv|mnt|private|Volumes|proc|sys|workspace|workspaces|data|app|runner|builds)(?:/[^\s\"'<>)\],;]*)?"
+    r"(?<![A-Za-z0-9_./-])/(?:home|Users|root|tmp|var|etc|opt|srv|mnt|private|Volumes|proc|sys|workspace|workspaces|data|app|runner|builds|usr)(?:/[^\s\"'<>)\],;:]*)?"
 )
 _WINDOWS_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>)\],;]+")
 
@@ -927,7 +927,7 @@ def redact_host_paths(
     for token in sorted(set(root_tokens), key=len, reverse=True):
         if token in cleaned:
             cleaned = re.sub(
-                re.escape(token) + r"(?:[/\\][^\s\"'<>)\],;]*)?",
+                re.escape(token) + r"(?:[/\\][^\s\"'<>)\],;:]*)?",
                 "[REDACTED_PATH]",
                 cleaned,
             )
@@ -2114,6 +2114,37 @@ def _read_regular_file_safe_bounded(
         return None
 
 
+def _extract_sealed_report_sha(sealed_meta: Any) -> str | None:
+    """Extract validated report SHA-256 from `sealed_bundle.json` or `seal_manifest.json`."""
+    if not isinstance(sealed_meta, dict):
+        return None
+    raw_report_sha = sealed_meta.get("report_sha")
+    if isinstance(raw_report_sha, str):
+        candidate = raw_report_sha.strip().lower()
+        if DIGEST_RE.fullmatch(candidate):
+            return candidate
+    files_val = sealed_meta.get("files")
+    if isinstance(files_val, list):
+        for entry in files_val:
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            rel_path = str(entry.get("path") or "").strip()
+            if role == "report" or rel_path == "report.md":
+                raw_sha = entry.get("sha256")
+                if isinstance(raw_sha, str):
+                    candidate = raw_sha.strip().lower()
+                    if DIGEST_RE.fullmatch(candidate):
+                        return candidate
+    elif isinstance(files_val, dict):
+        report_entry = files_val.get("report.md")
+        if isinstance(report_entry, dict) and isinstance(report_entry.get("sha256"), str):
+            candidate = str(report_entry["sha256"]).strip().lower()
+            if DIGEST_RE.fullmatch(candidate):
+                return candidate
+    return None
+
+
 def _resolve_research_report_excerpt(
     *,
     ctx: WorkspaceContext,
@@ -2133,27 +2164,32 @@ def _resolve_research_report_excerpt(
                 extra_roots=extra_roots,
             )
 
-    # Check controller-sealed exchange bundle blobs under state_dir (read-only, symlink-safe).
-    sealed_dir = ctx.state_dir / "research" / "exchanges" / attempt_id / "sealed"
-    sealed_meta_text = _read_regular_file_safe_bounded(
-        sealed_dir / "sealed_bundle.json",
-        allowed_root=ctx.state_dir,
-        max_bytes=128 * 1024,
-    )
-    if sealed_meta_text:
-        try:
-            sealed_meta = json.loads(sealed_meta_text)
-        except ValueError:
-            sealed_meta = None
-        if isinstance(sealed_meta, dict):
-            files_map = sealed_meta.get("files")
+    # Check controller-sealed bundle blobs under state_dir (read-only, symlink-safe).
+    clean_attempt = attempt_id.strip()
+    if clean_attempt and "/" not in clean_attempt and ".." not in clean_attempt:
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", clean_attempt)
+        candidate_sealed_dirs = (
+            ctx.state_dir / "research" / "adapters" / "sealed" / safe_stem,
+            ctx.state_dir / "research" / "sealed" / safe_stem,
+            ctx.state_dir / "research" / "exchanges" / safe_stem / "sealed",
+        )
+        for sealed_dir in candidate_sealed_dirs:
             report_sha: str | None = None
-            if isinstance(files_map, dict):
-                report_entry = files_map.get("report.md")
-                if isinstance(report_entry, dict) and isinstance(report_entry.get("sha256"), str):
-                    candidate = str(report_entry["sha256"]).strip().lower()
-                    if DIGEST_RE.fullmatch(candidate):
-                        report_sha = candidate
+            for meta_name in ("sealed_bundle.json", "seal_manifest.json"):
+                sealed_meta_text = _read_regular_file_safe_bounded(
+                    sealed_dir / meta_name,
+                    allowed_root=ctx.state_dir,
+                    max_bytes=128 * 1024,
+                )
+                if not sealed_meta_text:
+                    continue
+                try:
+                    sealed_meta = json.loads(sealed_meta_text)
+                except ValueError:
+                    sealed_meta = None
+                report_sha = _extract_sealed_report_sha(sealed_meta)
+                if report_sha:
+                    break
             if report_sha:
                 blob_text = _read_regular_file_safe_bounded(
                     sealed_dir / "blobs" / report_sha,

@@ -1035,6 +1035,7 @@ export function RunsView({
             {/* Attempt-Bound Read-Only Research Lifecycle Panel (scoped to exact run_id) */}
             {isResearchRunDetail ? (
               <ResearchSignalsPanel
+                key={`${detail.project_id ?? activeProject ?? "default"}:${detail.spec_id}:${detail.id}`}
                 specId={detail.spec_id}
                 projectId={detail.project_id ?? activeProject}
                 runId={detail.id}

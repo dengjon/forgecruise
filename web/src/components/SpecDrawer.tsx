@@ -311,6 +311,7 @@ export function SpecDrawer({
           activeSpec.latest_run_phase === "research_closed") && (
           <div className="mt-4">
             <ResearchSignalsPanel
+              key={`${activeSpec.project_id ?? "default"}:${activeSpec.id}`}
               specId={activeSpec.id}
               projectId={activeSpec.project_id ?? null}
               researchEventRevision={researchEventRevision}

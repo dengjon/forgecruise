@@ -272,13 +272,23 @@ export function ResearchSignalsPanel({
   const [error, setError] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
 
+  const scopeKey = `${specId}\0${projectId ?? ""}\0${runId ?? ""}\0${attemptId ?? ""}`;
+  const prevScopeKeyRef = useRef(scopeKey);
+
   useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    prevScopeKeyRef.current = scopeKey;
+
     if (initialDetail) {
       setDetail(initialDetail);
       setLoading(false);
       setNotFound(false);
       setError(null);
       return;
+    }
+
+    if (scopeChanged) {
+      setDetail(null);
     }
 
     const seq = ++reqSeqRef.current;
@@ -325,6 +335,7 @@ export function ResearchSignalsPanel({
       controller.abort();
     };
   }, [
+    scopeKey,
     specId,
     projectId,
     runId,
@@ -334,11 +345,20 @@ export function ResearchSignalsPanel({
     initialDetail,
   ]);
 
+  const activeDetail =
+    detail &&
+    detail.spec_id === specId &&
+    (projectId == null || (detail.project_id ?? null) === projectId) &&
+    (runId == null || detail.run_id === runId) &&
+    (attemptId == null || detail.attempt_id === attemptId)
+      ? detail
+      : null;
+
   if (notFound) {
     return null;
   }
 
-  if (loading && !detail) {
+  if (loading && !activeDetail) {
     return (
       <div
         data-testid="research-signals-loading"
@@ -349,7 +369,7 @@ export function ResearchSignalsPanel({
     );
   }
 
-  if (error && !detail) {
+  if (error && !activeDetail) {
     return (
       <div
         role="alert"
@@ -361,14 +381,14 @@ export function ResearchSignalsPanel({
     );
   }
 
-  if (!detail) return null;
+  if (!activeDetail) return null;
 
-  const contract = detail.contract_summary ?? null;
-  const replay = detail.observed_replay_summary ?? null;
-  const audit = detail.audit_summary ?? null;
-  const budget = detail.budget_ledger_summary ?? null;
-  const trials = detail.trials ?? [];
-  const decisions = detail.decision_history ?? [];
+  const contract = activeDetail.contract_summary ?? null;
+  const replay = activeDetail.observed_replay_summary ?? null;
+  const audit = activeDetail.audit_summary ?? null;
+  const budget = activeDetail.budget_ledger_summary ?? null;
+  const trials = activeDetail.trials ?? [];
+  const decisions = activeDetail.decision_history ?? [];
   const vetoes = audit?.deterministic_vetoes ?? [];
   const utilPct = formatRatioPct(budget?.utilization_ratio);
   const utilBarWidth =
@@ -383,9 +403,9 @@ export function ResearchSignalsPanel({
   return (
     <section
       data-testid="research-signals-panel"
-      data-research-attempt={detail.attempt_id}
-      data-research-run={detail.run_id}
-      aria-label={`Research lifecycle ${detail.attempt_id}`}
+      data-research-attempt={activeDetail.attempt_id}
+      data-research-run={activeDetail.run_id}
+      aria-label={`Research lifecycle ${activeDetail.attempt_id}`}
       className="space-y-3 rounded-lg border border-[var(--fc-border-strong)] bg-[var(--fc-surface-recessed)] p-3.5 text-xs"
     >
       {/* Header */}
@@ -396,14 +416,14 @@ export function ResearchSignalsPanel({
             Research Attempt
           </span>
           <span className="fc-pill fc-pill-neutral fc-mono">
-            {detail.attempt_id}
+            {activeDetail.attempt_id}
           </span>
           <span className="fc-pill fc-pill-blue fc-mono">
             {contract?.mode ? `Type ${contract.mode}` : "SPIKE"} ·{" "}
-            {detail.backend}
+            {activeDetail.backend}
           </span>
           <span className="fc-pill fc-pill-neutral fc-mono">
-            {detail.substate}
+            {activeDetail.substate}
           </span>
           {audit?.finding ? (
             <span
@@ -418,8 +438,8 @@ export function ResearchSignalsPanel({
           ) : null}
         </div>
         <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
-          run {detail.run_id} · epoch {detail.epoch} · rev{" "}
-          {detail.active_revision ?? 0}
+          run {activeDetail.run_id} · epoch {activeDetail.epoch} · rev{" "}
+          {activeDetail.active_revision ?? 0}
         </span>
       </div>
 
@@ -571,12 +591,12 @@ export function ResearchSignalsPanel({
         <div className="space-y-2">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-semibold uppercase tracking-wider text-[var(--fc-text-muted)]">
-              Trial Trajectory ({detail.kept_count ?? 0}/
-              {detail.trials_total ?? trials.length} kept)
+              Trial Trajectory ({activeDetail.kept_count ?? 0}/
+              {activeDetail.trials_total ?? trials.length} kept)
             </span>
-            {detail.trials_truncated ? (
+            {activeDetail.trials_truncated ? (
               <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
-                Showing first {trials.length} of {detail.trials_total}
+                Showing first {trials.length} of {activeDetail.trials_total}
               </span>
             ) : null}
           </div>
@@ -847,7 +867,7 @@ export function ResearchSignalsPanel({
       ) : null}
 
       {/* Bounded Redacted Report Excerpt (raw HTML & remote images disabled) */}
-      {detail.report_excerpt?.trim() ? (
+      {activeDetail.report_excerpt?.trim() ? (
         <div
           data-testid="research-report-excerpt"
           className="space-y-1.5"
@@ -855,12 +875,12 @@ export function ResearchSignalsPanel({
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--fc-text-muted)]">
             Redacted Evidence Report Excerpt
           </div>
-          <MarkdownContent markdown={detail.report_excerpt} />
+          <MarkdownContent markdown={activeDetail.report_excerpt} />
         </div>
       ) : null}
 
       {/* Copyable Read-Only Gate #5 CLI Callouts */}
-      {detail.suggested_preview_cli || detail.suggested_decide_cli ? (
+      {activeDetail.suggested_preview_cli || activeDetail.suggested_decide_cli ? (
         <div
           data-testid="research-cli-callouts"
           className="space-y-2 rounded-md border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] p-3"
@@ -868,11 +888,11 @@ export function ResearchSignalsPanel({
           <div className="text-[11px] font-semibold text-[var(--fc-amber)]">
             Gate #5 Read-Only CLI Commands (Preview then Decide)
           </div>
-          {detail.suggested_preview_cli ? (
-            <CopyCommand command={detail.suggested_preview_cli} compact />
+          {activeDetail.suggested_preview_cli ? (
+            <CopyCommand command={activeDetail.suggested_preview_cli} compact />
           ) : null}
-          {detail.suggested_decide_cli ? (
-            <CopyCommand command={detail.suggested_decide_cli} compact />
+          {activeDetail.suggested_decide_cli ? (
+            <CopyCommand command={activeDetail.suggested_decide_cli} compact />
           ) : null}
         </div>
       ) : null}

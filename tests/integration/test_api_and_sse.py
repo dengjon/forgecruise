@@ -4799,3 +4799,184 @@ def test_harness_excludes_all_research_phases_and_aggregates_research_portfolio(
         assert all_rp["budget_discrepancy_count"] == 1
         assert all_rp["active_research_lessons_count"] == 1
         assert all_rp["research_lesson_reversal_count"] == 1
+
+
+def test_research_sealed_report_loading_and_colon_prefixed_host_path_redaction(
+    tmp_path: Path,
+    temp_repo: Path,
+) -> None:
+    """Regression for r0-f1 & r0-f2: real sealed report blobs & colon-prefixed host paths."""
+    import hashlib
+
+    from fastapi.testclient import TestClient
+    from forgecruise.config import ProjectConfig
+    from forgecruise.models import SpecContract, SpecStatus
+    from forgecruise.research.models import (
+        FeasibilityTask,
+        ResearchArtifact,
+        ResearchArtifactBundle,
+        ResearchBudget,
+        ResearchContract,
+        canonical_json_bytes,
+    )
+
+    repo = temp_repo
+    save_config(repo, ProjectConfig(project_name="sealed-report-check"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+
+    home_dir = "/" + "home" + "/alice/private_repo"
+    colon_env = f"PYTHONPATH=/usr/local/lib:{home_dir}"
+    colon_cwd = "cwd:/tmp/fc-worker-99/out/report.md"
+    single_slash_file = "file:/etc/passwd"
+    colon_err = "Error:/Users/bob/secret/train.py:42"
+    safe_https = "https://example.com/" + "home" + "/foo"
+
+    spec_store.save_spec(
+        SpecContract(
+            id="SPIKE-089",
+            slug="sealed-blob-report",
+            title="Real sealed bundle report check",
+            kind=SpecKind.SPIKE,
+            status=SpecStatus.READY,
+            target_branch="main",
+            owner="alice",
+            spec_review=True,
+            spec_approved=True,
+            research=ResearchContract(
+                version=1,
+                question=f"Check {colon_env} and {safe_https}",
+                backend="sandbox-local",
+                policy_sha="a" * 64,
+                budget=ResearchBudget(wall_seconds=180, trials=4),
+                task=FeasibilityTask(
+                    mode="C",
+                    baseline_h0=f"Baseline {colon_cwd}",
+                    intervention_h1=f"Intervention {single_slash_file}",
+                    falsifier=f"Falsifier {colon_err}",
+                    evaluation_plan_sha="b" * 64,
+                ),
+            ),
+        )
+    )
+
+    db_path = repo / ".forgecruise" / "state" / "runtime.db"
+    state_dir = repo / ".forgecruise" / "state"
+    with RuntimeStore(db_path) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        claimed = store.claim_research_attempt(
+            project_id="sealed-report-check",
+            spec_id="SPIKE-089",
+            spec_sha="1" * 64,
+            base_oid="2" * 40,
+            policy_sha="a" * 64,
+            backend="sandbox-local",
+            budget=ResearchBudget(wall_seconds=180, trials=4),
+            branch_name="fc/research-SPIKE-089",
+            target_branch="main",
+        )
+        assert claimed is not None
+        run, att = claimed
+
+        # Write a real production-layout sealed bundle under research/adapters/sealed/<attempt_id>
+        # with ResearchArtifactBundle (`files` is a JSON list, top-level `report_sha`) and ZERO
+        # inline `verdict_meta["report_excerpt"]`.
+        report_md = (
+            f"# Sealed Production Report\n\n"
+            f"Observed {colon_env}, {colon_cwd}, {single_slash_file}, {colon_err}.\n"
+            f"Reference URL: {safe_https}\n"
+        )
+        report_bytes = report_md.encode("utf-8")
+        report_sha = hashlib.sha256(report_bytes).hexdigest()
+        sealed_dir = state_dir / "research" / "adapters" / "sealed" / att.attempt_id
+        blobs_dir = sealed_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        (blobs_dir / report_sha).write_bytes(report_bytes)
+
+        bundle = ResearchArtifactBundle(
+            request_sha="3" * 64,
+            journal_sha="4" * 64,
+            final_seq=1,
+            files=(
+                ResearchArtifact(
+                    path="report.md",
+                    sha256=report_sha,
+                    size_bytes=len(report_bytes),
+                    media_type="text/markdown",
+                    role="report",
+                ),
+            ),
+            trials=(),
+            report_sha=report_sha,
+        )
+        (sealed_dir / "sealed_bundle.json").write_bytes(canonical_json_bytes(bundle))
+
+        # Pause at Gate #5 WITHOUT inline report_excerpt and WITHOUT any outbox experiment_report
+        store.record_research_audit_and_pause(
+            attempt_id=att.attempt_id,
+            epoch=att.epoch,
+            run_id=run.id,
+            project_id="sealed-report-check",
+            spec_id="SPIKE-089",
+            owner="alice",
+            bundle_sha="5" * 64,
+            audit_sha="6" * 64,
+            auditor_report_sha="7" * 64,
+            skeptic_report_sha="8" * 64,
+            verdict_payload={
+                "finding": "supported",
+                "rationale": f"Audit note {colon_err}",
+                "reusable_patch": True,
+                "admissible_actions": ["PROMOTE", "REWRITE", "DROP", "DEFER"],
+                "evidence_audit_complete": True,
+            },
+            reason=f"Ready ({colon_cwd})",
+            suggested_cli="forgecruise research preview SPIKE-089 --action promote --to feat",
+            finding="supported",
+            admissible_actions=["PROMOTE", "REWRITE", "DROP", "DEFER"],
+        )
+        store.append_event(
+            "research.trial_recorded",
+            f"Worker trace {colon_env} {single_slash_file} {colon_err}",
+            spec_id="SPIKE-089",
+            run_id=run.id,
+            payload={"owner": "alice", "cwd": colon_cwd, "url": safe_https},
+        )
+
+    leaked_tokens = [
+        "/usr/local/lib",
+        home_dir,
+        "/tmp/fc-worker-99",
+        "/etc/passwd",
+        "/Users/bob/secret/train.py",
+    ]
+
+    with TestClient(
+        create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=60.0)
+    ) as client:
+        # 1. Detail endpoint loads the real sealed report blob and redacts all colon-prefixed paths
+        detail_resp = client.get("/api/specs/SPIKE-089/research")
+        assert detail_resp.status_code == 200
+        for tok in leaked_tokens:
+            assert tok not in detail_resp.text, f"Unredacted host path {tok!r} in research detail"
+        detail = detail_resp.json()
+        assert "# Sealed Production Report" in detail["report_excerpt"]
+        assert safe_https in detail["report_excerpt"]
+        assert safe_https in detail["contract_summary"]["question"]
+
+        # 2. List endpoint also redacts colon-prefixed host paths while keeping safe HTTPS URL
+        list_resp = client.get("/api/specs")
+        assert list_resp.status_code == 200
+        for tok in leaked_tokens:
+            assert tok not in list_resp.text, f"Unredacted host path {tok!r} in /api/specs"
+        assert safe_https in list_resp.text
+
+        # 3. SSE stream redacts colon-prefixed paths while keeping safe HTTPS URL
+        sse_chunks: list[str] = []
+        with client.stream("GET", "/api/events", params={"since_id": 0, "max_events": 3}) as stream:
+            assert stream.status_code == 200
+            for chunk in stream.iter_text():
+                sse_chunks.append(chunk)
+        sse_text = "".join(sse_chunks)
+        for tok in leaked_tokens:
+            assert tok not in sse_text, f"Unredacted host path {tok!r} in SSE stream"
+        assert safe_https in sse_text
