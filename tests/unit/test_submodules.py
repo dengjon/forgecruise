@@ -372,7 +372,7 @@ def test_recursive_submodules_diamond_depth_limit_and_cycle_guard(tmp_path: Path
     )
     with (
         patch(
-            "forgecruise.workspace._parse_ls_tree_gitlinks",
+            "forgecruise.workspace.submodules._parse_ls_tree_gitlinks",
             side_effect=[
                 [("sub", oid_cyc_sub)],
                 [("back", oid_cyc_sub)],  # repeated OID in ancestry!

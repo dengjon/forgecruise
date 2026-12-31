@@ -601,7 +601,7 @@ def test_malformed_unsafe_noncanonical_and_guard_relative_anchors_rejected_befor
         lookup_calls.append(list(literal_paths))
         return _lookup_pinned_blobs_batch(worktree_path, ref, literal_paths, **kwargs)
 
-    monkeypatch.setattr("forgecruise.workspace._lookup_pinned_blobs_batch", _spy_lookup)
+    monkeypatch.setattr("forgecruise.workspace.boundaries._lookup_pinned_blobs_batch", _spy_lookup)
 
     invalid_paths: list[str | None] = [
         None,
@@ -789,7 +789,9 @@ def test_base_relative_test_status_and_failed_lookup_suppresses_only_test_paths(
     def _failing_lookup(*args: Any, **kwargs: Any) -> dict[str, tuple[str | None, str | None]]:
         raise WorkspaceError("simulated ls-tree failure")
 
-    monkeypatch.setattr("forgecruise.workspace._lookup_pinned_blobs_batch", _failing_lookup)
+    monkeypatch.setattr(
+        "forgecruise.workspace.boundaries._lookup_pinned_blobs_batch", _failing_lookup
+    )
     mixed_policy_findings = [
         _make_finding(fid="f-test", file_path="tests/test_existing.py"),
         _make_finding(fid="f-conftest", file_path="tests/conftest.py"),
@@ -1030,7 +1032,7 @@ def test_bounded_input_work_item_caps_and_serialized_byte_budget(
         seen_lookup_counts.append(len(literal_paths))
         return {p: (None, None) for p in literal_paths}
 
-    monkeypatch.setattr("forgecruise.workspace._lookup_pinned_blobs_batch", _spy_lookup)
+    monkeypatch.setattr("forgecruise.workspace.boundaries._lookup_pinned_blobs_batch", _spy_lookup)
 
     # Exceed BOTH MAX_ANCHOR_CONFLICT_FINDINGS_SCANNED and MAX_ANCHOR_CONFLICT_CANDIDATE_PATHS
     many_findings = [

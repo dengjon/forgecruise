@@ -2801,6 +2801,7 @@ def test_factory_verify_timeout_sec_parity_and_budget_cap_without_sleeping(
 ) -> None:
     """Both factory sandboxes honor verify_timeout_sec=600 and cap to smaller total budget."""
     import forgecruise.workspace as ws_mod
+    import forgecruise.workspace.verify as ws_verify_mod
 
     def _build_ctx(kind: SandboxKind, total_budget: int | None) -> WorkspaceContext:
         cfg = ProjectConfig(
@@ -2847,7 +2848,7 @@ def test_factory_verify_timeout_sec_parity_and_budget_cap_without_sleeping(
         return orig_run_subprocess_bounded(cmd, timeout_sec=timeout_sec, **kwargs)
 
     monkeypatch.setattr(ws_mod, "run_subprocess_bounded", fake_bounded)
-    monkeypatch.setattr(ws_mod.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(ws_verify_mod.time, "monotonic", lambda: 1000.0)
 
     git_capped = EngineFactory.build_sandbox(_build_ctx(SandboxKind.GIT, total_budget=240))
     orca_capped = EngineFactory.build_sandbox(_build_ctx(SandboxKind.ORCA, total_budget=240))
