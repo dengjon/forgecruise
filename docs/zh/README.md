@@ -54,10 +54,10 @@ ForgeCruise 回归软件工程的四个本质不变量：
 | 舍弃的复杂机制 | ForgeCruise 的简洁替代方案 |
 | --- | --- |
 | 多层拆解树与双层火车分支状态机 | **`1 Spec = 1 Worktree = 1 PR`**，复杂特性直接通过 `target_branch` 与 `depends_on` 组合 |
-| 运行期自动拓宽 `allowed_paths` | Spec 在运行期间严格不可变；采用解耦四层语义边界治理（安全红线 `protected_paths`、`verification_control_paths`、操作感知 `test_integrity_mode`、`allowed_paths_mode`、`dot_typo_roots` 与 `diff_stats`），既有项目默认 fail-closed 硬拦截、新脚手架默认 `[".github/", ".forgecruise/"]` + `advisory`/`audit`；越界时可通过宿主机本地 `forgecruise run approve-boundary` 内容寻址无损放行 |
+| 运行期自动拓宽 `allowed_paths` | Spec 在运行期间严格不可变；采用解耦四层语义边界治理（安全红线 `protected_paths`、`verification_control_paths`、操作感知 `test_integrity_mode`、`allowed_paths_mode` 与 `diff_stats` 预算），既有项目默认 fail-closed 硬拦截、新脚手架默认 `[".github/", ".forgecruise/"]` + `advisory`/`audit`；越界时可通过宿主机本地 `forgecruise run approve-boundary` 内容寻址无损放行 |
 | 第二冷工作区补丁导出回放 | 直接在任务隔离 `git worktree` 内以禁用 Hook（`-c core.hooksPath=/dev/null`）和清洗后的环境变量执行 `git diff` 校验与 `verify_cmd` |
 | 分布式租约围栏代数 | 单写者 `ConcurrentScheduler` + `ProcessFileLock`（`fcntl.flock`）+ SQLite WAL（含 `control_intents`）+ `flock` 保护的 `fc/state` CAS 与临时 worktree 远端归档（零 `--autostash`） |
-| 宿主机非沙箱 PoC 执行门控 | 两层只读收敛审查（冻结增量范围 + 分片与独立 Skeptic Verifier）配合确定性 `verify_cmd`，严禁审查期在宿主机运行未受沙箱隔离的 Agent 生成测试代码 |
+| 宿主机非沙箱 PoC 执行门控 | 只读统一发现审查（冻结增量范围 + 可选独立 `SKEPTIC_VERIFY` 误报裁决与多席盲审 Council）配合确定性 `verify_cmd`，严禁审查期在宿主机运行未受沙箱隔离的 Agent 生成测试代码 |
 | 自研 GitHub REST 协议栈 | 薄封装官方 `gh pr` CLI（`GitHubCLIAdapter`），配合零网络离线 `LocalGitAdapter` |
 
 ---
