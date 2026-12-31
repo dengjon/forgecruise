@@ -8,13 +8,20 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
+    is_conflict_auto_resolve_eligible,
+    is_promotion_conflict_auto_resolve_enabled,
+    probe_pinned_conflict,
+    resolve_merge_conflict,
+)
 from forgecruise.engine._helpers import elapsed_ms_since
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
-from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._runtime import EngineRuntime, MergeConflictInfo
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError
@@ -109,6 +116,8 @@ def validate_promotion_preconditions(
         )
         return runtime.pause_cb(spec, run, zero_msg, handoff_stage=handoff_stage)
     if not mergeable:
+        if is_promotion_conflict_auto_resolve_enabled(runtime.config):
+            return None
         files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
         msg = (
             f"Promotion branch {source_branch!r} has merge conflicts with "
@@ -193,18 +202,26 @@ def preflight_promotion_or_pause(
     """Fail fast on review-sensitive `trial_merge` target drift, recording `PR_SYNC` conflict."""
     preflight_t0 = time.monotonic()
     probe_run = run.model_copy(update={"head_sha": head_sha}) if head_sha is not None else run
-    if drift_err := runtime.preflight_promotion_target_drift(
+    drift_res = runtime.preflight_promotion_target_drift(
         spec,
         probe_run,
         wt_path,
         target_sha=target_sha,
         digest=digest,
         envelope=envelope,
-    ):
+    )
+    if isinstance(drift_res, MergeConflictInfo):
+        if is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=envelope):
+            return None
         record_promotion_conflict_step(
-            runtime, run.id, drift_err, preflight_t0, round_num=round_num
+            runtime, run.id, drift_res.reason, preflight_t0, round_num=round_num
         )
-        return runtime.pause_cb(spec, run, drift_err, handoff_stage=handoff_stage)
+        return runtime.pause_cb(spec, run, drift_res.reason, handoff_stage=handoff_stage)
+    if drift_res:
+        record_promotion_conflict_step(
+            runtime, run.id, drift_res, preflight_t0, round_num=round_num
+        )
+        return runtime.pause_cb(spec, run, drift_res, handoff_stage=handoff_stage)
     return None
 
 
@@ -337,11 +354,41 @@ def build_promotion_merge_base_hook(
 
     def _merge_base_hook(
         cur_base: str, cur_head: str, cur_run: RunRecord, cur_b: PathBoundaryCheck
-    ) -> tuple[bool, str, str, RunRecord, PathBoundaryCheck]:
+    ) -> tuple[bool | Literal["conflict"], str, str, RunRecord, PathBoundaryCheck]:
         if spec.base_sync_strategy != BaseSyncStrategy.MERGE_BASE:
             return True, cur_base, cur_head, cur_run, cur_b
         ok, n_base, n_head = runtime.sandbox.merge_target_into_worktree(wt_path, target_branch)
         if not ok:
+            probe = probe_pinned_conflict(
+                runtime,
+                target_branch=target_branch,
+                head_sha=cur_head,
+                fetch=False,
+            )
+            if probe.status == "conflict":
+                live_envelope = (
+                    resolve_promo_envelope(cur_base, cur_head)[0]
+                    if resolve_promo_envelope is not None
+                    else envelope_spec
+                )
+                if is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=live_envelope):
+                    runtime.store.append_event(
+                        "run.merge_conflict_detected",
+                        (
+                            f"Promotion branch {source_branch!r} has a verified merge conflict "
+                            f"with {target_branch!r} during base_sync_strategy=merge_base."
+                        ),
+                        spec_id=spec.id,
+                        run_id=cur_run.id,
+                        payload={
+                            "target_branch": target_branch,
+                            "target_sha": probe.target_sha,
+                            "head_sha": cur_head,
+                            "conflict_files": list(probe.conflict_files),
+                            "base_sync_strategy": BaseSyncStrategy.MERGE_BASE.value,
+                        },
+                    )
+                    return "conflict", cur_base, cur_head, cur_run, cur_b
             reason = (
                 f"Failed to merge {target_branch!r} into {source_branch!r} "
                 "during base_sync_strategy=merge_base."
@@ -427,59 +474,74 @@ def converge_and_land_promotion(
     initial_round: int = 0,
     initial_prev_head_sha: str | None = None,
     initial_frozen_ledger: list[ReviewFinding] | None = None,
+    sync_pr_after_local_checks: bool = False,
+    conflict_reentry_full_and_delta: bool = False,
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Shared Promotion convergence, Gate #4 check, final-audit guard, and `MergeQueue.land()`."""
     h_stage = HandoffStage.CONVERGE
     target_branch = spec.target_branch
     lp = runtime.config.lesson_policy
+    live_unpromoted: list[SpecContract] = list(unpromoted)
+    live_envelope_spec: SpecContract = envelope_spec
+    live_promo_digest: str = promo_digest
+    cur_audit_base_sha = audit_base_sha
+    cur_merge_base_sha = merge_base_sha
     lessons = select_lessons_within_budget(
-        runtime.lesson_provider(envelope_spec),
+        runtime.lesson_provider(live_envelope_spec),
         max_lessons=lp.max_injected_lessons,
         max_bytes=lp.max_injected_bytes,
     )
-    conv_cfg = ConvergenceConfig(
-        stage="converge",
-        handoff_stage=h_stage,
-        max_autofix_rounds=max_rounds,
-        verify_cmd=verify_cmd,
-        coding_runner=runtime.converge_runner,
-        review_runner=runtime.converge_review_runner,
-        sync_pr=True,
-        check_remote_ci=True,
-        force_push=False,
-        commit_round0=False,
-        skip_review=not spec.integration_review,
-        verify_with_trial_merge=(spec.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE),
-        allow_autofix=runtime.config.promotion_autofix,
-        post_review_comments=True,
-        pr_body_renderer=lambda pr_ctx: coordinator.render_promotion_pr_body(
-            spec, unpromoted, ctx=pr_ctx
-        ),
-        review_label="Holistic Promotion Review",
-        commit_scope="promotion",
-    )
+
+    def _build_conv_cfg(*, sync_after_local: bool = False) -> ConvergenceConfig:
+        return ConvergenceConfig(
+            stage="converge",
+            handoff_stage=h_stage,
+            max_autofix_rounds=max_rounds,
+            verify_cmd=verify_cmd,
+            coding_runner=runtime.converge_runner,
+            review_runner=runtime.converge_review_runner,
+            sync_pr=True,
+            sync_pr_after_local_checks=sync_after_local,
+            check_remote_ci=True,
+            force_push=False,
+            commit_round0=False,
+            skip_review=not spec.integration_review,
+            skip_initial_local_checks=False,
+            verify_with_trial_merge=(spec.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE),
+            allow_autofix=runtime.config.promotion_autofix,
+            post_review_comments=True,
+            pr_body_renderer=lambda pr_ctx: coordinator.render_promotion_pr_body(
+                spec, live_unpromoted, ctx=pr_ctx
+            ),
+            review_label="Holistic Promotion Review",
+            commit_scope="promotion",
+        )
 
     def _resolve_live_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
-        _, live_envelope, live_digest = compute_promotion_envelope_and_digest(
+        nonlocal live_unpromoted, live_envelope_spec, live_promo_digest
+        cur_unpromoted, cur_envelope, cur_digest = compute_promotion_envelope_and_digest(
             coordinator,
             spec,
             source_sha=cur_head,
             target_sha=runtime.resolve_target_branch_sha(target_branch),
             audit_base_sha=cur_base,
         )
-        return live_envelope, live_digest
+        live_unpromoted = cur_unpromoted
+        live_envelope_spec = cur_envelope
+        live_promo_digest = cur_digest
+        return cur_envelope, cur_digest
 
     outcome = convergence.run(
         spec=spec,
         run=run,
         worktree_path=wt_path,
-        base_sha=audit_base_sha,
-        cfg=conv_cfg,
+        base_sha=cur_audit_base_sha,
+        cfg=_build_conv_cfg(sync_after_local=sync_pr_after_local_checks),
         active_lessons=lessons,
         immutability_guard=guard,
-        boundary_spec=envelope_spec,
-        boundary_spec_sha=promo_digest,
+        boundary_spec=live_envelope_spec,
+        boundary_spec_sha=live_promo_digest,
         boundary_spec_resolver=_resolve_live_promo_envelope,
         boundary_spec_sha_resolver=lambda cur_base, cur_head: _resolve_live_promo_envelope(
             cur_base, cur_head
@@ -488,70 +550,149 @@ def converge_and_land_promotion(
         initial_round=initial_round,
         initial_prev_head_sha=initial_prev_head_sha,
         initial_frozen_ledger=initial_frozen_ledger,
+        conflict_reentry_full_and_delta=conflict_reentry_full_and_delta,
         pre_commit_hook=pre_commit_hook,
         stop_event=stop_event,
     )
-    if not outcome.passed:
-        return outcome.run
-    if outcome.external_merge_pr is not None:
-        return merge_queue.record_external_merge(spec, outcome.run, outcome.external_merge_pr)
+    while True:
+        if not outcome.passed:
+            return outcome.run
+        if outcome.external_merge_pr is not None:
+            return merge_queue.record_external_merge(spec, outcome.run, outcome.external_merge_pr)
 
-    assert outcome.pr is not None
-    if identity_error := validate_pr_branch_identity(spec, outcome.run.branch_name, outcome.pr):
-        return runtime.pause_cb(spec, outcome.run, identity_error, handoff_stage=h_stage)
-    head = outcome.run.head_sha
-    head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
-    if head_lag or not runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
-        needs_approval = runtime.requires_human_approval(target_branch)
-        if head_lag:
-            reason = (
-                f"Waiting for host PR #{outcome.pr.number} head_sha to catch up "
-                f"and CI checks to settle on {target_branch!r}."
-            )
-            cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
-        elif needs_approval and not outcome.pr.approved:
-            if runtime.config.is_protected_branch(target_branch):
+        assert outcome.pr is not None
+        if identity_error := validate_pr_branch_identity(spec, outcome.run.branch_name, outcome.pr):
+            return runtime.pause_cb(spec, outcome.run, identity_error, handoff_stage=h_stage)
+        head = outcome.run.head_sha
+        head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
+        if head_lag or not runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
+            needs_approval = runtime.requires_human_approval(target_branch)
+            if head_lag:
                 reason = (
-                    f"All promotion checks and holistic review passed; awaiting human PR "
-                    f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
+                    f"Waiting for host PR #{outcome.pr.number} head_sha to catch up "
+                    f"and CI checks to settle on {target_branch!r}."
                 )
+                cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
+            elif needs_approval and not outcome.pr.approved:
+                if runtime.config.is_protected_branch(target_branch):
+                    reason = (
+                        f"All promotion checks and holistic review passed; awaiting human PR "
+                        f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
+                    )
+                else:
+                    reason = (
+                        f"All promotion checks and holistic review passed; awaiting human PR "
+                        f"approval per branch policy on {target_branch!r} "
+                        f"(PR #{outcome.pr.number})."
+                    )
+                cli = f"forgecruise pr approve {spec.id}{runtime.cli_flag}"
             else:
                 reason = (
-                    f"All promotion checks and holistic review passed; awaiting human PR "
-                    f"approval per branch policy on {target_branch!r} (PR #{outcome.pr.number})."
+                    f"Waiting for CI checks to pass on {target_branch!r} "
+                    f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
                 )
-            cli = f"forgecruise pr approve {spec.id}{runtime.cli_flag}"
-        else:
-            reason = (
-                f"Waiting for CI checks to pass on {target_branch!r} "
-                f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
+                cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
+            return runtime.pause_needs_human(
+                spec=spec,
+                run=outcome.run,
+                gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                reason=reason,
+                suggested_cli=cli,
+                handoff_stage=h_stage,
             )
-            cli = f"forgecruise run once --spec {spec.id}{runtime.cli_flag}"
-        return runtime.pause_needs_human(
-            spec=spec,
-            run=outcome.run,
-            gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-            reason=reason,
-            suggested_cli=cli,
-            handoff_stage=h_stage,
+        if paused := guard_final_audit_before_land(
+            runtime, spec, outcome.run, outcome.pr.number, h_stage
+        ):
+            return paused
+        land_base = (
+            cur_merge_base_sha if outcome.base_sha == cur_audit_base_sha else outcome.base_sha
         )
-    if paused := guard_final_audit_before_land(
-        runtime, spec, outcome.run, outcome.pr.number, h_stage
-    ):
-        return paused
-    land_base = merge_base_sha if outcome.base_sha == audit_base_sha else outcome.base_sha
-    return merge_queue.land(
-        spec,
-        outcome.run,
-        outcome.pr,
-        worktree_path=wt_path,
-        base_sha=land_base,
-        verify_cmd=verify_cmd,
-        allow_drift_autofix=False,
-        round_num=outcome.round_num,
-        handoff_stage=h_stage,
-        stop_event=stop_event,
-    ).run
+        land_out = merge_queue.land(
+            spec,
+            outcome.run,
+            outcome.pr,
+            worktree_path=wt_path,
+            base_sha=land_base,
+            verify_cmd=verify_cmd,
+            eval_spec=live_envelope_spec,
+            allow_drift_autofix=runtime.config.promotion_autofix,
+            round_num=outcome.round_num,
+            handoff_stage=h_stage,
+            stop_event=stop_event,
+        )
+        if land_out.merged or land_out.drift_conflict is None:
+            return land_out.run
+
+        conflict = land_out.drift_conflict
+        cur_head = (
+            conflict.head_sha or land_out.run.head_sha or runtime.sandbox.get_head_sha(wt_path)
+        )
+        try:
+            live_unpromoted, live_envelope_spec, live_promo_digest = (
+                compute_promotion_envelope_and_digest(
+                    coordinator,
+                    spec,
+                    source_sha=cur_head,
+                    target_sha=conflict.target_sha,
+                    audit_base_sha=land_out.run.base_sha or cur_audit_base_sha,
+                )
+            )
+        except WorkspaceError as exc:
+            return runtime.pause_cb(spec, land_out.run, str(exc), handoff_stage=h_stage)
+
+        lessons = select_lessons_within_budget(
+            runtime.lesson_provider(live_envelope_spec),
+            max_lessons=lp.max_injected_lessons,
+            max_bytes=lp.max_injected_bytes,
+        )
+        c_res = resolve_merge_conflict(
+            runtime,
+            spec=spec,
+            eval_spec=live_envelope_spec,
+            run=land_out.run,
+            worktree_path=wt_path,
+            target_sha=conflict.target_sha,
+            head_sha=cur_head,
+            round_num=outcome.round_num,
+            active_lessons=lessons,
+            immutability_guard=guard,
+            coding_runner=runtime.converge_runner,
+            stage="converge",
+            handoff_stage=h_stage,
+            stop_event=stop_event,
+        )
+        if not c_res.resolved:
+            return c_res.run
+
+        cur_audit_base_sha = c_res.base_sha
+        cur_merge_base_sha = c_res.base_sha
+        try:
+            live_envelope_spec, live_promo_digest = _resolve_live_promo_envelope(
+                c_res.base_sha, c_res.head_sha
+            )
+        except WorkspaceError as exc:
+            return runtime.pause_cb(spec, c_res.run, str(exc), handoff_stage=h_stage)
+
+        outcome = convergence.run(
+            spec=spec,
+            run=c_res.run,
+            worktree_path=wt_path,
+            base_sha=c_res.base_sha,
+            cfg=_build_conv_cfg(sync_after_local=True),
+            active_lessons=lessons,
+            immutability_guard=guard,
+            boundary_spec=live_envelope_spec,
+            boundary_spec_sha=live_promo_digest,
+            boundary_spec_resolver=_resolve_live_promo_envelope,
+            boundary_spec_sha_resolver=lambda cur_base, cur_head: _resolve_live_promo_envelope(
+                cur_base, cur_head
+            )[1],
+            initial_pr=None,
+            initial_round=outcome.round_num,
+            conflict_reentry_full_and_delta=True,
+            pre_commit_hook=None,
+            stop_event=stop_event,
+        )
 
 
 def resume_promotion_after_boundary_approval(
@@ -712,6 +853,9 @@ def resume_promotion_after_boundary_approval(
         handoff_stage=HandoffStage.CONVERGE,
         resolve_promo_envelope=_resolve_promo_envelope,
     )
+    post_conflict = has_committed_conflict_resolution(
+        runtime, spec_id=spec.id, branch_name=run.branch_name
+    )
     return converge_and_land_promotion(
         coordinator,
         runtime=runtime,
@@ -733,5 +877,7 @@ def resume_promotion_after_boundary_approval(
         initial_round=run.autofix_round,
         initial_prev_head_sha=initial_prev_head_sha,
         initial_frozen_ledger=frozen_ledger,
+        sync_pr_after_local_checks=post_conflict,
+        conflict_reentry_full_and_delta=post_conflict,
         stop_event=stop_event,
     )

@@ -36,7 +36,7 @@ from forgecruise.engine._review_ops import (
     evaluate_pre_round_audit_guard,
     maybe_execute_advisory_council,
 )
-from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._runtime import EngineRuntime, MergeConflictInfo
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
@@ -1032,6 +1032,21 @@ def execute_verify_and_ci(
             audited = runtime.audit_promotion(spec, run, target_sha, stop_event=stop_event)
             if isinstance(audited, RunRecord):
                 return "paused", audited, current_pr, ""
+            if isinstance(audited, MergeConflictInfo):
+                runtime.store.append_event(
+                    "run.merge_conflict_detected",
+                    audited.reason,
+                    spec_id=spec.id,
+                    run_id=run.id,
+                    payload={
+                        "pr_number": current_pr.number if current_pr is not None else run.pr_number,
+                        "target_branch": audited.target_branch,
+                        "target_sha": audited.target_sha,
+                        "head_sha": audited.head_sha,
+                        "conflict_files": list(audited.conflict_files),
+                    },
+                )
+                return "conflict", run, current_pr, ""
             trial = audited
             status_target_sha = trial.target_sha
         verify_step = runtime.record_step(
@@ -2092,10 +2107,14 @@ def handle_convergence_conflict(
     immutability_guard: Any,
     cfg: Any,
     stop_event: threading.Event | None,
+    base_sha: str = "",
+    boundary_spec_resolver: Callable[[str, str], tuple[SpecContract, str]] | None = None,
 ) -> ConflictResolutionOutcome:
     """Verify host-reported conflict locally and resolve iff verified in-scope and eligible."""
     pr_label = f"PR #{pr.number}" if pr is not None else f"Branch {run.branch_name}"
-    if cfg.stage == "dispatch" or not is_conflict_auto_resolve_eligible(runtime.config, spec):
+    if cfg.stage == "dispatch" or not is_conflict_auto_resolve_eligible(
+        runtime.config, spec, eval_spec=eval_spec
+    ):
         msg = f"{pr_label} has a Git merge conflict with {spec.target_branch}."
         paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
         return ConflictResolutionOutcome(
@@ -2131,10 +2150,94 @@ def handle_convergence_conflict(
             reason=msg,
         )
 
+    audit_base = base_sha or run.base_sha or ""
+    if spec.is_promotion:
+        from forgecruise.engine._promotion_ops import _invalidate_promotion_approvals
+
+        # The fresh probe may have fetched a different target since preflight.
+        try:
+            history_err = runtime._check_promotion_target_history(
+                spec, audit_base, probe.target_sha
+            )
+        except WorkspaceError as exc:
+            history_err = str(exc)
+        if history_err is not None:
+            paused = runtime.pause_cb(
+                spec,
+                _invalidate_promotion_approvals(run),
+                history_err,
+                handoff_stage=cfg.handoff_stage,
+            )
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=audit_base,
+                head_sha=head_sha,
+                reason=history_err,
+            )
+
+    if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+        try:
+            runtime.sync_local_target_branch_from_origin(spec.target_branch)
+        except WorkspaceError as exc:
+            paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=run.base_sha or "",
+                head_sha=head_sha,
+                reason=str(exc),
+            )
+
+    live_eval_spec = eval_spec
+    if spec.is_promotion and probe.target_sha:
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        try:
+            _, live_eval_spec, _ = PromotionEnvelope(runtime).compute_promotion_envelope_and_digest(
+                spec,
+                source_sha=head_sha,
+                target_sha=probe.target_sha,
+                audit_base_sha=audit_base,
+            )
+        except WorkspaceError as exc:
+            paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=run.base_sha or "",
+                head_sha=head_sha,
+                reason=str(exc),
+            )
+    elif boundary_spec_resolver is not None:
+        try:
+            live_eval_spec, _ = boundary_spec_resolver(audit_base, head_sha)
+        except WorkspaceError as exc:
+            paused = runtime.pause_cb(spec, run, str(exc), handoff_stage=cfg.handoff_stage)
+            return ConflictResolutionOutcome(
+                resolved=False,
+                run=paused,
+                base_sha=run.base_sha or "",
+                head_sha=head_sha,
+                reason=str(exc),
+            )
+    if (spec.is_promotion or boundary_spec_resolver is not None) and (
+        not is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=live_eval_spec)
+    ):
+        msg = f"{pr_label} has a Git merge conflict with {spec.target_branch}."
+        paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+        return ConflictResolutionOutcome(
+            resolved=False,
+            run=paused,
+            base_sha=run.base_sha or "",
+            head_sha=head_sha,
+            reason=msg,
+        )
+
     return resolve_merge_conflict(
         runtime,
         spec=spec,
-        eval_spec=eval_spec,
+        eval_spec=live_eval_spec,
         run=run,
         worktree_path=worktree_path,
         target_sha=probe.target_sha,
@@ -2175,6 +2278,7 @@ class ConvergenceSkipState:
     verified_identity: str | None = None
     reused_verify_profile: str | None = None
     pushed_head_sha: str | None = None
+    last_probed_conflict_pair: tuple[str, str] | None = None
 
     @classmethod
     def from_initial(
@@ -2570,6 +2674,7 @@ def sync_pr_pre_review_step(
     """Run pre-review PR sync or metadata refresh; return `('ok'|'conflict'|'failed', pr, run)`."""
     if cfg.sync_pr_after_local_checks:
         return "ok", current_pr, run
+    active_pr = current_pr
     if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
         pr_ok, synced_pr, run = sync_pr_for_round(
             runtime,
@@ -2594,12 +2699,67 @@ def sync_pr_pre_review_step(
         if skips is not None and synced_pr is not None:
             skips.pushed_head_sha = head_sha
         cov_warns.flush(synced_pr)
-        return "ok", synced_pr, run
-    if current_pr is not None:
+        active_pr = synced_pr
+    elif current_pr is not None:
         if skips is not None and cfg.sync_pr:
             skips.pushed_head_sha = head_sha
         run = sync_existing_pr_metadata(runtime, run, current_pr, head_sha)
-    return "ok", current_pr, run
+        active_pr = current_pr
+
+    pr_head_matches = active_pr is not None and (
+        not active_pr.head_sha or active_pr.head_sha == head_sha
+    )
+    if cfg.stage != "dispatch" and pr_head_matches and active_pr is not None:
+        if not active_pr.mergeable:
+            runtime.store.append_event(
+                "run.merge_conflict_detected",
+                f"PR #{active_pr.number} reports a merge conflict with {spec.target_branch}.",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "pr_number": active_pr.number,
+                    "target_branch": spec.target_branch,
+                    "head_sha": head_sha,
+                },
+            )
+            return "conflict", active_pr, run
+        if is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=eval_spec):
+            try:
+                target_sha = (
+                    runtime.sandbox.resolve_branch_sha(spec.target_branch)
+                    if runtime.handoff_enabled()
+                    else runtime.resolve_target_branch_sha(spec.target_branch)
+                )
+            except WorkspaceError:
+                target_sha = ""
+            if target_sha:
+                probe_key = (target_sha, head_sha)
+                if skips is None or skips.last_probed_conflict_pair != probe_key:
+                    probe = runtime.sandbox.probe_merge_tree(target_sha, head_sha)
+                    if probe.status == "clean" and skips is not None:
+                        skips.last_probed_conflict_pair = probe_key
+                    elif probe.status == "conflict":
+                        if skips is not None:
+                            skips.last_probed_conflict_pair = probe_key
+                        runtime.store.append_event(
+                            "run.merge_conflict_detected",
+                            (
+                                f"Local merge-tree probe detected a merge conflict for "
+                                f"PR #{active_pr.number} against {spec.target_branch!r} "
+                                f"({target_sha[:8]})."
+                            ),
+                            spec_id=spec.id,
+                            run_id=run.id,
+                            payload={
+                                "pr_number": active_pr.number,
+                                "target_branch": spec.target_branch,
+                                "target_sha": target_sha,
+                                "head_sha": head_sha,
+                                "conflict_files": list(probe.conflict_files),
+                            },
+                        )
+                        return "conflict", active_pr, run
+    return "ok", active_pr, run
 
 
 AUTOFIX_ROUND_ARG_NAMES = (

@@ -3874,6 +3874,30 @@ class GitWorktreeSandbox:
                 return f"Unsafe index flag in {worktree_path} at {entry[2:]!r}."
         return None
 
+    def _read_tree_blob_oids(
+        self, worktree_path: Path, commit_sha: str, paths: Sequence[str]
+    ) -> dict[str, str]:
+        """Return `{rel_path: blob_oid}` for exact paths present in `commit_sha`."""
+        if not paths:
+            return {}
+        proc = self._run_git(
+            ["ls-tree", "-r", "-z", commit_sha, "--", *paths],
+            cwd=worktree_path,
+            check=True,
+        )
+        oids: dict[str, str] = {}
+        for record in self._split_nul_paths(proc.stdout):
+            meta, sep, raw_path = record.partition("\t")
+            if not sep or not raw_path:
+                raise WorkspaceError(f"Malformed git ls-tree record: {record!r}")
+            parts = meta.split()
+            if len(parts) != 3:
+                raise WorkspaceError(f"Malformed git ls-tree metadata: {meta!r}")
+            _mode, obj_type, oid = parts
+            if obj_type == "blob":
+                oids[raw_path] = oid
+        return oids
+
     def _list_unmerged_entries(self, worktree_path: Path) -> dict[str, dict[int, tuple[str, str]]]:
         """Parse `git ls-files -u -z` into `{path: {stage: (mode, oid)}}`."""
         proc = self._run_git(["ls-files", "-u", "-z"], cwd=worktree_path, check=True)
@@ -4163,9 +4187,32 @@ class GitWorktreeSandbox:
         if marker_widths is None:
             return _reject(attr_err)
 
+        try:
+            head_blob_oids = self._read_tree_blob_oids(worktree_path, clean_head, conflict_paths)
+            target_blob_oids = self._read_tree_blob_oids(
+                worktree_path, clean_target, conflict_paths
+            )
+        except WorkspaceError as exc:
+            return _reject(str(exc))
+
         for rel_p in conflict_paths:
             if _ambiguous_path(rel_p) or _normalize_repo_rel_path(rel_p) != rel_p:
                 return _reject(f"Ambiguous conflict path {rel_p!r}.")
+            stages = set(unmerged[rel_p])
+            if stages != {1, 2, 3}:
+                return _reject(
+                    f"Unsupported structural merge conflict in {rel_p!r} "
+                    "(expected 3-stage pure-text conflict {1, 2, 3}, "
+                    f"got stages {sorted(stages)})."
+                )
+            if (
+                head_blob_oids.get(rel_p) != unmerged[rel_p][2][1]
+                or target_blob_oids.get(rel_p) != unmerged[rel_p][3][1]
+            ):
+                return _reject(
+                    f"Unsupported rename/structural merge conflict in {rel_p!r}: "
+                    "path does not match in-place blobs in both parent commits."
+                )
             modes = {mode for mode, _oid in unmerged[rel_p].values()}
             if not modes.issubset({"100644", "100755"}):
                 return _reject(

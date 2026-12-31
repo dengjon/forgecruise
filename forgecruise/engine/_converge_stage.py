@@ -405,7 +405,7 @@ def run_converge_stage(
         and pr_head_synced
         and not existing_pr.mergeable
     ):
-        if not is_conflict_auto_resolve_eligible(runtime.config, spec):
+        if not is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=spec):
             msg = f"PR #{existing_pr.number} has a Git merge conflict with {spec.target_branch}."
             return runtime.pause_cb(spec, run, msg, handoff_stage=HandoffStage.CONVERGE)
         probe = probe_pinned_conflict(

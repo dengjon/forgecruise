@@ -18,6 +18,10 @@ from forgecruise.config import (
     WorkerRole,
     authorize_control_actor,
 )
+from forgecruise.engine._conflict_resolve import (
+    is_conflict_auto_resolve_eligible,
+    replay_conflict_attempts,
+)
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._git_ops import PromotionRefMissing
 from forgecruise.engine._helpers import (
@@ -42,7 +46,7 @@ from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
     lookup_paused_promote_from_remote_sha,
 )
-from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._runtime import EngineRuntime, MergeConflictInfo
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.engine.planner import (
@@ -624,7 +628,13 @@ def run_poll_approved_prs(
                 )
                 continue
             if runtime.is_pr_ready_to_merge(spec.target_branch, pr):
-                out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)
+                out = merge_queue.land(
+                    spec,
+                    latest,
+                    pr,
+                    allow_drift_autofix=False,
+                    defer_eligible_conflict=True,
+                )
                 if (
                     out.merged
                     or out.run.phase != latest.phase
@@ -1929,20 +1939,66 @@ def run_approve_pr(
             runtime.fetch_target_origin()
         if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
             runtime.sync_local_target_branch_from_origin(spec.target_branch)
+        promo_conflict: MergeConflictInfo | None = None
         with runtime.repo_locks.merge_branch(spec.target_branch):
-            if paused := runtime.regate_promotion(
+            audit_res = runtime.audit_promotion(
                 spec,
                 run,
                 runtime.resolve_target_branch_sha(spec.target_branch),
                 stop_event=stop_event,
-            ):
+            )
+            if isinstance(audit_res, RunRecord):
                 raise ValueError(
-                    paused.status_reason
+                    audit_res.status_reason
                     or (
                         "Promotion target or member envelope changed. "
                         "Fresh Gate #2 authorization required."
                     )
                 )
+            if isinstance(audit_res, MergeConflictInfo):
+                promo_conflict = audit_res
+        if promo_conflict is not None:
+            controls = runtime.store.get_spec_controls(spec.id)
+            held_or_pending = controls.held or runtime.store.has_pending_control_intent(
+                spec.id, (ControlIntentKind.HOLD, ControlIntentKind.SET_VERIFY_PROFILE)
+            )
+            eligible_defer = (
+                spec.kind != SpecKind.SPIKE
+                and not held_or_pending
+                and is_conflict_auto_resolve_eligible(
+                    runtime.config, spec, eval_spec=promo_conflict.eval_spec
+                )
+                and len(
+                    replay_conflict_attempts(runtime, spec_id=spec.id, branch_name=run.branch_name)
+                )
+                < runtime.config.max_conflict_resolve_rounds
+            )
+            if eligible_defer:
+                runtime.store.append_event(
+                    "run.merge_conflict_detected",
+                    (
+                        f"Deferring eligible Promotion conflict for {spec.id} against "
+                        f"{spec.target_branch!r} to workspace-backed execution."
+                    ),
+                    spec_id=spec.id,
+                    run_id=run.id,
+                    payload={
+                        "pr_number": run.pr_number,
+                        "target_branch": promo_conflict.target_branch,
+                        "target_sha": promo_conflict.target_sha,
+                        "head_sha": promo_conflict.head_sha,
+                        "conflict_files": list(promo_conflict.conflict_files),
+                        "deferred_to_planner": True,
+                    },
+                )
+                return run
+            runtime.pause_cb(
+                spec,
+                run,
+                promo_conflict.reason,
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+            raise ValueError(promo_conflict.reason)
     if reason := runtime.approval_error(spec, run):
         if not runtime.store.has_pending_control_intent(
             spec.id, (ControlIntentKind.SET_VERIFY_PROFILE,)
@@ -2040,6 +2096,7 @@ def run_approve_pr(
             pr,
             allow_drift_autofix=False,
             pause_on_drift=True,
+            defer_eligible_conflict=True,
             stop_event=stop_event,
         ).run
     return run

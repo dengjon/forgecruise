@@ -144,6 +144,18 @@ class MergeTrial:
     envelope_digest: str
 
 
+@dataclass(frozen=True)
+class MergeConflictInfo:
+    """Structured verified Git merge conflict sampled from a pinned merge-tree probe."""
+
+    target_branch: str
+    target_sha: str
+    head_sha: str
+    conflict_files: tuple[str, ...]
+    reason: str
+    eval_spec: SpecContract | None = None
+
+
 class EngineRuntime:
     """Shared execution context providing safe Git, host, handoff, ADE, and SQLite helpers."""
 
@@ -1441,7 +1453,7 @@ class EngineRuntime:
         target_sha: str,
         digest: str,
         envelope: SpecContract,
-    ) -> str | None:
+    ) -> str | MergeConflictInfo | None:
         """Fail fast before holistic review if a `trial_merge` target drifted on sensitive files."""
         from forgecruise.workspace import GitWorktreeSandbox
 
@@ -1482,8 +1494,25 @@ class EngineRuntime:
 
             # Step 3 (Merge-Tree Probe & Gate #2 Merged Boundary Precedence)
             probe = self.sandbox.probe_merge_tree(target_sha, run.head_sha)
+            if probe.status == "conflict":
+                files = (
+                    ", ".join(probe.conflict_files)
+                    if probe.conflict_files
+                    else "(unresolved conflicts)"
+                )
+                return MergeConflictInfo(
+                    target_branch=spec.target_branch,
+                    target_sha=probe.target_sha or target_sha,
+                    head_sha=probe.head_sha or run.head_sha,
+                    conflict_files=probe.conflict_files,
+                    reason=(
+                        f"Promotion branch {spec.promote_from!r} has merge conflicts with "
+                        f"{spec.target_branch!r} in: {files}"
+                    ),
+                    eval_spec=envelope,
+                )
             if probe.status != "clean" or not probe.tree_oid:
-                detail = probe.error or f"Merge conflicts: {', '.join(probe.conflict_files)}"
+                detail = probe.error or "git merge-tree failed"
                 return f"Cannot audit merge tree: {detail}"
 
             merged_sha = self.run_target_git(
@@ -1541,7 +1570,7 @@ class EngineRuntime:
         target_sha: str,
         digest: str,
         source: PathBoundaryCheck,
-    ) -> tuple[PathBoundaryCheck, MergeTrial]:
+    ) -> tuple[PathBoundaryCheck | None, MergeTrial | MergeConflictInfo]:
         """Audit Git's target-first merge result, including edits relocated by renames."""
         from forgecruise.workspace import GitWorktreeSandbox
 
@@ -1549,10 +1578,29 @@ class EngineRuntime:
         if not isinstance(self.sandbox, GitWorktreeSandbox):
             raise WorkspaceError("Pinned merge checkout unavailable")
         probe = self.sandbox.probe_merge_tree(target_sha, run.head_sha)
-        if probe.status != "clean" or not probe.tree_oid:
-            raise WorkspaceError(
-                probe.error or f"Merge conflicts: {', '.join(probe.conflict_files)}"
+        if probe.status == "conflict":
+            files = (
+                ", ".join(probe.conflict_files)
+                if probe.conflict_files
+                else "(unresolved conflicts)"
             )
+            reason = (
+                f"Promotion branch {envelope.promote_from!r} has merge conflicts with "
+                f"{envelope.target_branch!r} in: {files}"
+                if envelope.is_promotion and envelope.promote_from
+                else f"Target branch {envelope.target_branch!r} advanced with Git merge "
+                f"conflicts for {envelope.id} in: {files}"
+            )
+            return None, MergeConflictInfo(
+                target_branch=envelope.target_branch,
+                target_sha=probe.target_sha or target_sha,
+                head_sha=probe.head_sha or run.head_sha,
+                conflict_files=probe.conflict_files,
+                reason=reason,
+                eval_spec=envelope,
+            )
+        if probe.status != "clean" or not probe.tree_oid:
+            raise WorkspaceError(probe.error or "git merge-tree failed")
         # A dangling commit lets the regular checkout guards inspect precisely this
         # tree without moving a branch or mutating the retained source worktree.
         merged_sha = self.run_target_git(
@@ -1597,7 +1645,7 @@ class EngineRuntime:
         live_boundary: PathBoundaryCheck,
         *,
         envelope: SpecContract | None = None,
-    ) -> RunRecord | MergeTrial:
+    ) -> RunRecord | MergeTrial | MergeConflictInfo:
         """Check the exact target-relative tree before verification or landing."""
         if not run.head_sha:
             return self.pause_cb(spec, run, "Missing merge authorization inputs")
@@ -1614,9 +1662,13 @@ class EngineRuntime:
                 if len(bases) != 1 or not _FULL_HEX_SHA_RE.fullmatch(bases[0]):
                     raise WorkspaceError("Missing unique source merge base")
                 audit_run = run.model_copy(update={"base_sha": bases[0]})
-            merged, trial = self._check_merge_tree(
+            merged, trial_or_conflict = self._check_merge_tree(
                 audit_run, envelope or spec, target_sha, digest, live_boundary
             )
+            if isinstance(trial_or_conflict, MergeConflictInfo):
+                return trial_or_conflict
+            assert merged is not None
+            trial = trial_or_conflict
             if merged.passed and merge_strategy == MergeStrategy.REBASE:
                 expected_tree = self.run_target_git(
                     ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
@@ -1693,7 +1745,7 @@ class EngineRuntime:
         target_sha: str,
         *,
         stop_event: threading.Event | None,
-    ) -> RunRecord | MergeTrial:
+    ) -> RunRecord | MergeTrial | MergeConflictInfo:
         """Return a paused run or the exact candidate authorized by the live member envelope."""
         from forgecruise.engine.promotion import PromotionEnvelope
 
