@@ -2233,6 +2233,22 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 )
             already_assembled.add(entry.rel_path)
 
+        def _owning_validated_repo(rel_path: str) -> tuple[Path, str, str, bool] | None:
+            path_parts = rel_path.split("/")
+            for cut in range(len(path_parts) - 1, 0, -1):
+                candidate = "/".join(path_parts[:cut])
+                if candidate in current_by_path:
+                    anc = current_by_path[candidate]
+                    if anc.rel_path not in already_assembled:
+                        return None
+                    return (
+                        resolved_wt / anc.rel_path,
+                        anc.oid,
+                        rel_path.removeprefix(f"{anc.rel_path}/"),
+                        True,
+                    )
+            return wt_path, current_head, rel_path, False
+
         for entry in target_plan:
             if entry.rel_path in current_by_path:
                 continue
@@ -2246,9 +2262,10 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                         raise WorkspaceError(f"Refusing symlinked submodule {entry.rel_path!r}")
                     if cur.exists() and not cur.is_dir():
                         prefix_rel = "/".join(parts[: idx + 1])
+                        owner = _owning_validated_repo(prefix_rel)
                         mode = (
-                            self._tree_entry_mode(current_head, prefix_rel, cwd=wt_path)
-                            if entry.depth == 1
+                            self._tree_entry_mode(owner[1], owner[2], cwd=owner[0])
+                            if owner is not None
                             else None
                         )
                         if mode in {"100644", "100755"}:
@@ -2273,9 +2290,10 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 if not target.exists():
                     continue
                 if not target.is_dir():
+                    owner = _owning_validated_repo(entry.rel_path)
                     mode = (
-                        self._tree_entry_mode(current_head, entry.rel_path, cwd=wt_path)
-                        if entry.depth == 1
+                        self._tree_entry_mode(owner[1], owner[2], cwd=owner[0])
+                        if owner is not None
                         else None
                     )
                     if mode in {"100644", "100755"}:
@@ -2305,29 +2323,29 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     f"Unable to inspect newly added submodule directory {entry.rel_path!r}: {exc}"
                 ) from exc
             if has_entries:
+                owner = _owning_validated_repo(entry.rel_path)
                 if (
-                    entry.depth == 1
-                    and self._tree_entry_mode(current_head, entry.rel_path, cwd=wt_path) == "040000"
+                    owner is not None
+                    and self._tree_entry_mode(owner[1], owner[2], cwd=owner[0]) == "040000"
                 ):
-                    dir_status = self._run_git(
-                        [
-                            "status",
-                            "--porcelain",
-                            "--ignore-submodules=none",
-                            "--untracked-files=all",
-                            "--ignored",
-                            "--",
-                            entry.rel_path,
-                        ],
-                        cwd=wt_path,
-                        check=False,
-                        literal_pathspecs=True,
-                    )
-                    if (
-                        dir_status.returncode == 0
-                        and not dir_status.stdout
-                        and not self._dir_contains_symlink(target)
-                    ):
+                    owner_clean = owner[3]
+                    if not owner_clean:
+                        dir_status = self._run_git(
+                            [
+                                "status",
+                                "--porcelain",
+                                "--ignore-submodules=none",
+                                "--untracked-files=all",
+                                "--ignored",
+                                "--",
+                                owner[2],
+                            ],
+                            cwd=owner[0],
+                            check=False,
+                            literal_pathspecs=True,
+                        )
+                        owner_clean = dir_status.returncode == 0 and not dir_status.stdout
+                    if owner_clean and not self._dir_contains_symlink(target):
                         continue
                 raise WorkspaceError(
                     f"Refusing newly added submodule path {entry.rel_path!r}: "

@@ -4716,3 +4716,193 @@ def test_orca_retained_fast_forward_recursive_submodules_preflight_and_bump(
             assert reused_again.resolve() == wt.resolve()
     finally:
         sb.cleanup_worktree(wt)
+
+
+def test_orca_retained_fast_forward_recursive_nested_replacement_and_downward_relocation(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """FIX-048 r1: Clean recursive nested replacements and downward relocations succeed."""
+    from forgecruise.config import SubmoduleMode
+
+    child = tmp_path / "r1-child"
+    child.mkdir()
+    _git(child, "init", "-b", "main")
+    _git(child, "config", "user.name", "Test")
+    _git(child, "config", "user.email", "test@example.com")
+    (child / "leaf.txt").write_text("leaf-v1\n", encoding="utf-8")
+    _git(child, "add", "leaf.txt")
+    _git(child, "commit", "-m", "child v1")
+    child_oid = _git(child, "rev-parse", "HEAD")
+
+    parent = tmp_path / "r1-parent"
+    parent.mkdir()
+    _git(parent, "init", "-b", "main")
+    _git(parent, "config", "user.name", "Test")
+    _git(parent, "config", "user.email", "test@example.com")
+    (parent / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    (parent / "nested_file").write_text("regular file\n", encoding="utf-8")
+    (parent / "nested_dir").mkdir()
+    (parent / "nested_dir/item.txt").write_text("dir item\n", encoding="utf-8")
+    (parent / "sub_file").write_text("intermediate regular file\n", encoding="utf-8")
+    _git(parent, "add", ".gitignore", "nested_file", "nested_dir/item.txt", "sub_file")
+    _git(parent, "commit", "-m", "parent v1 with tracked file/dir/intermediate")
+    parent_v1 = _git(parent, "rev-parse", "HEAD")
+
+    _git(parent, "rm", "-r", "nested_file", "nested_dir", "sub_file")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},nested_file")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},nested_dir")
+    _git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child_oid},sub_file/deep")
+    _git(parent, "commit", "-m", "parent v2 replaces tracked paths with nested gitlinks")
+    parent_v2 = _git(parent, "rev-parse", "HEAD")
+
+    bare_origin, orca_wt_root, _created_wts, _rm_calls, client = _setup_orca_remote_and_client(
+        temp_repo, tmp_path
+    )
+    pusher = _clone_pusher(bare_origin, tmp_path / "pusher-r1")
+
+    # 1. SubmoduleMode.RECURSIVE: parent_v1 -> parent_v2 replaces tracked file, dir, intermediate
+    rec_branch = "fc/FIX-048-rec-replace"
+    _git(pusher, "checkout", "-b", rec_branch, "origin/main")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v1},vendor/parent")
+    _git(pusher, "commit", "-m", "pin parent v1")
+    rec_sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", rec_branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb_rec = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.RECURSIVE,
+        submodule_mirrors={
+            "vendor/parent": str(parent),
+            "vendor/parent/nested_file": str(child),
+            "vendor/parent/nested_dir": str(child),
+            "vendor/parent/sub_file/deep": str(child),
+        },
+    )
+    wt_rec, _ = sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+    try:
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha1
+        assert (wt_rec / "vendor/parent/nested_file").is_file()
+        assert (wt_rec / "vendor/parent/nested_dir/item.txt").is_file()
+        assert (wt_rec / "vendor/parent/sub_file").is_file()
+
+        _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v2},vendor/parent")
+        _git(pusher, "commit", "-m", "bump parent to v2 with nested gitlinks")
+        rec_sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", rec_branch)
+        _git(temp_repo, "fetch", "origin")
+
+        # Ignored file inside parent still fails closed before advancing HEAD
+        ignored = wt_rec / "vendor/parent/nested_dir/local.ignored"
+        ignored.write_text("KEEP\n", encoding="utf-8")
+        with pytest.raises(
+            WorkspaceError, match="Refusing dirty Orca worktree submodule 'vendor/parent'"
+        ):
+            sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha1
+        ignored.unlink()
+
+        reused_rec, _ = sb_rec.checkout_existing_branch("FIX-048-R1-REC", rec_branch, "main")
+        assert reused_rec.resolve() == wt_rec.resolve()
+        assert sb_rec.get_head_sha(wt_rec) == rec_sha2
+        assert _git(wt_rec / "vendor/parent", "rev-parse", "HEAD") == parent_v2
+        for nested_rel in (
+            "vendor/parent/nested_file",
+            "vendor/parent/nested_dir",
+            "vendor/parent/sub_file/deep",
+        ):
+            assert _git(wt_rec / nested_rel, "rev-parse", "HEAD") == child_oid
+            assert (wt_rec / nested_rel / "leaf.txt").read_text(encoding="utf-8") == "leaf-v1\n"
+        assert (
+            _git(
+                wt_rec,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=all",
+            )
+            == ""
+        )
+    finally:
+        sb_rec.cleanup_worktree(wt_rec)
+
+    # 2. SubmoduleMode.INIT: drop vendor/parent and relocate downward to vendor/parent/*
+    down_branch = "fc/FIX-048-downward-reloc"
+    _git(pusher, "checkout", "-b", down_branch, "origin/main")
+    _git(pusher, "update-index", "--add", "--cacheinfo", f"160000,{parent_v1},vendor/parent")
+    _git(pusher, "commit", "-m", "pin top-level vendor/parent")
+    down_sha1 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", down_branch)
+    _git(temp_repo, "fetch", "origin")
+
+    sb_init = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=[],
+        client=client,
+        worktrees_root=orca_wt_root,
+        submodules=SubmoduleMode.INIT,
+        submodule_mirrors={
+            "vendor/parent": str(parent),
+            "vendor/parent/nested_file": str(child),
+            "vendor/parent/nested_dir": str(child),
+            "vendor/parent/sub_file/deep": str(child),
+        },
+    )
+    wt_down, _ = sb_init.checkout_existing_branch("FIX-048-R1-DOWN", down_branch, "main")
+    try:
+        assert sb_init.get_head_sha(wt_down) == down_sha1
+        assert _git(wt_down / "vendor/parent", "rev-parse", "HEAD") == parent_v1
+
+        _git(pusher, "rm", "--cached", "vendor/parent")
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/nested_file",
+        )
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/nested_dir",
+        )
+        _git(
+            pusher,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{child_oid},vendor/parent/sub_file/deep",
+        )
+        _git(pusher, "commit", "-m", "relocate vendor/parent downward")
+        down_sha2 = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "push", "origin", down_branch)
+        _git(temp_repo, "fetch", "origin")
+
+        reused_down, _ = sb_init.checkout_existing_branch("FIX-048-R1-DOWN", down_branch, "main")
+        assert reused_down.resolve() == wt_down.resolve()
+        assert sb_init.get_head_sha(wt_down) == down_sha2
+        assert not (wt_down / "vendor/parent/.git").exists()
+        for nested_rel in (
+            "vendor/parent/nested_file",
+            "vendor/parent/nested_dir",
+            "vendor/parent/sub_file/deep",
+        ):
+            assert _git(wt_down / nested_rel, "rev-parse", "HEAD") == child_oid
+            assert (wt_down / nested_rel / "leaf.txt").read_text(encoding="utf-8") == "leaf-v1\n"
+        assert (
+            _git(
+                wt_down,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=all",
+            )
+            == ""
+        )
+    finally:
+        sb_init.cleanup_worktree(wt_down)
