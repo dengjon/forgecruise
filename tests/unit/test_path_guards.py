@@ -2274,6 +2274,10 @@ def test_probe_merge_tree_nul_hook_disabled_clean_conflict_and_error(
         "gitattributes_merge_binary",
         "gitattributes_unset_merge",
         "gitattributes_lfs",
+        "add_add",
+        "modify_delete",
+        "rename_rename",
+        "rename_modify",
     ],
 )
 def test_begin_conflict_merge_rejects_unsafe_non_text_conflicts(
@@ -2406,13 +2410,53 @@ def test_begin_conflict_merge_rejects_unsafe_non_text_conflicts(
             ours_files={"app/attr.txt": "ours\n"},
             theirs_files={"app/attr.txt": "theirs\n"},
         )
-    else:  # gitattributes_lfs
+    elif reject_case == "gitattributes_lfs":
         t_sha, h_sha = _seed_conflict_branches(
             temp_repo,
             branch_name=branch,
             base_files={".gitattributes": "app/lfs.txt filter=lfs\n", "app/lfs.txt": "base\n"},
             ours_files={"app/lfs.txt": "ours\n"},
             theirs_files={"app/lfs.txt": "theirs\n"},
+        )
+    elif reject_case == "add_add":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/anchor.txt": "anchor\n"},
+            ours_files={"app/added.py": "X = 'ours'\n"},
+            theirs_files={"app/added.py": "X = 'theirs'\n"},
+        )
+    elif reject_case == "modify_delete":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/moddel.py": "V = 0\n"},
+            ours_files={"app/moddel.py": "V = 1\n"},
+            extra_theirs_cmd=lambda r: _git_cmd(r, "rm", "app/moddel.py"),
+        )
+    elif reject_case == "rename_rename":
+        base_body = "line1\nline2\nline3\nline4\nline5\n"
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/orig.py": base_body},
+            extra_ours_cmd=lambda r: _git_cmd(r, "mv", "app/orig.py", "app/ours_renamed.py"),
+            extra_theirs_cmd=lambda r: _git_cmd(r, "mv", "app/orig.py", "app/theirs_renamed.py"),
+        )
+    else:  # rename_modify
+        base_body = "line1\nline2\nline3\nline4\nline5\n"
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/orig.py": base_body},
+            extra_ours_cmd=lambda r: (
+                _git_cmd(r, "mv", "app/orig.py", "app/renamed_mod.py"),
+                (r / "app" / "renamed_mod.py").write_text(
+                    "line1\nline2-ours\nline3\nline4\nline5\n", encoding="utf-8"
+                ),
+                _git_cmd(r, "add", "app/renamed_mod.py"),
+            ),
+            theirs_files={"app/orig.py": "line1\nline2-theirs\nline3\nline4\nline5\n"},
         )
 
     wt, _base = sandbox.checkout_existing_branch(f"FIX-{reject_case.upper()}", branch, "main")

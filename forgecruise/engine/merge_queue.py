@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
+from forgecruise.engine._conflict_resolve import (
+    is_conflict_auto_resolve_eligible,
+    replay_conflict_attempts,
+)
 from forgecruise.engine._helpers import VerifyProfileError
 from forgecruise.engine._merge_trial import (
     BranchFreshnessResult,
@@ -71,7 +74,9 @@ class MergeQueue:
         worktree_path: Path | None = None,
         base_sha: str | None = None,
         verify_cmd: str | None = None,
+        eval_spec: SpecContract | None = None,
         allow_drift_autofix: bool = False,
+        defer_eligible_conflict: bool = False,
         round_num: int | None = None,
         handoff_stage: HandoffStage = HandoffStage.CONVERGE,
         pause_on_drift: bool = False,
@@ -357,11 +362,22 @@ class MergeQueue:
         if drift_conflict_err is not None:
             return pause(drift_conflict_err)
         if drift_conflict_info is not None:
-            if allow_drift_autofix and is_conflict_auto_resolve_eligible(self.runtime.config, spec):
+            effective_eval_spec = drift_conflict_info.eval_spec or eval_spec
+            eligible = is_conflict_auto_resolve_eligible(
+                self.runtime.config, spec, eval_spec=effective_eval_spec
+            )
+            if allow_drift_autofix and eligible:
+                return MergeOutcome(run=run, drift_conflict=drift_conflict_info)
+            if defer_eligible_conflict and eligible and self._has_conflict_budget(spec, run):
                 return MergeOutcome(run=run, drift_conflict=drift_conflict_info)
             return pause(drift_conflict_info.reason)
         assert drift_failure is not None
-        if drift_transient is None and drift_timeout_reason is None and allow_drift_autofix:
+        if (
+            not spec.is_promotion
+            and drift_transient is None
+            and drift_timeout_reason is None
+            and allow_drift_autofix
+        ):
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)
         reason = format_trial_merge_pause_reason(
             spec.target_branch,
@@ -379,6 +395,10 @@ class MergeQueue:
         self, spec: SpecContract, run: RunRecord, pr: PullRequestInfo
     ) -> RunRecord:
         return record_external_merge(self.runtime, spec, run, pr)
+
+    def _has_conflict_budget(self, spec: SpecContract, run: RunRecord) -> bool:
+        prior = replay_conflict_attempts(self.runtime, spec_id=spec.id, branch_name=run.branch_name)
+        return len(prior) < self.runtime.config.max_conflict_resolve_rounds
 
     def _cleanup_active_worktrees(self, spec_id: str, active_wt: Path | None) -> None:
         cleanup_active_worktrees(self.runtime, spec_id, active_wt)

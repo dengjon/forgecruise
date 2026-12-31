@@ -2588,6 +2588,7 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
     tmp_path: Path, temp_repo: Path
 ) -> None:
     """Validate `auto_resolve_conflicts` / `max_conflict_resolve_rounds` & promotion exclusion."""
+    from forgecruise.config import AllowedPathsMode, BoundaryPolicyConfig
     from forgecruise.engine._conflict_resolve import (
         is_conflict_auto_resolve_eligible,
         is_promotion_spec,
@@ -2634,7 +2635,8 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
     assert ctx.config.auto_resolve_conflicts is True
     assert ctx.config.max_conflict_resolve_rounds == 1
 
-    # Unconditional exclusion of semantic promotions, PROMOTE-* specs, and empty allowed_paths
+    # Unified live-envelope eligibility matrix: regular specs, semantic promotions,
+    # prefix-only PROMOTE-*, empty envelopes (even under advisory mode), and config toggles.
     regular_spec = SpecContract(
         id="FEAT-058",
         slug="auto-resolve",
@@ -2652,6 +2654,9 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
         target_branch="main",
         allowed_paths=["app/"],
     )
+    semantic_promo_empty = semantic_promo.model_copy(update={"allowed_paths": []})
+    live_promo_envelope = semantic_promo_empty.model_copy(update={"allowed_paths": ["app/mod.py"]})
+    empty_promo_envelope = semantic_promo.model_copy(update={"allowed_paths": []})
     prefix_promo = SpecContract(
         id="PROMOTE-010",
         slug="prefix-promo",
@@ -2660,15 +2665,59 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
         target_branch="main",
         allowed_paths=["app/"],
     )
+    advisory_cfg = default_cfg.model_copy(
+        update={
+            "boundary_policy": BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY)
+        }
+    )
 
     assert is_promotion_spec(regular_spec) is False
     assert is_promotion_spec(semantic_promo) is True
     assert is_promotion_spec(prefix_promo) is True
 
+    # Regular specs
     assert is_conflict_auto_resolve_eligible(default_cfg, regular_spec) is True
     assert is_conflict_auto_resolve_eligible(default_cfg, empty_allowed_spec) is False
-    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo) is False
+    assert is_conflict_auto_resolve_eligible(advisory_cfg, empty_allowed_spec) is False
+
+    # Semantic promotions require promotion_autofix + non-empty live eval_spec.allowed_paths
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg, semantic_promo_empty, eval_spec=live_promo_envelope
+        )
+        is True
+    )
+    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo) is True
+    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo_empty) is False
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg, semantic_promo, eval_spec=empty_promo_envelope
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            advisory_cfg, semantic_promo, eval_spec=empty_promo_envelope
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"promotion_autofix": False}),
+            semantic_promo_empty,
+            eval_spec=live_promo_envelope,
+        )
+        is False
+    )
+
+    # Prefix-only PROMOTE-* without promote_from stays rejected fail-closed
     assert is_conflict_auto_resolve_eligible(default_cfg, prefix_promo) is False
+    assert (
+        is_conflict_auto_resolve_eligible(default_cfg, prefix_promo, eval_spec=live_promo_envelope)
+        is False
+    )
+
+    # Global config switches apply to both regular and semantic promotion specs
     assert (
         is_conflict_auto_resolve_eligible(
             default_cfg.model_copy(update={"auto_resolve_conflicts": False}), regular_spec
@@ -2677,7 +2726,23 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
     )
     assert (
         is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"auto_resolve_conflicts": False}),
+            semantic_promo_empty,
+            eval_spec=live_promo_envelope,
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
             default_cfg.model_copy(update={"max_conflict_resolve_rounds": 0}), regular_spec
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"max_conflict_resolve_rounds": 0}),
+            semantic_promo_empty,
+            eval_spec=live_promo_envelope,
         )
         is False
     )

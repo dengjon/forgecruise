@@ -138,12 +138,14 @@ class ConvergenceLoop:
                 run=run,
                 pr=conflict_pr,
                 worktree_path=worktree_path,
+                base_sha=base_sha,
                 head_sha=head_sha,
                 round_num=round_num,
                 active_lessons=active_lessons,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
                 stop_event=stop_event,
+                boundary_spec_resolver=boundary_spec_resolver,
             )
             if not c_res.resolved:
                 run = c_res.run
@@ -192,7 +194,9 @@ class ConvergenceLoop:
                 ok_hook, base_sha, head_sha, run, boundary = pre_commit_hook(
                     base_sha, head_sha, run, boundary
                 )
-                if not ok_hook:
+                if ok_hook == "conflict" and _resolve_conflict(current_pr):
+                    continue
+                if ok_hook == "conflict" or not ok_hook:
                     return _fail(run)
                 eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
 
@@ -284,11 +288,9 @@ class ConvergenceLoop:
                 cov_warns=cov_warns,
                 skips=skips,
             )
-            if pr_status == "conflict":
-                if _resolve_conflict(current_pr):
-                    continue
-                return _fail(run)
-            if pr_status == "failed":
+            if pr_status == "conflict" and _resolve_conflict(current_pr):
+                continue
+            if pr_status in {"conflict", "failed"}:
                 return _fail(run)
             if cfg.sync_pr and not cfg.sync_pr_after_local_checks and cfg.force_push:
                 cfg = replace(cfg, expected_remote_sha=head_sha)
@@ -391,11 +393,9 @@ class ConvergenceLoop:
             cov_warns.flush(current_pr)
             if v_status in {"passed", "failed"}:
                 _post_reused(current_pr)
-            if v_status == "paused":
-                return _fail(run)
-            if v_status == "conflict":
-                if _resolve_conflict(refreshed_pr):
-                    continue
+            if v_status == "conflict" and _resolve_conflict(refreshed_pr):
+                continue
+            if v_status in {"paused", "conflict"}:
                 return _fail(run)
             if v_status == "external_merge":
                 return _done(refreshed_pr, ext_merge=refreshed_pr)

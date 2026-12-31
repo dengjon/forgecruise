@@ -86,13 +86,34 @@ def is_promotion_spec(spec: SpecContract) -> bool:
     return spec.is_promotion or spec.id.strip().upper().startswith("PROMOTE-")
 
 
-def is_conflict_auto_resolve_eligible(config: ProjectConfig, spec: SpecContract) -> bool:
+def is_promotion_conflict_auto_resolve_enabled(config: ProjectConfig) -> bool:
+    """Return True iff project config permits Promotion conflict auto-resolution."""
+    return bool(
+        config.auto_resolve_conflicts
+        and config.max_conflict_resolve_rounds > 0
+        and config.promotion_autofix
+    )
+
+
+def is_conflict_auto_resolve_eligible(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    eval_spec: SpecContract | None = None,
+) -> bool:
     """Return True iff `spec` is eligible for bounded automatic merge conflict resolution."""
-    if is_promotion_spec(spec):
-        return False
     if not config.auto_resolve_conflicts or config.max_conflict_resolve_rounds <= 0:
         return False
-    return bool(spec.allowed_paths)
+    effective = eval_spec if eval_spec is not None else spec
+    if spec.is_promotion:
+        if not config.promotion_autofix:
+            return False
+        # Require a non-empty live-computed member envelope even under advisory mode.
+        return bool(effective.allowed_paths)
+    if is_promotion_spec(spec):
+        # Prefix-only `PROMOTE-*` specs without `promote_from` remain rejected fail-closed.
+        return False
+    return bool(effective.allowed_paths)
 
 
 def compute_conflict_lineage_key(runtime: EngineRuntime, spec_id: str, branch_name: str) -> str:
@@ -445,17 +466,24 @@ def resolve_merge_conflict(
             return _fail_outcome(guard_err, path_violation=True, lease_lost=True)
         return _fail_outcome(f"Refusing conflict resolution: {lease_err}", lease_lost=True)
 
-    # 2. Policy & unconditional promotion exclusion.
-    if is_promotion_spec(spec):
+    # 2. Unified policy & live-envelope eligibility checks.
+    if not spec.is_promotion and is_promotion_spec(spec):
         return _fail_outcome(
-            f"Automatic conflict resolution is disabled for Promotion Spec {spec.id}."
+            f"Automatic conflict resolution is disabled for prefix-only Promotion Spec {spec.id}."
         )
     if not runtime.config.auto_resolve_conflicts or runtime.config.max_conflict_resolve_rounds <= 0:
         return _fail_outcome(f"Automatic conflict resolution is disabled for {spec.id}.")
+    if spec.is_promotion and not runtime.config.promotion_autofix:
+        return _fail_outcome(
+            f"Automatic conflict resolution is disabled for Promotion Spec {spec.id} "
+            "(promotion_autofix=false)."
+        )
     if not eval_spec.allowed_paths:
         return _fail_outcome(
             f"Automatic conflict resolution rejected for {spec.id}: allowed_paths is empty."
         )
+    if not is_conflict_auto_resolve_eligible(runtime.config, spec, eval_spec=eval_spec):
+        return _fail_outcome(f"Automatic conflict resolution is not eligible for {spec.id}.")
 
     # 3. Verify conflict deterministically via hook-disabled NUL merge-tree on pinned (T, H).
     probe = runtime.sandbox.probe_merge_tree(target_sha, head_sha)
@@ -889,12 +917,13 @@ def resolve_merge_conflict(
         else list(run.changed_files)
     )
     merged_lessons = list(dict.fromkeys([*run.lessons_used, *lesson_ids]))
-    # Invalidate stale approval and stale `verified_runs` evidence immediately.
+    # Invalidate stale boundary grant, stale approval, and stale `verified_runs` evidence.
     run = runtime.store.update_run(
         run.model_copy(
             update={
                 "base_sha": target_sha,
                 "head_sha": new_head,
+                "boundary_approval": None,
                 "pr_approved": False,
                 "changed_files": new_changed_files,
                 "lessons_used": merged_lessons,

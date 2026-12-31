@@ -27,7 +27,12 @@ from forgecruise.engine._helpers import (
     run_verify_commands_supervised,
 )
 from forgecruise.engine._pr_guard import pre_merge_error, validate_pr_branch_identity
-from forgecruise.engine._runtime import PENDING_VERIFY_PROFILE_ERROR, EngineRuntime, MergeTrial
+from forgecruise.engine._runtime import (
+    PENDING_VERIFY_PROFILE_ERROR,
+    EngineRuntime,
+    MergeTrial,
+)
+from forgecruise.engine._runtime import MergeConflictInfo as MergeConflictInfo
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
@@ -57,17 +62,6 @@ from forgecruise.workspace import (
     extract_transient_verify_failure,
     verify_infra_error,
 )
-
-
-@dataclass(frozen=True)
-class MergeConflictInfo:
-    """Structured verified Git merge conflict sampled inside `MergeQueue`'s branch lock."""
-
-    target_branch: str
-    target_sha: str
-    head_sha: str
-    conflict_files: tuple[str, ...]
-    reason: str
 
 
 def is_pr_checks_and_approval_ready(
@@ -698,6 +692,13 @@ def evaluate_branch_freshness_in_lock(
             in_lock_pr=in_lock_pr,
             regated_run=trial,
         )
+    if isinstance(trial, MergeConflictInfo):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            conflict_info=trial,
+        )
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
     )
@@ -777,6 +778,13 @@ def evaluate_branch_freshness_in_lock(
                 cur_target_sha=cur_target_sha,
                 in_lock_pr=in_lock_pr,
                 regated_run=trial,
+            )
+        if isinstance(trial, MergeConflictInfo):
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                conflict_info=trial,
             )
     if target_unchanged or not in_lock_pr.mergeable:
         # Local merge-tree is clean; skip trial-merge verify and let pre_merge_error

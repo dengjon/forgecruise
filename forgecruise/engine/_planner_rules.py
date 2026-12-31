@@ -14,7 +14,7 @@ from forgecruise.config import (
 )
 from forgecruise.engine._conflict_resolve import (
     is_conflict_auto_resolve_eligible,
-    is_promotion_spec,
+    is_promotion_conflict_auto_resolve_enabled,
     probe_pinned_conflict,
     replay_conflict_attempts,
 )
@@ -526,6 +526,30 @@ def _is_strict_ancestor(runtime: EngineRuntime, ancestor_sha: str, descendant_sh
     return proc.returncode == 0
 
 
+def _resolve_live_promotion_conflict_eval_spec(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    latest: RunRecord,
+    *,
+    target_sha: str,
+) -> SpecContract | None:
+    """Compute the live Promotion member envelope for conflict eligibility during planning."""
+    if not latest.head_sha or not latest.base_sha or not target_sha:
+        return None
+    from forgecruise.engine.promotion import PromotionEnvelope
+
+    try:
+        _, live_envelope, _ = PromotionEnvelope(runtime).compute_promotion_envelope_and_digest(
+            spec,
+            source_sha=latest.head_sha,
+            target_sha=target_sha,
+            audit_base_sha=latest.base_sha,
+        )
+    except WorkspaceError:
+        return None
+    return live_envelope
+
+
 def plan_awaiting_or_paused_phase1(
     runtime: EngineRuntime,
     spec: SpecContract,
@@ -653,23 +677,16 @@ def plan_awaiting_or_paused_phase1(
                     live_sha or latest.head_sha,
                     allow_resumable_needs_human=True,
                 )
+        conflict_config_eligible = (
+            is_promotion_conflict_auto_resolve_enabled(runtime.config)
+            if spec.is_promotion
+            else is_conflict_auto_resolve_eligible(runtime.config, spec)
+        )
         if (
             pr.state == PullRequestState.OPEN
             and spec.kind != SpecKind.SPIKE
             and not spec_held
-            and not merge_after_blocked
-            and not runtime.has_stale_spike_approval(spec, latest, pr)
-            and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
-        ):
-            msg = f"PR #{pr.number} is approved and checks are green."
-            return True, make_plan(
-                spec, "complete_merge", RunStage.CONVERGE, msg, pr, latest, envelope, pr.head_sha
-            )
-        if (
-            pr.state == PullRequestState.OPEN
-            and not pr.mergeable
-            and not is_promotion_spec(spec)
-            and is_conflict_auto_resolve_eligible(runtime.config, spec)
+            and conflict_config_eligible
             and latest.head_sha
         ):
             prior_attempts = replay_conflict_attempts(
@@ -684,21 +701,48 @@ def plan_awaiting_or_paused_phase1(
                     )
                 )
                 if probe is not None and probe.status == "conflict":
-                    msg = (
-                        f"PR #{pr.number} has a verified merge conflict with "
-                        f"{spec.target_branch!r}; routing to workspace-backed Converge."
+                    live_eval_spec: SpecContract | None = (
+                        _resolve_live_promotion_conflict_eval_spec(
+                            runtime,
+                            spec,
+                            latest,
+                            target_sha=probe.target_sha,
+                        )
+                        if spec.is_promotion
+                        else spec
                     )
-                    return True, make_plan(
-                        spec,
-                        "converge",
-                        RunStage.CONVERGE,
-                        msg,
-                        pr,
-                        latest,
-                        envelope,
-                        latest.head_sha,
-                        allow_resumable_needs_human=True,
-                    )
+                    if live_eval_spec is not None and is_conflict_auto_resolve_eligible(
+                        runtime.config, spec, eval_spec=live_eval_spec
+                    ):
+                        action = "promotion" if spec.is_promotion else "converge"
+                        label = "Promotion" if spec.is_promotion else "Converge"
+                        msg = (
+                            f"PR #{pr.number} has a verified merge conflict with "
+                            f"{spec.target_branch!r}; routing to workspace-backed {label}."
+                        )
+                        return True, make_plan(
+                            spec,
+                            action,
+                            RunStage.CONVERGE,
+                            msg,
+                            pr,
+                            latest,
+                            envelope,
+                            latest.head_sha,
+                            allow_resumable_needs_human=True,
+                        )
+        if (
+            pr.state == PullRequestState.OPEN
+            and spec.kind != SpecKind.SPIKE
+            and not spec_held
+            and not merge_after_blocked
+            and not runtime.has_stale_spike_approval(spec, latest, pr)
+            and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
+        ):
+            msg = f"PR #{pr.number} is approved and checks are green."
+            return True, make_plan(
+                spec, "complete_merge", RunStage.CONVERGE, msg, pr, latest, envelope, pr.head_sha
+            )
         return True, None
 
     if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:

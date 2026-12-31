@@ -456,7 +456,10 @@ def test_promotion_merge_conflict_pauses_at_circuit_breaker_with_file_list(
             )
         }
     )
-    engine, spec_store, _runner, _sandbox = _build_engine(temp_repo, runtime_store, runner=runner)
+    cfg = load_config(temp_repo).model_copy(update={"auto_resolve_conflicts": False})
+    engine, spec_store, _runner, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner
+    )
 
     sub = spec_store.create_spec(
         kind=SpecKind.FIX,
@@ -490,6 +493,21 @@ def test_promotion_merge_conflict_pauses_at_circuit_breaker_with_file_list(
     assert runs[0].phase == RunPhase.NEEDS_HUMAN
     assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "app/service.py" in runs[0].status_reason
+
+    # Also verify promotion_autofix=False fails closed with the file list even when
+    # auto_resolve_conflicts=True.
+    engine.retry_spec(promo.id)
+    cfg_no_promo_autofix = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "promotion_autofix": False}
+    )
+    engine2, _, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg_no_promo_autofix, runner=runner
+    )
+    runs2 = engine2.tick(spec_id=promo.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs2[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "app/service.py" in runs2[0].status_reason
 
 
 def test_safe_retry_abort_recovery_and_cross_branch_guards(
@@ -1040,7 +1058,7 @@ def test_trial_merge_exhausted_transient_failure_pauses_directly_in_both_drift_m
 def test_promotion_and_promote_prefix_always_skip_auto_conflict_resolution(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
-    """Semantic promotions (`promote_from`) and `PROMOTE-*` specs never auto-resolve conflicts."""
+    """Unsupported `add/add` promotion conflict and prefix-only `PROMOTE-*` fail closed."""
     _git(temp_repo, "branch", "feat/promo-conf")
     _commit_on_branch(
         temp_repo, "feat/promo-conf", {"app/promo_shared.py": "V = 'integration'\n"}, "feat: int"
@@ -1059,6 +1077,8 @@ def test_promotion_and_promote_prefix_always_skip_auto_conflict_resolution(
     runner = MockRunner()
     engine, spec_store, _, _ = _build_engine(temp_repo, runtime_store, config=cfg, runner=runner)
 
+    # 1. Semantic promotion with add/add conflict (no common ancestor stage 1) fails closed
+    # without invoking coding or review LLM.
     promo = spec_store.create_spec(
         kind=SpecKind.FEAT,
         slug="promo-conf",
@@ -1074,8 +1094,23 @@ def test_promotion_and_promote_prefix_always_skip_auto_conflict_resolution(
     assert len(runs) == 1
     assert runs[0].phase == RunPhase.NEEDS_HUMAN
     assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
-    assert "merge conflicts" in runs[0].status_reason.lower()
+    assert "3-stage" in runs[0].status_reason.lower()
+    assert "app/promo_shared.py" in runs[0].status_reason
     assert runner.coding_calls == []
+    assert runner.review_calls == []
+
+    # 2. Prefix-only PROMOTE-* without promote_from stays fail-closed even on 3-stage conflicts.
+    from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
+
+    prefix_only = SpecContract(
+        id="PROMOTE-999",
+        slug="prefix-only",
+        title="Prefix-only spec without promote_from",
+        kind=SpecKind.FEAT,
+        target_branch="main",
+        allowed_paths=["app/service.py"],
+    )
+    assert is_conflict_auto_resolve_eligible(cfg, prefix_only, eval_spec=prefix_only) is False
 
 
 def test_regular_spec_conflict_resolution_non_force_push_review_before_push_and_approval_reset(
@@ -1296,16 +1331,24 @@ def test_host_broken_status_never_triggers_llm_and_unknown_true_resolves_local_c
             pr = super().get_pull_request(**kwargs)
             return pr.model_copy(update={"mergeable": True}) if pr is not None else None
 
+    call_order: list[str] = []
+
     class _ResolveRunner(MockRunner):
         def run_coding(
             self, request: CodingRequest, lessons: list[Lesson], **_kw: object
         ) -> CodingResult:
             if request.is_autofix:
+                call_order.append("conflict_resolve")
                 (request.worktree_path / "app" / "hb.py").write_text(
                     "HB = 101  # resolved\n", encoding="utf-8"
                 )
                 return CodingResult(summary="Resolved", duration_ms=10)
+            call_order.append("initial_coding")
             return super().run_coding(request, lessons)
+
+        def run_review(self, request, **_kw: object):  # type: ignore[no-untyped-def]
+            call_order.append("review")
+            return super().run_review(request)
 
     runner2 = _ResolveRunner({"FIX-002": MockScenario(initial_files={"app/hb.py": "HB = 2\n"})})
     host2 = _UnknownTrueHost(temp_repo, runtime_store)
@@ -1325,6 +1368,10 @@ def test_host_broken_status_never_triggers_llm_and_unknown_true_resolves_local_c
     assert len(runs2) == 1
     assert runs2[0].phase == RunPhase.MERGED
     assert "HB = 101" in _git(temp_repo, "show", "feat/host-bool:app/hb.py")
+    # Early local conflict probe resolves BEFORE the first Independent Review!
+    assert "conflict_resolve" in call_order and "review" in call_order
+    assert call_order.index("conflict_resolve") < call_order.index("review")
+    assert call_order.count("review") == 1
 
 
 def test_promotion_missing_prior_evidence_defers_boundary_resume_and_midflight_loss_pauses_cb(
@@ -2406,3 +2453,604 @@ def test_rebase_replay_classifies_merge_tree_errors_vs_conflicts_and_preserves_p
     assert "conflict" not in paused.status_reason.lower()
     assert _git(temp_repo, "rev-parse", "refs/heads/main") == target_sha
     assert base_sha != target_sha
+
+
+def test_promotion_common_ancestor_conflict_resolves_two_parent_clears_grants(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Eligible Promotion pure-text conflict commits [H, T], clears grants, verifies pre-push."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.models import (
+        BoundaryApprovalGrant,
+        CodingRequest,
+        CodingResult,
+        ReviewMode,
+        ReviewRequest,
+        ReviewResult,
+    )
+
+    timeline: list[str] = []
+    push_force_flags: list[tuple[str, bool]] = []
+    review_requests: list[ReviewRequest] = []
+
+    class _PromoResolveRunner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object = None,
+        ) -> CodingResult:
+            _ = stop_event
+            if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                timeline.append("conflict_resolve_llm")
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"hi+hola {name}"\n',
+                    encoding="utf-8",
+                )
+                return CodingResult(summary="Resolved promotion conflict", duration_ms=12)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, *, stop_event: object = None) -> ReviewResult:
+            _ = stop_event
+            review_requests.append(request)
+            timeline.append(f"review:{request.review_mode.value}")
+            return super().run_review(request)
+
+    class _TrackingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("refresh_number") is None:
+                head_arg = str(kwargs.get("head_sha") or "")
+                force_arg = bool(kwargs.get("force_push", True))
+                push_force_flags.append((head_arg, force_arg))
+                timeline.append(f"push:{head_arg[:8]}:force={force_arg}")
+            return super().ensure_pull_request(**kwargs)
+
+    class _OrderedSandbox(GitWorktreeSandbox):
+        def run_verify(self, worktree_path: Path, verify_cmd: str, **kwargs: object):  # type: ignore[no-untyped-def]
+            timeline.append("verify")
+            return super().run_verify(worktree_path, verify_cmd, **kwargs)  # type: ignore[arg-type]
+
+        def run_verify_with_trial_merge(
+            self, worktree_path: Path, target_branch: str, verify_cmd: str, **kwargs: object
+        ):  # type: ignore[no-untyped-def]
+            timeline.append("verify")
+            return super().run_verify_with_trial_merge(
+                worktree_path,
+                target_branch,
+                verify_cmd,
+                **kwargs,  # type: ignore[arg-type]
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "promotion_autofix": True,
+            "protected_branches": ["main"],
+            "default_verify_cmd": "true",
+        }
+    )
+    runner = _PromoResolveRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": 'def greet(name: str) -> str:\n    return f"hi {name}"\n'
+                }
+            )
+        }
+    )
+    host = _TrackingHost(temp_repo, runtime_store)
+    sandbox = _OrderedSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="edit-greet-promo",
+        target_branch="feat/promo-ok",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick(spec_id=sub.id)[0].phase == RunPhase.MERGED
+    old_head = _git(temp_repo, "rev-parse", "refs/heads/feat/promo-ok")
+
+    # Conflicting common-ancestor edit on protected `main`
+    target_t = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"hola {name}"\n'},
+        "feat: conflicting greet on main",
+    )
+
+    # Promotion Spec has empty allowed_paths -> relies strictly on live aggregated member envelope!
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-resolve-ok",
+        target_branch="main",
+        promote_from="feat/promo-ok",
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo.id)
+    timeline.clear()
+    push_force_flags.clear()
+    review_requests.clear()
+
+    runs = engine.tick(spec_id=promo.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert run.pr_approved is False
+    assert run.boundary_approval is None
+    assert run.head_sha is not None and run.head_sha != old_head
+
+    # Exact 2-parent merge commit [H, T]
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", run.head_sha).split()[1:]
+    assert parents == [old_head, target_t]
+
+    # Resolved merge commit M was pushed with force_push=False ONLY AFTER review + verify
+    resolved_push_tag = f"push:{run.head_sha[:8]}:force=False"
+    assert resolved_push_tag in timeline
+    push_idx = timeline.index(resolved_push_tag)
+    assert timeline.index("conflict_resolve_llm") < push_idx
+    assert timeline.index("verify") < push_idx
+    assert any(timeline.index(ev) < push_idx for ev in timeline if ev.startswith("review:"))
+    assert all(force is False for _sha, force in push_force_flags)
+    # Only post-conflict review ran (zero wasted pre-conflict review!)
+    assert len(review_requests) == 1
+    assert review_requests[0].review_mode == ReviewMode.DISCOVERY
+    assert review_requests[0].base_sha == target_t
+
+    # Fresh human approval lands cleanly onto protected main
+    merged = engine.approve_pr(promo.id, approver="lead")
+    assert merged.phase == RunPhase.MERGED
+    assert "hi+hola" in _git(temp_repo, "show", "main:app/service.py")
+
+    # Verify stale BoundaryApprovalGrant + pr_approved are cleared atomically by resolver
+    _git(temp_repo, "branch", "feat/promo-grant-clear", "main")
+    grant_h = _commit_on_branch(
+        temp_repo,
+        "feat/promo-grant-clear",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"g-ours {name}"\n'},
+        "feat: grant branch edit",
+    )
+    grant_t = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"g-theirs {name}"\n'},
+        "feat: main edit for grant clear",
+    )
+    grant_promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-grant-clear",
+        target_branch="main",
+        promote_from="feat/promo-grant-clear",
+        allowed_paths=["app/service.py"],
+        wait_for_branch_specs=False,
+    )
+    wt_grant, base_g, head_g = sandbox.prepare_promotion_worktree(
+        grant_promo.id, "feat/promo-grant-clear", "main"
+    )
+    assert head_g == grant_h
+    stale_grant = BoundaryApprovalGrant(
+        run_id="run-grant-clear",
+        base_sha=base_g,
+        head_sha=grant_h,
+        spec_sha="0" * 64,
+        policy_digest="1" * 64,
+        approved_at="2026-01-01T00:00:00Z",
+    )
+    grant_run = runtime_store.create_run(
+        RunRecord(
+            id="run-grant-clear",
+            spec_id=grant_promo.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="feat/promo-grant-clear",
+            target_branch="main",
+            base_sha=base_g,
+            head_sha=grant_h,
+            worktree_path=str(wt_grant),
+            pr_approved=True,
+            boundary_approval=stale_grant,
+        )
+    )
+    try:
+        res = resolve_merge_conflict(
+            engine.runtime,
+            spec=grant_promo,
+            eval_spec=grant_promo,
+            run=grant_run,
+            worktree_path=wt_grant,
+            target_sha=grant_t,
+            head_sha=grant_h,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, grant_promo),
+            coding_runner=runner,
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res.resolved is True
+        persisted = runtime_store.get_run(grant_run.id)
+        assert persisted is not None
+        assert persisted.boundary_approval is None
+        assert persisted.pr_approved is False
+        assert persisted.base_sha == grant_t
+        assert persisted.head_sha == res.head_sha
+    finally:
+        sandbox.cleanup_worktree(wt_grant)
+
+
+def test_promotion_step5_landing_and_merge_base_conflicts_route_through_bounded_fix_flow(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Step 5 drift, landing drift, and merge_base Promotion conflicts resolve via bounded fix."""
+    from forgecruise.models import CodingRequest, CodingResult, ReviewRequest, ReviewResult
+
+    def _make_resolver(
+        initial_scenarios: dict[str, MockScenario],
+        *,
+        on_review: object = None,
+        resolved_content: str = 'def greet(name: str) -> str:\n    return f"merged {name}"\n',
+    ) -> MockRunner:
+        class _Runner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+            ) -> CodingResult:
+                if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                    (request.worktree_path / "app" / "service.py").write_text(
+                        resolved_content, encoding="utf-8"
+                    )
+                    return CodingResult(summary="Resolved conflict", duration_ms=10)
+                return super().run_coding(request, lessons)
+
+            def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+                if callable(on_review):
+                    on_review(request)
+                return super().run_review(request)
+
+        return _Runner(initial_scenarios)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "promotion_autofix": True,
+            "protected_branches": [],
+            "default_verify_cmd": "true",
+        }
+    )
+
+    # Part A: Step 5 target-drift conflict introduced during Holistic Review under trial_merge
+    drifted_step5 = False
+
+    def _drift_during_review(_req: ReviewRequest) -> None:
+        nonlocal drifted_step5
+        if not drifted_step5:
+            drifted_step5 = True
+            _commit_on_branch(
+                temp_repo,
+                "main",
+                {
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"step5-main {name}"\n'
+                    )
+                },
+                "feat: main drift during review",
+            )
+
+    runner_a = _make_resolver(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"step5-src {name}"\n'
+                    )
+                }
+            )
+        },
+        on_review=_drift_during_review,
+        resolved_content='def greet(name: str) -> str:\n    return f"step5-resolved {name}"\n',
+    )
+    engine_a, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner_a
+    )
+    sub_a = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="step5-member",
+        target_branch="feat/promo-step5",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub_a.id)
+    assert engine_a.tick(spec_id=sub_a.id)[0].phase == RunPhase.MERGED
+
+    promo_a = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-step5",
+        target_branch="main",
+        promote_from="feat/promo-step5",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo_a.id)
+    runs_a = engine_a.tick(spec_id=promo_a.id)
+    assert len(runs_a) == 1
+    assert runs_a[0].phase == RunPhase.MERGED
+    assert drifted_step5 is True
+    assert "step5-resolved" in _git(temp_repo, "show", "main:app/service.py")
+
+    # Part B: Landing target-drift conflict inside MergeQueue.land() re-enters ConvergenceLoop
+    drifted_land = False
+    pr_bodies_seen: list[str] = []
+
+    class _LandingDriftHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("body"):
+                pr_bodies_seen.append(str(kwargs["body"]))
+            return super().ensure_pull_request(**kwargs)
+
+        def get_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal drifted_land
+            pr = super().get_pull_request(**kwargs)
+            # Trigger conflict right when MergeQueue.land() enters its lock-refresh lookup
+            # (pr_number already created, head_sha matches feat/promo-land).
+            if (
+                not drifted_land
+                and pr is not None
+                and pr.branch_name == "feat/promo-land"
+                and kwargs.get("pr_number") == pr.number
+            ):
+                # Wait until after Step 5 CI poll (2nd lookup on this PR) so drift hits land().
+                self._land_lookups = getattr(self, "_land_lookups", 0) + 1
+                if self._land_lookups >= 2:
+                    drifted_land = True
+                    _commit_on_branch(
+                        temp_repo,
+                        "main",
+                        {
+                            "app/service.py": (
+                                'def greet(name: str) -> str:\n    return f"land-main {name}"\n'
+                            )
+                        },
+                        "feat: main drift at landing",
+                    )
+                    pr = super().get_pull_request(**kwargs)
+            return pr
+
+    runner_b = _make_resolver(
+        {
+            "FIX-002": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"land-src {name}"\n'
+                    )
+                }
+            )
+        },
+        resolved_content='def greet(name: str) -> str:\n    return f"land-resolved {name}"\n',
+    )
+    host_b = _LandingDriftHost(temp_repo, runtime_store)
+    engine_b, _, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner_b, host=host_b
+    )
+    sub_b = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="land-member",
+        target_branch="feat/promo-land",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub_b.id)
+    assert engine_b.tick(spec_id=sub_b.id)[0].phase == RunPhase.MERGED
+
+    promo_b = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-land",
+        target_branch="main",
+        promote_from="feat/promo-land",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo_b.id)
+    runs_b = engine_b.tick(spec_id=promo_b.id)
+    assert len(runs_b) == 1
+    assert runs_b[0].phase == RunPhase.MERGED
+    assert drifted_land is True
+    assert "land-resolved" in _git(temp_repo, "show", "main:app/service.py")
+    assert any(sub_b.id in body for body in pr_bodies_seen)
+
+    # Part C: base_sync_strategy=merge_base conflict routes through bounded conflict fix flow
+    runner_c = _make_resolver(
+        {
+            "FIX-003": MockScenario(
+                initial_files={
+                    "app/service.py": 'def greet(name: str) -> str:\n    return f"mb-src {name}"\n'
+                }
+            )
+        },
+        resolved_content='def greet(name: str) -> str:\n    return f"mb-resolved {name}"\n',
+    )
+    engine_c, _, _, _ = _build_engine(temp_repo, runtime_store, config=cfg, runner=runner_c)
+    sub_c = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="mb-member",
+        target_branch="feat/promo-mb-conf",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub_c.id)
+    assert engine_c.tick(spec_id=sub_c.id)[0].phase == RunPhase.MERGED
+    _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"mb-main {name}"\n'},
+        "feat: main conflict for merge_base",
+    )
+
+    promo_c = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-mb-conf",
+        target_branch="main",
+        promote_from="feat/promo-mb-conf",
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo_c.id)
+    runs_c = engine_c.tick(spec_id=promo_c.id)
+    assert len(runs_c) == 1
+    assert runs_c[0].phase == RunPhase.MERGED
+    assert "mb-resolved" in _git(temp_repo, "show", "main:app/service.py")
+
+
+def test_promotion_awaiting_approval_conflict_defers_in_approve_and_poll_to_planner(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`approve_pr` and `poll_approved_prs` defer eligible Promotion conflicts to planner."""
+    from forgecruise.models import CodingRequest, CodingResult
+
+    conflict_resolve_calls = 0
+
+    class _PromoResolveRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            nonlocal conflict_resolve_calls
+            if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                conflict_resolve_calls += 1
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"deferred-ok {name}"\n',
+                    encoding="utf-8",
+                )
+                return CodingResult(summary="Resolved deferred promotion conflict", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+    class _UnknownMergeableHost(LocalGitAdapter):
+        """Simulate GitHub UNKNOWN (`mergeable=True`) even when branch conflicts locally."""
+
+        def get_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().get_pull_request(**kwargs)
+            return pr.model_copy(update={"mergeable": True}) if pr is not None else None
+
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().ensure_pull_request(**kwargs)
+            return pr.model_copy(update={"mergeable": True})
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "promotion_autofix": True,
+            "protected_branches": ["main"],
+            "default_verify_cmd": "true",
+        }
+    )
+    runner = _PromoResolveRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"promo-v1 {name}"\n'
+                    )
+                }
+            )
+        }
+    )
+    host = _UnknownMergeableHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, host=host
+    )
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="await-promo-member",
+        target_branch="feat/promo-await",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick(spec_id=sub.id)[0].phase == RunPhase.MERGED
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-await-conflict",
+        target_branch="main",
+        promote_from="feat/promo-await",
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Tick 1: reaches Gate #4 (AWAITING_PR_APPROVAL) on protected `main`
+    runs1 = engine.tick(spec_id=promo.id)
+    assert len(runs1) == 1
+    run1 = runs1[0]
+    assert run1.phase == RunPhase.NEEDS_HUMAN
+    assert run1.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    old_head = run1.head_sha
+    assert old_head is not None and run1.pr_number is not None
+
+    # Advance `main` with a real conflict while PR is awaiting approval!
+    target_t = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"main-v2 {name}"\n'},
+        "feat: conflicting main advance during Gate #4",
+    )
+
+    # 1. `approve_pr` must NOT run LLM or pause into CIRCUIT_BREAKER_TRIPPED; it defers!
+    deferred_from_approve = engine.approve_pr(promo.id, approver="alice")
+    assert deferred_from_approve.phase == RunPhase.NEEDS_HUMAN
+    assert deferred_from_approve.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert conflict_resolve_calls == 0
+
+    # 2. Host-side approval with UNKNOWN (`mergeable=True`) + `poll_approved_prs`:
+    # `poll_approved_prs` must NOT run LLM or pause into CIRCUIT_BREAKER_TRIPPED!
+    host.approve_pull_request(pr_number=run1.pr_number, approver="alice")
+    polled = engine.poll_approved_prs(spec_id=promo.id)
+    assert polled == []
+    still_awaiting = runtime_store.get_latest_run_for_spec(promo.id)
+    assert still_awaiting is not None
+    assert still_awaiting.phase == RunPhase.NEEDS_HUMAN
+    assert still_awaiting.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert conflict_resolve_calls == 0
+
+    # 3. Planner prioritizes verified eligible Promotion conflict over `complete_merge`
+    # and routes to workspace-backed `"promotion"`!
+    plans, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+    assert len(plans) == 1
+    assert plans[0].action == "promotion"
+    assert plans[0].allow_resumable_needs_human is True
+
+    # 4. Tick 2: workspace-backed worker resolves conflict, commits [H, T], clears approval,
+    # and pauses at Gate #4 awaiting fresh human approval!
+    runs2 = engine.tick(spec_id=promo.id)
+    assert len(runs2) == 1
+    run2 = runs2[0]
+    assert conflict_resolve_calls == 1
+    assert run2.phase == RunPhase.NEEDS_HUMAN
+    assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert run2.pr_approved is False
+    assert run2.head_sha is not None and run2.head_sha != old_head
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", run2.head_sha).split()[1:]
+    assert parents == [old_head, target_t]
+
+    # 5. Fresh human approval lands cleanly onto `main`!
+    merged = engine.approve_pr(promo.id, approver="bob")
+    assert merged.phase == RunPhase.MERGED
+    assert "deferred-ok" in _git(temp_repo, "show", "main:app/service.py")
